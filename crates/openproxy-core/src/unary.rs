@@ -151,13 +151,16 @@ fn handle_model_not_found(
             .total_ms(started.elapsed().as_millis() as u64)
             .build(),
     );
-    let mut msg = format!("model not found: {model}");
+    // `ModelNotFound`'s Display already renders the "model not found:"
+    // prefix — passing a prefixed string duplicated the phrase for the client
+    // ("model not found: provider=<unknown> model=model not found: gpt-4").
+    let mut model_field = model.to_string();
     if let Some(h) = hint {
-        let _ = write!(msg, " (hint: {h})");
+        let _ = write!(model_field, " (hint: {h})");
     }
     Err(CoreError::ModelNotFound {
         provider: "<unknown>".into(),
-        model: msg,
+        model: model_field,
     })
 }
 

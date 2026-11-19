@@ -535,8 +535,13 @@ pub(crate) async fn read_request_body_capped(
                     axum::http::StatusCode::PAYLOAD_TOO_LARGE,
                 )))
             } else {
+                // Body read failure (transport, not the client's JSON): answer a
+                // plain 400 without echoing internal reader details (audit F2).
                 Err(Box::new(
-                    ApiError(openproxy_types::CoreError::Parse(err_str)).into_response(),
+                    ApiError(openproxy_types::CoreError::Validation(
+                        "failed to read request body".into(),
+                    ))
+                    .into_response(),
                 ))
             }
         }

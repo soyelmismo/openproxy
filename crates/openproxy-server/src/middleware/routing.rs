@@ -396,11 +396,16 @@ async fn translate_plan_to_targets(
         }
         RoutingPlan::NotFound { model, hint } => {
             record_model_not_found_usage_row(state, RequestId::new(), api_key_id, &model).await;
-            let mut msg = format!("model not found: {model}");
+            // `ModelNotFound`'s Display already renders the "model not found:"
+            // prefix — passing a prefixed string duplicated the phrase.
+            let mut model_field = model.clone();
             if let Some(h) = hint {
-                let _ = write!(msg, " (hint: {h})");
+                let _ = write!(model_field, " (hint: {h})");
             }
-            Err(ApiError(CoreError::model_not_found("<unknown>", msg)))
+            Err(ApiError(CoreError::model_not_found(
+                "<unknown>",
+                model_field,
+            )))
         }
     }
 }

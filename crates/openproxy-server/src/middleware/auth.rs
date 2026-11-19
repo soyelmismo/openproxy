@@ -454,20 +454,14 @@ pub async fn auth_middleware(
 
     let mut parsed: openproxy_types::OpenAIRequest = if is_responses {
         let responses_req: openproxy_types::ResponsesRequest = serde_json::from_slice(&bytes)
-            .map_err(|e| {
-                crate::error::ApiError(openproxy_types::CoreError::Parse(format!(
-                    "Invalid Responses request: {e}"
-                )))
-            })?;
+            .map_err(|e| crate::error::client_body_parse_error("Invalid Responses request", &e))?;
         if responses_req.model.trim().is_empty() {
             return Err(ApiError(CoreError::Validation("model is required".into())));
         }
         translate_responses_to_openai(&responses_req)
     } else {
-        let mut req: openproxy_types::OpenAIRequest =
-            serde_json::from_slice(&bytes).map_err(|e| {
-                crate::error::ApiError(openproxy_types::CoreError::Parse(e.to_string()))
-            })?;
+        let mut req: openproxy_types::OpenAIRequest = serde_json::from_slice(&bytes)
+            .map_err(|e| crate::error::client_body_parse_error("Invalid request body", &e))?;
 
         if req.messages.is_empty()
             && let Some(input_val) = req.extra.remove("input")
@@ -522,7 +516,13 @@ pub async fn auth_middleware(
     let bytes = if pii_sidecar_changed {
         serde_json::to_vec(&parsed)
             .map(bytes::Bytes::from)
-            .map_err(|e| ApiError(CoreError::Parse(e.to_string())))?
+            .map_err(|e| {
+                // Internal failure (serializing our own redacted struct), not a
+                // client error: keep the detail in logs, answer the generic 500.
+                ApiError(CoreError::Internal(format!(
+                    "re-serialize redacted request: {e}"
+                )))
+            })?
     } else {
         bytes
     };

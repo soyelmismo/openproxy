@@ -27,6 +27,19 @@ impl From<CoreError> for ApiError {
     }
 }
 
+/// Maps a client-side JSON body parse failure to `400` with a message that
+/// keeps serde's type description but strips the exact `at line L column C`
+/// offsets: they fingerprint the parser internals without helping any
+/// legitimate caller (audit F2 — a malformed body must not answer `500`).
+pub(crate) fn client_body_parse_error(context: &str, e: &serde_json::Error) -> ApiError {
+    let raw = e.to_string();
+    let msg = raw
+        .rsplit_once(" at line ")
+        .filter(|(_, tail)| tail.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map_or(raw.as_str(), |(head, _)| head);
+    ApiError(CoreError::Validation(format!("{context}: {msg}")))
+}
+
 /// Execute synchronous work without blocking a Tokio worker.
 pub(crate) async fn run_blocking<T, F>(operation: F) -> Result<T, ApiError>
 where
@@ -399,5 +412,22 @@ mod tests {
 
         let err = ApiError(CoreError::Config("bad config".into()));
         assert_eq!(err.sanitized_message(), "Internal server error");
+    }
+
+    /// Audit F2: a client-side type error in the JSON body is a `400`
+    /// (`Validation`), not a `500`, and never leaks serde's exact offsets.
+    #[test]
+    fn client_body_parse_error_maps_to_validation_without_offsets() {
+        let err: serde_json::Error = serde_json::from_str::<openproxy_types::OpenAIRequest>(
+            r#"{"model":null,"messages":[]}"#,
+        )
+        .expect_err("null model must fail deserialization");
+        let api = client_body_parse_error("Invalid request body", &err);
+        assert_eq!(api.0.http_status(), 400);
+        assert_eq!(api.0.code(), "validation");
+        let msg = api.sanitized_message();
+        // The Display of `Validation` prefixes "validation: " (product format).
+        assert!(msg.starts_with("validation: Invalid request body: invalid type"));
+        assert!(!msg.contains("at line"), "no offsets leaked: {msg}");
     }
 }
