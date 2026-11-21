@@ -1,6 +1,7 @@
 mod helpers;
 mod race;
 mod retry;
+mod rotation_budget;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +26,11 @@ impl PipelineStage for UpstreamExecutorStage {
         _next: crate::stage::PipelineNext<'_>,
     ) -> Result<PipelineResult, CoreError> {
         let (combo, to_run, race_size) = extract_execution_plan(ctx)?;
+        let _rotation_budget = combo
+            .timeout_overrides
+            .as_deref()
+            .and_then(|o| o.rotation_budget_ms)
+            .map(|ms| rotation_budget::RotationBudget::start(&mut ctx.req, ms));
         let (last_result, failed_targets, failed_models) =
             match evaluate_initial_race(ctx, &combo, &to_run, race_size).await {
                 InitialRaceOutcome::Finished(res) => return Ok(res),
@@ -105,7 +111,11 @@ async fn evaluate_initial_race(
     race_size: usize,
 ) -> InitialRaceOutcome {
     match try_initial_race(ctx, combo, to_run, race_size).await {
-        Some(outcome) if outcome.result.error.is_none() || ctx.req.has_stream_output() => {
+        Some(outcome)
+            if outcome.result.error.is_none()
+                || ctx.req.has_stream_output()
+                || matches!(outcome.result.error, Some(CoreError::Cancelled(_))) =>
+        {
             InitialRaceOutcome::Finished(outcome.result)
         }
         Some(outcome) => InitialRaceOutcome::Exhausted {
@@ -327,24 +337,11 @@ async fn execute_single_target_step(
     }
     match step {
         TargetStepResult::Success(r) => TargetLoopOutcome::Finish(r),
-        TargetStepResult::ClientDisconnected(r) => {
-            let is_true_client_disconnect = r.error.as_ref().is_some_and(|e| {
-                matches!(
-                    e,
-                    CoreError::Cancelled(openproxy_types::CancelReason::ClientDisconnected)
-                )
-            });
-            if is_true_client_disconnect || idx + 1 >= to_run.len() {
-                TargetLoopOutcome::Finish(r)
-            } else {
-                tracing::warn!(
-                    combo_id = combo.id.0,
-                    target_id = target.target.id.0,
-                    provider = %target.target.provider_id,
-                    "target timed out or cancelled via watchdog; rotating to next target in combo"
-                );
-                TargetLoopOutcome::Continue(Some(r))
-            }
+        // Una cancelación del watchdog es terminal: el presupuesto de rotación ya
+        // está agotado, así que rotar sólo consumiría más tiempo del cliente.
+        TargetStepResult::ClientDisconnected(r) => TargetLoopOutcome::Finish(r),
+        TargetStepResult::Failed(r) if matches!(r.error, Some(CoreError::Cancelled(_))) => {
+            TargetLoopOutcome::Finish(r)
         }
         TargetStepResult::Failed(r) => TargetLoopOutcome::Continue(Some(r)),
     }

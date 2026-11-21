@@ -27,6 +27,7 @@ fn ci(name: &str, strategy: &str) -> CreateComboInput {
         pricing_output_per_1m: None,
         pricing_cached_per_1m: None,
         pricing_schedule: None,
+        timeout_overrides: None,
     }
 }
 
@@ -240,4 +241,52 @@ fn list_combo_targets_with_model_returns_display_name() {
     assert_eq!(enriched[0].model_row_id, Some(fx.m1));
     assert_eq!(&*enriched[1].model_id, "m2");
     assert_eq!(enriched[1].model_display_name.as_deref(), Some("Model Two"));
+}
+
+#[test]
+fn create_combo_persists_timeout_overrides_and_normalizes_empty() {
+    use openproxy_types::combos::ComboTimeoutOverrides;
+
+    let (pool, _path) = fresh_pool();
+    let conn = pool.writer();
+
+    let configured = ComboTimeoutOverrides {
+        ttft_ms: Some(20_000),
+        total_ms: Some(120_000),
+        ..ComboTimeoutOverrides::default()
+    };
+    let mut input = ci("timeout-combo", "priority");
+    input.timeout_overrides = Some(configured);
+    let id = create_combo(&conn, &input).expect("create with overrides");
+    let stored = combos::get_combo(&conn, id).unwrap().unwrap();
+    assert_eq!(stored.timeout_overrides.as_deref(), Some(&configured));
+
+    // `{}` on create is the same as absent: it inherits every phase and writes
+    // no override object.
+    let mut empty = ci("timeout-empty", "priority");
+    empty.timeout_overrides = Some(ComboTimeoutOverrides::default());
+    let empty_id = create_combo(&conn, &empty).expect("create empty overrides");
+    assert_eq!(
+        combos::get_combo(&conn, empty_id)
+            .unwrap()
+            .unwrap()
+            .timeout_overrides,
+        None
+    );
+
+    // An out-of-range phase is rejected before the combo row exists.
+    let mut invalid = ci("timeout-invalid", "priority");
+    invalid.timeout_overrides = Some(ComboTimeoutOverrides {
+        connect_ms: Some(0),
+        ..ComboTimeoutOverrides::default()
+    });
+    let err = create_combo(&conn, &invalid).expect_err("invalid overrides");
+    assert!(matches!(err, CoreError::Validation(_)));
+    assert!(
+        list_combos(&conn)
+            .unwrap()
+            .iter()
+            .all(|c| c.name != "timeout-invalid"),
+        "a rejected create must not leave a combo behind"
+    );
 }

@@ -196,12 +196,18 @@ async fn perform_retry_iteration(
     err: &CoreError,
     overall_attempt: &mut u8,
 ) -> RetryStep {
-    if state.total_targets > 1 && is_max_request_timeout(err) {
+    let combo_ttft = combo
+        .timeout_overrides
+        .as_deref()
+        .is_some_and(|o| o.ttft_ms.is_some());
+    let reached_combo_ttft = combo_ttft
+        && matches!(err, CoreError::UpstreamTimeout { phase, .. } if is_predictive_ttft_cut(phase));
+    if state.total_targets > 1 && (reached_combo_ttft || is_max_request_timeout(err)) {
         tracing::info!(
             combo_id = combo.id.0,
             target_id = target.target.id.0,
             provider = %target.target.provider_id,
-            "target reached maximum request timeout; rotating to next target in combo"
+            "target reached attempt timeout; rotating to next target in combo"
         );
         return RetryStep::Abort;
     }
@@ -293,7 +299,11 @@ pub(super) async fn run_target_with_retries(
         // the resolved ceiling) and note the cut so the very next budget of
         // this target relaxes geometrically (correction 1). Global timeouts
         // (ms == ceiling) keep the stock retry behaviour untouched.
-        if let CoreError::UpstreamTimeout { phase, ms } = e
+        if combo
+            .timeout_overrides
+            .as_deref()
+            .is_none_or(|o| o.ttft_ms.is_none())
+            && let CoreError::UpstreamTimeout { phase, ms } = e
             && is_predictive_ttft_cut(phase)
             && let Some(ceiling_ms) = ctx.ttft_ceiling_ms
             && *ms < ceiling_ms

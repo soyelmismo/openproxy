@@ -41,7 +41,15 @@ impl UpstreamDispatcher {
                     elapsed_ms = params.started.elapsed().as_millis() as u64,
                     "client cancelled during upstream body read; aborting attempt"
                 );
-                let err = CoreError::Cancelled(openproxy_types::CancelReason::ClientDisconnected);
+                // El watchdog de rotación cancela el intento antes de emitir
+                // nada: se propaga su razón en vez de asumir desconexión del
+                // cliente, que penalizaría la salud del upstream con un 499.
+                let reason = params
+                    .req
+                    .client_disconnected
+                    .borrow()
+                    .unwrap_or(openproxy_types::CancelReason::ClientDisconnected);
+                let err = CoreError::Cancelled(reason);
                 Err(Box::new(
                     self.record_and_fail(
                         params.req.clone(),

@@ -8,6 +8,8 @@ pub mod targets;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timeout_overrides_tests;
 
 pub use crud::*;
 pub use openproxy_types::combos::AddTargetInput;

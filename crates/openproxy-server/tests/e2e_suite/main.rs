@@ -15,6 +15,7 @@
 #![cfg(feature = "payments")]
 
 pub mod checkout_admin_tests;
+ mod combo_timeouts;
 mod credits_tests;
 pub mod harness;
 pub mod plan_pricing_tests;

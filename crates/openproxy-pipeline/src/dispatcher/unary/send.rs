@@ -385,8 +385,33 @@ impl UpstreamDispatcher {
                 response_body_raw
             };
 
-        if let Some(sink) = params.req.stream_sink.as_ref() {
-            emit_unary_response_to_stream_sink(sink, &openai_response).await;
+        let rotation_enabled = params
+            .combo
+            .timeout_overrides
+            .as_deref()
+            .is_some_and(|o| o.rotation_budget_ms.is_some());
+        let reason = *params.req.client_disconnected.borrow();
+        let rotation_timeout = openproxy_types::CancelReason::WatchdogTimeout;
+        let expired = if rotation_enabled && reason == Some(rotation_timeout) {
+            true
+        } else if let Some(sink) = params.req.stream_sink.as_ref() {
+            matches!(
+                emit_unary_response_to_stream_sink(sink, &openai_response).await,
+                Err(crate::StreamSinkError::RotationDeadline)
+            )
+        } else {
+            false
+        };
+        if expired {
+            let err = CoreError::Cancelled(rotation_timeout);
+            return self
+                .record_and_fail(
+                    params.req,
+                    params.combo,
+                    params.target,
+                    dctx.fail_ctx_code(&err, Some(connect_and_send_ms), Some(ttft_ms), 504),
+                )
+                .await;
         }
 
         self.record_non_streaming_success(

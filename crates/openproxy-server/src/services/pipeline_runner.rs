@@ -226,7 +226,7 @@ impl PipelineRunner {
             if let Some(err) = result.error {
                 let frame = ApiError(err).to_sse_error_frame(target_format);
                 if let Some(sink) = error_sink {
-                    let _ = sink.send(frame).await;
+                    let _ = sink.send_terminal_error(frame).await;
                 }
             }
             let _ = done_tx.send(());

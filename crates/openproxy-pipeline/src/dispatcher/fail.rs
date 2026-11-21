@@ -89,14 +89,19 @@ impl UpstreamDispatcher {
         connect_and_send_ms: u64,
     ) -> PipelineResult {
         if matches!(err, UpstreamError::Cancel) {
+            let reason = req
+                .client_disconnected
+                .borrow()
+                .unwrap_or(CancelReason::ClientDisconnected);
             tracing::warn!(
                 combo_id = combo.id.0,
                 target_id = target.id.0,
                 provider = %target.provider_id,
                 elapsed_ms = connect_and_send_ms,
-                "client cancelled during upstream send; aborting attempt"
+                %reason,
+                "request cancelled during upstream send; aborting attempt"
             );
-            let core_err = CoreError::Cancelled(CancelReason::ClientDisconnected);
+            let core_err = CoreError::Cancelled(reason);
             return self
                 .record_and_fail(
                     req,
@@ -112,6 +117,29 @@ impl UpstreamDispatcher {
                 .await;
         }
 
+        // Con un TTFT explícito, conserva la fase para que el executor rote
+        // en vez de tratar el deadline elegido por el operador como un 504 remoto.
+        if matches!(
+            err,
+            UpstreamError::Timeout(openproxy_adapters::upstream::UpstreamPhase::Headers)
+        ) && combo
+            .timeout_overrides
+            .as_deref()
+            .is_some_and(|o| o.ttft_ms.is_some())
+        {
+            let core_err = CoreError::UpstreamTimeout {
+                phase: "ttft".into(),
+                ms: connect_and_send_ms,
+            };
+            return self
+                .record_and_fail(
+                    req,
+                    combo,
+                    target,
+                    dctx.fail_ctx_code(&core_err, Some(connect_and_send_ms), None, 504),
+                )
+                .await;
+        }
         let (status, body) = match err {
             UpstreamError::Timeout(phase) => {
                 let phase_label = phase.as_str();

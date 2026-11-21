@@ -15,7 +15,7 @@ crate::def_table_select!(
      COALESCE(preventive_rate_limit, 0), decision_model, decision_timeout_ms, \
      max_output_tokens, modality_gate, sanitize_response, real_model_id, \
      purge_reasoning, pricing_input_per_1m, pricing_output_per_1m, \
-     pricing_cached_per_1m, pricing_schedule"
+     pricing_cached_per_1m, pricing_schedule, timeout_overrides"
 );
 pub(crate) use combo_select;
 
@@ -101,6 +101,21 @@ pub(crate) use combo_target_model_sub_select;
 crate::def_table_select!(account_healthy_ids_select, "accounts", "id");
 pub(crate) use account_healthy_ids_select;
 
+/// Decode a nullable JSON column into a boxed value.
+///
+/// The overrides are stored boxed in [`Combo`] (they are optional on almost
+/// every combo), so the row mapper needs the boxed shape rather than the plain
+/// `@opt_json` expansion.
+fn opt_box_json<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<Box<T>>> {
+    let raw: Option<String> = row.get(idx)?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str::<T>(&s).ok())
+        .map(Box::new))
+}
+
 pub(crate) fn row_to_combo(row: &Row<'_>) -> rusqlite::Result<Combo> {
     let race_size: u8 = crate::map_row_fields!(row, @u8(3));
     if !(1..=8).contains(&race_size) {
@@ -137,6 +152,9 @@ pub(crate) fn row_to_combo(row: &Row<'_>) -> rusqlite::Result<Combo> {
         pricing_output_per_1m: 22,
         pricing_cached_per_1m: 23,
         pricing_schedule: @opt_json(24, openproxy_types::pricing_schedule::PricingSchedule),
+        timeout_overrides: @expr(
+            opt_box_json::<openproxy_types::combos::ComboTimeoutOverrides>(row, 25)?
+        ),
     })
 }
 

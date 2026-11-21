@@ -20,7 +20,15 @@ use tokio::sync::watch;
 /// ([`CoreError::is_caller_quota_rejection`]). Those are its limits and its only
 /// actionable information, so they keep their message and `Retry-After`.
 pub(crate) fn should_mask_target_error(err: &CoreError, status_code: u16) -> bool {
-    !err.is_caller_quota_rejection() && status_code >= 400 && status_code != 499
+    // El timeout de watchdog conserva su fase: enmascararlo borraría la
+    // información que el executor usa para decidir la rotación.
+    !err.is_caller_quota_rejection()
+        && !matches!(
+            err,
+            CoreError::Cancelled(openproxy_types::CancelReason::WatchdogTimeout)
+        )
+        && status_code >= 400
+        && status_code != 499
 }
 
 fn flatten_sub_combos(
@@ -507,6 +515,7 @@ impl Pipeline {
             modality_gate: None,
             sanitize_response: None,
             pricing_schedule: None,
+            timeout_overrides: None,
             real_model_id: None,
             purge_reasoning: None,
             pricing_input_per_1m: None,

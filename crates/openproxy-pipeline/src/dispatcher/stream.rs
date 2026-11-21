@@ -388,6 +388,15 @@ impl UpstreamDispatcher {
         &self,
         fctx: StreamFailureContext<'_>,
     ) -> PipelineResult {
+        // El watchdog de rotación canceló el intento antes de emitir nada: el
+        // cliente sigue conectado, así que se responde 504 WatchdogTimeout y no
+        // se culpa al upstream ni se penaliza su salud.
+        if *fctx.req.client_disconnected.borrow()
+            == Some(openproxy_types::CancelReason::WatchdogTimeout)
+        {
+            let err = CoreError::Cancelled(openproxy_types::CancelReason::WatchdogTimeout);
+            return self.fail_stream_with_error(err, fctx, Some(504)).await;
+        }
         let inline_err = fctx
             .acc
             .as_ref()
@@ -428,6 +437,15 @@ impl UpstreamDispatcher {
         e: crate::race_sink::StreamSinkError,
         fctx: StreamFailureContext<'_>,
     ) -> PipelineResult {
+        if matches!(e, crate::race_sink::StreamSinkError::RotationDeadline) {
+            return self
+                .fail_stream_with_error(
+                    CoreError::Cancelled(openproxy_types::CancelReason::WatchdogTimeout),
+                    fctx,
+                    Some(504),
+                )
+                .await;
+        }
         if matches!(e, crate::race_sink::StreamSinkError::Lost) {
             tracing::debug!(
                 combo_id = fctx.combo.id.0,

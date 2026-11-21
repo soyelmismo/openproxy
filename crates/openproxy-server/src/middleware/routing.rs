@@ -386,6 +386,7 @@ async fn translate_plan_to_targets(
                     pricing_output_per_1m: None,
                     pricing_cached_per_1m: None,
                     pricing_schedule: None,
+                    timeout_overrides: None,
                 };
                 Ok((combo_id, Some(synthetic_combo), Some(targets)))
             } else if has_key_restrictions {

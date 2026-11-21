@@ -1,6 +1,6 @@
 //! Settings and column update operations for combos and targets.
 
-use openproxy_types::combos::PriorityMode;
+use openproxy_types::combos::{ComboTimeoutOverrides, PriorityMode};
 use openproxy_types::config::CooldownMode;
 use openproxy_types::error::{CoreError, Result};
 use openproxy_types::ids::{ComboId, ComboTargetId};
@@ -49,6 +49,7 @@ define_column_updaters! {
     pub(crate) fn raw_update_combo_pricing_output(output: Option<f64>) => "pricing_output_per_1m";
     pub(crate) fn raw_update_combo_pricing_cached(cached: Option<f64>) => "pricing_cached_per_1m";
     pub(crate) fn raw_update_combo_pricing_schedule(schedule: Option<&str>) => "pricing_schedule";
+    pub(crate) fn raw_update_combo_timeout_overrides(overrides: Option<&str>) => "timeout_overrides";
 }
 
 /// Set the combo's own list price. Input and output are all-or-nothing: both
@@ -111,6 +112,31 @@ pub fn update_combo_pricing_schedule(
         CoreError::Validation(format!("pricing_schedule could not be serialized: {e}"))
     })?;
     raw_update_combo_pricing_schedule(conn, id, Some(&json))
+}
+
+/// Replace (or clear, with `None`) the combo's phased timeout overrides.
+///
+/// Every configured phase is validated (`1..=3_600_000` ms) before anything is
+/// written, so an invalid deadline never reaches the database and never turns
+/// an inherited budget into a half-applied one. An empty object means "inherit
+/// every phase", exactly like `None`, and is normalized to SQL `NULL` instead
+/// of storing `{}`.
+pub fn update_combo_timeout_overrides(
+    conn: &Connection,
+    id: ComboId,
+    overrides: Option<&ComboTimeoutOverrides>,
+) -> Result<()> {
+    let Some(overrides) = overrides
+        .copied()
+        .and_then(ComboTimeoutOverrides::normalized)
+    else {
+        return raw_update_combo_timeout_overrides(conn, id, None);
+    };
+    overrides.validate()?;
+    let json = serde_json::to_string(&overrides).map_err(|e| {
+        CoreError::Validation(format!("timeout_overrides could not be serialized: {e}"))
+    })?;
+    raw_update_combo_timeout_overrides(conn, id, Some(&json))
 }
 
 pub fn update_target_weight(

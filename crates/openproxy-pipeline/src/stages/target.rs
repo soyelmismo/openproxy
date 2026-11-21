@@ -276,6 +276,11 @@ impl PipelineStage for TimeoutResolutionStage {
         if provider_str == "antigravity" || provider_str == "agy" {
             resolved_timeouts = timeouts::apply_antigravity_floor(resolved_timeouts);
         }
+        resolved_timeouts = resolved_timeouts.with_combo_overrides(
+            ctx.combo
+                .as_ref()
+                .and_then(|c| c.timeout_overrides.as_deref()),
+        );
 
         // Remember the resolved ceiling (pre-predictor) so the executor
         // retry bump (anti-flapping, correction 8) can cap itself.

@@ -64,6 +64,11 @@ pub struct CreateComboInput {
     /// its billing instant. Absent means "flat price only".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_schedule: Option<openproxy_types::pricing_schedule::PricingSchedule>,
+    /// Per-combo phased timeout overrides, in milliseconds. Each configured
+    /// phase replaces the inherited global/model deadline for every request
+    /// routed through this combo; absent or `{}` inherits every phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_overrides: Option<openproxy_types::combos::ComboTimeoutOverrides>,
 }
 
 impl CreateComboInput {
@@ -148,6 +153,11 @@ fn apply_combo_overrides(
         // rest of the overrides.
         combos::update_combo_pricing_schedule(conn, combo_id, Some(schedule))?;
     }
+    if let Some(overrides) = input.timeout_overrides.as_ref().filter(|o| !o.is_empty()) {
+        // Validated already by `create_combo`; an empty object means "inherit
+        // every phase" and is skipped instead of writing a pointless NULL.
+        combos::update_combo_timeout_overrides(conn, combo_id, Some(overrides))?;
+    }
     Ok(())
 }
 
@@ -161,6 +171,11 @@ pub fn create_combo(conn: &Connection, input: &CreateComboInput) -> Result<Combo
     // not leave a half-created combo behind for the operator to find and clean.
     if let Some(schedule) = input.pricing_schedule.as_ref() {
         schedule.validate()?;
+    }
+    // Same rule for timeouts: reject an out-of-range phase before the row is
+    // created, instead of leaving a combo whose override write failed.
+    if let Some(overrides) = input.timeout_overrides.as_ref() {
+        overrides.validate()?;
     }
     let combo_id = combos::create_combo(conn, &input.name, strategy, race_size)?;
 

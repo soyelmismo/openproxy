@@ -334,6 +334,54 @@ fn apply_pricing_schedule(
     }
 }
 
+/// Read the PATCH body's `timeout_overrides` key.
+///
+/// `Ignore` (key absent) preserves the stored deadlines, `Reset` (`null` or
+/// `{}`) clears them, and `Set` replaces the whole object — PATCH never merges
+/// individual phases, so an operator removing one deadline sends the remaining
+/// ones. Deserialization and range validation happen here, before the
+/// transaction opens, so an invalid phase can never be half-applied.
+fn parse_timeout_overrides(
+    body: &serde_json::Value,
+) -> Result<UpdateField<openproxy_types::combos::ComboTimeoutOverrides>, ApiError> {
+    match body.get("timeout_overrides") {
+        None => Ok(UpdateField::Ignore),
+        Some(serde_json::Value::Null) => Ok(UpdateField::Reset),
+        Some(value) => {
+            let overrides =
+                serde_json::from_value::<openproxy_types::combos::ComboTimeoutOverrides>(
+                    value.clone(),
+                )
+                .map_err(|e| {
+                    ApiError(CoreError::Validation(format!(
+                        "timeout_overrides is not valid: {e}"
+                    )))
+                })?;
+            let Some(overrides) = overrides.normalized() else {
+                return Ok(UpdateField::Reset);
+            };
+            overrides.validate()?;
+            Ok(UpdateField::Set(overrides))
+        }
+    }
+}
+
+fn apply_timeout_overrides(
+    w: &rusqlite::Connection,
+    id: ComboId,
+    overrides: UpdateField<openproxy_types::combos::ComboTimeoutOverrides>,
+) -> Result<(), ApiError> {
+    match overrides {
+        UpdateField::Ignore => Ok(()),
+        UpdateField::Reset => Ok(core_combos::update_combo_timeout_overrides(w, id, None)?),
+        UpdateField::Set(overrides) => Ok(core_combos::update_combo_timeout_overrides(
+            w,
+            id,
+            Some(&overrides),
+        )?),
+    }
+}
+
 pub async fn update_combo(
     State(s): State<AppState>,
     Path(id): Path<i64>,
@@ -345,6 +393,7 @@ pub async fn update_combo(
         // Parse and validate the schedule first: a bad tariff aborts the whole
         // PATCH before the first write.
         let schedule = parse_pricing_schedule(&body)?;
+        let timeout_overrides = parse_timeout_overrides(&body)?;
         // One transaction for the whole PATCH: a later field failing (unique
         // name, invalid rate) must not leave the earlier ones applied.
         let tx = w
@@ -353,6 +402,7 @@ pub async fn update_combo(
         apply_combo_general_updates(&tx, combo_id, &body)?;
         apply_combo_cooldown_updates(&tx, combo_id, &body)?;
         apply_pricing_schedule(&tx, combo_id, schedule)?;
+        apply_timeout_overrides(&tx, combo_id, timeout_overrides)?;
         tx.commit()
             .map_err(|e| ApiError(openproxy_db::error::map_db_error(e)))?;
         Ok(Json(serde_json::json!({ "id": id })))
@@ -464,5 +514,52 @@ mod tests {
         let mut unknown = schedule_body();
         unknown["surprise"] = json!(true);
         assert!(parse_pricing_schedule(&json!({ "pricing_schedule": unknown })).is_err());
+    }
+
+    /// PATCH semantics for the timeout object: absent preserves, `null` and
+    /// `{}` reset, and a non-empty object replaces the whole set (it never
+    /// merges phase-by-phase).
+    #[test]
+    fn test_parse_timeout_overrides_partial_patch() {
+        assert!(matches!(
+            parse_timeout_overrides(&json!({ "name": "renamed" })).unwrap(),
+            UpdateField::Ignore
+        ));
+        assert!(matches!(
+            parse_timeout_overrides(&json!({ "timeout_overrides": null })).unwrap(),
+            UpdateField::Reset
+        ));
+        assert!(matches!(
+            parse_timeout_overrides(&json!({ "timeout_overrides": {} })).unwrap(),
+            UpdateField::Reset
+        ));
+
+        let set = parse_timeout_overrides(&json!({
+            "timeout_overrides": { "ttft_ms": 10_000, "rotation_budget_ms": 45_000 }
+        }))
+        .expect("valid overrides");
+        let UpdateField::Set(overrides) = set else {
+            panic!("a non-empty object must replace the overrides");
+        };
+        assert_eq!(overrides.ttft_ms, Some(10_000));
+        assert_eq!(overrides.rotation_budget_ms, Some(45_000));
+        assert_eq!(overrides.connect_ms, None);
+        assert_eq!(overrides.request_send_ms, None);
+        assert_eq!(overrides.idle_chunk_ms, None);
+        assert_eq!(overrides.total_ms, None);
+    }
+
+    /// Invalid phase values and unknown keys abort the PATCH before the
+    /// transaction opens, so the stored overrides stay untouched.
+    #[test]
+    fn test_parse_timeout_overrides_rejects_invalid_objects() {
+        for bad in [
+            json!({ "timeout_overrides": { "connect_ms": 0 } }),
+            json!({ "timeout_overrides": { "connect_ms": 3_600_001 } }),
+            json!({ "timeout_overrides": { "ttft_ms": "soon" } }),
+            json!({ "timeout_overrides": { "surprise": 1 } }),
+        ] {
+            assert!(parse_timeout_overrides(&bad).is_err(), "must reject {bad}");
+        }
     }
 }

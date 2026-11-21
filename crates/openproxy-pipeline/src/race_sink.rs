@@ -1,12 +1,14 @@
 use openproxy_adapters::upstream::CancellationToken;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum StreamSinkError {
     #[error("stream sink closed")]
     Closed,
+    #[error("combo rotation deadline exceeded")]
+    RotationDeadline,
     #[error("race lost")]
     Lost,
     /// The prepaid-credit delivery evidence could not be committed, so the
@@ -15,29 +17,43 @@ pub enum StreamSinkError {
     DeliveryNotRecorded,
 }
 
-/// All clones share the commit bit, including the sinks passed into race lanes.
+/// All clones share the delivery state, including sinks passed into race lanes.
 /// Enqueuing bytes is the commit point: a receiver may consume them immediately.
 #[derive(Debug, Clone)]
 pub struct DirectSink {
     tx: mpsc::Sender<bytes::Bytes>,
-    committed: Arc<AtomicBool>,
+    output: Arc<AtomicU8>,
     /// Set by the prepaid dispatcher before the first chunk. The guard commits
     /// the durable quote and delivery flag once, for the lane that actually
     /// reaches the client.
     delivery: Arc<parking_lot::Mutex<Option<Arc<crate::credit_budget::CreditStreamGuard>>>>,
 }
 
+const PENDING: u8 = 0;
+const COMMITTED: u8 = 1;
+const EXPIRED: u8 = 2;
+
 impl From<mpsc::Sender<bytes::Bytes>> for DirectSink {
     fn from(tx: mpsc::Sender<bytes::Bytes>) -> Self {
         Self {
             tx,
-            committed: Arc::new(AtomicBool::new(false)),
+            output: Arc::new(AtomicU8::new(PENDING)),
             delivery: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 }
 
 impl DirectSink {
+    pub(crate) fn expire_before_output(&self) -> bool {
+        self.output
+            .compare_exchange(PENDING, EXPIRED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn has_output(&self) -> bool {
+        self.output.load(Ordering::Acquire) == COMMITTED
+    }
+
     fn attach_delivery_guard(&self, guard: Arc<crate::credit_budget::CreditStreamGuard>) {
         // One request per direct sink: replacing a guard is how a retry that
         // never delivered swaps in the quote of the target it is about to try.
@@ -52,8 +68,13 @@ impl DirectSink {
             .reserve()
             .await
             .map_err(|_| StreamSinkError::Closed)?;
-        if !chunk.is_empty() {
-            self.committed.store(true, Ordering::Release);
+        if !chunk.is_empty()
+            && self
+                .output
+                .compare_exchange(PENDING, COMMITTED, Ordering::AcqRel, Ordering::Acquire)
+                == Err(EXPIRED)
+        {
+            return Err(StreamSinkError::RotationDeadline);
         }
         permit.send(chunk);
         Ok(())
@@ -138,10 +159,10 @@ impl StreamSink {
     /// Discard sinks do not commit, so synchronous partial attempts can retry.
     pub fn has_output(&self) -> bool {
         match self {
-            Self::Direct(sink) => sink.committed.load(Ordering::Acquire),
+            Self::Direct(sink) => sink.has_output(),
             Self::Race(handle) => {
                 handle.sink.winner.load(Ordering::Acquire) == handle.worker_id + 1
-                    && handle.sink.inner.committed.load(Ordering::Acquire)
+                    && handle.sink.inner.has_output()
             }
             Self::Discard => false,
         }
@@ -152,6 +173,21 @@ impl StreamSink {
             StreamSink::Direct(sink) => sink.send(chunk).await,
             StreamSink::Race(handle) => handle.send(chunk).await,
             StreamSink::Discard => Ok(()),
+        }
+    }
+
+    /// Send a terminal error from the response bridge after the pipeline has
+    /// returned. It shares the data FIFO but is not billable model output and
+    /// must still be delivered when the rotation deadline blocked data frames.
+    pub async fn send_terminal_error(&self, frame: bytes::Bytes) -> Result<(), StreamSinkError> {
+        match self {
+            Self::Direct(sink) => sink
+                .tx
+                .send(frame)
+                .await
+                .map_err(|_| StreamSinkError::Closed),
+            Self::Race(_) => Err(StreamSinkError::Lost),
+            Self::Discard => Ok(()),
         }
     }
 
@@ -297,6 +333,43 @@ impl RaceSinkHandle {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn rotation_budget_linearizes_with_the_first_delivered_frame() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let direct = DirectSink::from(tx);
+        let (race, _) = RaceSink::new(direct.clone(), 1);
+        assert!(direct.expire_before_output());
+        assert_eq!(
+            race.handle(0)
+                .send(bytes::Bytes::from_static(b"late"))
+                .await,
+            Err(StreamSinkError::RotationDeadline)
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(!direct.has_output());
+        StreamSink::Direct(direct.clone())
+            .send_terminal_error(bytes::Bytes::from_static(b"timeout"))
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap(), "timeout");
+        assert!(!direct.has_output());
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let direct = DirectSink::from(tx);
+        let (race, _) = RaceSink::new(direct.clone(), 1);
+        let lane = race.handle(0);
+        lane.send(bytes::Bytes::from_static(b"first"))
+            .await
+            .unwrap();
+        assert!(!direct.expire_before_output());
+        lane.send(bytes::Bytes::from_static(b"next")).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), "first");
+        assert_eq!(rx.recv().await.unwrap(), "next");
+    }
 
     #[tokio::test]
     async fn first_sender_wins() {

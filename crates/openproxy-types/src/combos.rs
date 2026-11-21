@@ -2,6 +2,9 @@ pub use crate::config::CooldownMode;
 use crate::ids::{AccountId, ComboId, ComboTargetId, ModelRowId, ProviderId};
 use serde::{Deserialize, Serialize};
 
+mod timeouts;
+pub use timeouts::{ComboTimeoutOverrides, MAX_TIMEOUT_OVERRIDE_MS, MIN_TIMEOUT_OVERRIDE_MS};
+
 pub const MAX_SUB_COMBO_DEPTH: u32 = 5;
 
 impl_string_enum! {
@@ -103,6 +106,12 @@ pub struct Combo {
     /// flat price, i.e. the legacy behaviour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_schedule: Option<crate::pricing_schedule::PricingSchedule>,
+    /// Per-combo phased timeout overrides, in milliseconds. A phase present
+    /// here replaces the inherited global/model deadline for every request
+    /// routed through this combo; an omitted phase keeps inheriting. `None`
+    /// means the combo defines no overrides at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_overrides: Option<Box<ComboTimeoutOverrides>>,
 }
 
 fn default_target_weight() -> i32 {
@@ -242,6 +251,7 @@ impl Default for Combo {
             pricing_output_per_1m: None,
             pricing_cached_per_1m: None,
             pricing_schedule: None,
+            timeout_overrides: None,
         }
     }
 }
@@ -494,6 +504,7 @@ mod tests {
             pricing_output_per_1m: None,
             pricing_cached_per_1m: None,
             pricing_schedule: None,
+            timeout_overrides: None,
         };
 
         // Default: inherits combo (Flat 60s) -> not disabled

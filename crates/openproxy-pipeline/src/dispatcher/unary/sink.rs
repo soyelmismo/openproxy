@@ -5,9 +5,9 @@ use crate::translation::OpenAIResponse;
 pub(super) async fn emit_unary_response_to_stream_sink(
     sink: &crate::race_sink::StreamSink,
     resp: &OpenAIResponse,
-) {
+) -> Result<(), crate::StreamSinkError> {
     if matches!(sink, crate::race_sink::StreamSink::Discard) {
-        return;
+        return Ok(());
     }
     use std::fmt::Write;
     let chunk_id = &resp.id;
@@ -41,7 +41,7 @@ pub(super) async fn emit_unary_response_to_stream_sink(
         if let Ok(json_str) = serde_json::to_string(&chunk) {
             let mut buf = String::with_capacity(json_str.len() + 8);
             let _ = write!(&mut buf, "data: {json_str}\n\n");
-            let _ = sink.send(bytes::Bytes::from(buf)).await;
+            sink.send(bytes::Bytes::from(buf)).await?;
         }
 
         let finish_chunk = serde_json::json!({
@@ -59,8 +59,8 @@ pub(super) async fn emit_unary_response_to_stream_sink(
         if let Ok(json_str) = serde_json::to_string(&finish_chunk) {
             let mut buf = String::with_capacity(json_str.len() + 8);
             let _ = write!(&mut buf, "data: {json_str}\n\n");
-            let _ = sink.send(bytes::Bytes::from(buf)).await;
+            sink.send(bytes::Bytes::from(buf)).await?;
         }
     }
-    let _ = sink.send(crate::pipeline::SSE_DONE_BYTES).await;
+    sink.send(crate::pipeline::SSE_DONE_BYTES).await
 }

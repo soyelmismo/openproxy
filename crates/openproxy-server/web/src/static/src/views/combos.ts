@@ -25,6 +25,10 @@ import {
 import { renderCombosList, loadComboHealth } from "./combos/combos-list.js";
 import { showTargetPrefixesModal } from "./combos/target-prefixes-modal.js";
 import { showPricingScheduleEditor } from "./combos/pricing-schedule-editor.js";
+import {
+  loadComboTimeoutOverrides,
+  renderTimeoutOverridesPanel,
+} from "./combos/timeout-overrides-panel.js";
 import { parsePricingSchedule, resolvePricing } from "../lib/pricing-schedule.js";
 import { renderClientProfileSelect } from "../components/client-profile-select.js";
 import type { ClientProfile } from "../lib/types/client-profile.js";
@@ -1024,6 +1028,7 @@ function renderComboDetail(): TemplateResult {
       ${renderPricingBar(combo)}
     </div>
     ${renderPricingSchedulePanel(combo)}
+     ${renderTimeoutOverridesPanel(combo.id)}
     ${(pmHasParams || cdHasParams) ? html`<div class="combo-settings-params">
       ${pmHasParams ? renderPriorityModeParams(combo) : html``}
       ${cdHasParams ? renderCooldownParams(combo) : html``}
@@ -1087,6 +1092,7 @@ export async function mountCombos(
         detailCombo = data.combo;
         detailTargets = data.targets;
         clearSubComboCache();
+         if (data.combo) loadComboTimeoutOverrides(data.combo);
         for (const tgt of data.targets) {
           if (tgt.sub_combo_id != null) {
             void loadSubComboData(tgt.sub_combo_id, () => requestUpdate(), true);

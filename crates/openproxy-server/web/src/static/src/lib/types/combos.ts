@@ -20,6 +20,24 @@ export type {
   TokenRates,
 } from "../pricing-schedule.js";
 
+/** Per-combo phased timeout overrides, in milliseconds. Every field is
+ *  optional: an omitted field inherits the global/model timeout. The whole
+ *  object is omitted or null when the combo defines no overrides. */
+export interface ComboTimeoutOverrides {
+  /** TCP/TLS connect deadline per upstream attempt. */
+  connect_ms?: number;
+  /** Deadline to write the full request body to the upstream. */
+  request_send_ms?: number;
+  /** Streaming only: deadline from request sent to the first response chunk. */
+  ttft_ms?: number;
+  /** Streaming only: maximum gap between response chunks. */
+  idle_chunk_ms?: number;
+  /** Unary only: wall-clock deadline for the whole attempt. */
+  total_ms?: number;
+  /** Opt-in wall-clock budget before any response bytes, across every try. */
+  rotation_budget_ms?: number;
+}
+
 export interface Combo {
   id: ComboId;
   name: string;
@@ -38,6 +56,8 @@ export interface Combo {
   preventive_rate_limit?: boolean;
   decision_model?: string | null;
   decision_timeout_ms?: number | null;
+  /** Optional phased timeout overrides in ms; null/omitted inherits. */
+  timeout_overrides?: ComboTimeoutOverrides | null;
   modality_gate?: boolean | null;
   sanitize_response?: boolean | null;
   real_model_id?: string | null;

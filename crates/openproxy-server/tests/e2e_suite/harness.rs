@@ -43,6 +43,7 @@ pub struct MockState {
     pub error_status: Mutex<Option<StatusCode>>,
     pub error_body: Mutex<Option<String>>,
     pub delay: Mutex<Option<Duration>>,
+    pub model_delays: Mutex<std::collections::HashMap<String, Duration>>,
     pub recorded_requests: Mutex<Vec<RecordedRequest>>,
     pub custom_chat_response: Mutex<Option<String>>,
 }
@@ -79,6 +80,9 @@ impl MockHandle {
     }
     pub fn clear_delay(&self) {
         *self.0.delay.lock() = None;
+    }
+    pub fn set_model_delay(&self, model: &str, delay: Duration) {
+        self.0.model_delays.lock().insert(model.to_owned(), delay);
     }
     pub fn recorded_requests(&self) -> Vec<RecordedRequest> {
         self.0.recorded_requests.lock().clone()
@@ -142,6 +146,10 @@ async fn mock_chat_handler(
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("mock-gpt-4");
+    let delay = state.model_delays.lock().get(model).copied();
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
     if parsed
         .get("stream")
         .and_then(Value::as_bool)

@@ -327,6 +327,14 @@ fn client_result_error(
     if err.is_hard_skip() {
         return err.clone_for_result();
     }
+    // A phase timeout must survive masking too: the executor keys on the phase
+    // to rotate to the next combo target on a TTFT cut (combo timeout
+    // overrides) and to cap the anti-flapping TTFT relax. The client never
+    // sees this value: `Pipeline::run` masks the final result afterwards, so
+    // keeping the phase here only feeds the retry decision.
+    if matches!(err, CoreError::UpstreamTimeout { .. }) {
+        return err.clone_for_result();
+    }
     if !openproxy_db::providers::sanitize_errors_enabled(&conn.lock(), provider_id) {
         return err.clone_for_result();
     }

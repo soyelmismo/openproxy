@@ -180,6 +180,12 @@ pub fn clone_combo(
         .pricing_schedule
         .as_ref()
         .and_then(|schedule| serde_json::to_string(schedule).ok());
+    // Timeout overrides are re-serialized for the same reason: the clone owns
+    // its own JSON object and clearing it later must not touch the source.
+    let timeout_overrides_json = source_combo
+        .timeout_overrides
+        .as_deref()
+        .and_then(|overrides| serde_json::to_string(overrides).ok());
 
     let result = tx.execute(
         "INSERT INTO combos(
@@ -189,8 +195,8 @@ pub fn clone_combo(
             preventive_rate_limit, decision_model, decision_timeout_ms,
             modality_gate, sanitize_response, real_model_id, purge_reasoning,
             pricing_input_per_1m, pricing_output_per_1m, pricing_cached_per_1m,
-            pricing_schedule
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            pricing_schedule, timeout_overrides
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             new_name,
             source_combo.strategy.as_str(),
@@ -215,6 +221,7 @@ pub fn clone_combo(
             source_combo.pricing_output_per_1m,
             source_combo.pricing_cached_per_1m,
             schedule_json,
+            timeout_overrides_json,
         ],
     );
 

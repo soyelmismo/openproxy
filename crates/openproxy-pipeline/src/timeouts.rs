@@ -1,7 +1,8 @@
-//! Per-phase timeouts for upstream requests with 2-level precedence.
+//! Per-phase timeouts for upstream requests.
 
 use openproxy_adapters::upstream::ResolvedTimeouts;
 use openproxy_types::ResultExt;
+use openproxy_types::combos::ComboTimeoutOverrides;
 use openproxy_types::error::Result;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -33,7 +34,7 @@ impl Timeouts {
     /// `UpstreamClient::call`.
     pub fn as_resolved(&self) -> ResolvedTimeouts {
         ResolvedTimeouts {
-            dns_ms: self.connect.as_millis() as u64 / 2,
+            dns_ms: (self.connect.as_millis() as u64 / 2).max(1),
             dial_ms: self.connect.as_millis() as u64,
             tls_ms: self.connect.as_millis() as u64,
             write_ms: self.request_send.as_millis() as u64,
@@ -41,6 +42,25 @@ impl Timeouts {
             body_chunk_ms: self.idle_chunk.as_millis() as u64,
             total_ms: self.total.as_millis() as u64,
         }
+    }
+
+    /// Aplica solo los campos configurados, sobre los valores ya heredados.
+    pub fn with_combo_overrides(mut self, overrides: Option<&ComboTimeoutOverrides>) -> Self {
+        if let Some(o) = overrides {
+            let fields = [
+                (&mut self.connect, o.connect_ms),
+                (&mut self.request_send, o.request_send_ms),
+                (&mut self.ttft, o.ttft_ms),
+                (&mut self.idle_chunk, o.idle_chunk_ms),
+                (&mut self.total, o.total_ms),
+            ];
+            for (phase, ms) in fields {
+                if let Some(ms) = ms {
+                    *phase = Duration::from_millis(ms);
+                }
+            }
+        }
+        self
     }
 }
 
@@ -125,6 +145,37 @@ mod tests {
         let resolved2 = resolve(&defaults, Some(&overrides));
         assert_eq!(resolved2.ttft, Duration::from_secs(1));
         assert_eq!(resolved2.idle_chunk, Duration::from_millis(400));
+    }
+
+    #[test]
+    fn combo_timeout_overrides_replace_only_explicit_phases() {
+        let defaults = Timeouts::from_config(&openproxy_types::config::TimeoutsConfig::default());
+        let model = ModelTimeoutOverrides {
+            ttft_ms: Some(15_000),
+            idle_chunk_ms: Some(16_000),
+        };
+        let inherited = apply_antigravity_floor(resolve(&defaults, Some(&model)));
+        let resolved = inherited
+            .with_combo_overrides(Some(&ComboTimeoutOverrides {
+                connect_ms: Some(1),
+                request_send_ms: Some(3000),
+                ttft_ms: Some(10_000),
+                total_ms: Some(25_000),
+                ..Default::default()
+            }))
+            .as_resolved();
+        assert_eq!(resolved.dns_ms, 1);
+        assert_eq!(resolved.dial_ms, 1);
+        assert_eq!(resolved.tls_ms, 1);
+        assert_eq!(resolved.write_ms, 3000);
+        assert_eq!(resolved.headers_ms, 10_000);
+        assert_eq!(resolved.body_chunk_ms, ANTIGRAVITY_MIN_TIMEOUT_MS);
+        assert_eq!(resolved.total_ms, 25_000);
+        assert_eq!(inherited.with_combo_overrides(None).ttft, inherited.ttft);
+        assert_eq!(
+            resolve(&defaults, Some(&model)).ttft,
+            Duration::from_secs(15)
+        );
     }
 
     #[test]

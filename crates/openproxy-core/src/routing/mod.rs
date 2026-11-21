@@ -467,6 +467,7 @@ pub fn build_synthetic_combo(
         pricing_output_per_1m: None,
         pricing_cached_per_1m: None,
         pricing_schedule: None,
+        timeout_overrides: None,
     };
     (combo, vec![target])
 }
