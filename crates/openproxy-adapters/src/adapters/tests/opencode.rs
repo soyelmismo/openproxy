@@ -405,7 +405,7 @@ fn test_opencode_dynamic_headers_and_config_mut() {
 
     let _guard = OPENCODE_TEST_LOCK.lock().unwrap();
     reset_dynamic_opencode_overrides();
-    assert_eq!(current_opencode_version(), "2.0.22");
+    assert_eq!(current_opencode_version(), "2.3.2");
 
     let mut adapter = OpenCodeZenAdapter::new();
 
@@ -430,7 +430,7 @@ fn test_opencode_dynamic_headers_and_config_mut() {
 
     assert_eq!(find("x-admin-injected"), Some("true"));
     assert_eq!(find("x-custom-rule"), Some("rule-42"));
-    assert_eq!(find("User-Agent"), Some("opencode/latest/2.0.22/cli"));
+    assert_eq!(find("User-Agent"), Some("opencode/latest/2.3.2/cli"));
 
     // 2. Test in-memory dynamic version upgrade without recompilation
     set_dynamic_opencode_version("1.25.0");
@@ -478,7 +478,7 @@ fn test_opencode_dynamic_headers_and_config_mut() {
 
     // Clean up
     reset_dynamic_opencode_overrides();
-    assert_eq!(current_opencode_version(), "2.0.22");
+    assert_eq!(current_opencode_version(), "2.3.2");
 }
 
 #[test]
@@ -515,8 +515,6 @@ fn test_opencode_default_headers_contract() {
         "x-opencode-session-id",
         "x-session-affinity",
         "x-session-id",
-        "b3",
-        "traceparent",
     ]
     .into_iter()
     .map(String::from)
@@ -536,8 +534,14 @@ fn test_opencode_default_headers_contract() {
     assert!(find("x-opencode-session-id").is_some());
     assert!(find("x-session-affinity").is_some());
     assert!(find("x-session-id").is_some());
-    assert!(find("b3").is_some());
-    assert!(find("traceparent").is_some());
+    // The session id is stable across calls, as the CLI derives every alias
+    // from one affinity per conversation.
+    assert_eq!(find("x-opencode-session"), find("x-opencode-session-id"));
+    assert_eq!(find("x-opencode-session"), find("x-session-affinity"));
+    assert_eq!(find("x-opencode-session"), find("x-session-id"));
+    // b3 / traceparent are NOT part of the native CLI set.
+    assert!(find("b3").is_none());
+    assert!(find("traceparent").is_none());
     // x-opencode-request must NOT be present (not sent by real CLI)
     assert!(find("x-opencode-request").is_none());
 }

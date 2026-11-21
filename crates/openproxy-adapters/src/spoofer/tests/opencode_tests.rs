@@ -1,9 +1,11 @@
 use super::*;
 use crate::spoofer::opencode::{
-    OPENCODE_ID_SUFFIX_LEN, OPENCODE_ID_TOTAL_LEN, OPENCODE_SPOOFING_HEADERS, OPENCODE_TEST_LOCK,
-    OpenCodeSpoofer, current_opencode_ua, current_opencode_version, has_valid_opencode_version,
-    is_valid_opencode_request_id, is_valid_opencode_session_id, reset_dynamic_opencode_overrides,
-    set_dynamic_opencode_extra_header, set_dynamic_opencode_version, translate_session_id,
+    DEFAULT_OPENCODE_VERSION, OPENCODE_ID_SUFFIX_LEN, OPENCODE_ID_TOTAL_LEN,
+    OPENCODE_SPOOFING_HEADERS, OPENCODE_TEST_LOCK, OpenCodeSpoofer, current_opencode_ua,
+    current_opencode_version, has_valid_opencode_version, is_valid_opencode_request_id,
+    is_valid_opencode_session_id, opencode_latest_version_url, reset_dynamic_opencode_overrides,
+    set_dynamic_opencode_extra_header, set_dynamic_opencode_version, stable_opencode_session_id,
+    translate_session_id,
 };
 use crate::upstream::UpstreamRequest;
 use http::HeaderValue;
@@ -107,11 +109,14 @@ fn test_opencode_spoofer() {
         );
     }
 
-    // W3C tracing headers must be present
-    assert!(headers.iter().any(|(k, _)| k == "b3"), "missing b3 header");
+    // b3 / traceparent must NOT be present: the native CLI never sends them.
     assert!(
-        headers.iter().any(|(k, _)| k == "traceparent"),
-        "missing traceparent header"
+        !headers.iter().any(|(k, _)| k == "b3"),
+        "b3 is not part of the native CLI header set"
+    );
+    assert!(
+        !headers.iter().any(|(k, _)| k == "traceparent"),
+        "traceparent is not part of the native CLI header set"
     );
 
     // Client flag is fixed to "cli".
@@ -121,14 +126,15 @@ fn test_opencode_spoofer() {
             .any(|(k, v)| k == "x-opencode-client" && v == "cli")
     );
 
-    // Two successive calls produce different session IDs.
+    // The session id is stable across calls: the CLI keeps one identity per
+    // conversation and derives every alias from it.
     let second_headers = spoofer.headers();
     let second_session = second_headers
         .iter()
         .find(|(k, _)| k == "x-opencode-session")
         .map(|(_, v)| v.as_str())
         .expect("missing x-opencode-session");
-    assert_ne!(session_id, second_session);
+    assert_eq!(session_id, second_session);
 }
 
 #[test]
@@ -162,11 +168,11 @@ fn test_opencode_spoofer_apply_to_request() {
         );
     }
 
-    // W3C tracing headers present
-    assert!(req.headers.get("b3").is_some(), "missing b3");
+    // b3 / traceparent must NOT be present (the native CLI never sends them)
+    assert!(req.headers.get("b3").is_none(), "b3 must not be sent");
     assert!(
-        req.headers.get("traceparent").is_some(),
-        "missing traceparent"
+        req.headers.get("traceparent").is_none(),
+        "traceparent must not be sent"
     );
 
     assert_eq!(
@@ -215,12 +221,54 @@ fn test_opencode_version_validation() {
         "opencode/1.18.31 ai-sdk/provider-utils/4.0.40 runtime/bun/1.3.14"
     ));
 
+    // The four-segment shape the spoofer itself generates must validate too,
+    // otherwise the "preserve downstream UA" flag can never be true for us.
+    assert!(has_valid_opencode_version("opencode/latest/2.3.2/cli"));
+    assert!(has_valid_opencode_version("opencode/latest/1.19.6/cli"));
+    assert!(has_valid_opencode_version("opencode/beta/2.1.0/cli"));
+    assert!(has_valid_opencode_version("opencode/local/2.0.0-dev/cli"));
+
     // Outdated (< 1.17) or non-OpenCode versions return false.
     assert!(!has_valid_opencode_version("opencode/1.16.9"));
     assert!(!has_valid_opencode_version("opencode/1.15.0"));
     assert!(!has_valid_opencode_version("opencode"));
+    assert!(!has_valid_opencode_version("opencode/"));
     assert!(!has_valid_opencode_version("Claude-Code/1.0"));
     assert!(!has_valid_opencode_version("curl/7.68.0"));
+}
+
+#[test]
+fn test_opencode_session_id_is_stable_across_process() {
+    let _guard = OPENCODE_TEST_LOCK.lock().unwrap();
+    // Every call resolves the same identity: the CLI keeps one session per
+    // conversation, and a fresh id per request costs sticky routing and cache.
+    let first = stable_opencode_session_id();
+    assert_opencode_id("ses_", &first);
+    assert_eq!(first, stable_opencode_session_id());
+
+    let headers = OpenCodeSpoofer.headers();
+    let from_headers = headers
+        .iter()
+        .find(|(k, _)| k == "x-opencode-session")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert_eq!(from_headers, first);
+
+    // Every alias carries the same value, as the CLI derives them from one affinity.
+    for alias in [
+        "x-opencode-session-id",
+        "x-session-affinity",
+        "x-session-id",
+    ] {
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(k, _)| k == alias)
+                .map(|(_, v)| v.as_str()),
+            Some(first.as_str()),
+            "{alias} must match the stable session id"
+        );
+    }
 }
 
 #[test]
@@ -298,8 +346,8 @@ fn test_opencode_dynamic_version_and_extra_headers() {
     let _guard = OPENCODE_TEST_LOCK.lock().unwrap();
     reset_dynamic_opencode_overrides();
 
-    assert_eq!(current_opencode_version(), "2.0.22");
-    assert_eq!(current_opencode_ua(), "opencode/latest/2.0.22/cli");
+    assert_eq!(current_opencode_version(), "2.3.2");
+    assert_eq!(current_opencode_ua(), "opencode/latest/2.3.2/cli");
 
     set_dynamic_opencode_version("1.25.4");
     assert_eq!(current_opencode_version(), "1.25.4");
@@ -330,5 +378,22 @@ fn test_opencode_dynamic_version_and_extra_headers() {
     );
 
     reset_dynamic_opencode_overrides();
-    assert_eq!(current_opencode_version(), "2.0.22");
+    assert_eq!(current_opencode_version(), "2.3.2");
+}
+
+#[test]
+fn test_opencode_version_refresh_reads_the_published_line() {
+    // The refresh must poll the package that publishes the major the UA
+    // announces. `opencode-ai` is the frozen 1.x line; polling it degrades the
+    // UA on the first discovery without failing anywhere.
+    assert_eq!(
+        opencode_latest_version_url(),
+        "https://registry.npmjs.org/@opencode/cli/latest"
+    );
+    assert!(
+        opencode_latest_version_url().contains("@opencode%2fcli")
+            || opencode_latest_version_url().contains("@opencode/cli"),
+        "refresh URL must target the 2.x package"
+    );
+    assert_eq!(DEFAULT_OPENCODE_VERSION, "2.3.2");
 }

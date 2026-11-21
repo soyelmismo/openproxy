@@ -89,8 +89,9 @@ fn test_opencode_zen_golden_contract_spec_parity() {
     ] {
         assert_eq!(find_hdr(&headers_paid, name), Some(session_id));
     }
-    assert!(find_hdr(&headers_paid, "b3").is_some());
-    assert!(find_hdr(&headers_paid, "traceparent").is_some());
+    // The native CLI sends no tracing headers.
+    assert_eq!(find_hdr(&headers_paid, "b3"), None);
+    assert_eq!(find_hdr(&headers_paid, "traceparent"), None);
 
     let headers_free_openai = adapter.build_headers("", TargetFormat::Openai, &model);
     assert_eq!(

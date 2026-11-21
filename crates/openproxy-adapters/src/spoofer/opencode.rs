@@ -4,14 +4,20 @@ use http::HeaderValue;
 use rand::RngExt;
 use std::sync::Arc;
 
-pub const OPENCODE_UA: &str = "opencode/latest/2.0.22/cli";
+pub const OPENCODE_UA: &str = "opencode/latest/2.3.2/cli";
 
 /// Default OpenCode CLI version used for UA generation and validation.
-pub const DEFAULT_OPENCODE_VERSION: &str = "2.0.22";
+pub const DEFAULT_OPENCODE_VERSION: &str = "2.3.2";
 
 /// npm registry URL for the latest opencode CLI version.
-/// Configurable via `OPENPROXY_OPENCODE_LATEST_VERSION_URL`.
-pub const OPENCODE_LATEST_VERSION_URL: &str = "https://registry.npmjs.org/opencode-ai/latest";
+///
+/// OpenCode publishes two npm lines: `opencode-ai` (1.x, frozen at 1.19.6) and
+/// `@opencode/cli` (2.x, actively released). Polling the 1.x package while the
+/// UA announces 2.x does not fail loudly: the dynamic override silently
+/// replaces the compiled default and the UA degrades to the old line on the
+/// first model discovery. Configurable via
+/// `OPENPROXY_OPENCODE_LATEST_VERSION_URL`.
+pub const OPENCODE_LATEST_VERSION_URL: &str = "https://registry.npmjs.org/@opencode/cli/latest";
 
 static OPENCODE_OVERRIDES: DynamicHeaderOverrides = DynamicHeaderOverrides::new();
 
@@ -97,30 +103,26 @@ pub async fn refresh_opencode_version(upstream_client: &Arc<UpstreamClient>) -> 
     None
 }
 
-/// Generate a random 32-hex-char W3C trace ID.
-fn generate_trace_id() -> String {
-    let mut rng = rand::rng();
-    (0..32)
-        .map(|_| format!("{:x}", rng.random_range(0..16)))
-        .collect()
-}
+/// Session identifier shared by every OpenCode request of this process.
+///
+/// The native CLI keeps one session id per conversation and derives all four
+/// aliases from the same affinity. Generating a fresh id while building the
+/// headers yields coherent aliases but a different identity per request, which
+/// costs the upstream sticky routing and prompt cache reuse, and shows the gate
+/// a new session on every call. `OPENPROXY_OPENCODE_SESSION_ID` pins an
+/// explicit value; any other string is translated to the canonical shape.
+static OPENCODE_SESSION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Generate a random 16-hex-char W3C span ID.
-fn generate_span_id() -> String {
-    let mut rng = rand::rng();
-    (0..16)
-        .map(|_| format!("{:x}", rng.random_range(0..16)))
-        .collect()
-}
-
-/// Generate W3C `traceparent` header value: `00-{trace}-{span}-01`.
-fn generate_traceparent() -> String {
-    format!("00-{}-{}-01", generate_trace_id(), generate_span_id())
-}
-
-/// Generate B3 `b3` header value: `{trace}-{span}-1-{parent}`.
-fn generate_b3() -> String {
-    format!("{}-{}-1", generate_trace_id(), generate_span_id())
+/// Resolve the stable OpenCode session identifier for this process.
+pub fn stable_opencode_session_id() -> String {
+    OPENCODE_SESSION_ID
+        .get_or_init(|| {
+            safe_env_value("OPENPROXY_OPENCODE_SESSION_ID").map_or_else(
+                generate_session_id,
+                |raw| translate_session_id(&raw, None),
+            )
+        })
+        .clone()
 }
 
 /// Set dynamic extra header override for OpenCode in memory at runtime without recompiling.
@@ -285,23 +287,33 @@ pub fn translate_session_id(session_id: &str, client_tool: Option<&str>) -> Stri
 }
 
 /// Check if User-Agent specifies an OpenCode version >= 1.17.0.
+///
+/// Accepts both shapes the CLI has shipped: the two-segment
+/// `opencode/<version>` and the current four-segment
+/// `opencode/<channel>/<version>/<artifact>`. The version is taken from the
+/// first segment that looks like `major.minor`, never from a fixed position:
+/// a parser that only understands the old shape marks the four-segment UA this
+/// module itself generates as invalid, and that flag decides whether a
+/// downstream UA is preserved.
 pub fn has_valid_opencode_version(ua: &str) -> bool {
     let lower = ua.to_ascii_lowercase();
     let Some(idx) = lower.find("opencode/") else {
         return false;
     };
     let rest = &ua[idx + "opencode/".len()..];
-    let mut parts = rest.split('.');
-    let Some(major_str) = parts.next() else {
+    let Some(version) = rest
+        .split('/')
+        .find(|segment| segment.starts_with(|c: char| c.is_ascii_digit()) && segment.contains('.'))
+    else {
         return false;
     };
-    let Ok(major) = major_str.trim().parse::<u32>() else {
+    let mut parts = version.split('.');
+    let Some(major) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
         return false;
     };
-    let Some(minor_str) = parts.next() else {
-        return false;
-    };
-    let minor_digits: String = minor_str
+    let minor_digits: String = parts
+        .next()
+        .unwrap_or("")
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .collect();
@@ -325,13 +337,11 @@ impl ClientSpoofer for OpenCodeSpoofer {
             })
             .collect();
 
-        let session_id = generate_session_id();
+        let session_id = stable_opencode_session_id();
         list.push(("x-opencode-session".into(), session_id.clone()));
         list.push(("x-opencode-session-id".into(), session_id.clone()));
         list.push(("x-session-affinity".into(), session_id.clone()));
         list.push(("x-session-id".into(), session_id));
-        list.push(("b3".into(), generate_b3()));
-        list.push(("traceparent".into(), generate_traceparent()));
 
         merge_header_refs(&mut list, &*OPENCODE_EXTRA_HEADERS);
         OPENCODE_OVERRIDES.apply_to_list(&mut list);
@@ -396,7 +406,7 @@ impl ClientSpoofer for OpenCodeSpoofer {
                 Some(translate_session_id(existing_str, None))
             }
         } else {
-            Some(generate_session_id())
+            Some(stable_opencode_session_id())
         };
 
         if let Some(ref session_val) = resolved_session {
@@ -421,17 +431,5 @@ impl ClientSpoofer for OpenCodeSpoofer {
 
         // 5. Remove x-opencode-request (not sent by the real CLI)
         headers.remove("x-opencode-request");
-
-        // 6. W3C tracing headers
-        if !headers.contains_key("b3")
-            && let Ok(val) = HeaderValue::try_from(generate_b3().as_str())
-        {
-            headers.insert("b3", val);
-        }
-        if !headers.contains_key("traceparent")
-            && let Ok(val) = HeaderValue::try_from(generate_traceparent().as_str())
-        {
-            headers.insert("traceparent", val);
-        }
     }
 }
