@@ -16,10 +16,10 @@
 # el dashboard SPA (/admin/*) en el mismo puerto — no hay binario separado.
 #
 # Uso:
-#   ./scripts/rebuild-and-restart.sh                    # build + restart
+#   ./scripts/rebuild-and-restart.sh                    # build (con payments) + restart
 #   ./scripts/rebuild-and-restart.sh --no-restart       # solo build
 #   ./scripts/rebuild-and-restart.sh --project /path    # override proyecto
-#   ./scripts/rebuild-and-restart.sh --features "..."   # features extra (default: ninguna)
+#   ./scripts/rebuild-and-restart.sh --features "..."   # features extra (override manual)
 
 set -euo pipefail
 
@@ -60,10 +60,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Payments flag file (checked after arg parsing so a custom --project wins):
-# its presence builds with the on-chain payments/credits subsystem unless the
-# caller already passed --features explicitly.
-if [[ -f "$PROJECT_DIR/payments.local" && "$FEATURES" != *payments* ]]; then
+# Feature set de producción: los builds de producto llevan SIEMPRE payments
+# (checkout/créditos), automáticamente — sin depender de payments.local ni de
+# recordar el flag a mano. Un caller puede forzar otro set pasando --features
+# explícito. Las features dev/bench (dev-auth-bypass, benchmark-sql,
+# benchmark-profile, bench-tls-hook) siguen excluidas del default: ver OP-20.
+if [[ -z "$FEATURES" ]]; then
   FEATURES="--features openproxy-server/payments"
 fi
 
@@ -145,6 +147,21 @@ BIN_PATH="$PROJECT_DIR/target/release/openproxy"
 [[ -x "$BIN_PATH" ]] || die "binario esperado no existe o no es ejecutable: $BIN_PATH"
 log "bin OK: $BIN_PATH ($(stat -c %s "$BIN_PATH") bytes, mtime $(stat -c %y "$BIN_PATH" | cut -d. -f1))"
 
+# --- Install ----------
+# El servicio systemd puede ejecutar el binario de OTRO árbol (deploy
+# canónico) distinto de $PROJECT_DIR. Si ExecStart no apunta al binario que
+# acabamos de compilar, lo instalamos ahí antes del restart: reiniciar sin
+# instalar levantaría la build vieja creyendo que deployamos la nueva.
+if [[ "$DO_RESTART" -eq 1 ]] && command -v systemctl >/dev/null; then
+  EXEC_BIN=$(sudo systemctl cat openproxy.service 2>/dev/null \
+    | sed -n 's/^ExecStart=//p' | awk '{print $1}')
+  EXEC_BIN=$(printf '%s' "$EXEC_BIN" | sed 's/^[-+@!]*//')
+  if [[ -n "$EXEC_BIN" && "$EXEC_BIN" != "$BIN_PATH" && -d "$(dirname "$EXEC_BIN")" ]]; then
+    log "instalando binario: $BIN_PATH -> $EXEC_BIN"
+    sudo install -m 755 "$BIN_PATH" "$EXEC_BIN"
+  fi
+fi
+
 # --- Restart -------------------------------------------------------------
 if [[ "$DO_RESTART" -eq 0 ]]; then
   log "--no-restart: servicio NO reiniciado"
@@ -189,7 +206,7 @@ if [[ "$ready" -ne 1 ]]; then
   die "el dashboard admin no respondió en http://127.0.0.1:8787/admin tras 15 segundos"
 fi
 
-# Warmup Laya worker in background so the first client request hits a warm model
+# Warm the local Laya worker. Use a provider-qualified model: bare names only resolve combos.
 (
   sleep 1
   KEY=$(grep -E '^\s*api_key:' /root/.hermes/config.yaml 2>/dev/null | head -1 | awk '{print $2}')
@@ -197,7 +214,7 @@ fi
     curl -s -X POST http://127.0.0.1:8787/v1/systemone \
       -H "Authorization: Bearer $KEY" \
       -H "Content-Type: application/json" \
-      -d '{"model":"laya","state":"warmup","questions":{"q":{"type":"choice","options":["yes","no"]}}}' >/dev/null 2>&1 || true
+      -d '{"model":"laya/laya","state":"warmup","questions":{"q":{"type":"choice","options":["yes","no"]}}}' >/dev/null 2>&1 || true
   fi
 ) &
 
