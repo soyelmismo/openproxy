@@ -141,10 +141,15 @@ impl crate::adapters::ProviderAdapter for OpenCodeAdapter {
                 model.as_str()
             )
         } else {
+            // Wire-fidelity: the native CLI walks `/inference/openai/v1` for
+            // OpenAI-format calls and `/inference/anthropic/v1` for Anthropic
+            // ones (capture 2026-11-22); the bare `/inference/v1` mirror is
+            // only the fallback for formats the CLI never sends.
             let eff_format =
                 crate::adapters::traits::resolve_target_format(self.config.format, target_format);
+            let base = super::opencode_upstream_base(self.flavor, eff_format);
             format!(
-                "{base_url}{}",
+                "{base}{}",
                 crate::adapters::traits::target_format_path(eff_format)
             )
         }

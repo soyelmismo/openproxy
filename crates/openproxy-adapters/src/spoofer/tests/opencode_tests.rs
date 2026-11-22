@@ -110,8 +110,8 @@ fn test_opencode_spoofer() {
     }
 
     // b3 / traceparent ARE part of the native CLI set: the compiled binary's
-    // OTEL layer injects them (captured on the wire 2026-11-21). Trace id and
-    // parent span are stable per process; the span id is fresh per request.
+    // OTEL layer injects them (captured on the wire 2026-11-22). The trace id
+    // is stable per process; span id and parent span id are fresh per request.
     let b3 = headers
         .iter()
         .find(|(k, _)| k == "b3")

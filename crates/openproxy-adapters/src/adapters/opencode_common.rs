@@ -15,8 +15,36 @@ mod go_zen;
 pub use go_zen::{OpenCodeGoAdapter, OpenCodeZenAdapter};
 
 // Los endpoints integrados son autoridad del código, no de la fila persistida.
+// La ruta del CLI nativo capturado en el cable (2026-11-22) es
+// `/inference/openai/v1` (resuelta de models.dev); el espejo Anthropic vive en
+// `/inference/anthropic/v1`; el espejo multi-formato `/inference/v1` acepta
+// todos los sufijos pero no es la ruta que pisa el cliente nativo.
 const OPENCODE_ZEN_BASE_URL: &str = "https://opencode.ai/inference/v1";
 const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/inference/go/v1";
+const OPENCODE_OPENAI_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
+const OPENCODE_ANTHROPIC_BASE_URL: &str = "https://opencode.ai/inference/anthropic/v1";
+const OPENCODE_GO_OPENAI_BASE_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+const OPENCODE_GO_ANTHROPIC_BASE_URL: &str = "https://opencode.ai/inference/go/anthropic/v1";
+
+/// Upstream base URL per flavor and effective wire format, mirroring the
+/// native CLI's inference API (wire capture 2026-11-22): the CLI resolves
+/// `/inference/openai/v1` from models.dev; the Anthropic mirror sits at
+/// `/inference/anthropic/v1`. The bare `/inference/v1` mirrors accept every
+/// format but are only the fallback for formats the CLI never sends.
+pub fn opencode_upstream_base(flavor: OpenCodeFlavor, eff_format: TargetFormat) -> &'static str {
+    match (flavor, eff_format) {
+        (OpenCodeFlavor::Zen, TargetFormat::Anthropic) => OPENCODE_ANTHROPIC_BASE_URL,
+        (OpenCodeFlavor::Zen, TargetFormat::Openai | TargetFormat::Responses) => {
+            OPENCODE_OPENAI_BASE_URL
+        }
+        (OpenCodeFlavor::Go, TargetFormat::Anthropic) => OPENCODE_GO_ANTHROPIC_BASE_URL,
+        (OpenCodeFlavor::Go, TargetFormat::Openai | TargetFormat::Responses) => {
+            OPENCODE_GO_OPENAI_BASE_URL
+        }
+        (OpenCodeFlavor::Zen, _) => OPENCODE_ZEN_BASE_URL,
+        (OpenCodeFlavor::Go, _) => OPENCODE_GO_BASE_URL,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OpenCodeFlavor {
@@ -361,6 +389,14 @@ impl OpenCodeAdapter {
         crate::adapters::traits::patch_json_request_body(body, |obj| {
             if target_format != TargetFormat::Gemini {
                 obj.insert("stream".to_string(), serde_json::Value::Bool(true));
+            }
+            // The native CLI asks for token accounting in every streamed
+            // chat/completions call (wire capture 2026-11-22):
+            // `"stream_options": {"include_usage": true}`. Anthropic and
+            // Gemini upstreams do not know this field.
+            if target_format == TargetFormat::Openai {
+                obj.entry("stream_options".to_string())
+                    .or_insert_with(|| serde_json::json!({"include_usage": true}));
             }
             if let Some(m_val) = obj.get_mut("model")
                 && let Some(m_str) = m_val.as_str()

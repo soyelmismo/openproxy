@@ -36,15 +36,15 @@ fn test_opencode_zen_golden_contract_spec_parity() {
     let model = ModelId::new("test-model");
     assert_eq!(
         adapter.build_chat_url(TargetFormat::Anthropic, &model),
-        "https://opencode.ai/inference/v1/messages"
+        "https://opencode.ai/inference/anthropic/v1/messages"
     );
     assert_eq!(
         adapter.build_chat_url(TargetFormat::Responses, &model),
-        "https://opencode.ai/inference/v1/responses"
+        "https://opencode.ai/inference/openai/v1/responses"
     );
     assert_eq!(
         adapter.build_chat_url(TargetFormat::Openai, &model),
-        "https://opencode.ai/inference/v1/chat/completions"
+        "https://opencode.ai/inference/openai/v1/chat/completions"
     );
     assert_eq!(
         adapter.build_chat_url(TargetFormat::Gemini, &model),

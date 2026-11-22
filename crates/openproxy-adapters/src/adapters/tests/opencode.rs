@@ -8,23 +8,40 @@ const GO: OpenCodeFlavor = OpenCodeFlavor::Go;
 
 #[test]
 fn opencode_endpoints_use_inference_in_all_dialects() {
-    for (adapter, base) in [
+    for (flavor, adapter) in [
         (
+            ZEN,
             ProviderAdapterEnum::from_provider_id("opencode-zen").unwrap(),
-            "https://opencode.ai/inference/v1",
         ),
         (
+            GO,
             ProviderAdapterEnum::from_provider_id("opencode-go").unwrap(),
-            "https://opencode.ai/inference/go/v1",
         ),
     ] {
-        assert_eq!(adapter.config().base_url, base);
-        for (format, path) in [
-            (TargetFormat::Openai, "/chat/completions"),
-            (TargetFormat::Anthropic, "/messages"),
-            (TargetFormat::Responses, "/responses"),
+        assert_eq!(
+            adapter.config().base_url,
+            opencode_upstream_base(flavor, TargetFormat::Atomesus),
+            "multi-format mirror stays the adapter default"
+        );
+        for (format, base, path) in [
+            (
+                TargetFormat::Openai,
+                opencode_upstream_base(flavor, TargetFormat::Openai),
+                "/chat/completions",
+            ),
+            (
+                TargetFormat::Responses,
+                opencode_upstream_base(flavor, TargetFormat::Responses),
+                "/responses",
+            ),
+            (
+                TargetFormat::Anthropic,
+                opencode_upstream_base(flavor, TargetFormat::Anthropic),
+                "/messages",
+            ),
             (
                 TargetFormat::Gemini,
+                opencode_upstream_base(flavor, TargetFormat::Gemini),
                 "/models/gemini-3-flash:streamGenerateContent?alt=sse",
             ),
         ] {
@@ -310,11 +327,19 @@ fn test_opencode_build_chat_url() {
     );
     assert_eq!(
         zen.build_chat_url(TargetFormat::Openai, &openai_model),
-        "https://opencode.ai/inference/v1/chat/completions"
+        "https://opencode.ai/inference/openai/v1/chat/completions"
     );
     assert_eq!(
         zen.build_chat_url(TargetFormat::Anthropic, &anthropic_model),
-        "https://opencode.ai/inference/v1/messages"
+        "https://opencode.ai/inference/anthropic/v1/messages"
+    );
+    assert_eq!(
+        go.build_chat_url(TargetFormat::Openai, &openai_model),
+        "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    );
+    assert_eq!(
+        go.build_chat_url(TargetFormat::Anthropic, &anthropic_model),
+        "https://opencode.ai/inference/go/anthropic/v1/messages"
     );
 }
 
@@ -351,6 +376,9 @@ fn test_wrap_request_body_free_tier() {
 
     let parsed: serde_json::Value = serde_json::from_slice(&wrapped).unwrap();
     assert_eq!(parsed["stream"], true);
+    // The native CLI requests token accounting on every streamed call
+    // (wire capture 2026-11-22).
+    assert_eq!(parsed["stream_options"]["include_usage"], true);
     let tools = parsed["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 4);
 }
@@ -393,6 +421,8 @@ fn test_wrap_request_body_muse_spark_responses() {
     assert_eq!(tools.len(), 4);
     // Responses tools format: {"type": "function", "name": "bash", ...}
     assert_eq!(tools[0]["type"], "function");
+    // stream_options is an OpenAI chat/completions field only.
+    assert!(parsed.get("stream_options").is_none());
     assert_eq!(tools[0]["name"], "bash");
 }
 

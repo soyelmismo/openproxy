@@ -134,11 +134,12 @@ pub fn reset_dynamic_opencode_overrides() {
 }
 
 /// Stable per-process trace root, matching the native CLI's OTEL layer: one
-/// trace id and one parent span id per run, with a fresh span id per upstream
-/// request. Captured from the wire on 2026-11-21 (`b3` four-segment form and
-/// W3C `traceparent` sharing the same trace/span pair).
+/// trace id per run, with a fresh span id and a fresh parent span id per
+/// upstream request. Captured from the wire on 2026-11-22 (`b3` four-segment
+/// form and W3C `traceparent` sharing the same trace/span pair; the parent
+/// differs between the two requests of a single CLI run, so it is not a
+/// process constant).
 static OPENCODE_TRACE_ROOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-static OPENCODE_PARENT_SPAN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn hex_string(rng: &mut impl rand::Rng, len: usize) -> String {
     let mut out = String::with_capacity(len);
@@ -156,11 +157,10 @@ fn stable_opencode_trace_id() -> String {
         .clone()
 }
 
-/// Parent span id: 16 lowercase hex chars, stable for the process lifetime.
-fn stable_opencode_parent_span_id() -> String {
-    OPENCODE_PARENT_SPAN
-        .get_or_init(|| hex_string(&mut rand::rng(), 16))
-        .clone()
+/// Parent span id: 16 lowercase hex chars, fresh per call — the wire capture
+/// shows the parent changing between the two requests of one CLI run.
+fn request_opencode_parent_span_id() -> String {
+    hex_string(&mut rand::rng(), 16)
 }
 
 /// Span id for this request: 16 lowercase hex chars, fresh per call.
@@ -174,7 +174,7 @@ fn request_opencode_span_id() -> String {
 pub fn generate_opencode_trace_pair() -> (String, String) {
     let trace = stable_opencode_trace_id();
     let span = request_opencode_span_id();
-    let parent = stable_opencode_parent_span_id();
+    let parent = request_opencode_parent_span_id();
     (
         format!("{trace}-{span}-1-{parent}"),
         format!("00-{trace}-{span}-01"),
