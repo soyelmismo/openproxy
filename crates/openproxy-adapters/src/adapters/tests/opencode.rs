@@ -1,5 +1,6 @@
 use crate::adapters::opencode_common::*;
 use crate::adapters::*;
+use crate::spoofer::OPENCODE_PROJECT_HASH;
 use openproxy_types::TargetFormat;
 
 const ZEN: OpenCodeFlavor = OpenCodeFlavor::Zen;
@@ -509,6 +510,8 @@ fn test_opencode_default_headers_contract() {
         "x-api-key",
         "anthropic-version",
         "user-agent",
+        "b3",
+        "traceparent",
         "x-opencode-client",
         "x-opencode-project",
         "x-opencode-session",
@@ -529,7 +532,7 @@ fn test_opencode_default_headers_contract() {
     assert_eq!(find("Anthropic-Version"), Some("2023-06-01"));
     assert_eq!(find("User-Agent"), Some(current_opencode_ua().as_str()));
     assert_eq!(find("x-opencode-client"), Some("cli"));
-    assert_eq!(find("x-opencode-project"), Some("global"));
+    assert_eq!(find("x-opencode-project"), Some(OPENCODE_PROJECT_HASH));
     assert!(find("x-opencode-session").is_some_and(|s| s.starts_with("ses_")));
     assert!(find("x-opencode-session-id").is_some());
     assert!(find("x-session-affinity").is_some());
@@ -539,9 +542,17 @@ fn test_opencode_default_headers_contract() {
     assert_eq!(find("x-opencode-session"), find("x-opencode-session-id"));
     assert_eq!(find("x-opencode-session"), find("x-session-affinity"));
     assert_eq!(find("x-opencode-session"), find("x-session-id"));
-    // b3 / traceparent are NOT part of the native CLI set.
-    assert!(find("b3").is_none());
-    assert!(find("traceparent").is_none());
+    // b3 / traceparent ARE part of the native CLI set (OTEL layer of the
+    // compiled binary, captured on the wire).
+    let b3 = find("b3").expect("b3 must be sent");
+    let b3_parts: Vec<&str> = b3.split('-').collect();
+    assert_eq!(b3_parts.len(), 4, "b3 multi-hop trace-span-1-parent");
+    assert_eq!(b3_parts[0].len(), 32);
+    assert_eq!(b3_parts[1].len(), 16);
+    assert_eq!(b3_parts[3].len(), 16);
+    let tp = find("traceparent").expect("traceparent must be sent");
+    let tp_parts: Vec<&str> = tp.split('-').collect();
+    assert_eq!(tp_parts, &["00", b3_parts[0], b3_parts[1], "01"]);
     // x-opencode-request must NOT be present (not sent by real CLI)
     assert!(find("x-opencode-request").is_none());
 }

@@ -117,10 +117,8 @@ static OPENCODE_SESSION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::n
 pub fn stable_opencode_session_id() -> String {
     OPENCODE_SESSION_ID
         .get_or_init(|| {
-            safe_env_value("OPENPROXY_OPENCODE_SESSION_ID").map_or_else(
-                generate_session_id,
-                |raw| translate_session_id(&raw, None),
-            )
+            safe_env_value("OPENPROXY_OPENCODE_SESSION_ID")
+                .map_or_else(generate_session_id, |raw| translate_session_id(&raw, None))
         })
         .clone()
 }
@@ -135,16 +133,70 @@ pub fn reset_dynamic_opencode_overrides() {
     OPENCODE_OVERRIDES.reset();
 }
 
+/// Stable per-process trace root, matching the native CLI's OTEL layer: one
+/// trace id and one parent span id per run, with a fresh span id per upstream
+/// request. Captured from the wire on 2026-11-21 (`b3` four-segment form and
+/// W3C `traceparent` sharing the same trace/span pair).
+static OPENCODE_TRACE_ROOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static OPENCODE_PARENT_SPAN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn hex_string(rng: &mut impl rand::Rng, len: usize) -> String {
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        let _ =
+            std::fmt::Write::write_fmt(&mut out, format_args!("{:x}", rng.random_range(0u8..16)));
+    }
+    out
+}
+
+/// Trace id: 32 lowercase hex chars, stable for the whole process lifetime.
+fn stable_opencode_trace_id() -> String {
+    OPENCODE_TRACE_ROOT
+        .get_or_init(|| hex_string(&mut rand::rng(), 32))
+        .clone()
+}
+
+/// Parent span id: 16 lowercase hex chars, stable for the process lifetime.
+fn stable_opencode_parent_span_id() -> String {
+    OPENCODE_PARENT_SPAN
+        .get_or_init(|| hex_string(&mut rand::rng(), 16))
+        .clone()
+}
+
+/// Span id for this request: 16 lowercase hex chars, fresh per call.
+fn request_opencode_span_id() -> String {
+    hex_string(&mut rand::rng(), 16)
+}
+
+/// Generate the tracing header pair for one upstream request: B3 multi-hop
+/// `{trace}-{span}-1-{parent}` and W3C `traceparent` `00-{trace}-{span}-01`,
+/// sharing the same trace id and span id as the native CLI does.
+pub fn generate_opencode_trace_pair() -> (String, String) {
+    let trace = stable_opencode_trace_id();
+    let span = request_opencode_span_id();
+    let parent = stable_opencode_parent_span_id();
+    (
+        format!("{trace}-{span}-1-{parent}"),
+        format!("00-{trace}-{span}-01"),
+    )
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 pub static OPENCODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 static OPENCODE_EXTRA_HEADERS: std::sync::LazyLock<Vec<(String, String)>> =
     std::sync::LazyLock::new(|| parse_env_extra_headers("OPENPROXY_OPENCODE_EXTRA_HEADERS"));
 
+/// Stable project identifier observed in the native CLI: a 40-hex SHA-1-style
+/// hash of the project path, constant across sessions of the same project.
+/// Ours is the SHA-1 of `openproxy/opencode-zen`, computed once at authoring
+/// time and stable for the lifetime of the gateway.
+pub const OPENCODE_PROJECT_HASH: &str = "ab4ca100e0c25405ccb9a8ead2f0c1801aeb9cb3";
+
 pub const OPENCODE_SPOOFING_HEADERS: &[(&str, &str)] = &[
     ("User-Agent", OPENCODE_UA),
     ("x-opencode-client", "cli"),
-    ("x-opencode-project", "global"),
+    ("x-opencode-project", OPENCODE_PROJECT_HASH),
 ];
 
 /// Preset for OpenCode client identity headers.
@@ -342,6 +394,9 @@ impl ClientSpoofer for OpenCodeSpoofer {
         list.push(("x-opencode-session-id".into(), session_id.clone()));
         list.push(("x-session-affinity".into(), session_id.clone()));
         list.push(("x-session-id".into(), session_id));
+        let (b3_value, traceparent_value) = generate_opencode_trace_pair();
+        list.push(("b3".into(), b3_value));
+        list.push(("traceparent".into(), traceparent_value));
 
         merge_header_refs(&mut list, &*OPENCODE_EXTRA_HEADERS);
         OPENCODE_OVERRIDES.apply_to_list(&mut list);
@@ -370,7 +425,7 @@ impl ClientSpoofer for OpenCodeSpoofer {
         }
         if let Ok(name) = http::header::HeaderName::try_from("x-opencode-project")
             && !headers.contains_key(&name)
-            && let Ok(val) = HeaderValue::try_from("global")
+            && let Ok(val) = HeaderValue::try_from(OPENCODE_PROJECT_HASH)
         {
             headers.insert(name, val);
         }
@@ -431,5 +486,19 @@ impl ClientSpoofer for OpenCodeSpoofer {
 
         // 5. Remove x-opencode-request (not sent by the real CLI)
         headers.remove("x-opencode-request");
+
+        // 6. Tracing headers: the native CLI's OTEL layer injects b3/traceparent
+        //    on every upstream request. Inject unless the downstream already set
+        //    them (then they propagate untouched).
+        let (b3_value, traceparent_value) = generate_opencode_trace_pair();
+        for (name, value) in [("b3", b3_value), ("traceparent", traceparent_value)] {
+            if let (Ok(name), Ok(val)) = (
+                http::header::HeaderName::try_from(name),
+                HeaderValue::try_from(value.as_str()),
+            ) && !headers.contains_key(&name)
+            {
+                headers.insert(name, val);
+            }
+        }
     }
 }

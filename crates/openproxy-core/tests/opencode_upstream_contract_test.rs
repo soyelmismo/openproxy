@@ -11,7 +11,9 @@ use openproxy_adapters::adapters::opencode_common::{
     OpenCodeFlavor, OpenCodeZenAdapter, classify_opencode_target_format,
     inject_opencode_agent_quartet_tools, is_free_opencode_tier,
 };
-use openproxy_adapters::spoofer::{OPENCODE_UA, is_valid_opencode_session_id};
+use openproxy_adapters::spoofer::{
+    OPENCODE_PROJECT_HASH, OPENCODE_UA, is_valid_opencode_session_id,
+};
 use openproxy_adapters::upstream::{
     CancellationToken, TimeoutProfile, UpstreamClient, UpstreamRequest,
 };
@@ -71,7 +73,7 @@ fn test_opencode_zen_golden_contract_spec_parity() {
     assert_eq!(find_hdr(&headers_paid, "x-opencode-client"), Some("cli"));
     assert_eq!(
         find_hdr(&headers_paid, "x-opencode-project"),
-        Some("global")
+        Some(OPENCODE_PROJECT_HASH)
     );
 
     let session_id = find_hdr(&headers_paid, "x-opencode-session").unwrap();
@@ -89,9 +91,19 @@ fn test_opencode_zen_golden_contract_spec_parity() {
     ] {
         assert_eq!(find_hdr(&headers_paid, name), Some(session_id));
     }
-    // The native CLI sends no tracing headers.
-    assert_eq!(find_hdr(&headers_paid, "b3"), None);
-    assert_eq!(find_hdr(&headers_paid, "traceparent"), None);
+    // The native CLI's OTEL layer sends tracing headers: b3 multi-hop
+    // trace-span-1-parent and W3C traceparent 00-trace-span-01 sharing the
+    // same trace/span pair (captured on the wire 2026-11-21).
+    let b3 = find_hdr(&headers_paid, "b3").expect("b3 must be sent");
+    let b3_parts: Vec<&str> = b3.split('-').collect();
+    assert_eq!(b3_parts.len(), 4, "b3 multi-hop trace-span-1-parent");
+    assert_eq!(b3_parts[0].len(), 32, "b3 trace id is 32 hex");
+    assert_eq!(b3_parts[1].len(), 16, "b3 span id is 16 hex");
+    assert_eq!(b3_parts[2], "1", "b3 sampled flag");
+    assert_eq!(b3_parts[3].len(), 16, "b3 parent span is 16 hex");
+    let tp = find_hdr(&headers_paid, "traceparent").expect("traceparent must be sent");
+    let tp_parts: Vec<&str> = tp.split('-').collect();
+    assert_eq!(tp_parts, &["00", b3_parts[0], b3_parts[1], "01"]);
 
     let headers_free_openai = adapter.build_headers("", TargetFormat::Openai, &model);
     assert_eq!(

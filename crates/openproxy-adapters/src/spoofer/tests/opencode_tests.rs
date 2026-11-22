@@ -1,6 +1,6 @@
 use super::*;
 use crate::spoofer::opencode::{
-    DEFAULT_OPENCODE_VERSION, OPENCODE_ID_SUFFIX_LEN, OPENCODE_ID_TOTAL_LEN,
+    DEFAULT_OPENCODE_VERSION, OPENCODE_ID_SUFFIX_LEN, OPENCODE_ID_TOTAL_LEN, OPENCODE_PROJECT_HASH,
     OPENCODE_SPOOFING_HEADERS, OPENCODE_TEST_LOCK, OpenCodeSpoofer, current_opencode_ua,
     current_opencode_version, has_valid_opencode_version, is_valid_opencode_request_id,
     is_valid_opencode_session_id, opencode_latest_version_url, reset_dynamic_opencode_overrides,
@@ -109,15 +109,39 @@ fn test_opencode_spoofer() {
         );
     }
 
-    // b3 / traceparent must NOT be present: the native CLI never sends them.
-    assert!(
-        !headers.iter().any(|(k, _)| k == "b3"),
-        "b3 is not part of the native CLI header set"
+    // b3 / traceparent ARE part of the native CLI set: the compiled binary's
+    // OTEL layer injects them (captured on the wire 2026-11-21). Trace id and
+    // parent span are stable per process; the span id is fresh per request.
+    let b3 = headers
+        .iter()
+        .find(|(k, _)| k == "b3")
+        .map_or_else(|| panic!("b3 missing"), |(_, v)| v.as_str());
+    let b3_parts: Vec<&str> = b3.split('-').collect();
+    assert_eq!(
+        b3_parts.len(),
+        4,
+        "b3 must be multi-hop: trace-span-1-parent"
     );
-    assert!(
-        !headers.iter().any(|(k, _)| k == "traceparent"),
-        "traceparent is not part of the native CLI header set"
+    assert_eq!(b3_parts[2], "1", "b3 sampled flag");
+    assert_eq!(b3_parts[0].len(), 32, "b3 trace id is 32 hex");
+    assert_eq!(b3_parts[1].len(), 16, "b3 span id is 16 hex");
+    assert_eq!(b3_parts[3].len(), 16, "b3 parent span is 16 hex");
+    let tp = headers
+        .iter()
+        .find(|(k, _)| k == "traceparent")
+        .map_or_else(|| panic!("traceparent missing"), |(_, v)| v.as_str());
+    let tp_parts: Vec<&str> = tp.split('-').collect();
+    assert_eq!(tp_parts.len(), 4, "traceparent 00-trace-span-01");
+    assert_eq!(tp_parts[0], "00", "traceparent version");
+    assert_eq!(
+        tp_parts[1], b3_parts[0],
+        "traceparent and b3 share the trace id"
     );
+    assert_eq!(
+        tp_parts[2], b3_parts[1],
+        "traceparent and b3 share the span id"
+    );
+    assert_eq!(tp_parts[3], "01", "traceparent sampled flag");
 
     // Client flag is fixed to "cli".
     assert!(
@@ -168,11 +192,12 @@ fn test_opencode_spoofer_apply_to_request() {
         );
     }
 
-    // b3 / traceparent must NOT be present (the native CLI never sends them)
-    assert!(req.headers.get("b3").is_none(), "b3 must not be sent");
+    // b3 / traceparent are part of the native CLI set (OTEL layer of the
+    // compiled binary); shapes verified in the headers() test above.
+    assert!(req.headers.get("b3").is_some(), "b3 must be sent");
     assert!(
-        req.headers.get("traceparent").is_none(),
-        "traceparent must not be sent"
+        req.headers.get("traceparent").is_some(),
+        "traceparent must be sent"
     );
 
     assert_eq!(
@@ -181,7 +206,7 @@ fn test_opencode_spoofer_apply_to_request() {
     );
     assert_eq!(
         req.headers.get("x-opencode-project").unwrap(),
-        HeaderValue::from_str("global").unwrap()
+        HeaderValue::from_str(OPENCODE_PROJECT_HASH).unwrap()
     );
     assert_eq!(
         req.headers.get("User-Agent").unwrap(),
