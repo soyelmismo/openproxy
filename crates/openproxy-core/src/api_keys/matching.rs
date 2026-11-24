@@ -171,6 +171,11 @@ impl ApiKey {
             || is_provider_in_allowlist(self.allowed_providers.as_deref(), prov_from_model)
     }
 
+    /// Returns whether the specified provider is explicitly blacklisted by this key.
+    pub fn is_provider_blacklisted(&self, provider_id: &str) -> bool {
+        is_provider_blacklisted(self.blacklisted_providers.as_deref(), Some(provider_id))
+    }
+
     /// Returns whether the specified provider is permitted by this key.
     pub fn is_provider_allowed(&self, provider_id: &str) -> bool {
         if is_provider_blacklisted(self.blacklisted_providers.as_deref(), Some(provider_id)) {

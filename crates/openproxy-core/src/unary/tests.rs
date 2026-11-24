@@ -98,3 +98,57 @@ fn test_map_upstream_status_error() {
         _ => panic!("expected UpstreamError"),
     }
 }
+
+#[test]
+fn test_is_target_allowed_for_whitelisted_combo_and_strict_model() {
+    let mut key = crate::api_keys::ApiKey {
+        id: ApiKeyId(1),
+        key_hash: "h".into(),
+        key_prefix: Some("op_live_test".into()),
+        label: Some("k".into()),
+        scopes: vec!["chat".into()],
+        allowed_models: Some(vec!["laya/laya".into()]),
+        allowed_combos: Some(vec![571]),
+        blacklisted_providers: None,
+        allowed_providers: None,
+        blacklisted_models: None,
+        only_whitelisted: true,
+        is_active: true,
+        revoked_at: None,
+        expires_at: None,
+        last_used_at: None,
+        created_at: "2026-01-01".into(),
+        created_by: Some("admin".into()),
+    };
+
+    // Allowed combo permits member targets even when allowed_providers is None
+    assert!(is_target_allowed(
+        Some(&key),
+        ComboId(571),
+        "laya",
+        "laya-typed-decisions"
+    ));
+    // Direct synthetic combo with only_whitelisted=true and allowed_providers=None
+    // permits explicitly whitelisted model when provider is not blacklisted
+    assert!(is_target_allowed(
+        Some(&key),
+        ComboId(crate::routing::SYNTHETIC_COMBO_ID),
+        "laya",
+        "laya"
+    ));
+    // Unlisted model on synthetic combo stays denied
+    assert!(!is_target_allowed(
+        Some(&key),
+        ComboId(crate::routing::SYNTHETIC_COMBO_ID),
+        "laya",
+        "other"
+    ));
+    // Blacklisted provider blocks direct synthetic combo even if model is listed
+    key.blacklisted_providers = Some(vec!["laya".into()]);
+    assert!(!is_target_allowed(
+        Some(&key),
+        ComboId(crate::routing::SYNTHETIC_COMBO_ID),
+        "laya",
+        "laya"
+    ));
+}

@@ -67,9 +67,22 @@ pub type ImageTargets = UnaryTarget;
 pub type EmbeddingTarget = UnaryTarget;
 pub type EmbeddingTargets = UnaryTarget;
 
-fn is_target_allowed(key: Option<&crate::api_keys::ApiKey>, provider: &str, model: &str) -> bool {
+fn is_target_allowed(
+    key: Option<&crate::api_keys::ApiKey>,
+    combo_id: ComboId,
+    provider: &str,
+    model: &str,
+) -> bool {
     let Some(key) = key else { return true };
-    key.is_provider_allowed(provider) && key.is_model_allowed(model, Some(provider))
+    if combo_id.0 != routing::SYNTHETIC_COMBO_ID && key.is_combo_allowed(combo_id.0) {
+        return true;
+    }
+    if key.is_provider_allowed(provider) {
+        return key.is_model_allowed(model, Some(provider));
+    }
+    key.only_whitelisted
+        && !key.is_provider_blacklisted(provider)
+        && key.is_model_allowed(model, Some(provider))
 }
 
 fn resolve_single_target(
@@ -90,7 +103,7 @@ fn resolve_single_target(
         (target.provider_id.clone(), req_model.to_string(), None)
     };
 
-    if !is_target_allowed(maybe_key, provider.as_str(), &upstream_model) {
+    if !is_target_allowed(maybe_key, combo_id, provider.as_str(), &upstream_model) {
         return None;
     }
 
