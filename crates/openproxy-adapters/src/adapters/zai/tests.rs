@@ -256,8 +256,47 @@ fn zai_autoclaw_keeps_body_and_header_on_the_exact_requested_model() {
         assert_eq!(values("x-request-model"), [wire_id]);
         assert_eq!(values("x-authorization"), ["Bearer opaque-token"]);
         assert_eq!(values("x-version"), ["4.0.0"]);
-        assert_eq!(values("x-tm"), ["linux"]);
+        assert_eq!(values("x-tm"), ["windows"]);
         assert!(values("authorization").is_empty());
         assert!(values("x-api-key").is_empty());
     }
+}
+
+#[test]
+fn zai_autoclaw_normalizes_openai_system_prompts_and_strips_double_bearer() {
+    let mut headers = vec![];
+    let body = bytes::Bytes::from(
+        serde_json::json!({
+            "model": "GLM-5.3",
+            "messages": [
+                {"role": "system", "content": "You are Hermes by Nous Research."},
+                {"role": "user", "content": "Hola"}
+            ]
+        })
+        .to_string(),
+    );
+    let finalized = autoclaw_wire::finalize(
+        body,
+        &mut headers,
+        TargetFormat::Openai,
+        "zaicoding_glm-5.3",
+        "Bearer Bearer opaque-token",
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&finalized).unwrap();
+    let msgs = json["messages"].as_array().unwrap();
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(
+        msgs[0]["content"],
+        "You are AutoClaw. Answer the user directly and concisely."
+    );
+    assert_eq!(msgs[1]["role"], "user");
+    let user_text = msgs[1]["content"].as_str().unwrap();
+    assert!(user_text.contains("You are Hermes by Nous Research."));
+    assert!(user_text.ends_with("Hola"));
+    assert!(
+        headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-authorization") && v == "Bearer opaque-token")
+    );
 }

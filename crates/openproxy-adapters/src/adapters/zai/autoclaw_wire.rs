@@ -12,13 +12,15 @@ use crate::upstream::UpstreamRequest;
 const VERSION: &str = "4.0.0";
 const APP_ID: &str = "100003";
 const APP_KEY: &str = "38d2391985e2369a5fb8227d8e6cd5e5";
+const REQUIRED_SYSTEM_PREFIX: &str =
+    "You are AutoClaw. Answer the user directly and concisely.";
 
-fn identity_headers() -> [(&'static str, String); 8] {
+fn identity_headers(platform: &str) -> [(&'static str, String); 8] {
     let now = openproxy_types::now_unix_secs_str();
     let sign = super::md5::md5_hex(format!("{APP_ID}&{now}&{APP_KEY}"));
     [
         ("X-Version", VERSION.into()),
-        ("X-Tm", "linux".into()),
+        ("X-Tm", platform.into()),
         ("X-Product", "autoclaw".into()),
         ("X-Auth-Appid", APP_ID.into()),
         ("X-Auth-TimeStamp", now),
@@ -29,20 +31,20 @@ fn identity_headers() -> [(&'static str, String); 8] {
 }
 
 fn bearer(token: &str) -> String {
-    let token = token.trim();
-    if token
+    let mut token = token.trim();
+    while let Some(rest) = token
         .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Bearer "))
+        .filter(|prefix| prefix.eq_ignore_ascii_case("Bearer "))
+        .map(|_| token[7..].trim_start())
     {
-        token.to_owned()
-    } else {
-        crate::upstream::format_bearer(token)
+        token = rest;
     }
+    crate::upstream::format_bearer(token)
 }
 
 #[cfg(feature = "upstream-hyper")]
 pub(super) fn set_catalog_headers(req: &mut UpstreamRequest, token: &str) -> Result<()> {
-    for (name, value) in identity_headers()
+    for (name, value) in identity_headers("linux")
         .into_iter()
         .chain([("Authorization", bearer(token))])
     {
@@ -55,6 +57,90 @@ pub(super) fn set_catalog_headers(req: &mut UpstreamRequest, token: &str) -> Res
     Ok(())
 }
 
+fn extract_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn normalize_openai_system_messages(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(messages) = obj
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut orig_sys_instructions = Vec::new();
+    for msg in messages.iter() {
+        let role = msg.get("role").and_then(serde_json::Value::as_str);
+        if matches!(role, Some("system" | "developer"))
+            && let Some(content) = msg.get("content")
+        {
+            let text = extract_text(content);
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && trimmed != REQUIRED_SYSTEM_PREFIX
+                && !trimmed.starts_with(REQUIRED_SYSTEM_PREFIX)
+            {
+                orig_sys_instructions.push(trimmed.to_owned());
+            }
+        }
+    }
+    messages.retain(|m| {
+        !matches!(
+            m.get("role").and_then(serde_json::Value::as_str),
+            Some("system" | "developer")
+        )
+    });
+    if !orig_sys_instructions.is_empty() {
+        let sys_block = format!(
+            "[System Instructions & Context:\n{}\n]",
+            orig_sys_instructions.join("\n\n")
+        );
+        if let Some(first_user) = messages
+            .iter_mut()
+            .find(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("user"))
+        {
+            match first_user.get_mut("content") {
+                Some(serde_json::Value::String(orig_u)) => {
+                    *orig_u = format!("{sys_block}\n\n{orig_u}");
+                }
+                Some(serde_json::Value::Array(parts)) => {
+                    parts.insert(
+                        0,
+                        serde_json::json!({
+                            "type": "text",
+                            "text": format!("{sys_block}\n\n"),
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        } else {
+            messages.insert(
+                0,
+                serde_json::json!({
+                    "role": "user",
+                    "content": sys_block,
+                }),
+            );
+        }
+    }
+    messages.insert(
+        0,
+        serde_json::json!({
+            "role": "system",
+            "content": REQUIRED_SYSTEM_PREFIX,
+        }),
+    );
+}
+
 /// Called only after explicit selection of the AutoClaw route. No JWT or
 /// caller-supplied header is allowed to select an upstream protocol.
 pub(super) fn finalize(
@@ -65,7 +151,8 @@ pub(super) fn finalize(
     credential: &str,
 ) -> Result<Bytes> {
     let request_id = uuid::Uuid::new_v4().to_string();
-    let managed: Vec<_> = identity_headers()
+    // AutoClaw's inference WAF rejects X-Tm: linux with HTTP 403 {"message":"forbidden"}.
+    let managed: Vec<_> = identity_headers("windows")
         .into_iter()
         .chain([
             ("X-Authorization", bearer(credential)),
@@ -96,10 +183,11 @@ pub(super) fn finalize(
             "model".into(),
             serde_json::Value::String(upstream_model.to_owned()),
         );
-        if format == TargetFormat::Openai
-            && let Some(max_tokens) = obj.remove("max_tokens")
-        {
-            obj.entry("max_completion_tokens").or_insert(max_tokens);
+        if format == TargetFormat::Openai {
+            if let Some(max_tokens) = obj.remove("max_tokens") {
+                obj.entry("max_completion_tokens").or_insert(max_tokens);
+            }
+            normalize_openai_system_messages(obj);
         }
     })
 }
