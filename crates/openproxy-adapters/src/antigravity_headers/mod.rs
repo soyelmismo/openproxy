@@ -196,14 +196,47 @@ pub fn user_agent() -> HeaderValue {
 /// Version+CL captured 2026-10-29 from an official Windows client and travel as a
 /// calibrated pair. >= 2.28.0 satisfies Google's Argon-class fingerprint gate; the
 /// old 2.23.1 signature gets 404 "Requested entity was not found" on Argon models.
-pub const OFFICIAL_HUB_VERSION: &str = "2.28.0";
-pub const OFFICIAL_HUB_CL: &str = "1008300195";
+pub const OFFICIAL_HUB_VERSION: &str = "2.33.0";
+pub const OFFICIAL_HUB_CL: &str = "1023160026";
+pub const DEFAULT_ANTIGRAVITY_PROJECT: &str = "aicode-consumers";
+pub const ANTIGRAVITY_USER_AGENT_TAG: &str = "antigravity";
 
 /// Platform segment mirrors the official client the fingerprint was captured from
 /// (Windows/amd64), same doctrine as Antigravity-Manager's HUB_FINGERPRINT_OS/ARCH:
 /// the egress signature must match the official capture, not this host's platform.
 const HUB_FINGERPRINT_OS: &str = "windows";
 const HUB_FINGERPRINT_ARCH: &str = "amd64";
+
+
+/// Build official `requestId` matching Antigravity-Manager v5.0.4:
+/// `agent/{conv}/{ts}/{traj}/{step}`
+pub fn build_official_request_id(session_id: &str, step: u64) -> String {
+    let ts = openproxy_types::time::now_ms();
+    let trimmed = session_id.trim();
+    let conversation = if trimmed.is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        let mut hasher = Sha256::new();
+        hasher.update(trimmed.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(16);
+        for b in digest.iter().take(8) {
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    };
+    let traj_uuid = Uuid::new_v4().simple().to_string();
+    let trajectory = &traj_uuid[..8];
+    format!("agent/{conversation}/{ts}/{trajectory}/{step}")
+}
+
+/// Resolve Antigravity project ID with canonical fallback (`aicode-consumers`).
+pub fn resolve_antigravity_project(project_id: Option<&str>) -> &str {
+    project_id
+        .map(str::trim)
+        .filter(|p| is_valid_project_id(p))
+        .unwrap_or(DEFAULT_ANTIGRAVITY_PROJECT)
+}
 
 pub fn hub_user_agent() -> String {
     format!(

@@ -250,11 +250,12 @@ impl ProviderAdapter for AntigravityAdapter {
         if target_format == TargetFormat::Gemini {
             let mut json = serde_json::from_slice::<serde_json::Value>(&body)
                 .ctx_parse("failed to parse gemini request")?;
-            let project = resolved_target
-                .custom_meta
-                .as_ref()
-                .and_then(|m| m.antigravity_project.as_deref())
-                .unwrap_or_default();
+            let project = crate::antigravity_headers::resolve_antigravity_project(
+                resolved_target
+                    .custom_meta
+                    .as_ref()
+                    .and_then(|m| m.antigravity_project.as_deref()),
+            );
             let physical_model = model.as_str();
             let is_claude = physical_model.to_ascii_lowercase().contains("claude");
 
@@ -291,6 +292,16 @@ impl ProviderAdapter for AntigravityAdapter {
             }
 
             let is_image = physical_model.to_ascii_lowercase().contains("image");
+            let sid = json
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let step = json
+                .get("contents")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.len() as u64)
+                .unwrap_or(1)
+                .max(1);
             let (req_type, request_id) = if is_image {
                 (
                     "image_gen",
@@ -301,19 +312,20 @@ impl ProviderAdapter for AntigravityAdapter {
                     ),
                 )
             } else {
-                ("agent", format!("agent-{}", uuid::Uuid::new_v4()))
+                (
+                    "agent",
+                    crate::antigravity_headers::build_official_request_id(sid, step),
+                )
             };
 
-            let mut wrapped = serde_json::json!({
-                "model": physical_model,
-                "requestType": req_type,
+            let wrapped = serde_json::json!({
+                "project": project,
                 "requestId": request_id,
-                "userAgent": "antigravity",
-                "request": json
+                "request": json,
+                "model": physical_model,
+                "userAgent": crate::antigravity_headers::ANTIGRAVITY_USER_AGENT_TAG,
+                "requestType": req_type
             });
-            if !project.is_empty() {
-                wrapped["project"] = serde_json::Value::String(project.to_string());
-            }
             let wrapped_bytes = bytes::Bytes::from(
                 serde_json::to_vec(&wrapped)
                     .ctx_parse("failed to serialize wrapped gemini request")?,
