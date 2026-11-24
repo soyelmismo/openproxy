@@ -72,6 +72,8 @@ pub(crate) enum UpstreamMode {
     /// pipeline always streams upstream for such a model, so even a unary
     /// client request arrives here as a stream and is accumulated downstream.
     Ok,
+    /// Chat Completions reports usage only if requested on the wire.
+    OptInUsage,
     /// SSE completion with 100 prompt tokens for `openai/gpt-4o` budget tests.
     BudgetOk,
     /// 500 with a JSON error body.
@@ -121,12 +123,33 @@ async fn serve_connection(
     mode: UpstreamMode,
     hits: std::sync::Arc<AtomicUsize>,
 ) {
-    if read_http_request(&mut socket).await.is_none() {
+    let Some(request) = read_http_request(&mut socket).await else {
         return;
-    }
+    };
     hits.fetch_add(1, Ordering::SeqCst);
 
     let response = match mode {
+        UpstreamMode::OptInUsage => {
+            let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let request: serde_json::Value =
+                serde_json::from_slice(&request[header_end..]).unwrap();
+            let usage_frame = if request["stream"] == true
+                && request["stream_options"]["include_usage"] == true
+            {
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":78,\"completion_tokens\":161,\"total_tokens\":239,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\n"
+            } else {
+                ""
+            };
+            let body = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":null}}]}}\n\n\
+                 data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                 {usage_frame}data: [DONE]\n\n"
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
         UpstreamMode::Ok => {
             let body = concat!(
                 "data: {\"id\":\"credit-gate\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",

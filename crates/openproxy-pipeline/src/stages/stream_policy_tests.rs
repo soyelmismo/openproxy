@@ -52,6 +52,38 @@ fn wrapper_forcing_or_stripping_cannot_override_policy() {
 }
 
 #[test]
+fn openai_chat_requests_billing_usage_without_losing_other_stream_options() {
+    for (input, preserve_obfuscation) in [
+        (r#"{"messages":[]}"#, false),
+        (
+            r#"{"messages":[],"stream_options":{"include_usage":false,"include_obfuscation":false}}"#,
+            true,
+        ),
+        (r#"{"messages":[],"stream_options":null}"#, false),
+    ] {
+        let bytes = enforce_stream_body(
+            bytes::Bytes::from_static(input.as_bytes()),
+            TargetFormat::Openai,
+            true,
+        )
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        if preserve_obfuscation {
+            assert_eq!(body["stream_options"]["include_obfuscation"], false);
+        }
+    }
+    let bytes = enforce_stream_body(
+        bytes::Bytes::from_static(br#"{"conversationState":{"conversationId":"kiro"}}"#),
+        TargetFormat::Openai,
+        true,
+    )
+    .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body.get("stream_options").is_none());
+}
+
+#[test]
 fn gemini_and_antigravity_unary_select_non_sse_rpc() {
     for url in [
         "https://example.com/models/test:streamGenerateContent?alt=sse",
@@ -65,6 +97,71 @@ fn gemini_and_antigravity_unary_select_non_sse_rpc() {
             assert!(unary.ends_with("?key=test"));
         }
     }
+}
+
+#[cfg(feature = "payments")]
+#[test]
+fn unary_client_receives_reported_usage_from_opt_in_upstream() {
+    use crate::credits_gate::tests::{Harness, Upstream, UpstreamMode};
+    use serde_json::json;
+
+    crate::test_utils::run_with_big_stack(|| async {
+        let upstream = Upstream::start(UpstreamMode::OptInUsage).await;
+        let harness = Harness::start(&upstream, None, true);
+        let (mut request, _cancel) = harness.request();
+        assert!(!request.openai_request.stream);
+        Arc::make_mut(&mut request.openai_request)
+            .extra
+            .insert("stream_options".into(), json!({"include_usage": false}));
+        let result = harness.run_with_timeout(request).await;
+        assert_eq!(result.status_code, 200, "{:?}", result.error);
+        let body =
+            serde_json::to_value(result.final_response.expect("folded SSE response")).unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "ok");
+        assert_eq!(body["usage"]["prompt_tokens"], 78);
+        assert_eq!(body["usage"]["completion_tokens"], 161);
+        assert_eq!(body["usage"]["total_tokens"], 239);
+        assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 12);
+
+        let (request, mut chunks, _cancel) = harness.streaming_request();
+        let request_id = request.request_id.to_string();
+        let result = harness.run_with_timeout(request).await;
+        assert_eq!(result.status_code, 200, "{:?}", result.error);
+        let mut wire = String::new();
+        while let Ok(chunk) = chunks.try_recv() {
+            wire.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        let frames: Vec<_> = wire
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect();
+        assert_eq!(frames.last(), Some(&"[DONE]"));
+        let usage: Vec<_> = frames
+            .iter()
+            .filter_map(|frame| serde_json::from_str::<serde_json::Value>(frame).ok())
+            .filter_map(|frame| frame.get("usage").filter(|usage| !usage.is_null()).cloned())
+            .collect();
+        assert_eq!(usage, vec![body["usage"].clone()]);
+        // The usage worker writes independently of the final downstream frame.
+        use rusqlite::OptionalExtension;
+        let recorded: (u32, u32, bool, bool) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                loop {
+                    let row = harness.pool.writer().query_row(
+                        "SELECT prompt_tokens, completion_tokens, prompt_tokens_estimated, completion_tokens_estimated FROM usage WHERE request_id = ?1",
+                        [&request_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    ).optional().unwrap();
+                    if let Some(row) = row {
+                        break row;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            },
+        ).await.expect("usage worker persisted streaming usage");
+        assert_eq!(recorded, (78, 161, false, false));
+    });
 }
 
 #[tokio::test]

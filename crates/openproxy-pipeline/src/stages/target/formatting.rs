@@ -223,27 +223,37 @@ pub(super) fn enforce_stream_body(
     format: openproxy_types::TargetFormat,
     stream: bool,
 ) -> Result<bytes::Bytes, CoreError> {
-    if matches!(
-        format,
-        openproxy_types::TargetFormat::Gemini | openproxy_types::TargetFormat::Devin
-    ) {
+    use openproxy_types::TargetFormat;
+    use serde_json::{Map, Value};
+
+    if matches!(format, TargetFormat::Gemini | TargetFormat::Devin) {
         // Gemini selects streaming through the URL, not JSON. Devin's body is
         // a Connect-RPC protobuf envelope: JSON patching would corrupt it and
         // the RPC has no stream flag (the endpoint is always server-streaming).
         return Ok(body);
     }
     openproxy_adapters::adapters::traits::patch_json_request_body(body, |obj| {
-        if format == openproxy_types::TargetFormat::CommandCodeGo {
-            if let Some(params) = obj
-                .get_mut("params")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                params.insert("stream".into(), serde_json::Value::Bool(stream));
+        if format == TargetFormat::CommandCodeGo {
+            if let Some(params) = obj.get_mut("params").and_then(Value::as_object_mut) {
+                params.insert("stream".into(), Value::Bool(stream));
             }
         } else {
-            obj.insert("stream".into(), serde_json::Value::Bool(stream));
+            obj.insert("stream".into(), Value::Bool(stream));
             if !stream {
                 obj.remove("stream_options");
+            } else if format == TargetFormat::Openai
+                && obj.get("messages").is_some_and(Value::is_array)
+            {
+                // Chat Completions only. The proxy needs usage even when the
+                // client requested unary or opted out of usage on its side.
+                // Check the final wire shape: Kiro uses Openai internally
+                // but its wrapper emits a native AWS request without messages.
+                let mut options = match obj.remove("stream_options") {
+                    Some(Value::Object(options)) => options,
+                    _ => Map::new(),
+                };
+                options.insert("include_usage".into(), Value::Bool(true));
+                obj.insert("stream_options".into(), Value::Object(options));
             }
         }
     })
