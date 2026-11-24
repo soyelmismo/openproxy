@@ -348,7 +348,14 @@ fn test_codebuddy_headers_generation() {
     assert_eq!(find("x-ide-name"), Some("CLI"));
     assert_eq!(find("x-product"), Some("SaaS"));
     assert_eq!(find("x-agent-intent"), Some("craft"));
+    assert_eq!(find("x-agent-purpose"), Some("conversation"));
+    assert_eq!(find("x-agent-runtime"), Some("other"));
+    assert_eq!(find("x-agent-type"), Some("main"));
+    assert_eq!(find("x-private-data"), Some("false"));
+    assert_eq!(find("x-stainless-lang"), Some("js"));
     assert_eq!(find("x-codebuddy-request"), Some("1"));
+    assert!(find("x-trace-id").is_some());
+    assert!(find("x-root-request-id").is_some());
     assert!(find("user-agent").unwrap().contains("CodeBuddy"));
 }
 

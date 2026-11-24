@@ -2,15 +2,44 @@ use super::{ClientSpoofer, DynamicHeaderOverrides, merge_header_refs, parse_env_
 
 pub const DEFAULT_CODEBUDDY_VERSION: &str = "2.168.2";
 
+#[cfg(target_os = "windows")]
+pub const DEFAULT_STAINLESS_OS: &str = "Windows";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_STAINLESS_OS: &str = "MacOS";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const DEFAULT_STAINLESS_OS: &str = "Linux";
+
+#[cfg(target_arch = "x86_64")]
+pub const DEFAULT_STAINLESS_ARCH: &str = "x64";
+#[cfg(target_arch = "aarch64")]
+pub const DEFAULT_STAINLESS_ARCH: &str = "arm64";
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub const DEFAULT_STAINLESS_ARCH: &str = "x64";
+
+pub const DEFAULT_STAINLESS_PACKAGE_VERSION: &str = "6.25.0";
+pub const DEFAULT_STAINLESS_RUNTIME_VERSION: &str = "v22.21.1";
+
 pub const CODEBUDDY_SPOOFING_HEADERS: &[(&str, &str)] = &[
     ("X-IDE-Type", "CLI"),
     ("X-IDE-Name", "CLI"),
     ("X-IDE-Version", "2.168.2"),
     ("X-Product", "SaaS"),
     ("X-Agent-Intent", "craft"),
+    ("X-Agent-Purpose", "conversation"),
+    ("X-Agent-Runtime", "other"),
+    ("X-Agent-Type", "main"),
+    ("X-Private-Data", "false"),
     ("x-codebuddy-request", "1"),
     ("X-Domain", "www.workbuddy.ai"),
     ("User-Agent", "CLI/2.168.2 CodeBuddy/2.168.2"),
+    ("x-stainless-lang", "js"),
+    ("x-stainless-package-version", DEFAULT_STAINLESS_PACKAGE_VERSION),
+    ("x-stainless-os", DEFAULT_STAINLESS_OS),
+    ("x-stainless-arch", DEFAULT_STAINLESS_ARCH),
+    ("x-stainless-runtime", "node"),
+    ("x-stainless-runtime-version", DEFAULT_STAINLESS_RUNTIME_VERSION),
+    ("x-stainless-retry-count", "0"),
+    ("x-stainless-timeout", "1200"),
 ];
 
 static CODEBUDDY_OVERRIDES: DynamicHeaderOverrides = DynamicHeaderOverrides::new();

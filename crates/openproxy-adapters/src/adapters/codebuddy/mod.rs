@@ -260,13 +260,42 @@ impl ProviderAdapter for CodeBuddyAdapter {
 
         // Required conversation and message tracing headers observed in official CLI
         // to pass Tencent backend channel verification (error 11128).
+        // Aligned with workbuddy2api-hub / official CodeBuddy CLI 2.168.2:
+        // - X-Conversation-ID: RFC 4122 UUID with hyphens
+        // - X-Conversation-Request-ID & X-Root-Request-ID: 32-hex turn request ID
+        // - X-Conversation-Message-ID & X-Request-ID: 32-hex message ID
         let conv_id = uuid::Uuid::new_v4().to_string();
         let msg_id = uuid::Uuid::new_v4().simple().to_string();
-        let req_id = uuid::Uuid::new_v4().to_string();
+        let req_id = uuid::Uuid::new_v4().simple().to_string();
         crate::spoofer::upsert_header(&mut headers, "x-conversation-id", conv_id);
         crate::spoofer::upsert_header(&mut headers, "x-conversation-request-id", req_id.clone());
-        crate::spoofer::upsert_header(&mut headers, "x-conversation-message-id", msg_id);
-        crate::spoofer::upsert_header(&mut headers, "x-request-id", req_id);
+        crate::spoofer::upsert_header(&mut headers, "x-root-request-id", req_id);
+        crate::spoofer::upsert_header(&mut headers, "x-conversation-message-id", msg_id.clone());
+        crate::spoofer::upsert_header(&mut headers, "x-request-id", msg_id);
+
+        // OpenTelemetry / B3 distributed trace headers matching official CLI
+        let trace = uuid::Uuid::new_v4().simple().to_string();
+        let span = format!("{:016x}", rand::random::<u64>());
+        let parent = format!("{:016x}", rand::random::<u64>());
+        crate::spoofer::upsert_header(&mut headers, "x-trace-id", trace.clone());
+        crate::spoofer::upsert_header(&mut headers, "traceparent", format!("00-{trace}-{span}-01"));
+        crate::spoofer::upsert_header(&mut headers, "b3", format!("{trace}-{span}-1-{parent}"));
+        crate::spoofer::upsert_header(&mut headers, "x-b3-traceid", trace);
+        crate::spoofer::upsert_header(&mut headers, "x-b3-spanid", span);
+        crate::spoofer::upsert_header(&mut headers, "x-b3-parentspanid", parent);
+        crate::spoofer::upsert_header(&mut headers, "x-b3-sampled", "1".to_string());
+
+        // Dynamic domain alignment with base_url
+        if let Ok(uri) = self.config.base_url.parse::<http::Uri>()
+            && let Some(host) = uri.host()
+        {
+            crate::spoofer::upsert_header(&mut headers, "x-domain", host.to_string());
+        }
+
+        // Static API Keys (ck_/pt_): official CLI sends both Authorization and X-API-Key
+        if access_token.starts_with("ck_") || access_token.starts_with("pt_") {
+            crate::spoofer::upsert_header(&mut headers, "x-api-key", access_token.trim().to_string());
+        }
 
         // X-User-Id is the account attribution header the official CLI derives
         // from the OAuth JWT `sub`. Without it the backend cannot tie the
@@ -373,6 +402,16 @@ fn patch_codebuddy_request_object(obj: &mut serde_json::Map<String, serde_json::
 
     if obj.get("stream") != Some(&serde_json::Value::Bool(true)) {
         obj.insert("stream".to_string(), serde_json::Value::Bool(true));
+    }
+
+    // Drop non-standard / Responses API fields unsupported by official upstream CLI
+    obj.remove("metadata");
+    obj.remove("conversation_id");
+    obj.remove("previous_response_id");
+
+    // Automatic prompt caching retention default (resolveCacheRetention)
+    if !obj.contains_key("cache_retention") {
+        obj.insert("cache_retention".to_string(), serde_json::json!("long"));
     }
 
     sanitizer::normalize_tool_choice(obj);
