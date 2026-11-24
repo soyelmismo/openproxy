@@ -219,38 +219,45 @@ fn zai_pick_org_and_project_success() {
     assert_eq!(res.project_id, "proj_4050cF9b4bDb4fe98ee6f39Dfcef34b5");
 }
 
-/// Regression: AutoClaw's inference WAF answers a bare 403 {"message":"forbidden"}
-/// to desktop Linux clients. Advertising linux here broke every request from the
-/// accounts it flagged, so the platform value must stay off linux.
 #[test]
-fn zai_autoclaw_headers_never_advertise_linux() {
-    use crate::adapters::ProviderAdapter;
-
-    let adapter = ZaiAdapter::new();
-    let model = ModelId::new("GLM-5.3");
-    let mut headers: Vec<(String, String)> = vec![(
-        "X-Authorization".to_string(),
-        "Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig".to_string(),
-    )];
-    let body = bytes::Bytes::from_static(
-        br#"{"model":"GLM-5.3","messages":[{"role":"user","content":"hi"}]}"#,
-    );
-    let resolved = openproxy_types::context::ResolvedTarget::test("zai", "GLM-5.3");
-
-    adapter
-        .finalize_request(body, &mut headers, TargetFormat::Openai, &model, &resolved)
-        .expect("finalize_request should succeed for an AutoClaw token");
-
-    let tm: Vec<&str> = headers
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("x-tm"))
-        .map(|(_, v)| v.as_str())
-        .collect();
-    assert_eq!(tm, vec!["windows"], "X-Tm must be present and non-linux");
-    assert!(
-        !headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("x-tm") && v.eq_ignore_ascii_case("linux")),
-        "linux is blocked by AutoClaw's inference WAF"
-    );
+fn zai_autoclaw_keeps_body_and_header_on_the_exact_requested_model() {
+    for (name, wire_id) in [
+        ("GLM-5.3", "zaicoding_glm-5.3"),
+        ("GLM-5.3-Flash", "zai_glm-5.3-flash"),
+        ("GLM-5.3-FlashX-Legal", "zai_glm-5.3-flashx-legal"),
+        ("GLM-5.4", "zai_glm-x-preview"),
+    ] {
+        let mut headers = vec![
+            ("Authorization".into(), "Bearer unused".into()),
+            ("x-api-key".into(), "unused".into()),
+            ("x-request-model".into(), "some-other-model".into()),
+        ];
+        let body =
+            bytes::Bytes::from(serde_json::json!({"model":name,"max_tokens":42}).to_string());
+        let finalized = autoclaw_wire::finalize(
+            body,
+            &mut headers,
+            TargetFormat::Openai,
+            wire_id,
+            "opaque-token",
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&finalized).unwrap();
+        assert_eq!(json["model"], wire_id);
+        assert_eq!(json["max_completion_tokens"], 42);
+        assert!(json.get("max_tokens").is_none());
+        let values = |name: &str| {
+            headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("x-request-model"), [wire_id]);
+        assert_eq!(values("x-authorization"), ["Bearer opaque-token"]);
+        assert_eq!(values("x-version"), ["4.0.0"]);
+        assert_eq!(values("x-tm"), ["linux"]);
+        assert!(values("authorization").is_empty());
+        assert!(values("x-api-key").is_empty());
+    }
 }

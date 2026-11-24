@@ -44,14 +44,6 @@ pub(crate) async fn run_one_tick(
         return;
     }
 
-    let is_anonymous = matches!(p_row.auth_type, AuthType::None);
-    let Some((api_key, account_label)) =
-        resolve_account_credentials(db_pool, &provider, &accounts_list, is_anonymous, master_key)
-            .await
-    else {
-        return;
-    };
-
     let mut adapter = match (&adapter, &provider_row) {
         (ProviderAdapterEnum::Custom(_), Some(row)) => ProviderAdapterEnum::Custom(Box::new(
             openproxy_adapters::adapters::CustomAdapter::from_provider_row(row),
@@ -65,16 +57,39 @@ pub(crate) async fn run_one_tick(
         cfg.allow_loopback = p_row.allow_loopback;
     }
 
-    let result = admin::refresh_models(
-        db_pool,
-        &provider,
-        &api_key,
-        &adapter,
-        upstream_client,
-        DISCOVERY_TTL_SECONDS,
-        &account_label,
-    )
-    .await;
+    let is_anonymous = matches!(p_row.auth_type, AuthType::None);
+    let result = if provider.as_str() == "zai" && !accounts_list.is_empty() {
+        refresh_zai_models(
+            db_pool,
+            &provider,
+            &adapter,
+            upstream_client,
+            &accounts_list,
+        )
+        .await
+    } else {
+        let Some((api_key, account_label)) = resolve_account_credentials(
+            db_pool,
+            &provider,
+            &accounts_list,
+            is_anonymous,
+            master_key,
+        )
+        .await
+        else {
+            return;
+        };
+        admin::refresh_models(
+            db_pool,
+            &provider,
+            &api_key,
+            &adapter,
+            upstream_client,
+            DISCOVERY_TTL_SECONDS,
+            &account_label,
+        )
+        .await
+    };
 
     let duration_ms = started.elapsed().as_millis();
     handle_discovery_outcome(
@@ -147,6 +162,56 @@ async fn load_provider_snapshot(
             None
         }
     }
+}
+
+async fn refresh_zai_models(
+    db_pool: &DbPool,
+    provider: &ProviderId,
+    adapter: &ProviderAdapterEnum,
+    upstream: &Arc<UpstreamClient>,
+    accounts: &[accounts::Account],
+) -> openproxy_types::Result<models::UpsertResult> {
+    use openproxy_adapters::adapters::zai::ZaiTokens;
+    use openproxy_types::CoreError;
+    let mut rejected = None;
+    for account in accounts.iter().filter(|account| account.active) {
+        let tokens = ZaiTokens::from_provider_specific_and_args(
+            "",
+            None,
+            account.oauth_provider_specific.as_deref(),
+        );
+        let Some(token) = tokens.autoclaw_credential() else {
+            continue;
+        };
+        let result = admin::refresh_models(
+            db_pool,
+            provider,
+            token,
+            adapter,
+            upstream,
+            DISCOVERY_TTL_SECONDS,
+            account.label.as_deref().unwrap_or_default(),
+        )
+        .await;
+        match result {
+            Err(error @ CoreError::Auth(_)) => rejected = Some(error),
+            result => return result,
+        }
+    }
+    if let Some(error) = rejected {
+        return Err(error);
+    }
+    // Key-only Z.ai accounts can still publish the independent builtins.
+    admin::refresh_models(
+        db_pool,
+        provider,
+        "",
+        adapter,
+        upstream,
+        DISCOVERY_TTL_SECONDS,
+        "",
+    )
+    .await
 }
 
 async fn resolve_account_credentials(

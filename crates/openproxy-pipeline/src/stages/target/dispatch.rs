@@ -65,21 +65,11 @@ impl PipelineStage for DispatchStage {
         let target_format = ctx.target_format.ok_or_else(|| {
             CoreError::Internal("missing target_format in pipeline context".into())
         })?;
-        let mut zai_route = if target.provider_id.as_str() == "zai" {
-            match crate::stages::zai::prepare_zai_route(
-                &ctx.pipeline,
-                current,
-                &adapter.config().base_url,
-                ctx.req.proxy_override.as_ref(),
-            )
-            .await
-            {
-                Ok(route) => Some(route),
-                Err(err) => return fail_stage!(ctx, target, &err, Some(model), err.http_status()),
-            }
-        } else {
-            None
-        };
+        let mut zai_route = ctx.zai_route.take();
+        if target.provider_id.as_str() == "zai" && zai_route.is_none() {
+            let err = CoreError::Internal("missing prepared Z.ai route".into());
+            return fail_stage!(ctx, target, &err, Some(model));
+        }
         let url = zai_route.as_ref().map_or_else(
             || {
                 adapter.build_chat_url_for_account(
@@ -125,13 +115,21 @@ impl PipelineStage for DispatchStage {
         // Finalize only after formatting, wrapping, parameter stripping and
         // header propagation. Signatures and body-derived headers must describe
         // the exact bytes sent to the upstream, independently of the schema.
-        let body_bytes = match adapter.finalize_request(
-            body_bytes,
-            &mut headers,
-            target_format,
-            &model.model_id,
-            current,
-        ) {
+        let body_bytes = match adapter
+            .finalize_request(
+                body_bytes,
+                &mut headers,
+                target_format,
+                &model.model_id,
+                current,
+            )
+            .and_then(|body| {
+                if let Some(prepared) = &zai_route {
+                    prepared.route.finalize(body, &mut headers)
+                } else {
+                    Ok(body)
+                }
+            }) {
             Ok(body) => body,
             Err(error) => return fail_stage!(ctx, target, &error, Some(model)),
         };
@@ -195,9 +193,11 @@ impl PipelineStage for DispatchStage {
         ))
         .await;
 
+        // Only ZCode and Coding Plan share both the model namespace and the
+        // Anthropic request contract. AutoClaw depletion must not replay a
+        // managed-model request on a paid product.
         let starter_depleted = zai_route.as_ref().is_some_and(|prepared| {
-            prepared.route.source == openproxy_types::quota::QuotaSource::AutoclawStarter
-                || prepared.route.source == openproxy_types::quota::QuotaSource::ZcodeStarter
+            prepared.route.source == openproxy_types::quota::QuotaSource::ZcodeStarter
         }) && result
             .error
             .as_ref()

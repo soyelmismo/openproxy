@@ -9,6 +9,18 @@ use std::sync::Arc;
 
 const SNAPSHOT_MAX_AGE_SECS: u64 = 60;
 
+pub fn autoclaw_wallet_needs_catalog_refresh(
+    pools: &[openproxy_types::quota::QuotaPool],
+    model: &str,
+) -> bool {
+    pools.iter().any(|pool| {
+        pool.source == QuotaSource::AutoclawStarter
+            && !pool.is_missing_credential()
+            && !pool.matches_model(model)
+            && super::autoclaw_catalog_newer_than_wallet(model, &pool.last_fetched_at)
+    })
+}
+
 pub fn apply_zai_quota_snapshot(account: &mut Account, quota: &AccountQuota) {
     account.quota_session_used = quota.session_used;
     account.quota_session_limit = quota.session_limit;
@@ -57,24 +69,26 @@ pub async fn refresh_zai_account_quota(
         .await?;
         let previous = zai_snapshot_from_account(account);
         let mut quota = quota.merge_over_previous(Some(&previous));
-        // Preserve exhausted models on AutoClaw starter pool across background refreshes.
-        // AutoClaw wallets endpoint reports total reward balance, but individual models
-        // (like GLM-5.3 free tier) can be exhausted upstream (810000). If a model was
-        // previously removed from model_ids due to exhaustion, retain that exclusion so
-        // the background refresh doesn't resurrect the exhausted model and cause retry loops.
-        if let Some(fresh_pools) = quota.pools.as_mut() {
-            for fresh_pool in fresh_pools
-                .iter_mut()
-                .filter(|p| p.source == QuotaSource::AutoclawStarter)
-            {
-                if let Some(prev_pools) = previous.pools.as_deref()
-                    && let Some(prev_pool) = prev_pools
-                        .iter()
-                        .find(|p| p.source == QuotaSource::AutoclawStarter)
-                    && !prev_pool.model_ids.is_empty()
-                {
-                    fresh_pool.model_ids.retain(|m| prev_pool.matches_model(m));
-                }
+        // Wallet refreshes do not carry per-model depletion. Preserve known
+        // exclusions, but allow IDs added after the previous wallet snapshot.
+        if let Some(previous_pool) = previous.pools.as_deref().and_then(|pools| {
+            pools.iter().find(|p| {
+                p.source == QuotaSource::AutoclawStarter
+                    && p.remaining.is_some_and(|balance| balance > 0)
+                    && !p.model_ids.is_empty()
+            })
+        }) && let Some(pools) = quota.pools.as_deref_mut()
+        {
+            for pool in pools.iter_mut().filter(|p| {
+                p.source == QuotaSource::AutoclawStarter && p.status == QuotaPoolStatus::Active
+            }) {
+                pool.model_ids.retain(|model| {
+                    previous_pool.matches_model(model)
+                        || super::autoclaw_catalog_newer_than_wallet(
+                            model,
+                            &previous_pool.last_fetched_at,
+                        )
+                });
             }
         }
         apply_zai_quota_snapshot(account, &quota);

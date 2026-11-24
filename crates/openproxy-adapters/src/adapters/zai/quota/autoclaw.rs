@@ -40,16 +40,7 @@ pub(crate) fn parse_autoclaw_pools(json: &Value, now: u64) -> Result<Vec<QuotaPo
         ));
     };
 
-    let default_models = vec![
-        "GLM-5.3-Flash".to_string(),
-        "GLM-5.3".to_string(),
-        "GLM-5.2".to_string(),
-        "GLM-5-Turbo".to_string(),
-        "glm-5.3-flash".to_string(),
-        "glm-5.3".to_string(),
-        "glm-5.2".to_string(),
-        "glm-5-turbo".to_string(),
-    ];
+    let default_models = super::super::autoclaw_managed_model_ids();
 
     if total_balance <= 0 {
         return Ok(vec![QuotaPool {

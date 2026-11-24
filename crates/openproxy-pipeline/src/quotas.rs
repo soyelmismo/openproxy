@@ -211,11 +211,11 @@ pub fn evaluate_account_quota(
         // However, if all sources for this model are definitively known to be
         // exhausted or absent (with no unreadable/unavailable active sources),
         // we can safely report Exhausted so that empty accounts are skipped.
-        let remaining = openproxy_types::quota::zai_remaining_fraction(
-            pools,
-            candidates.first().copied().unwrap_or_default(),
-            now,
-        );
+        let model = candidates.first().copied().unwrap_or_default();
+        if openproxy_adapters::adapters::zai::autoclaw_wallet_needs_catalog_refresh(pools, model) {
+            return QuotaStatus::Available;
+        }
+        let remaining = openproxy_types::quota::zai_remaining_fraction(pools, model, now);
         if let Some(value) = remaining {
             if value <= 0.0 {
                 return QuotaStatus::Exhausted;
@@ -250,7 +250,6 @@ pub fn evaluate_account_quota(
         // account through the background quota sync's snapshot refresh, which
         // runs for every zai account regardless of balance, not through
         // dispatch.
-        let model = candidates.first().copied().unwrap_or_default();
         let any_pool_may_serve = pools.iter().any(|p| {
             let applies_to_model = p.matches_model(model)
                 || (p.source != openproxy_types::quota::QuotaSource::CodingPlan

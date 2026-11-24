@@ -31,6 +31,7 @@ use std::sync::Arc;
 // fact that the two credentials differ matters for isolation assertions.
 const JWT_SENTINEL: &str = "synthetic-jwt.a.b";
 const API_KEY_SENTINEL: &str = "synthetic-api-key";
+const AUTOCLAW_SENTINEL: &str = "synthetic-autoclaw-token";
 
 const STARTER_MODEL: &str = "glm-5.3-flash";
 
@@ -118,6 +119,7 @@ fn pipeline_with_zai_account(tag: &str, pools: Vec<QuotaPool>) -> (Pipeline, Acc
         let provider_specific = serde_json::json!({
             "zcode_jwt_token": JWT_SENTINEL,
             "api_key": API_KEY_SENTINEL,
+            "autoclaw_access_token": AUTOCLAW_SENTINEL,
         })
         .to_string();
         openproxy_db::accounts::store_oauth_tokens(
@@ -572,6 +574,54 @@ async fn full_pipeline_paid_dispatch_uses_selected_credential_and_local_route() 
     assert!(!wire.contains(JWT_SENTINEL));
     assert!(wire.contains("anthropic-version"));
     assert!(wire.contains(STARTER_MODEL));
+}
+
+#[tokio::test]
+async fn autoclaw_preparation_routes_full_model_with_its_own_credential() {
+    let model = "GLM-5.3";
+    let mut wallet = starter_pool(QuotaPoolStatus::Active, &[model]);
+    wallet.source = QuotaSource::AutoclawStarter;
+    let (pipeline, account_id) = pipeline_with_zai_account(
+        "autoclaw-full",
+        vec![wallet, paid_pool(QuotaPoolStatus::Active)],
+    );
+    let target = resolved_target(account_id, model);
+    let prepared = prepare_zai_route(&pipeline, &target, "https://paid.invalid", None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.route.source, QuotaSource::AutoclawStarter);
+    assert_eq!(prepared.route.format, openproxy_types::TargetFormat::Openai);
+    assert_eq!(
+        prepared.route.url,
+        "https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw/chat/completions"
+    );
+    let mut headers = vec![("Authorization".into(), format!("Bearer {API_KEY_SENTINEL}"))];
+    let body = prepared
+        .route
+        .finalize(
+            bytes::Bytes::from_static(br#"{"model":"GLM-5.3"}"#),
+            &mut headers,
+        )
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["model"], "zaicoding_glm-5.3");
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-request-model")
+                && value == "zaicoding_glm-5.3")
+    );
+    assert!(
+        headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-authorization")
+                && value == &format!("Bearer {AUTOCLAW_SENTINEL}"))
+    );
+    assert!(
+        !headers
+            .iter()
+            .any(|(_, value)| value.contains(API_KEY_SENTINEL) || value.contains(JWT_SENTINEL))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

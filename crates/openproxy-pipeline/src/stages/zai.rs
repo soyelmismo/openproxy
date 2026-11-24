@@ -3,11 +3,12 @@
 use crate::Pipeline;
 use crate::context::ResolvedTarget;
 use openproxy_adapters::adapters::zai::{
-    ZaiInferenceRoute, exhaust_zcode_model, refresh_zai_account_quota, resolve_zai_inference_route,
-    zai_snapshot_from_account,
+    ZaiInferenceRoute, autoclaw_wallet_needs_catalog_refresh, exhaust_zcode_model,
+    refresh_zai_account_quota, resolve_zai_inference_route, zai_snapshot_from_account,
 };
 use openproxy_types::{Account, AccountQuota, CoreError, Result};
 
+#[derive(Clone)]
 pub(crate) struct ZaiPreparedRoute {
     pub account: Account,
     pub route: ZaiInferenceRoute,
@@ -61,12 +62,17 @@ pub(crate) async fn prepare_zai_route(
             .run(move |repo| repo.get_or_assign_provider_proxy(&provider, Some(account_id)))
             .await?
     };
+    let model = current.model.model_id.as_str();
+    let force_refresh = account
+        .quota_pools
+        .as_deref()
+        .is_some_and(|pools| autoclaw_wallet_needs_catalog_refresh(pools, model));
     let snapshot = refresh_zai_account_quota(
         &pipeline.config.upstream_client,
         &mut account,
         fallback,
         proxy.as_deref(),
-        false,
+        force_refresh,
     )
     .await?;
     if let Some(snapshot) = snapshot {
@@ -75,13 +81,7 @@ pub(crate) async fn prepare_zai_route(
     let now = openproxy_types::now_unix_secs_str()
         .parse::<u64>()
         .unwrap_or(0);
-    let route = resolve_zai_inference_route(
-        &account,
-        fallback,
-        current.model.model_id.as_str(),
-        now,
-        paid_base_url,
-    )?;
+    let route = resolve_zai_inference_route(&account, fallback, model, now, paid_base_url)?;
     tracing::debug!(account_id = account_id.0, source = ?route.source, "selected Z.ai quota source");
     Ok(ZaiPreparedRoute {
         account,

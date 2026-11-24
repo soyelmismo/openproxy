@@ -34,6 +34,7 @@ pub struct PipelineContext {
     pub ttft_ceiling_ms: Option<u64>,
     pub target_format: Option<openproxy_types::TargetFormat>,
     pub body_bytes: Option<bytes::Bytes>,
+    pub(crate) zai_route: Option<crate::stages::zai::ZaiPreparedRoute>,
     pub is_streaming: Option<bool>,
 }
 
@@ -58,6 +59,7 @@ impl PipelineContext {
             ttft_ceiling_ms: None,
             target_format: None,
             body_bytes: None,
+            zai_route: None,
             is_streaming: None,
         }
     }

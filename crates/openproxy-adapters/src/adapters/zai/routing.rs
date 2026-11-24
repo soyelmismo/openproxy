@@ -11,17 +11,32 @@ pub const ZCODE_STARTER_BASE_URL: &str = "https://zcode.z.ai/api/v1/zcode-plan/a
 pub const AUTOCLAW_MANAGED_BASE_URL: &str =
     "https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw";
 
+#[derive(Clone)]
 pub struct ZaiInferenceRoute {
     pub source: QuotaSource,
     pub url: String,
     pub credential: String,
+    pub format: openproxy_types::TargetFormat,
+    autoclaw_model: Option<String>,
 }
 
-fn messages_url(base: &str, source: QuotaSource) -> String {
-    let base = base.trim_end_matches('/');
-    if source == QuotaSource::AutoclawStarter {
-        return format!("{base}/chat/completions");
+impl ZaiInferenceRoute {
+    pub fn finalize(
+        &self,
+        body: bytes::Bytes,
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<bytes::Bytes> {
+        match self.autoclaw_model.as_deref() {
+            Some(model) => {
+                super::autoclaw_wire::finalize(body, headers, self.format, model, &self.credential)
+            }
+            None => Ok(body),
+        }
     }
+}
+
+pub(super) fn messages_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
     if base.ends_with("/messages") {
         base.to_string()
     } else if base.ends_with("/v1") {
@@ -152,16 +167,32 @@ pub fn resolve_zai_inference_route(
     let pools = account.quota_pools.as_deref().ok_or_else(|| {
         CoreError::ServiceUnavailable("Z.ai quota has not been fetched yet".into())
     })?;
+    let managed = super::autoclaw_catalog::find_managed_model(model);
+    // Legacy quota snapshots can still list unrelated ZCode models. Only the
+    // desktop catalog can authorize sending a model to its managed gateway.
+    let eligible_pools;
+    let pools = if managed.is_none()
+        && pools
+            .iter()
+            .any(|p| p.source == QuotaSource::AutoclawStarter && p.matches_model(model))
+    {
+        eligible_pools = pools
+            .iter()
+            .cloned()
+            .map(|mut pool| {
+                if pool.source == QuotaSource::AutoclawStarter {
+                    pool.model_ids.retain(|m| !m.eq_ignore_ascii_case(model));
+                }
+                pool
+            })
+            .collect::<Vec<_>>();
+        eligible_pools.as_slice()
+    } else {
+        pools
+    };
     let source = select_zai_inference_source(pools, model, now_secs)?;
     let (base, credential) = match source {
-        QuotaSource::AutoclawStarter => (
-            AUTOCLAW_MANAGED_BASE_URL,
-            tokens
-                .autoclaw_access_token
-                .as_deref()
-                .or(tokens.zai_access_token.as_deref())
-                .filter(|v| !v.trim().is_empty()),
-        ),
+        QuotaSource::AutoclawStarter => (AUTOCLAW_MANAGED_BASE_URL, tokens.autoclaw_credential()),
         QuotaSource::ZcodeStarter => (
             ZCODE_STARTER_BASE_URL,
             tokens
@@ -191,10 +222,33 @@ pub fn resolve_zai_inference_route(
             QuotaSource::CodingPlan => "Z.ai Coding Plan requires its API key".into(),
         })
     })?;
+    let managed =
+        if source == QuotaSource::AutoclawStarter {
+            Some(managed.ok_or_else(|| {
+                CoreError::Validation("Model absent from AutoClaw catalog".into())
+            })?)
+        } else {
+            None
+        };
+    let format = managed
+        .as_ref()
+        .map_or(openproxy_types::TargetFormat::Anthropic, |m| {
+            m.model.target_format
+        });
+    let url = if source == QuotaSource::AutoclawStarter {
+        match format {
+            openproxy_types::TargetFormat::Anthropic => messages_url(base),
+            _ => format!("{base}/chat/completions"),
+        }
+    } else {
+        messages_url(base)
+    };
     Ok(ZaiInferenceRoute {
         source,
-        url: messages_url(base, source),
+        url,
         credential: credential.to_owned(),
+        format,
+        autoclaw_model: managed.map(|m| m.upstream_id),
     })
 }
 

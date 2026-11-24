@@ -199,11 +199,7 @@ pub(super) async fn fetch_dual_at(
         }
     };
     let autoclaw = async {
-        match tokens
-            .autoclaw_access_token
-            .as_deref()
-            .or(tokens.zai_access_token.as_deref())
-        {
+        match tokens.autoclaw_credential() {
             Some(token) => {
                 // Pure read. The daily check-in is deliberately NOT performed
                 // here: it belongs to the quota-sync path

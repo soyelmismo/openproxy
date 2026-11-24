@@ -33,36 +33,27 @@ impl PipelineStage for FormattingStage {
             return fail_stage!(ctx, &current.target, &err, None);
         };
 
-        let mut target_format = resolve_target_format(&adapter, current.model.target_format);
-        if current.target.provider_id.as_str() == "zai"
-            && let Some(acc_id) = current.target.account_id
-        {
-            let key = std::sync::Arc::clone(&ctx.pipeline.config.master_key);
-            if let Ok(Some(acc)) = ctx
-                .pipeline
-                .async_repo()
-                .run(move |repo| repo.get_account(acc_id, &key))
-                .await
+        let zai_route = if current.target.provider_id.as_str() == "zai" {
+            match Box::pin(crate::stages::zai::prepare_zai_route(
+                &ctx.pipeline,
+                current,
+                &adapter.config().base_url,
+                ctx.req.proxy_override.as_ref(),
+            ))
+            .await
             {
-                let now = openproxy_types::now_unix_secs_str()
-                    .parse::<u64>()
-                    .unwrap_or(0);
-                let fallback = current
-                    .custom_meta
-                    .as_ref()
-                    .map_or(current.api_key.as_str(), |m| m.access_token.as_str());
-                if let Ok(route) = openproxy_adapters::adapters::zai::resolve_zai_inference_route(
-                    &acc,
-                    fallback,
-                    current.model.model_id.as_str(),
-                    now,
-                    &adapter.config().base_url,
-                ) && route.source == openproxy_types::quota::QuotaSource::AutoclawStarter
-                {
-                    target_format = openproxy_types::TargetFormat::Openai;
+                Ok(route) => Some(route),
+                Err(error) => {
+                    return fail_stage!(ctx, &current.target, &error, Some(&current.model));
                 }
             }
-        }
+        } else {
+            None
+        };
+        let target_format = zai_route.as_ref().map_or_else(
+            || resolve_target_format(&adapter, current.model.target_format),
+            |prepared| prepared.route.format,
+        );
         let model_streaming = current.model.capabilities().and_then(|c| c.streaming);
         let adapter_streaming = adapter.forced_streaming();
         let stream = resolve_upstream_streaming(model_streaming, adapter_streaming);
@@ -196,6 +187,7 @@ impl PipelineStage for FormattingStage {
             return fail_stage!(ctx, &current.target, &error, Some(&current.model));
         }
 
+        ctx.zai_route = zai_route;
         ctx.target_format = Some(target_format);
         ctx.body_bytes = Some(body_bytes);
         ctx.is_streaming = Some(stream);

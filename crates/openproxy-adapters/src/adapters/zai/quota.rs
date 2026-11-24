@@ -26,6 +26,12 @@ pub struct ZaiTokens {
 }
 
 impl ZaiTokens {
+    pub fn autoclaw_credential(&self) -> Option<&str> {
+        self.autoclaw_access_token
+            .as_deref()
+            .or(self.zai_access_token.as_deref())
+    }
+
     pub fn from_provider_specific_and_args(
         api_key: &str,
         access_token: Option<&str>,

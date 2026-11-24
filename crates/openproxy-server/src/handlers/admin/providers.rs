@@ -362,6 +362,21 @@ async fn resolve_refresh_key_and_label(
     .await?;
 
     let label = account.label.as_deref().unwrap_or_default().to_string();
+    if provider.as_str() == "zai" {
+        let metadata =
+            openproxy_adapters::adapters::zai::ZaiTokens::from_provider_specific_and_args(
+                "",
+                None,
+                account.oauth_provider_specific.as_deref(),
+            );
+        return Ok((
+            metadata
+                .autoclaw_credential()
+                .unwrap_or_default()
+                .to_owned(),
+            label,
+        ));
+    }
     let api_key = if account.auth_type.as_ref() == "oauth" {
         refresh_oauth_if_needed(s, account, provider).await
     } else {
