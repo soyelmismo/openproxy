@@ -173,7 +173,7 @@ pub(super) fn make_stream_pipeline_request(
         race_cancel: None,
         endpoint_kind: openproxy_types::endpoint::EndpointKind::Chat,
         compressed_messages: std::sync::Arc::new(std::sync::OnceLock::new()),
-        active_system_prefix: std::sync::Arc::new(parking_lot::Mutex::new(None)),
+        active_system_prefix: None,
         pii_session: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         compression_stats: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         proxy_override: None,
@@ -382,9 +382,7 @@ async fn run_discard_sse_fixture(
     let (_pid, model, target, combo) = make_stream_test_entities(provider_id, "g-2.5");
     let mut req =
         make_stream_pipeline_request("g-2.5", false, Some(crate::race_sink::StreamSink::Discard));
-    if let Some(prefix) = prefix {
-        *req.active_system_prefix.lock() = Some(prefix.to_string());
-    }
+    req.active_system_prefix = prefix.map(str::to_owned);
     req.openai_request = std::sync::Arc::new(openproxy_types::OpenAIRequest {
         messages: vec![openproxy_types::OpenAIMessage {
             role: "user".to_string(),

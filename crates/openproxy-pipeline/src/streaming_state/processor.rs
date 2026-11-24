@@ -188,7 +188,7 @@ impl ChunkProcessor<'_> {
             let mut client_usage = merged;
 
             // Discount prefix tokens if a system prefix was dynamically injected
-            if let Some(ref prefix) = *ctx.req.active_system_prefix.lock() {
+            if let Some(prefix) = ctx.req.active_system_prefix.as_deref() {
                 // Same tokenizer as the unary path: the resolved target model
                 // id, never the client-facing combo alias.
                 let model = Some(ctx.model.model_id.as_str());

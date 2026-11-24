@@ -739,7 +739,7 @@ impl UpstreamDispatcher {
         // prefix): subtracting would invent a discount that was never billed.
         if let Some(resp) = final_response.as_mut()
             && usage_presence.prompt
-            && let Some(ref prefix) = *params.req.active_system_prefix.lock()
+            && let Some(prefix) = params.req.active_system_prefix.as_deref()
             && let Some(usage) = resp.usage.as_mut()
         {
             let prefix_tokens = crate::dispatcher::translation::injected_prefix_tokens(
@@ -801,6 +801,7 @@ impl UpstreamDispatcher {
 
         if let Some(registry) = self.message_threads.as_ref()
             && params.target.provider_id.as_str() == "claude-code"
+            && params.req.active_system_prefix.is_none()
         {
             let canonical = crate::stages::target_headers::session::resolve_canonical_session(
                 &params.req.request_headers,

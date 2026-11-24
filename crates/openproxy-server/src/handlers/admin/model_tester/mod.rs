@@ -680,7 +680,7 @@ pub async fn run_test_for_model(
             race_cancelled: false,
             endpoint_kind: openproxy_types::endpoint::EndpointKind::Chat,
             compressed_messages: std::sync::Arc::new(std::sync::OnceLock::new()),
-            active_system_prefix: std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            active_system_prefix: None,
             pii_session: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             compression_stats: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             proxy_override,

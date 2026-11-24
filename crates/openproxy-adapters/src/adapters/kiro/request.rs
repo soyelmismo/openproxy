@@ -90,13 +90,8 @@ fn convert_messages(
 
     for msg in messages {
         match msg.role.as_str() {
-            "system" | "user" => {
-                let text = msg
-                    .content
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+            "system" | "developer" | "user" => {
+                let text = msg.extract_text();
                 raw_turns.push(KiroHistoryTurn::User {
                     user_input_message: KiroUserInputMessage {
                         content: text,

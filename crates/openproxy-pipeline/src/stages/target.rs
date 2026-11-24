@@ -337,6 +337,9 @@ pub use formatting::FormattingStage;
 mod stream_policy_tests;
 
 #[cfg(test)]
+mod prefix_tests;
+
+#[cfg(test)]
 #[path = "pin_tests.rs"]
 mod pin_tests;
 

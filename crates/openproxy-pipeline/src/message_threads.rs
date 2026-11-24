@@ -156,6 +156,9 @@ pub(crate) fn resolve_synthetic_thread_plan<'a>(
 ) {
     if target_format != openproxy_types::TargetFormat::Anthropic
         || adapter_id != "claude-code"
+        // The registry tracks the original client history. A target-specific
+        // prefix must not be hidden in a reusable server-side thread.
+        || ctx.req.active_system_prefix.is_some()
         || ctx.req.openai_request.extra.contains_key("thread")
     {
         return (messages_ref, None);

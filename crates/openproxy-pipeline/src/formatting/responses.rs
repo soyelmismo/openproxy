@@ -73,6 +73,17 @@ impl TargetFormatter for ResponsesFormatter {
             );
         }
 
+        if let Some(prefix) = req.active_system_prefix.as_deref() {
+            // Keep the client's mirrored developer message unchanged. The
+            // combo text belongs only in top-level instructions on this wire.
+            let text = obj
+                .get("instructions")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let prefixed = crate::stages::target::prefix::prepend_context(prefix, text);
+            obj.insert("instructions".to_owned(), Value::String(prefixed));
+        }
+
         if let Some(temperature) = req.openai_request.temperature {
             obj.insert("temperature".to_string(), json!(temperature));
         }
@@ -127,7 +138,7 @@ pub(crate) fn extract_system_and_messages(
 
     for msg in messages_ref {
         if (msg.role == "system" || msg.role == "developer") && leading_system {
-            let text = content_to_text(msg.content.as_ref());
+            let text = msg.extract_text();
             if !text.is_empty() {
                 instructions_parts.push(text);
             }

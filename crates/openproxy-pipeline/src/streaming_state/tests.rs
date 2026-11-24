@@ -797,8 +797,8 @@ mod reasoning_instrumentation_tests {
 fn prefix_discount_is_client_only_and_keeps_raw_usage_for_recording() {
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
     let sink = crate::race_sink::StreamSink::direct(tx);
-    let (_pipeline, combo, target, model, req, timeouts) = setup_test_harness(&sink);
-    *req.active_system_prefix.lock() = Some("SYSTEM PREFIX ".repeat(64));
+    let (_pipeline, combo, target, model, mut req, timeouts) = setup_test_harness(&sink);
+    req.active_system_prefix = Some("SYSTEM PREFIX ".repeat(64));
     let started = std::time::Instant::now();
     let ctx = crate::streaming_state::StreamContext {
         req: &req,
@@ -859,8 +859,8 @@ fn stream_presence_merges_across_frames_and_keeps_raw_usage() {
     // client-only prefix discount.
     let (tx, _rx) = tokio::sync::mpsc::channel(64);
     let sink = crate::race_sink::StreamSink::direct(tx);
-    let (_pipeline, combo, target, model, req, timeouts) = setup_test_harness(&sink);
-    *req.active_system_prefix.lock() = Some("SYSTEM PREFIX ".repeat(64));
+    let (_pipeline, combo, target, model, mut req, timeouts) = setup_test_harness(&sink);
+    req.active_system_prefix = Some("SYSTEM PREFIX ".repeat(64));
     let started = std::time::Instant::now();
     let ctx = crate::streaming_state::StreamContext {
         req: &req,

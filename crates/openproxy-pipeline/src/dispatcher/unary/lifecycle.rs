@@ -187,6 +187,7 @@ impl UpstreamDispatcher {
 
         if let Some(registry) = self.message_threads.as_ref()
             && params.target.provider_id.as_str() == "claude-code"
+            && params.req.active_system_prefix.is_none()
         {
             let canonical = crate::stages::target_headers::session::resolve_canonical_session(
                 &params.req.request_headers,

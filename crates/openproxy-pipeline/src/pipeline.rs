@@ -76,7 +76,8 @@ pub struct PipelineRequest {
     pub pii_session: Arc<parking_lot::Mutex<Option<crate::pii::PiiSession>>>,
     pub compression_stats: Arc<parking_lot::Mutex<Option<CompressionStats>>>,
     pub proxy_override: Option<(String, String)>,
-    pub active_system_prefix: Arc<parking_lot::Mutex<Option<String>>>,
+    /// Resolved independently for each target attempt, never shared by a race.
+    pub active_system_prefix: Option<String>,
 
     /// Adapter pins captured for this request, keyed by provider id.
     ///

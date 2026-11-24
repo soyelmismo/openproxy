@@ -371,27 +371,15 @@ impl UpstreamDispatcher {
 
         // If a system prefix was injected dynamically into this target, discount its tokens
         // from usage.prompt_tokens so the downstream client observes exact, untampered billing.
-        if let Some(ref prefix) = *params.req.active_system_prefix.lock() {
-            let prefix_msg = [openproxy_types::OpenAIMessage {
-                role: "system".to_string(),
-                content: Some(serde_json::Value::String(prefix.clone())),
-                name: None,
-                tool_call_id: None,
-                tool_calls: None,
-                extra: Default::default(),
-            }];
-            // Same tokenizer as ensure_usage_populated used above: the
-            // resolved target model id, never the client-facing combo name.
-            let model = Some(params.model.model_id.as_str());
-            let prefix_tokens =
-                openproxy_compression::token_estimate::estimate_prompt_tokens(&prefix_msg, model);
-
-            if let Some(ref mut u) = openai_response.usage {
-                // Client-only discount. Never raise the upstream value back up
-                // with a heuristic floor: a clamp that increases prompt_tokens
-                // would make the client wire disagree with the observed usage.
-                crate::dispatcher::translation::discount_client_prefix(u, prefix_tokens);
-            }
+        if usage_presence.prompt
+            && let Some(prefix) = params.req.active_system_prefix.as_deref()
+            && let Some(usage) = openai_response.usage.as_mut()
+        {
+            let tokens = crate::dispatcher::translation::injected_prefix_tokens(
+                prefix,
+                Some(params.model.model_id.as_str()),
+            );
+            crate::dispatcher::translation::discount_client_prefix(usage, tokens);
         }
 
         if params.combo.sanitize_response.unwrap_or(false) {

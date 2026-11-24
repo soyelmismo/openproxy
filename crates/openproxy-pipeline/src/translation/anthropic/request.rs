@@ -461,7 +461,7 @@ fn build_anthropic_conversation(
         }
 
         match role {
-            "system" => {
+            "system" | "developer" => {
                 let text = m.extract_text();
                 system_parts.push(normalize_claude_client_identity(&text).to_string());
             }

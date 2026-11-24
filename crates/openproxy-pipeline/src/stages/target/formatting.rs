@@ -5,9 +5,11 @@
 use crate::context::PipelineContext;
 use crate::stage::{PipelineNext, PipelineStage};
 use crate::{FailureContext, PipelineResult};
-use openproxy_types::error::CoreError;
+use openproxy_types::{TargetFormat, error::CoreError};
 
-use super::prefix::{prepare_messages_for_formatting, resolve_system_prefix_for_target};
+use super::prefix::{
+    prepare_messages_for_formatting, resolve_system_prefix_for_target, with_system_prefix,
+};
 use super::resolve_target_format;
 
 #[derive(Clone, Copy)]
@@ -68,35 +70,26 @@ impl PipelineStage for FormattingStage {
         // Resolve and inject system prefix for this target if configured
         // (Supports inheritance: if this target was flattened from a parent sub-combo target,
         // it checks its own prefixes first; if empty, inherits the parent target's prefixes).
-        let prefix_text = resolve_system_prefix_for_target(
-            ctx,
-            current.target.id,
-            current.target.inherited_target_id,
-        )
-        .await;
-        if let Some(ref p) = prefix_text {
-            *ctx.req.active_system_prefix.lock() = Some(p.clone());
-        }
-
-        let base_messages_ref = prepare_messages_for_formatting(ctx);
-        let messages_storage: Vec<openproxy_types::OpenAIMessage>;
-        let messages_ref: &[openproxy_types::OpenAIMessage] = if let Some(ref prefix) = prefix_text
-        {
-            let mut msgs = Vec::with_capacity(base_messages_ref.len() + 1);
-            msgs.push(openproxy_types::OpenAIMessage {
-                role: "system".to_string(),
-                content: Some(serde_json::Value::String(prefix.clone())),
-                name: None,
-                tool_call_id: None,
-                tool_calls: None,
-                extra: Default::default(),
-            });
-            msgs.extend(base_messages_ref.iter().cloned());
-            messages_storage = msgs;
-            &messages_storage
+        ctx.req.active_system_prefix = if current.target.id.0 > 0 {
+            resolve_system_prefix_for_target(
+                ctx,
+                current.target.id,
+                current.target.inherited_target_id,
+            )
+            .await
+            .filter(|prefix| !prefix.trim().is_empty())
         } else {
-            base_messages_ref
+            None
         };
+
+        // Responses has a dedicated instructions field. Its formatter applies
+        // the prefix there once, not to both instructions and input.
+        let message_prefix = if target_format == TargetFormat::Responses {
+            None
+        } else {
+            ctx.req.active_system_prefix.as_deref()
+        };
+        let messages = with_system_prefix(prepare_messages_for_formatting(ctx), message_prefix);
 
         let policy = crate::policy::EffectiveTargetPolicy::resolve(
             ctx.combo.as_ref(),
@@ -128,7 +121,7 @@ impl PipelineStage for FormattingStage {
                 ctx,
                 target_format,
                 adapter.id().as_str(),
-                messages_ref,
+                &messages,
             );
 
         let body_bytes = match formatter

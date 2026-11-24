@@ -4,6 +4,9 @@
 //! the LOC invariant.
 
 use crate::context::PipelineContext;
+use openproxy_types::OpenAIMessage;
+use serde_json::{Value, json};
+use std::borrow::Cow;
 /// Resolves which system prefix to inject for the chosen target.
 /// - Checks `target_id` first; if empty and `inherited_parent_id` is present, checks the parent target.
 /// - 0 active prefixes: returns None (no prefix injected).
@@ -141,6 +144,67 @@ pub(super) async fn resolve_system_prefix_for_target(
             );
             Some(prefixes[0].system_text.clone())
         }
+    }
+}
+
+/// Add the configured context without rewriting the original request, which
+/// is shared by all attempts. A separate system message is the fallback, not
+/// a mutation of a user turn, tool result or assistant reply.
+pub(super) fn with_system_prefix<'a>(
+    messages: &'a [OpenAIMessage],
+    prefix: Option<&str>,
+) -> Cow<'a, [OpenAIMessage]> {
+    let Some(prefix) = prefix else {
+        return Cow::Borrowed(messages);
+    };
+
+    let mut messages = messages.to_vec();
+    if let Some(message) = messages
+        .first_mut()
+        .filter(|m| matches!(m.role.as_str(), "system" | "developer"))
+    {
+        match &mut message.content {
+            Some(Value::String(text)) => *text = prepend_context(prefix, text),
+            Some(Value::Array(parts)) => {
+                if let Some(part) = parts.first_mut().filter(|part| {
+                    matches!(
+                        part.get("type").and_then(Value::as_str),
+                        Some("text" | "input_text")
+                    )
+                }) && let Some(text) = part.get("text").and_then(Value::as_str)
+                {
+                    part["text"] = Value::String(prepend_context(prefix, text));
+                } else {
+                    parts.insert(0, json!({"type": "text", "text": format!("{prefix}\n\n")}));
+                }
+            }
+            content @ (None | Some(Value::Null)) => {
+                *content = Some(Value::String(prefix.to_owned()));
+            }
+            _ => messages.insert(0, system_message(prefix)),
+        }
+    } else {
+        messages.insert(0, system_message(prefix));
+    }
+    Cow::Owned(messages)
+}
+
+pub(crate) fn prepend_context(prefix: &str, text: &str) -> String {
+    if text.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}\n\n{text}")
+    }
+}
+
+fn system_message(text: &str) -> OpenAIMessage {
+    OpenAIMessage {
+        role: "system".into(),
+        content: Some(Value::String(text.to_owned())),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+        extra: Default::default(),
     }
 }
 
