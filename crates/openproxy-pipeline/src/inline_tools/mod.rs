@@ -187,6 +187,29 @@ pub fn extract_inline_tools(content: &str) -> ExtractedInlineTools {
     }
 }
 
+/// Strips dangling truncated inline-tool markers (for example `]<]minimax[>[` or
+/// an unclosed `<tool_call` / `<invoke` fragment) when the upstream completion
+/// stopped due to `finish_reason == "length"` without producing a valid tool call.
+fn strip_truncated_inline_tool_tail(content: &str) -> Option<String> {
+    const TRUNCATED_MARKERS: &[&str] = &[
+        "]<]minimax[>[",
+        "minimax:tool_call",
+        "<tool_call",
+        "<tool_calls",
+        "<function_calls",
+        "<invoke",
+        "[TOOL_CALLS]",
+    ];
+
+    let lower = content.to_ascii_lowercase();
+    let earliest = TRUNCATED_MARKERS
+        .iter()
+        .filter_map(|marker| lower.find(&marker.to_ascii_lowercase()))
+        .min()?;
+
+    Some(content[..earliest].trim_end().to_string())
+}
+
 pub fn extract_inline_tools_from_choice(choice: &mut OpenAIChoice) {
     if choice.message.role != "assistant" {
         return;
@@ -197,6 +220,15 @@ pub fn extract_inline_tools_from_choice(choice: &mut OpenAIChoice) {
     }
     let extracted = extract_inline_tools(&raw_text);
     if !extracted.has_tools() {
+        if choice.finish_reason.as_deref() == Some("length")
+            && let Some(cleaned) = strip_truncated_inline_tool_tail(&raw_text)
+        {
+            choice.message.content = if cleaned.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::String(cleaned))
+            };
+        }
         return;
     }
 
@@ -233,6 +265,8 @@ pub fn extract_inline_tools_from_response_value(mut val: Value) -> Value {
         return val;
     };
     for choice in choices {
+        let is_length_truncated =
+            choice.get("finish_reason").and_then(Value::as_str) == Some("length");
         let Some(message) = choice.get_mut("message").and_then(Value::as_object_mut) else {
             continue;
         };
@@ -247,6 +281,15 @@ pub fn extract_inline_tools_from_response_value(mut val: Value) -> Value {
         }
         let extracted = extract_inline_tools(content);
         if !extracted.has_tools() {
+            if is_length_truncated
+                && let Some(cleaned) = strip_truncated_inline_tool_tail(content)
+            {
+                if cleaned.is_empty() {
+                    message.insert("content".to_string(), Value::Null);
+                } else {
+                    message.insert("content".to_string(), Value::String(cleaned));
+                }
+            }
             continue;
         }
         if extracted.clean_content.is_empty() {
