@@ -89,7 +89,7 @@ fn pinned_artifacts_match_reference_counts() {
         ),
         (
             ModelFamily::OpenAiO200k,
-            "surplus/gpt-5.4",
+            "custom-chat/gpt-5.4",
             [27, 10, 12, 11, 27, 26],
         ),
     ];

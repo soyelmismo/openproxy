@@ -193,9 +193,8 @@ pub fn resolve_with_options(
 
     // Direct dispatch REQUIRES an explicit provider: a `provider/` prefix
     // from the client or an admin/peer pin. A bare name is ambiguous — many
-    // providers can carry the same model_id (`gpt-6.1-sol` exists in codex,
-    // surplus, antpaid, ...) — and picking one by row id silently routes the
-    // call to an unintended upstream. A bare name resolves ONLY as the combo
+    // providers can carry the same model_id, and picking one by row id
+    // silently routes the call to an unintended upstream. A bare name resolves ONLY as the combo
     // with that exact name; without a combo it must fail, never guess.
     if provider_prefix.is_some()
         && let Some(plan) =

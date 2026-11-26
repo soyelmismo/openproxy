@@ -410,7 +410,57 @@ fn test_openai_formatter_strips_cache_control_from_messages_tools_and_extra() {
 }
 
 #[test]
-fn test_openai_formatter_normalizes_responses_reasoning_to_reasoning_effort() {
+fn test_openai_formatter_preserves_any_custom_targets_reasoning_controls() {
+    for id in ["custom-chat-a", "renamed-custom-chat"] {
+        let mut model = test_model();
+        model.provider_id = openproxy_types::ProviderId::new(id);
+        let adapter = ProviderAdapterEnum::Custom(Box::new(
+            openproxy_adapters::adapters::CustomAdapter::from_config(
+                openproxy_adapters::adapters::ProviderAdapterConfig {
+                    id: model.provider_id.clone(),
+                    name: "Custom Chat".into(),
+                    base_url: "https://chat.example/v1".into(),
+                    auth_type: openproxy_adapters::adapters::AdapterAuthType::Bearer,
+                    format: openproxy_adapters::adapters::AdapterFormat::Openai,
+                    extra_headers: Vec::new(),
+                    anonymous_fallback: false,
+                    rate_limit_scope: "account".into(),
+                    allow_loopback: true,
+                    predictive_rate_limit_enabled: false,
+                },
+            ),
+        ));
+        let cases = [
+            json!({"reasoning": {"enabled": false}}),
+            json!({"reasoning": false}),
+            json!({"reasoning": {"effort": "none", "exclude": true}}),
+            json!({"reasoning": {"max_tokens": 512, "exclude": false}}),
+            json!({"reasoning_effort": "none", "enable_thinking": false}),
+            json!({"reasoning": {"exclude": true}, "reasoning_effort": "low"}),
+        ];
+        for extra in cases {
+            let incoming: OpenAIRequest = serde_json::from_value(json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "ping"}],
+            }))
+            .unwrap();
+            let req = test_req(OpenAIRequest {
+                extra: extra.as_object().unwrap().clone(),
+                ..incoming
+            });
+            let body = OpenaiFormatter
+                .format_request(&req, &model, &req.openai_request.messages, true, &adapter)
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            for key in ["reasoning", "reasoning_effort", "enable_thinking"] {
+                assert_eq!(body.get(key), extra.get(key), "{id}: {key} for {extra}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_openai_formatter_normalizes_reasoning_to_effort_for_builtin_adapter() {
     let adapter = ProviderAdapterEnum::NvidiaNim(Box::new(NvidiaNimAdapter::new()));
     let mut req_extra = serde_json::Map::new();
     req_extra.insert(

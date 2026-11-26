@@ -71,7 +71,14 @@ impl TargetFormatter for OpenaiFormatter {
                 view.extra.to_mut().remove(*key);
             }
         }
-        if let Some(reasoning_val) = view.extra.to_mut().remove("reasoning")
+        // User-defined OpenAI-compatible targets accept extensions to the Chat
+        // schema. Pass those through instead of collapsing a reasoning object
+        // (or false) into a single effort value. Built-in targets retain their
+        // existing normalization; Responses input is translated at ingress.
+        if !matches!(
+            adapter,
+            openproxy_adapters::adapters::ProviderAdapterEnum::Custom(_)
+        ) && let Some(reasoning_val) = view.extra.to_mut().remove("reasoning")
             && let Some(effort) = reasoning_val.get("effort").and_then(Value::as_str)
             && !view.extra.contains_key("reasoning_effort")
         {
