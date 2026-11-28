@@ -460,6 +460,13 @@ function renderBody(): TemplateResult {
     ? html`<div class="banner banner-warning">${t("analytics.null_pricing_warning", { count: nullPricingCount })}</div>`
     : html``;
 
+  const referenceRows = summary.reference_cost_rows ?? 0;
+  const referenceBanner = isFullAdmin() && referenceRows > 0
+    ? html`<p>${t("analytics.reference_cost_note", {
+        count: referenceRows, cost: fmtCost(summary.reference_cost_usd ?? 0),
+      })}</p>`
+    : nothing;
+
   const modelItems: RankingItem[] = byModel.map((row) => ({
     name: row.upstream_model_id,
     context: row.provider_id,
@@ -505,6 +512,7 @@ function renderBody(): TemplateResult {
 
   return html`
     ${nullPricingBanner}
+    ${referenceBanner}
     ${renderMetrics()}
     ${renderQuotaPanel()}
     <div class="analytics-primary-grid">

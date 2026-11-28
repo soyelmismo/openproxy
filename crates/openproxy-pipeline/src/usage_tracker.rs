@@ -324,7 +324,10 @@ fn client_result_error(
     // A hard-skip verdict (account/ validation rejected upstream) must survive
     // masking: the executor's target loop keys on it to stop trying sibling
     // targets, and a masked class would erase it.
-    if err.is_hard_skip() {
+    if err.is_hard_skip()
+        || err.upstream_error_class()
+            == Some(openproxy_types::UpstreamErrorClass::MarginNoHealthySellers)
+    {
         return err.clone_for_result();
     }
     // A phase timeout must survive masking too: the executor keys on the phase

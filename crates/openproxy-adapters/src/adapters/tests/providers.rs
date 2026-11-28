@@ -248,7 +248,7 @@ fn gemini_models_url() {
     let a = GeminiAdapter::new();
     assert_eq!(
         a.models_url().as_deref(),
-        Some("https://generativelanguage.googleapis.com/v1beta/models")
+        Some("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")
     );
 }
 

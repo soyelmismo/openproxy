@@ -59,6 +59,7 @@ async fn handle_non_2xx_response_wires_is_hard_skip_for_validation_required() {
         .handle_non_2xx_response(
             403,
             None,
+            None,
             r#"{"error":{"code":"VALIDATION_REQUIRED"}}"#.to_string(),
             req,
             &combo,

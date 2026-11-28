@@ -370,8 +370,8 @@ pub fn record_with_retry(
 const BILLABLE_STATUS_SQL: &str =
     "AND ((status_code >= 200 AND status_code < 400) OR status_code = 499)";
 
-const TOKEN_BACKFILL_COST_EXPR: &str = "((COALESCE(?1, 0.0) * MAX(0, prompt_tokens - CASE WHEN status_code = 499 THEN 0 ELSE MIN(prompt_tokens, COALESCE(cached_tokens, 0)) END) \
-     + COALESCE(?3, ?1, 0.0) * CASE WHEN status_code = 499 THEN 0 ELSE MIN(prompt_tokens, COALESCE(cached_tokens, 0)) END) / 1000000.0) \
+const TOKEN_BACKFILL_COST_EXPR: &str = "((COALESCE(?1, 0.0) * MAX(0, COALESCE(prompt_tokens, 0) - CASE WHEN status_code = 499 THEN 0 ELSE MAX(0, MIN(COALESCE(prompt_tokens, 0), COALESCE(cached_tokens, 0))) END) \
+     + COALESCE(?3, ?1, 0.0) * CASE WHEN status_code = 499 THEN 0 ELSE MAX(0, MIN(COALESCE(prompt_tokens, 0), COALESCE(cached_tokens, 0))) END) / 1000000.0) \
      + (COALESCE(?2, 0.0) * COALESCE(completion_tokens, 0) / 1000000.0)";
 
 fn update_backfill_price(
@@ -407,7 +407,7 @@ fn update_backfill_price(
                     "UPDATE usage \
                      SET cost_usd = {TOKEN_BACKFILL_COST_EXPR} \
                      WHERE provider_id = ?4 AND upstream_model_id = ?5 \
-                       AND prompt_tokens > 0 AND (cost_usd = 0.0 OR cost_usd IS NULL) \
+                       AND (prompt_tokens > 0 OR completion_tokens > 0) AND (cost_usd = 0.0 OR cost_usd IS NULL) \
                        {BILLABLE_STATUS_SQL} {NOT_A_PRICED_COMBO}"
                 ),
                 params![
@@ -425,7 +425,7 @@ fn update_backfill_price(
                     "UPDATE usage \
                      SET cost_usd = NULL \
                      WHERE provider_id = ?1 AND upstream_model_id = ?2 \
-                       AND prompt_tokens > 0 AND cost_usd = 0.0 \
+                       AND (prompt_tokens > 0 OR completion_tokens > 0) AND cost_usd = 0.0 \
                        {BILLABLE_STATUS_SQL} {NOT_A_PRICED_COMBO}"
                 ),
                 params![provider_id, upstream_model_id],
@@ -457,7 +457,7 @@ fn update_backfill_combo_price(
         &format!(
             "UPDATE usage \
              SET cost_usd = {TOKEN_BACKFILL_COST_EXPR} \
-             WHERE combo_id = ?4 AND prompt_tokens > 0 \
+             WHERE combo_id = ?4 AND (prompt_tokens > 0 OR completion_tokens > 0) \
                AND (cost_usd = 0.0 OR cost_usd IS NULL) {BILLABLE_STATUS_SQL}"
         ),
         params![
@@ -485,7 +485,7 @@ fn backfill_scheduled_combo(conn: &Connection, combo_id: i64) -> openproxy_types
             .prepare(&format!(
                 "SELECT id, created_at, prompt_tokens, completion_tokens, cached_tokens, status_code \
                  FROM usage \
-                 WHERE combo_id = ?1 AND prompt_tokens > 0 \
+                 WHERE combo_id = ?1 AND (prompt_tokens > 0 OR completion_tokens > 0) \
                    AND (cost_usd = 0.0 OR cost_usd IS NULL) {BILLABLE_STATUS_SQL}"
             ))
             .map_err(crate::error::map_db_error)?;
@@ -580,7 +580,7 @@ pub fn backfill_usage_pricing(conn: &Connection) -> openproxy_types::Result<usiz
         .prepare(&format!(
             "SELECT DISTINCT provider_id, upstream_model_id \
              FROM usage \
-             WHERE (prompt_tokens > 0 OR audio_ms > 0) \
+             WHERE (prompt_tokens > 0 OR completion_tokens > 0 OR audio_ms > 0) \
                AND (cost_usd = 0.0 OR cost_usd IS NULL) \
                {BILLABLE_STATUS_SQL} \
                AND (combo_id IS NULL OR combo_id NOT IN \

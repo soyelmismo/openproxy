@@ -207,18 +207,7 @@ fn run_model_and_usage_backfills(w: &WriterGuard<'_>) -> anyhow::Result<usize> {
         total += normalized;
     }
 
-    let repriced = openproxy_core::models_dev_sync::recompute_costs(w)?;
-    if repriced > 0 {
-        tracing::info!(
-            repriced,
-            "re-priced historical usage rows with missing pricing on boot"
-        );
-        total += repriced;
-    }
-
-    // cost-rs backfill covers rows `recompute_costs` missed (pricing unknown at
-    // record time, available later via a models.dev sync). `with_busy_retry` because
-    // this is the slowest writer op and the likeliest to race vacuum/usage inserts.
+    // Retry the shared historical recalculation if competing writers hold SQLite.
     let cost_backfilled = openproxy_db::with_busy_retry("backfill::backfill_usage_pricing", || {
         openproxy_db::cost::backfill_usage_pricing(w)
     })

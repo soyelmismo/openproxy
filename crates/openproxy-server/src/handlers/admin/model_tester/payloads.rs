@@ -327,26 +327,39 @@ pub fn build_decision_test_payload(
     adapter: &adapters::ProviderAdapterEnum,
     model: &core_models::Model,
 ) -> (String, serde_json::Value) {
-    let url = if adapter.format() == adapters::AdapterFormat::SystemOne {
-        adapter.build_system_one_url()
-    } else {
-        let base_url = adapter.config().base_url.trim_end_matches('/');
-        format!("{base_url}/systemone")
-    };
-    let val = serde_json::json!({
-        "model": model.model_id.as_str(),
-        "state": "Health check",
-        "questions": {
-            "status": {
-                "type": "choice",
-                "instructions": "Determine if system is operational",
-                "criteria": {
+    // Delegate to the adapter: SystemOne providers (Jev/Laya/TypeSafe) keep
+    // `{base}/systemone` and the SystemOne wire shape, while Gemini overrides
+    // the URL to `{base}/decisions` (Google's Decisions API) and expects
+    // `input: [{type,text}]` instead of `state`. Hardcoding both the URL and
+    // the raw SystemOne body sent the admin test for `gemini-decision-1` to a
+    // 404 upstream path and, after the URL fix, to "Unknown parameter 'state'".
+    let url = adapter.build_system_one_url();
+    let s1req = openproxy_types::systemone::SystemOneRequest {
+        state: serde_json::json!("Health check"),
+        model: Some(model.model_id.as_str().to_string()),
+        questions: std::iter::once((
+            "status".to_string(),
+            openproxy_types::systemone::SystemOneQuestion {
+                question_type: openproxy_types::systemone::SystemOneQuestionType::Choice,
+                instructions: "Determine if system is operational".into(),
+                criteria: Some(serde_json::json!({
                     "ok": "System is operational and functioning normally",
                     "error": "System has an error or is degraded"
-                }
-            }
+                })),
+                options: None,
+            },
+        ))
+        .collect(),
+    };
+    let val = if adapter.format() == adapters::AdapterFormat::SystemOne {
+        serde_json::to_value(&s1req).unwrap_or_else(|_| serde_json::json!({"state": "Health check"}))
+    } else {
+        match adapter.format_system_one_request(&s1req, model.model_id.as_str()) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| serde_json::json!({"state": "Health check"})),
+            Err(_) => serde_json::json!({"state": "Health check"}),
         }
-    });
+    };
     (url, val)
 }
 

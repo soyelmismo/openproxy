@@ -556,3 +556,142 @@ async fn test_adversarial_race_winner_returns_empty_failure_sets() {
         "Winner must produce zero failed_models"
     );
 }
+
+#[tokio::test]
+async fn margin_retries_only_attested_rejections_at_most_three_times() {
+    use crate::context::{PipelineContext, ResolvedTarget};
+    use crate::stage::{PipelineChain, PipelineStageEnum};
+    use crate::test_utils::{MockAdapter, fresh_pool, make_request};
+    use openproxy_adapters::adapters::{AdapterFormat, ProviderAdapterEnum};
+    use openproxy_types::combos::{Combo, ComboTarget};
+    use openproxy_types::models::Model;
+    use openproxy_types::{ComboId, ComboTargetId, ModelRowId, ProviderId, TargetFormat};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    for (streaming, terminal, expected_hits, expected_status) in [
+        (false, None, 3, 502),
+        (true, None, 3, 502),
+        (false, Some((502, "ambiguous")), 2, 502),
+        (true, Some((502, "ambiguous")), 2, 502),
+        (false, Some((400, "not_dispatched")), 2, 400),
+        (false, Some((503, "ambiguous")), 2, 429),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut bytes = Vec::new();
+                let mut block = [0; 1024];
+                let Some(header_end) = (loop {
+                    match socket.read(&mut block).await {
+                        Ok(n) if n > 0 => bytes.extend_from_slice(&block[..n]),
+                        _ => break None,
+                    }
+                    if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(i + 4);
+                    }
+                }) else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let remainder = content_len.saturating_sub(bytes.len() - header_end);
+                if socket.read_exact(&mut vec![0; remainder]).await.is_err() {
+                    continue;
+                }
+                let n = server_hits.fetch_add(1, Ordering::SeqCst);
+                let refusal = (502, "retryable_no_healthy_sellers");
+                let (status, outcome) = if n == 0 {
+                    refusal
+                } else {
+                    terminal.unwrap_or(refusal)
+                };
+                let body = r#"{"error":{"code":"no_healthy_sellers"}}"#;
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nX-Margin-Outcome: {outcome}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let (_pool, conn, _path) = fresh_pool();
+        let caller = crate::test_utils::seed_test_api_key(&conn.lock());
+        let mut cfg = crate::test_utils::test_config(Arc::new(
+            openproxy_db::secrets::MasterKey::generate().unwrap(),
+        ));
+        let mk_adapter = |id| {
+            ProviderAdapterEnum::Mock(Box::new(MockAdapter::new(
+                id,
+                &format!("http://{addr}/{id}"),
+                AdapterFormat::Openai,
+            )))
+        };
+        cfg.adapters = Arc::new(vec![mk_adapter("upstreamy"), mk_adapter("fallback")]);
+        cfg.retries.max_attempts = 9;
+        cfg.retries.backoff_base_ms = 5000;
+        cfg.racing.max_race_size = 2;
+        let pipeline = crate::Pipeline::new(conn, cfg);
+        let mk_target = |id, provider| ResolvedTarget {
+            target: ComboTarget {
+                id: ComboTargetId(id),
+                combo_id: ComboId(1),
+                provider_id: ProviderId::new(provider),
+                ..Default::default()
+            },
+            model: Model {
+                row_id: ModelRowId(id),
+                provider_id: ProviderId::new(provider),
+                model_id: "test-model".into(),
+                target_format: TargetFormat::Openai,
+                ..Default::default()
+            },
+            api_key: "sk-test".into(),
+            ..Default::default()
+        };
+        let (mut req, _rx) = make_request(ComboId(1));
+        req.api_key_id = Some(caller);
+        if !streaming {
+            req.stream_sink = None;
+        }
+        let mut ctx = PipelineContext::new(req, pipeline);
+        ctx.combo = Some(Combo {
+            id: ComboId(1),
+            race_size: 2,
+            ..Default::default()
+        });
+        ctx.targets = vec![mk_target(101, "upstreamy"), mk_target(102, "fallback")];
+        let chain = PipelineChain::new(vec![PipelineStageEnum::UpstreamExecutor(
+            super::UpstreamExecutorStage,
+        )]);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            chain.execute_nested(&mut ctx),
+        )
+        .await
+        .expect("must not wait the configured backoff")
+        .expect("executor result");
+        assert_eq!(
+            result.status_code,
+            expected_status,
+            "streaming={streaming} terminal={terminal:?} error={:?} hits={}",
+            result.error,
+            hits.load(Ordering::SeqCst)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), expected_hits);
+        server.abort();
+    }
+}

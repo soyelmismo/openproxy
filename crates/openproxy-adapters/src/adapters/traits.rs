@@ -318,6 +318,19 @@ pub trait ProviderAdapter: Send + Sync {
         format!("{}/systemone", self.config().base_url)
     }
 
+    /// Parse an upstream SystemOne/decisions response body into
+    /// [`SystemOneResponse`]. Default: the body already IS the SystemOne
+    /// shape (Jev/Laya/TypeSafe). Adapters that proxy a different wire
+    /// format (e.g. Gemini `POST /decisions`) override this.
+    fn translate_system_one_response(
+        &self,
+        response_body: serde_json::Value,
+    ) -> std::result::Result<openproxy_types::systemone::SystemOneResponse, openproxy_types::error::CoreError>
+    {
+        serde_json::from_value(response_body)
+            .map_err(|e| openproxy_types::error::CoreError::Parse(format!("systemone response: {e}")))
+    }
+
     fn format_system_one_request(
         &self,
         req: &openproxy_types::systemone::SystemOneRequest,

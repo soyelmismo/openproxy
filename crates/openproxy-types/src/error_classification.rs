@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 pub enum UpstreamErrorClass {
     #[default]
     Generic,
+    /// The local margin gateway verified a transient no-seller routing refusal.
+    MarginNoHealthySellers,
     ValidationRequired,
     PermissionDenied,
     ResourceExhausted,
@@ -48,6 +50,7 @@ impl std::fmt::Display for UpstreamErrorClass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             Self::Generic => "generic",
+            Self::MarginNoHealthySellers => "margin_no_healthy_sellers",
             Self::ValidationRequired => "validation_required",
             Self::PermissionDenied => "permission_denied",
             Self::ResourceExhausted => "resource_exhausted",

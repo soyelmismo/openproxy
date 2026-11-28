@@ -134,6 +134,8 @@ export interface UsageSummary {
   avg_success_ttft_ms: number | null;
   avg_success_total_ms: number | null;
   rows_with_null_pricing: number;
+  reference_cost_rows?: number;
+  reference_cost_usd?: number;
   avg_compression_savings_pct: number | null;
 }
 

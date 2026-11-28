@@ -25,6 +25,7 @@ pub(crate) fn create_sync_table(conn: &Connection) {
             fetched_at        TEXT,
             model_id_normalized TEXT,
             routing_format    TEXT,
+            pricing_model_key TEXT,
             PRIMARY KEY (provider_id, model_id)
         )",
     )

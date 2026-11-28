@@ -802,3 +802,37 @@ fn record_row_at_bills_the_band_of_the_instant_it_stores() {
         );
     }
 }
+
+#[test]
+fn analytics_reference_is_ignored_by_reservation_recording_and_backfill() {
+    let pool = DbPool::test_pool_with_prefix("openproxy-reference-isolation").unwrap();
+    let conn = pool.writer();
+    conn.execute_batch(
+        "INSERT INTO model_capabilities_sync
+            (provider_id, model_id, pricing_input_per_1m, pricing_output_per_1m, pricing_model_key)
+         VALUES ('catalog', 'base-model', 5.0, 7.0, 'base-model');
+         INSERT INTO analytics_pricing_references VALUES
+            ('test', 'test-model', 'catalog', 'base-model', 'not a tariff');",
+    )
+    .unwrap();
+    assert!(pricing::lookup_for_request_conservative(&conn, "test", "test-model", None).is_none());
+    assert!(pricing::lookup_for_usage_at(&conn, "test", "test-model", None, None).is_none());
+
+    let input = test_input(1_000_000, 1_000_000, None, 1000, USAGE_FLAG_CLIENT_RESPONSE);
+    let (id, _) = record_row(&conn, &input).unwrap();
+    assert_eq!(cost_of(&conn, id.0), None);
+    conn.execute(
+        "UPDATE usage SET charged_units = 17, credits_debited = 3 WHERE id = ?1",
+        [id.0],
+    )
+    .unwrap();
+    assert_eq!(backfill_usage_pricing(&conn).unwrap(), 0);
+    let accounting: (Option<f64>, i64, i64) = conn
+        .query_row(
+            "SELECT cost_usd, charged_units, credits_debited FROM usage WHERE id = ?1",
+            [id.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(accounting, (None, 17, 3));
+}

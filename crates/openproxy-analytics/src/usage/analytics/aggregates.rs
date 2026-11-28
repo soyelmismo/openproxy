@@ -31,6 +31,9 @@ pub struct UsageSummary {
     pub avg_success_ttft_ms: Option<f64>,
     pub avg_success_total_ms: Option<f64>,
     pub rows_with_null_pricing: u64,
+    /// Operator-only estimate for rows without a recorded cost; never included in total_cost_usd.
+    pub reference_cost_usd: f64,
+    pub reference_cost_rows: u64,
     pub avg_compression_savings_pct: Option<f64>,
 }
 
@@ -132,6 +135,8 @@ fn row_to_usage_summary(row: &Row<'_>) -> rusqlite::Result<UsageSummary> {
             row.get::<_, Option<i64>>(12)?.unwrap_or(0),
             "rows_with_null_pricing",
         )?,
+        reference_cost_usd: 0.0,
+        reference_cost_rows: 0,
         avg_success_connect_ms: row.get(13)?,
         avg_success_ttft_ms: row.get(14)?,
         avg_success_total_ms: row.get(15)?,
@@ -170,10 +175,54 @@ pub fn summary(conn: &Connection, f: &UsageFilter) -> Result<UsageSummary> {
         .map_err(openproxy_db::error::map_db_error)?;
 
     let params_slice = to_params(&w.params);
-    let summary = stmt
-        .query_row(params_from_iter(params_slice), row_to_usage_summary)
+    let mut summary = stmt
+        .query_row(
+            params_from_iter(params_slice.iter().copied()),
+            row_to_usage_summary,
+        )
         .map_err(openproxy_db::error::map_db_error)?;
 
+    // A reference is supplemental information, even for a zero estimate. Do
+    // not clear the missing-cost count or alter accounting totals. The same
+    // filter and usage population as the warning apply.
+    if f.scope_public.is_none() && summary.rows_with_null_pricing > 0 {
+        let sql = format!(
+            "WITH filtered AS (
+                 SELECT provider_id, upstream_model_id, prompt_tokens,
+                        completion_tokens, cached_tokens, cost_usd, status_code, endpoint_kind
+                 FROM usage {}
+             ), candidates AS (
+                 SELECT provider_id, upstream_model_id, prompt_tokens,
+                        MAX(0, COALESCE(completion_tokens, 0)) AS output_tokens,
+                        MIN(prompt_tokens, MAX(0, COALESCE(cached_tokens, 0))) AS cache_tokens
+                 FROM filtered
+                 WHERE cost_usd IS NULL AND prompt_tokens > 0
+                   AND endpoint_kind IN ('chat', 'embedding')
+                   AND status_code >= 200 AND status_code < 400
+             )
+             SELECT COUNT(*), COALESCE(SUM(
+                 ((u.prompt_tokens - u.cache_tokens) * c.pricing_input_per_1m
+                 + u.cache_tokens * COALESCE(c.pricing_cached_per_1m, c.pricing_input_per_1m)
+                 + u.output_tokens * c.pricing_output_per_1m) / 1000000.0
+             ), 0.0)
+             FROM candidates u
+             JOIN analytics_pricing_references r
+               ON r.route_provider_id = u.provider_id AND r.route_model_id = u.upstream_model_id
+             JOIN model_capabilities_sync c
+               ON c.provider_id = r.catalog_provider_id AND c.model_id = r.catalog_model_id
+             WHERE c.pricing_input_per_1m >= 0 AND c.pricing_output_per_1m >= 0
+               AND COALESCE(c.pricing_cached_per_1m, 0) >= 0",
+            w.sql
+        );
+        (summary.reference_cost_rows, summary.reference_cost_usd) = conn
+            .prepare_cached(&sql)
+            .and_then(|mut stmt| {
+                stmt.query_row(params_from_iter(params_slice.iter().copied()), |row| {
+                    Ok((as_u64(row.get(0)?, "reference_cost_rows")?, row.get(1)?))
+                })
+            })
+            .map_err(openproxy_db::error::map_db_error)?;
+    }
     Ok(summary)
 }
 

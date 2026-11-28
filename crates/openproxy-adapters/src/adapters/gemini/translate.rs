@@ -524,6 +524,7 @@ pub fn openai_to_gemini_with_model(
                 };
                 GeminiThinkingConfig {
                     thinking_budget: budget,
+                    include_thoughts: (budget > 0).then_some(true),
                 }
             })
     } else {
@@ -551,6 +552,14 @@ pub fn openai_to_gemini_with_model(
     let (tools, tool_config) =
         translate_openai_tools_to_gemini(req.tools.as_deref(), req.tool_choice.as_ref());
 
+    let session_id = req
+        .extra
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     GeminiRequest {
         contents,
         system_instruction,
@@ -558,6 +567,7 @@ pub fn openai_to_gemini_with_model(
         safety_settings: Some(build_default_gemini_safety_settings()),
         tools,
         tool_config,
+        session_id,
     }
 }
 

@@ -68,7 +68,9 @@ pub(super) fn should_retry_target(
     if !RetryPolicy::is_retryable(err, idle_chunk_retryable) {
         return false;
     }
-    let max_attempts = if err.is_proxy_rotated() {
+    let max_attempts = if is_delegated_margin_retry(err) {
+        policy.max_attempts.min(3)
+    } else if err.is_proxy_rotated() {
         policy.max_attempts.max(150)
     } else {
         policy.max_attempts
@@ -113,11 +115,18 @@ fn calculate_upstream_delay(
     }
 }
 
+pub(super) fn is_delegated_margin_retry(err: &CoreError) -> bool {
+    err.upstream_error_class() == Some(openproxy_types::UpstreamErrorClass::MarginNoHealthySellers)
+}
+
 fn compute_retry_delay(
     policy: &RetryPolicy,
     retry_count: u8,
     err: &CoreError,
 ) -> Option<std::time::Duration> {
+    if is_delegated_margin_retry(err) {
+        return (retry_count < policy.max_attempts.min(3)).then_some(std::time::Duration::ZERO);
+    }
     let base_delay = resolve_base_retry_delay(policy, retry_count, err.is_proxy_rotated())?;
     Some(calculate_upstream_delay(err, base_delay))
 }
@@ -171,7 +180,9 @@ async fn compute_and_wait_retry_delay(
         is_proxy_rotated = err.is_proxy_rotated(),
         "target failed retryably; retrying same target"
     );
-    tokio::time::sleep(delay).await;
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     state.target_local_retry_count = state.target_local_retry_count.saturating_add(1);
     *overall_attempt = overall_attempt.saturating_add(1);
 
@@ -196,6 +207,23 @@ async fn perform_retry_iteration(
     err: &CoreError,
     overall_attempt: &mut u8,
 ) -> RetryStep {
+    if super::is_delegated_margin_provider(target.target.provider_id.as_str()) {
+        // Only an explicit routing refusal is safe to replay. A gateway error
+        // or a local timeout cannot establish that there was no charge.
+        if !is_delegated_margin_retry(err)
+            || *overall_attempt >= 3
+            || !should_retry_target(err, state.target_local_retry_count, &state.policy, false)
+        {
+            return RetryStep::Abort;
+        }
+        if let Some(disc) = check_client_cancellation(ctx, combo.id.0, target) {
+            return RetryStep::ClientDisconnected(disc);
+        }
+        return compute_and_wait_retry_delay(ctx, combo, target, state, err, overall_attempt)
+            .await
+            .map_or(RetryStep::Abort, RetryStep::Next);
+    }
+
     let combo_ttft = combo
         .timeout_overrides
         .as_deref()
@@ -299,10 +327,11 @@ pub(super) async fn run_target_with_retries(
         // the resolved ceiling) and note the cut so the very next budget of
         // this target relaxes geometrically (correction 1). Global timeouts
         // (ms == ceiling) keep the stock retry behaviour untouched.
-        if combo
-            .timeout_overrides
-            .as_deref()
-            .is_none_or(|o| o.ttft_ms.is_none())
+        if !super::is_delegated_margin_provider(target.target.provider_id.as_str())
+            && combo
+                .timeout_overrides
+                .as_deref()
+                .is_none_or(|o| o.ttft_ms.is_none())
             && let CoreError::UpstreamTimeout { phase, ms } = e
             && is_predictive_ttft_cut(phase)
             && let Some(ceiling_ms) = ctx.ttft_ceiling_ms
@@ -371,7 +400,38 @@ pub(super) fn is_predictive_ttft_cut(phase: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_predictive_ttft_cut;
+    use super::{
+        CoreError, RetryPolicy, compute_retry_delay, is_predictive_ttft_cut, should_retry_target,
+    };
+
+    #[test]
+    fn margin_rejection_retries_without_delay_at_most_twice() {
+        use std::time::Duration;
+        let policy = RetryPolicy {
+            max_attempts: 9,
+            backoff_base: Duration::from_secs(5),
+            backoff_factor: 2,
+            backoff_jitter_pct: 0,
+            idle_chunk_retryable: false,
+        };
+        let err = CoreError::upstream_error_classified(
+            503,
+            "upstreamy",
+            "model",
+            "unavailable",
+            false,
+            openproxy_types::UpstreamErrorClass::MarginNoHealthySellers,
+        );
+        for attempt in [1, 2] {
+            assert!(should_retry_target(&err, attempt, &policy, false));
+            assert_eq!(
+                compute_retry_delay(&policy, attempt, &err),
+                Some(Duration::ZERO)
+            );
+        }
+        assert!(!should_retry_target(&err, 3, &policy, false));
+        assert_eq!(compute_retry_delay(&policy, 3, &err), None);
+    }
 
     #[test]
     fn streaming_ttft_cuts_are_recognized() {

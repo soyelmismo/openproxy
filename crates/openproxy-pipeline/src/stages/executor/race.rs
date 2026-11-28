@@ -6,14 +6,12 @@ pub(super) async fn try_initial_race(
     ctx: &mut PipelineContext,
     combo: &openproxy_types::Combo,
     to_run: &[crate::context::ResolvedTarget],
-    _race_size: usize,
+    race_size: usize,
 ) -> Option<crate::racing::RaceOutcome> {
-    if combo.race_size <= 1 || to_run.len() < 2 {
+    if race_size <= 1 {
         return None;
     }
-    let race_n = (combo.race_size as usize)
-        .min(to_run.len())
-        .min(ctx.pipeline.config.racing.max_race_size as usize);
+    let race_n = race_size;
     let race_outcome = crate::racing::run_race(
         &ctx.pipeline,
         ctx.req.clone(),

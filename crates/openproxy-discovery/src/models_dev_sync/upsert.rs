@@ -128,6 +128,7 @@ fn upsert_single_model(
             model.status.as_deref(),
             &normalized,
             routing_format.as_deref(),
+            crate::pricing::catalog_model_key(&model.id),
         ])
         .map_err(openproxy_db::error::map_db_error)?;
         count += 1;
@@ -163,8 +164,8 @@ fn prepare_upsert_capabilities_stmt(conn: &Connection) -> Result<rusqlite::State
           pricing_input_per_1m, pricing_output_per_1m, pricing_cached_per_1m, \
           tool_call, reasoning, vision, structured_output, \
           modalities_input, modalities_output, family, status, \
-          model_id_normalized, routing_format) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
+          model_id_normalized, routing_format, pricing_model_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18) \
          ON CONFLICT(provider_id, model_id) DO UPDATE SET \
           context_length       = coalesce(excluded.context_length,       model_capabilities_sync.context_length),\
           max_output_tokens    = coalesce(excluded.max_output_tokens,    model_capabilities_sync.max_output_tokens),\
@@ -181,6 +182,7 @@ fn prepare_upsert_capabilities_stmt(conn: &Connection) -> Result<rusqlite::State
           status        = coalesce(excluded.status,        model_capabilities_sync.status),\
           model_id_normalized = coalesce(excluded.model_id_normalized, model_capabilities_sync.model_id_normalized),\
           routing_format = coalesce(excluded.routing_format, model_capabilities_sync.routing_format),\
+          pricing_model_key = excluded.pricing_model_key,\
           fetched_at    = strftime('%Y-%m-%dT%H:%M:%SZ','now')"
     ).map_err(openproxy_db::error::map_db_error)
 }

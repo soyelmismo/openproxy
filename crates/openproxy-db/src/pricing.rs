@@ -209,29 +209,49 @@ pub fn lookup(provider: &str, model: &str) -> Option<Price> {
 }
 
 fn lookup_db_variants(conn: &Connection, provider: &str, model: &str) -> Option<Price> {
-    if let Some(p) = lookup_exact_in_db(conn, provider, model) {
-        return Some(p);
-    }
     for stripped in candidate_normalized_forms(model) {
         if let Some(p) = lookup_exact_in_db(conn, provider, stripped) {
             return Some(p);
         }
     }
-    let with_free = format!("{model}-free");
-    let with_colon = format!("{model}:free");
-    lookup_exact_in_db(conn, provider, &with_free)
-        .or_else(|| lookup_exact_in_db(conn, provider, &with_colon))
+    None
 }
 
-fn lookup_db_normalized_variants(conn: &Connection, model: &str) -> Option<Price> {
-    let normalized = normalize_model_id(model);
-    if let Some(p) = lookup_by_normalized(conn, &normalized) {
-        return Some(p);
+// Keep punctuation folding narrower than capability matching: never discard a
+// dated/versioned release until the older, less precise fallback is tried.
+pub fn catalog_model_key(model: &str) -> String {
+    let leaf = model
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mut alias = leaf.as_str();
+    while let Some(base) = ["-sonar", " sonar", ":free", "-free", " free"]
+        .iter()
+        .find_map(|suffix| alias.strip_suffix(suffix))
+    {
+        alias = base.trim_end();
     }
-    for stripped in candidate_normalized_forms(model) {
-        let norm = normalize_model_id(stripped);
-        if let Some(p) = lookup_by_normalized(conn, &norm) {
-            return Some(p);
+    alias
+        .chars()
+        .filter(|c| !matches!(c, '.' | '-' | '_' | ' '))
+        .collect()
+}
+
+fn lookup_catalog_alias(conn: &Connection, provider: &str, model: &str) -> Option<Price> {
+    let key = catalog_model_key(model);
+    if key.is_empty() {
+        return None;
+    }
+    lookup_catalog_key(conn, "pricing_model_key", &key, provider)
+}
+
+fn lookup_db_normalized_variants(conn: &Connection, provider: &str, model: &str) -> Option<Price> {
+    for form in std::iter::once(model).chain(candidate_normalized_forms(model)) {
+        let key = normalize_model_id(form);
+        if let Some(price) = lookup_catalog_key(conn, "model_id_normalized", &key, provider) {
+            return Some(price);
         }
     }
     None
@@ -257,8 +277,16 @@ pub fn lookup_with_db(conn: &Connection, provider: &str, model: &str) -> Option<
     if let Some(price) = lookup_audio_price(model) {
         return Some(price);
     }
-    lookup_db_variants(conn, provider, model)
-        .or_else(|| lookup_db_normalized_variants(conn, model))
+    lookup_exact_in_db(conn, provider, model)
+        // Kilo Code uses the Kilo API, which models.dev catalogs as `kilo`.
+        // Keep this exact: a different route may carry a different tariff.
+        .or_else(|| match provider {
+            "kilocode" => lookup_exact_in_db(conn, "kilo", model),
+            _ => None,
+        })
+        .or_else(|| lookup_db_variants(conn, provider, model))
+        .or_else(|| lookup_catalog_alias(conn, provider, model))
+        .or_else(|| lookup_db_normalized_variants(conn, provider, model))
         .or_else(|| lookup_static_variants(provider, model))
 }
 
@@ -304,26 +332,41 @@ fn lookup_exact_in_db(conn: &Connection, provider: &str, model: &str) -> Option<
     })
 }
 
-pub fn lookup_by_normalized(conn: &Connection, normalized: &str) -> Option<Price> {
-    use rusqlite::OptionalExtension;
-    let result: Result<Option<(f64, f64, Option<f64>)>, _> = conn
-        .query_row(
-            pricing_select!(
-                "WHERE model_id_normalized = ?1 \
-                 AND pricing_input_per_1m IS NOT NULL \
-                 AND pricing_output_per_1m IS NOT NULL \
-                 LIMIT 1"
-            ),
-            rusqlite::params![normalized],
-            |row| crate::map_row_tuple!(row => ((0, f64), (1, f64), (2, Option<f64>))),
-        )
-        .optional();
-    result.ok().flatten().map(|(inp, out, cached)| Price {
-        input_per_1m: inp,
-        output_per_1m: out,
-        cached_per_1m: cached,
-        ..Default::default()
-    })
+fn lookup_catalog_key(conn: &Connection, column: &str, key: &str, provider: &str) -> Option<Price> {
+    // Scoped prices win, even explicit zero. For cross-provider reference
+    // pricing prefer first-party catalogs and published metered prices over
+    // reseller offers. A coding-plan zero is not a cross-provider price.
+    let sql = format!(
+        "SELECT pricing_input_per_1m, pricing_output_per_1m, pricing_cached_per_1m
+         FROM model_capabilities_sync
+         WHERE {column} = ?1
+           AND pricing_input_per_1m IS NOT NULL AND pricing_output_per_1m IS NOT NULL
+           AND (provider_id = ?2 OR ((pricing_input_per_1m > 0 OR pricing_output_per_1m > 0)
+                AND provider_id NOT LIKE '%-coding-plan%' AND provider_id NOT LIKE '%-token-plan-intl'))
+         ORDER BY (provider_id = ?2) DESC,
+                  CASE provider_id
+                      WHEN 'google' THEN 0 WHEN 'anthropic' THEN 0 WHEN 'openai' THEN 0
+                      WHEN 'deepseek' THEN 0 WHEN 'zai' THEN 0 WHEN 'zhipuai' THEN 0
+                      WHEN 'minimax' THEN 0 WHEN 'mistral' THEN 0 WHEN 'xai' THEN 0
+                      WHEN 'poolside' THEN 0
+                      WHEN 'merge-gateway' THEN 1 WHEN 'openrouter' THEN 2
+                      ELSE CASE WHEN provider_id LIKE '%-plan%' THEN 4 ELSE 3 END
+                  END,
+                  (pricing_input_per_1m = 0 AND pricing_output_per_1m = 0),
+                  provider_id, model_id
+         LIMIT 1"
+    );
+    conn.prepare_cached(&sql)
+        .ok()?
+        .query_row(rusqlite::params![key, provider], |row| {
+            Ok(Price {
+                input_per_1m: row.get(0)?,
+                output_per_1m: row.get(1)?,
+                cached_per_1m: row.get(2)?,
+                ..Default::default()
+            })
+        })
+        .ok()
 }
 
 pub fn compute_cost_opt_with_cache(

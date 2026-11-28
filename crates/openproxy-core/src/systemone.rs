@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use openproxy_adapters::ProviderAdapter;
 use openproxy_adapters::adapters::ProviderAdapterEnum;
 use openproxy_adapters::upstream::{UpstreamClient, UpstreamResponse};
 use openproxy_db::DbPool;
@@ -138,11 +139,13 @@ async fn dispatch_single_system_one(
 
     crate::guarded_unary_target!(record_success: circuit_breaker, target);
 
-    let parsed_response: SystemOneResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
+    let response_json: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|e| {
         CoreError::Internal(format!(
             "Failed to parse SystemOne response from upstream: {e}"
         ))
     })?;
+    let parsed_response: SystemOneResponse =
+        adapter.translate_system_one_response(response_json)?;
 
     Ok((parsed_response, status_code))
 }

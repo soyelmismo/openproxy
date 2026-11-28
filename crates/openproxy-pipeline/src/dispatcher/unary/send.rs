@@ -95,6 +95,11 @@ impl UpstreamDispatcher {
         };
 
         let status_code = response.status.as_u16();
+        let margin_outcome = response
+            .headers
+            .get("x-margin-outcome")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let response_headers = self.is_recording().then(|| {
             // Security (OP-17): upstream responses can carry credentials back
             // (`set-cookie` from the provider, `proxy-authorization`, ...).
@@ -156,6 +161,7 @@ impl UpstreamDispatcher {
                 .handle_non_2xx_response(
                     status_code,
                     retry_after_header,
+                    margin_outcome.as_deref(),
                     body_str,
                     params.req,
                     params.combo,

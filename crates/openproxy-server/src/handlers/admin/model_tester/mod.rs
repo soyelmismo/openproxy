@@ -442,6 +442,10 @@ pub async fn run_test_for_model(
         #[cfg(not(feature = "laya-engine"))]
         let laya_inprocess = false;
 
+        // Combo fan-out suppresses `debug_payload` (redaction), so the
+        // decision verdict must come from the actual upstream body, not
+        // from the debug payload.
+        let mut decision_ok = false;
         let (status, error_msg, elapsed_ms, debug_payload) = if laya_inprocess {
             #[cfg(feature = "laya-engine")]
             {
@@ -512,6 +516,14 @@ pub async fn run_test_for_model(
                             dp["response_body"] = serde_json::from_str(&text)
                                 .unwrap_or_else(|_| serde_json::json!(text.to_string()));
                         }
+                        decision_ok = serde_json::from_str::<serde_json::Value>(&text)
+                            .map(|v| {
+                                v.get("answers")
+                                    .and_then(|a| a.as_object())
+                                    .is_some_and(|m| !m.is_empty())
+                                    || v.get("decision").is_some()
+                            })
+                            .unwrap_or(false);
                         (status, None)
                     }
                 }
@@ -521,15 +533,16 @@ pub async fn run_test_for_model(
         };
 
         let (status, error_msg, debug_payload) = if is_decision {
-            let has_decision_tokens = debug_payload
-                .as_ref()
-                .and_then(|dp| dp.get("response_body"))
-                .is_some_and(|rb| {
-                    rb.get("answers")
-                        .and_then(|a| a.as_object())
-                        .is_some_and(|m| !m.is_empty())
-                        || rb.get("decision").is_some()
-                });
+            let has_decision_tokens = decision_ok
+                || debug_payload
+                    .as_ref()
+                    .and_then(|dp| dp.get("response_body"))
+                    .is_some_and(|rb| {
+                        rb.get("answers")
+                            .and_then(|a| a.as_object())
+                            .is_some_and(|m| !m.is_empty())
+                            || rb.get("decision").is_some()
+                    });
             if status == 200 && !has_decision_tokens {
                 (
                     502,

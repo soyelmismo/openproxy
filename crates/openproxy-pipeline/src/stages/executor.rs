@@ -79,6 +79,10 @@ enum TargetLoopOutcome {
     Skip,
 }
 
+pub(crate) fn is_delegated_margin_provider(provider: &str) -> bool {
+    provider == "upstreamy"
+}
+
 fn extract_execution_plan(
     ctx: &mut PipelineContext,
 ) -> Result<
@@ -97,9 +101,17 @@ fn extract_execution_plan(
         return Err(CoreError::NoHealthyTargets(combo.id.0));
     }
 
-    let race_size: usize = (combo.race_size as usize)
-        .min(to_run.len())
-        .min(ctx.pipeline.config.racing.max_race_size as usize);
+    let race_size = if to_run
+        .iter()
+        .any(|t| is_delegated_margin_provider(t.target.provider_id.as_str()))
+    {
+        // Concurrent lanes can dispatch before we know whether this one charged.
+        1
+    } else {
+        (combo.race_size as usize)
+            .min(to_run.len())
+            .min(ctx.pipeline.config.racing.max_race_size as usize)
+    };
 
     Ok((combo, to_run, race_size))
 }
@@ -279,6 +291,10 @@ async fn execute_single_target_step(
     if let Some(disc) = check_client_cancellation(ctx, combo.id.0, target) {
         return TargetLoopOutcome::Finish(disc);
     }
+    let delegated_margin = is_delegated_margin_provider(target.target.provider_id.as_str());
+    if delegated_margin && *overall_attempt > 3 {
+        return TargetLoopOutcome::Skip;
+    }
     let now_ms = crate::predictive_rate_limit::PredictiveRateLimiter::now_ms();
     let target_key =
         crate::predictive_rate_limit::PredictiveRateLimiter::compute_target_key(&target.target);
@@ -341,6 +357,13 @@ async fn execute_single_target_step(
         // está agotado, así que rotar sólo consumiría más tiempo del cliente.
         TargetStepResult::ClientDisconnected(r) => TargetLoopOutcome::Finish(r),
         TargetStepResult::Failed(r) if matches!(r.error, Some(CoreError::Cancelled(_))) => {
+            TargetLoopOutcome::Finish(r)
+        }
+        TargetStepResult::Failed(r) if delegated_margin => {
+            ctx.pipeline
+                .tracker
+                .mark_client_response(r.usage_tuple)
+                .await;
             TargetLoopOutcome::Finish(r)
         }
         TargetStepResult::Failed(r) => TargetLoopOutcome::Continue(Some(r)),

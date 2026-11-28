@@ -401,3 +401,115 @@ fn test_enrich_prioritizes_matching_provider_over_arbitrary_first() {
         "enrichment must pick provider's own context_length (262144), not opencode's (1000000)"
     );
 }
+
+#[test]
+fn catalog_aliases_preserve_exact_rates_and_release_numbers() {
+    let conn = openproxy_db::testing::open_in_memory();
+    let json = serde_json::json!({
+        "google": {"models": {
+            "gemini-4-hydrogen": {"id": "gemini-4-hydrogen", "cost": {"input": 1.5, "output": 7.5, "cache_read": 0.075}}
+        }},
+        "merge-gateway": {"models": {
+            "gemini-4-hydrogen": {"id": "google/gemini-4-hydrogen", "cost": {"input": 9.0, "output": 10.0}},
+            "deepseek-v4.1-flash": {"id": "deepseek/deepseek-v4.1-flash", "cost": {"input": 0.15, "output": 0.60}},
+            "deepseek-v4.1-flash-1017": {"id": "deepseek/deepseek-v4.1-flash-1017", "cost": {"input": 0.30, "output": 0.80}}
+        }},
+        "zai-coding-plan": {"models": {
+            "glm-5.4": {"id": "glm-5.4", "cost": {"input": 0.0, "output": 0.0}}
+        }},
+        "tencent-token-plan": {"models": {
+            "glm-5.4": {"id": "glm-5.4", "cost": {"input": 1.19773, "output": 4.192057}}
+        }}
+    });
+    upsert_models_dev(json.to_string().as_bytes(), &conn).unwrap();
+    let lookup = |p, m| crate::pricing::lookup_with_db(&conn, p, m);
+    let gemini = lookup("antigravity", "provider/Gemini 4 Hydrogen SONAR:FREE").unwrap();
+    assert_eq!(gemini.input_per_1m, 1.5);
+    assert_eq!(gemini.output_per_1m, 7.5);
+    assert_eq!(gemini.cached_per_1m, Some(0.075));
+    assert_eq!(
+        lookup("antseed", "deepseek-v41-flash-free")
+            .unwrap()
+            .input_per_1m,
+        0.15
+    );
+    assert_eq!(
+        lookup("antseed", "deepseek-v-4.1-flash-1017")
+            .unwrap()
+            .input_per_1m,
+        0.30
+    );
+    assert_eq!(lookup("zai", "GLM-5.4").unwrap().input_per_1m, 1.19773);
+    assert_eq!(
+        lookup("zai-coding-plan", "glm-5.4").unwrap().input_per_1m,
+        0.0
+    );
+    assert!(lookup("antseed", "uncatalogued-model:free").is_none());
+
+    // Simulate existing rows immediately after the schema migration.
+    conn.execute(
+        "UPDATE model_capabilities_sync SET pricing_model_key = NULL",
+        [],
+    )
+    .unwrap();
+    assert!(backfill_model_id_normalized(&conn).unwrap() >= 5);
+    assert_eq!(
+        lookup("antigravity", "gemini-4-hydrogen-sonar")
+            .unwrap()
+            .input_per_1m,
+        1.5
+    );
+    assert_eq!(backfill_model_id_normalized(&conn).unwrap(), 0);
+}
+
+#[test]
+fn kilocode_uses_exact_kilo_catalog_rate_only_for_its_own_routes() {
+    let conn = openproxy_db::testing::open_in_memory();
+    let json = serde_json::json!({
+        "kilo": {"models": {
+            "kilo-auto/free": {"id": "kilo-auto/free", "cost": {"input": 0.0, "output": 0.0}},
+            "recursive/flint-v1.0:free": {"id": "recursive/flint-v1.0:free", "cost": {"input": 0.0, "output": 0.0}}
+        }}
+    });
+    upsert_models_dev(json.to_string().as_bytes(), &conn).unwrap();
+    let lookup = |p, m| crate::pricing::lookup_with_db(&conn, p, m);
+    let price = lookup("kilocode", "kilo-auto/free").unwrap();
+    assert_eq!((price.input_per_1m, price.output_per_1m), (0.0, 0.0));
+    assert!(lookup("kilocode", "unknown/free").is_none());
+    assert!(lookup("naga", "recursive/flint-v1.0:free").is_none());
+    conn.execute_batch(
+        "INSERT INTO usage (id, request_id, trace_id, provider_id, upstream_model_id,
+                             prompt_tokens, completion_tokens, status_code, total_ms, cost_usd)
+         VALUES (1, 'r', 't', 'kilocode', 'kilo-auto/free', 100, 50, 200, 1, NULL);",
+    )
+    .unwrap();
+    super::super::backfill::recompute_costs(&conn).unwrap();
+    let cost: Option<f64> = conn
+        .query_row("SELECT cost_usd FROM usage WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cost, Some(0.0));
+}
+
+#[test]
+fn recompute_missing_alias_uses_cache_and_leaves_existing_amounts() {
+    let conn = openproxy_db::testing::open_in_memory();
+    upsert_models_dev(TEST_JSON.as_bytes(), &conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO usage (id, request_id, trace_id, provider_id, upstream_model_id,
+                            status_code, total_ms, prompt_tokens, completion_tokens, cached_tokens, cost_usd)
+         VALUES (1, 'r1', 't1', 'reseller', 'gemini-25-pro-sonar', 200, 10, 1000, 100, 800, NULL),
+                (2, 'r2', 't2', 'reseller', 'gemini-25-pro-sonar', 200, 10, 1000, 100, 800, 9.0),
+                (3, 'r3', 't3', 'reseller', 'unknown-model:free', 200, 10, 1000, 100, 800, NULL);",
+    ).unwrap();
+    assert_eq!(recompute_costs(&conn).unwrap(), 1);
+    let cost = |id: i64| {
+        conn.query_row("SELECT cost_usd FROM usage WHERE id = ?1", [id], |r| {
+            r.get::<_, Option<f64>>(0)
+        })
+        .unwrap()
+    };
+    assert!((cost(1).unwrap() - 0.00145).abs() < 1e-12);
+    assert_eq!(cost(2), Some(9.0));
+    assert_eq!(cost(3), None);
+    assert_eq!(recompute_costs(&conn).unwrap(), 0);
+}

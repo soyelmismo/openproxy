@@ -480,3 +480,89 @@ fn public_scope_projects_combo_alias_and_whitelisted_catalog() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].upstream_model_id, "xkiro/qwen/qwen3.8-max:free");
 }
+
+#[test]
+fn reference_estimates_do_not_replace_reported_costs_or_leak_to_public_scope() {
+    use super::{UsageFilter, filter::PublicScope, summary};
+    use openproxy_types::ids::ProviderId;
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(TEST_USAGE_SCHEMA).unwrap();
+    conn.execute_batch(include_str!(
+        "../../../../openproxy-db/migrations/000029_add_models_dev_sync.sql"
+    ))
+    .unwrap();
+    conn.execute_batch(include_str!(
+        "../../../../openproxy-db/migrations/000146_analytics_pricing_references.sql"
+    ))
+    .unwrap();
+    conn.execute_batch(
+        "ALTER TABLE usage ADD COLUMN combo_id INTEGER;
+         ALTER TABLE usage ADD COLUMN model_row_id INTEGER;
+         CREATE TABLE combos (id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE models (id INTEGER PRIMARY KEY, provider_id TEXT, model_id TEXT);
+         INSERT INTO models VALUES (1, 'route', 'preview');
+         INSERT INTO model_capabilities_sync
+             (provider_id, model_id, pricing_input_per_1m, pricing_output_per_1m, pricing_cached_per_1m)
+         VALUES ('catalog', 'base', 2, 4, 0.5), ('catalog', 'free', 0, 0, NULL);
+         INSERT INTO analytics_pricing_references VALUES
+             ('route', 'preview', 'catalog', 'base', 'approximate'),
+             ('route', 'promo', 'catalog', 'free', 'reference only'),
+             ('route', 'stale', 'catalog', 'missing', 'catalog entry absent');
+         INSERT INTO usage
+             (request_id, trace_id, provider_id, upstream_model_id, status_code, total_ms,
+              created_at, prompt_tokens, completion_tokens, cached_tokens, cost_usd,
+              endpoint_kind, model_row_id, charged_units, credits_debited)
+         VALUES
+             ('r1', 't1', 'route', 'preview', 200, 1, '2026-01-01 00:00:00', 1000000, 500000, 500000, NULL, 'chat', 1, 17, 3),
+             ('r2', 't2', 'route', 'preview', 200, 1, '2026-01-01 00:00:00', 1000000, 500000, 0, 0.0, 'chat', 1, 0, 0),
+             ('r3', 't3', 'route', 'preview', 500, 1, '2026-01-01 00:00:00', 1000000, 500000, 0, NULL, 'chat', 1, 0, 0),
+             ('r4', 't4', 'route', 'promo',   302, 1, '2026-01-01 00:00:00', 1000000, 0, NULL, NULL, 'chat', 1, 0, 0),
+             ('r5', 't5', 'other', 'preview', 200, 1, '2026-01-01 00:00:00', 1000000, 0, NULL, NULL, 'chat', 1, 0, 0),
+             ('r6', 't6', 'route', 'preview', 200, 1, '2026-01-01 00:00:00', 1000000, 0, NULL, 7.0, 'chat', 1, 7, 3),
+             ('r7', 't7', 'route', 'preview', 200, 1, '2026-01-01 00:00:00', 1000000, 0, NULL, NULL, 'audio', 1, 0, 0),
+             ('r8', 't8', 'route', 'stale',   200, 1, '2026-01-01 00:00:00', 1000000, 0, NULL, NULL, 'chat', 1, 0, 0);",
+    )
+    .unwrap();
+
+    let operator = summary(&conn, &UsageFilter::default()).unwrap();
+    assert_eq!(operator.rows_with_null_pricing, 5);
+    assert_eq!(operator.total_cost_usd, 7.0);
+    assert_eq!(operator.reference_cost_rows, 2);
+    assert_eq!(operator.reference_cost_usd, 3.25);
+
+    let filtered = summary(
+        &conn,
+        &UsageFilter {
+            provider_id: Some(ProviderId::new("route")),
+            model_id: Some("promo".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(filtered.rows_with_null_pricing, 1);
+    assert_eq!(filtered.reference_cost_rows, 1);
+    assert_eq!(filtered.reference_cost_usd, 0.0);
+
+    let public = summary(
+        &conn,
+        &UsageFilter {
+            scope_public: Some(PublicScope::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(public.rows_with_null_pricing, 5);
+    assert_eq!(public.total_cost_usd, 7.0);
+    assert_eq!(public.reference_cost_rows, 0);
+    assert_eq!(public.reference_cost_usd, 0.0);
+
+    let accounting: (Option<f64>, i64, i64) = conn
+        .query_row(
+            "SELECT cost_usd, charged_units, credits_debited FROM usage WHERE request_id = 'r1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(accounting, (None, 17, 3));
+}

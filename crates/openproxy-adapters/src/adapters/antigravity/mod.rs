@@ -283,7 +283,10 @@ impl ProviderAdapter for AntigravityAdapter {
                 }
             }
 
-            if json.get("sessionId").is_none() {
+            if let Some(existing_sid) = json.get("sessionId").and_then(|v| v.as_str()) {
+                let normalized = normalize_antigravity_session_id(existing_sid);
+                json["sessionId"] = serde_json::Value::String(normalized);
+            } else {
                 let sid = generate_stable_antigravity_session_id(json.get("contents"));
                 json["sessionId"] = serde_json::Value::String(sid);
             }
@@ -703,6 +706,26 @@ fn normalize_gemini_wire_keys(json: &mut serde_json::Value) {
     }
 }
 
+pub(crate) fn hash_to_antigravity_session_id(seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(seed.as_bytes());
+    let hash = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&hash[0..8]);
+    let val = (u64::from_be_bytes(bytes) & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+    format!("-{val}")
+}
+
+pub(crate) fn normalize_antigravity_session_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('-') && trimmed[1..].bytes().all(|b| b.is_ascii_digit()) && trimmed.len() > 1 {
+        trimmed.to_string()
+    } else {
+        hash_to_antigravity_session_id(trimmed)
+    }
+}
+
 pub(crate) fn generate_stable_antigravity_session_id(
     contents: Option<&serde_json::Value>,
 ) -> String {
@@ -715,14 +738,7 @@ pub(crate) fn generate_stable_antigravity_session_id(
                     if let Some(text) = part.get("text").and_then(|t| t.as_str())
                         && !text.is_empty()
                     {
-                        use sha2::{Digest, Sha256};
-                        let mut hasher = Sha256::new();
-                        hasher.update(text.as_bytes());
-                        let hash = hasher.finalize();
-                        let mut bytes = [0u8; 8];
-                        bytes.copy_from_slice(&hash[0..8]);
-                        let val = (u64::from_be_bytes(bytes) & 0x7FFF_FFFF_FFFF_FFFF) as i64;
-                        return format!("-{val}");
+                        return hash_to_antigravity_session_id(text);
                     }
                 }
             }

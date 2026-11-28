@@ -42,6 +42,12 @@ pub struct GeminiRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub tool_config: Option<GeminiToolConfig>,
+    #[serde(
+        default,
+        rename = "sessionId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -110,6 +116,12 @@ pub struct GeminiPart {
 pub struct GeminiThinkingConfig {
     #[serde(rename = "thinkingBudget")]
     pub thinking_budget: i32,
+    #[serde(
+        default,
+        rename = "includeThoughts",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_thoughts: Option<bool>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
