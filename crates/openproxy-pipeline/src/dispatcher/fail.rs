@@ -301,7 +301,6 @@ impl UpstreamDispatcher {
         &self,
         status_code: u16,
         retry_after_header: Option<&str>,
-        margin_outcome: Option<&str>,
         body_str: String,
         req: PipelineRequest,
         combo: &Combo,
@@ -311,29 +310,6 @@ impl UpstreamDispatcher {
         connect_and_send_ms: u64,
         ttft_ms: Option<u64>,
     ) -> PipelineResult {
-        if is_margin_no_healthy_sellers(
-            target.provider_id.as_str(),
-            status_code,
-            margin_outcome,
-            &body_str,
-        ) {
-            let err = CoreError::upstream_error_classified(
-                status_code,
-                target.provider_id.to_string(),
-                dctx.model.model_id.as_str().to_string(),
-                "The model is temporarily unavailable. Retry the request.".to_owned(),
-                false,
-                openproxy_types::UpstreamErrorClass::MarginNoHealthySellers,
-            );
-            return self
-                .record_and_fail(
-                    req,
-                    combo,
-                    target,
-                    dctx.fail_ctx_code(&err, Some(connect_and_send_ms), ttft_ms, status_code),
-                )
-                .await;
-        }
         let retry_after_ms = retry_after_header.and_then(parse_retry_after_ms);
         let is_rate_limited_status = status_code == 429 || status_code == 408 || status_code == 503;
         let retry_ms = retry_after_ms.unwrap_or(300_000);
@@ -512,63 +488,5 @@ impl UpstreamDispatcher {
             dctx.fail_ctx_code(&err, Some(connect_and_send_ms), ttft_ms, status_code),
         )
         .await
-    }
-}
-
-fn is_margin_no_healthy_sellers(
-    provider: &str,
-    status: u16,
-    outcome: Option<&str>,
-    body: &str,
-) -> bool {
-    crate::stages::executor::is_delegated_margin_provider(provider)
-        && matches!(status, 502 | 503)
-        && outcome == Some("retryable_no_healthy_sellers")
-        && serde_json::from_str::<serde_json::Value>(body)
-            .ok()
-            .is_some_and(|v| {
-                v.pointer("/error/code").and_then(serde_json::Value::as_str)
-                    == Some("no_healthy_sellers")
-            })
-}
-
-#[cfg(test)]
-mod margin_retry_tests {
-    use super::is_margin_no_healthy_sellers;
-
-    #[test]
-    fn only_the_configured_gateway_and_exact_structured_error_are_delegated() {
-        let body = r#"{"error":{"code":"no_healthy_sellers"}}"#;
-        let mark = Some("retryable_no_healthy_sellers");
-        assert!(is_margin_no_healthy_sellers("upstreamy", 502, mark, body));
-        assert!(is_margin_no_healthy_sellers("upstreamy", 503, mark, body));
-        assert!(!is_margin_no_healthy_sellers("upstreamy", 502, None, body));
-        assert!(!is_margin_no_healthy_sellers(
-            "upstreamy",
-            502,
-            Some("ambiguous"),
-            body
-        ));
-        assert!(!is_margin_no_healthy_sellers("upstreamy", 503, None, body));
-        assert!(!is_margin_no_healthy_sellers(
-            "upstreamy",
-            503,
-            Some("ambiguous"),
-            body
-        ));
-        assert!(!is_margin_no_healthy_sellers("upstreamy", 400, mark, body));
-        assert!(!is_margin_no_healthy_sellers("other", 503, mark, body));
-        assert!(!is_margin_no_healthy_sellers(
-            "upstreamy",
-            503,
-            mark,
-            "no_healthy_sellers"
-        ));
-        assert!(!is_margin_no_healthy_sellers(
-            "upstreamy",
-            503,
-            mark,
-            r#"{"error":{"code":"minimum_discount_supply_cooldown"}}"#
-        ));
     }
 }

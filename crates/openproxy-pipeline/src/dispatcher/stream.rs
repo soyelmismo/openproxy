@@ -572,7 +572,6 @@ impl UpstreamDispatcher {
             .get("retry-after")
             .or_else(|| args.response.headers.get("Retry-After"))
             .and_then(|v| v.to_str().ok());
-        let margin_outcome = args.response.headers.get("x-margin-outcome").and_then(|v| v.to_str().ok());
         let body_str = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
             args.response.body.collect_all(),
@@ -585,7 +584,6 @@ impl UpstreamDispatcher {
         self.handle_non_2xx_response(
             args.status_code,
             retry_after_header,
-            margin_outcome,
             body_str,
             args.req,
             args.combo,

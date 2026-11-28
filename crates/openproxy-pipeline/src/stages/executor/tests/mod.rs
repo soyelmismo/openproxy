@@ -558,7 +558,7 @@ async fn test_adversarial_race_winner_returns_empty_failure_sets() {
 }
 
 #[tokio::test]
-async fn margin_retries_only_attested_rejections_at_most_three_times() {
+async fn upstreamy_uses_normal_retries_for_http_502_without_private_header() {
     use crate::context::{PipelineContext, ResolvedTarget};
     use crate::stage::{PipelineChain, PipelineStageEnum};
     use crate::test_utils::{MockAdapter, fresh_pool, make_request};
@@ -573,13 +573,15 @@ async fn margin_retries_only_attested_rejections_at_most_three_times() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    for (streaming, terminal, expected_hits, expected_status) in [
-        (false, None, 3, 502),
-        (true, None, 3, 502),
-        (false, Some((502, "ambiguous")), 2, 502),
-        (true, Some((502, "ambiguous")), 2, 502),
-        (false, Some((400, "not_dispatched")), 2, 400),
-        (false, Some((503, "ambiguous")), 2, 429),
+    for (streaming, first_status, next_status, expected_hits, expected_status) in [
+        (false, 502, 200, 2, 200),
+        (true, 502, 200, 2, 200),
+        (false, 502, 502, 3, 502),
+        (true, 502, 502, 3, 502),
+        (false, 429, 200, 1, 429),
+        (true, 429, 200, 1, 429),
+        (false, 503, 200, 1, 429),
+        (false, 400, 200, 1, 400),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -612,15 +614,20 @@ async fn margin_retries_only_attested_rejections_at_most_three_times() {
                     continue;
                 }
                 let n = server_hits.fetch_add(1, Ordering::SeqCst);
-                let refusal = (502, "retryable_no_healthy_sellers");
-                let (status, outcome) = if n == 0 {
-                    refusal
-                } else {
-                    terminal.unwrap_or(refusal)
+                let status = if n == 0 { first_status } else { next_status };
+                let (content_type, body) = match (status, streaming) {
+                    (200, true) => (
+                        "text/event-stream",
+                        "data: {\"id\":\"ok\",\"object\":\"chat.completion.chunk\",\"created\":100,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    ),
+                    (200, false) => (
+                        "application/json",
+                        r#"{"id":"ok","object":"chat.completion","created":100,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+                    ),
+                    _ => ("text/plain", "upstream unavailable"),
                 };
-                let body = r#"{"error":{"code":"no_healthy_sellers"}}"#;
                 let response = format!(
-                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nX-Margin-Outcome: {outcome}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
@@ -633,22 +640,19 @@ async fn margin_retries_only_attested_rejections_at_most_three_times() {
         let mut cfg = crate::test_utils::test_config(Arc::new(
             openproxy_db::secrets::MasterKey::generate().unwrap(),
         ));
-        let mk_adapter = |id| {
-            ProviderAdapterEnum::Mock(Box::new(MockAdapter::new(
-                id,
-                &format!("http://{addr}/{id}"),
-                AdapterFormat::Openai,
-            )))
-        };
-        cfg.adapters = Arc::new(vec![mk_adapter("upstreamy"), mk_adapter("fallback")]);
-        cfg.retries.max_attempts = 9;
-        cfg.retries.backoff_base_ms = 5000;
-        cfg.racing.max_race_size = 2;
+        cfg.adapters = Arc::new(vec![ProviderAdapterEnum::Mock(Box::new(MockAdapter::new(
+            "upstreamy",
+            &format!("http://{addr}/upstreamy"),
+            AdapterFormat::Openai,
+        )))]);
+        cfg.retries.max_attempts = 3;
+        cfg.retries.backoff_base_ms = 5;
+        cfg.retries.backoff_jitter_pct = 0;
         let pipeline = crate::Pipeline::new(conn, cfg);
         let mk_target = |id, provider| ResolvedTarget {
             target: ComboTarget {
                 id: ComboTargetId(id),
-                combo_id: ComboId(1),
+                combo_id: ComboId(-1),
                 provider_id: ProviderId::new(provider),
                 ..Default::default()
             },
@@ -662,18 +666,18 @@ async fn margin_retries_only_attested_rejections_at_most_three_times() {
             api_key: "sk-test".into(),
             ..Default::default()
         };
-        let (mut req, _rx) = make_request(ComboId(1));
+        let (mut req, _rx) = make_request(ComboId(-1));
         req.api_key_id = Some(caller);
         if !streaming {
             req.stream_sink = None;
         }
         let mut ctx = PipelineContext::new(req, pipeline);
         ctx.combo = Some(Combo {
-            id: ComboId(1),
-            race_size: 2,
+            id: ComboId(-1),
+            race_size: 1,
             ..Default::default()
         });
-        ctx.targets = vec![mk_target(101, "upstreamy"), mk_target(102, "fallback")];
+        ctx.targets = vec![mk_target(101, "upstreamy")];
         let chain = PipelineChain::new(vec![PipelineStageEnum::UpstreamExecutor(
             super::UpstreamExecutorStage,
         )]);
@@ -682,12 +686,12 @@ async fn margin_retries_only_attested_rejections_at_most_three_times() {
             chain.execute_nested(&mut ctx),
         )
         .await
-        .expect("must not wait the configured backoff")
+        .expect("retry sequence must finish")
         .expect("executor result");
         assert_eq!(
             result.status_code,
             expected_status,
-            "streaming={streaming} terminal={terminal:?} error={:?} hits={}",
+            "streaming={streaming} first={first_status} next={next_status} error={:?} hits={}",
             result.error,
             hits.load(Ordering::SeqCst)
         );

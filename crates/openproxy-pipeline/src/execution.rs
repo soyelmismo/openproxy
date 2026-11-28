@@ -163,18 +163,7 @@ impl Pipeline {
             original = %err,
             "combo response masked; the real cause stays in this log and in usage"
         );
-        let masked = if err.upstream_error_class()
-            == Some(openproxy_types::UpstreamErrorClass::MarginNoHealthySellers)
-        {
-            CoreError::MaskedUpstream {
-                status: result.status_code,
-                message: "The model is temporarily unavailable. Retry the request.".to_owned(),
-                retry_after_ms: None,
-            }
-        } else {
-            CoreError::masked_upstream(result.status_code, retry_after_ms)
-        };
-        result.error = Some(masked);
+        result.error = Some(CoreError::masked_upstream(result.status_code, retry_after_ms));
     }
 
     async fn run_stages(&self, req: PipelineRequest) -> PipelineResult {
