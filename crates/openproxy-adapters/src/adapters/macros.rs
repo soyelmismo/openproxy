@@ -111,6 +111,7 @@ macro_rules! define_provider_adapter { ( pub enum ProviderAdapterEnum { builtins
             fn format_request(&self, target_format: openproxy_types::TargetFormat, req: &openproxy_types::OpenAIRequest, model: &openproxy_types::ModelId, messages: &[openproxy_types::OpenAIMessage], stream: bool) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError> { self.format_request(target_format, req, model, messages, stream) }
             fn is_anonymous_fallback(&self) -> bool { self.is_anonymous_fallback() }
             fn translate_non_streaming_response(&self, target_format: openproxy_types::TargetFormat, response_body: serde_json::Value) -> std::result::Result<openproxy_types::OpenAIResponse, openproxy_types::error::CoreError> { self.translate_non_streaming_response(target_format, response_body) }
+            fn translate_system_one_response(&self, response_body: serde_json::Value) -> std::result::Result<openproxy_types::systemone::SystemOneResponse, openproxy_types::error::CoreError> { __dispatch_adapter!(self, inner => inner.translate_system_one_response(response_body)) }
         } }; }
 macro_rules! derive_default_from_new {
     ($name:ident) => {

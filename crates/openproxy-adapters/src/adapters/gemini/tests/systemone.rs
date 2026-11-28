@@ -159,3 +159,41 @@ fn test_translate_system_one_response_non_object_errors() {
         "got: {err}"
     );
 }
+
+/// Regression (2026-11-28): the enum wrapper
+/// `ProviderAdapterEnum::translate_system_one_response` inherited the trait
+/// default (pass-through `serde_json::from_value`) instead of dispatching to
+/// the Gemini override, so Google's Decisions usage block
+/// (`{"total_tokens": N, "input_tokens_by_modality": [...]}`) was dropped and
+/// production usage rows recorded `prompt_tokens = 0`. The enum must dispatch
+/// exactly like the direct adapter call.
+#[test]
+fn test_enum_dispatch_translate_system_one_response_usage() {
+    use crate::adapters::ProviderAdapterEnum;
+
+    let adapter = ProviderAdapterEnum::from_provider_id("gemini").expect("gemini builtin");
+    let upstream = serde_json::json!({
+        "answers": {
+            "status": {
+                "type": "choice",
+                "choice": "ok",
+                "confidence": 0.92,
+                "probabilities": { "error": 0.08, "ok": 0.92 }
+            }
+        },
+        "usage": {
+            "total_tokens": 100,
+            "input_tokens_by_modality": [
+                { "modality": "text", "tokens": 100 }
+            ]
+        }
+    });
+
+    let resp = adapter
+        .translate_system_one_response(upstream)
+        .expect("enum dispatch must route to the gemini override");
+    let usage = resp.usage.expect("usage present after enum dispatch");
+    assert_eq!(usage.input_tokens, 100, "input_tokens must survive enum dispatch");
+    assert_eq!(usage.output_tokens, 0);
+    assert_eq!(usage.total_tokens, Some(100));
+}
