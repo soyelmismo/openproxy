@@ -9,6 +9,7 @@ import { flashButton } from "../lib/ui-utils.js";
 import { showConfirm, showPrompt } from "../lib/show-confirm.js";
 import { testAllTargets } from "../handlers/combo-handlers.js";
 import { showAddTarget } from "../handlers/combo-target-handlers/index.js";
+import { hasDraggedModel, parseDraggedModelFromEvent, setDraggedModel, type DraggedModelPayload } from "../lib/drag-model.js";
 import { icons } from "../lib/icons.js";
 import { t } from "../i18n/index.js";
 import { statusPillClass, PRIORITY_MODE_LABELS, PRIORITY_MODE_TOOLTIPS, COOLDOWN_MODE_TOOLTIPS } from "../lib/constants.js";
@@ -461,15 +462,31 @@ function renderSanitizeResponseBar(combo: Combo): TemplateResult {
 const pendingReorders = new Set<number>();
 type TargetGesture = { id: number; row: HTMLElement; over: HTMLElement | null; touch: boolean };
 let targetGesture: TargetGesture | null = null;
+let externalDropRow: HTMLElement | null = null;
+let externalDropPos: "before" | "after" | null = null;
+let externalDropEmpty = false;
 
 function orderedTargets(): ComboTargetWithModel[] {
   return [...detailTargets].sort((a, b) => a.priority_order - b.priority_order);
+}
+
+function clearExternalDropVisuals(): void {
+  if (externalDropRow) {
+    externalDropRow.removeAttribute("data-model-drop-pos");
+    externalDropRow = null;
+  }
+  externalDropPos = null;
+  if (externalDropEmpty) {
+    document.querySelectorAll<HTMLElement>("[data-model-drop-empty]").forEach((el) => el.removeAttribute("data-model-drop-empty"));
+    externalDropEmpty = false;
+  }
 }
 
 function clearTargetGesture(): void {
   targetGesture?.row.removeAttribute("data-target-dragging");
   targetGesture?.over?.removeAttribute("data-target-drop");
   targetGesture = null;
+  clearExternalDropVisuals();
 }
 
 function startTargetGesture(row: HTMLElement, touch: boolean): boolean {
@@ -551,6 +568,47 @@ async function executeTargetReorder(draggedId: number, dropTargetId: number): Pr
   }
 }
 
+async function addDroppedModelAtPosition(
+  payload: DraggedModelPayload,
+  insertIndex: number | null,
+): Promise<void> {
+  const comboId = detailComboId;
+  if (comboId == null || pendingReorders.has(comboId)) return;
+  pendingReorders.add(comboId);
+  try {
+    const ordered = orderedTargets();
+    const res = await api(`/combos/${comboId}/targets`, {
+      method: "POST",
+      body: JSON.stringify({
+        provider_id: payload.provider_id,
+        account_id: null,
+        model_row_id: payload.model_row_id,
+        sub_combo_id: null,
+        priority_order: ordered.length + 1,
+        description: null,
+      }),
+    }) as { id?: number } | null;
+
+    const newId = typeof res?.id === "number" ? res.id : null;
+    if (newId != null && insertIndex != null && ordered.length > 0) {
+      const targetIds = ordered.map(target => target.id);
+      const boundedIdx = Math.max(0, Math.min(insertIndex, targetIds.length));
+      targetIds.splice(boundedIdx, 0, newId);
+      await api(`/combos/${comboId}/targets/reorder`, {
+        method: "POST",
+        body: JSON.stringify({ target_ids: targetIds }),
+      });
+    }
+
+    await refreshComboDetail();
+    showToast(`Added ${payload.display_name || payload.model_id} to combo.`, "success");
+  } catch (err: unknown) {
+    showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error");
+  } finally {
+    pendingReorders.delete(comboId);
+  }
+}
+
 function onTargetDragStart(e: DragEvent): void {
   if ((e.target as Element | null)?.closest("input, select, textarea, button, a, .target-desc-row") ||
       !startTargetGesture(e.currentTarget as HTMLElement, false)) {
@@ -563,6 +621,19 @@ function onTargetDragStart(e: DragEvent): void {
 
 function onTargetDragOver(e: DragEvent): void {
   const row = e.currentTarget as HTMLElement;
+  if (hasDraggedModel(e) && !targetGesture) {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    const rect = row.getBoundingClientRect();
+    const pos: "before" | "after" = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+    if (externalDropRow && externalDropRow !== row) {
+      externalDropRow.removeAttribute("data-model-drop-pos");
+    }
+    externalDropRow = row;
+    externalDropPos = pos;
+    row.setAttribute("data-model-drop-pos", pos);
+    return;
+  }
   if (!targetGesture || targetGesture.touch || row.parentElement !== targetGesture.row.parentElement) return;
   e.preventDefault();
   if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
@@ -571,13 +642,62 @@ function onTargetDragOver(e: DragEvent): void {
 
 function onTargetDragLeave(e: DragEvent): void {
   const row = e.currentTarget as HTMLElement;
+  if (externalDropRow === row && !(e.relatedTarget instanceof Node && row.contains(e.relatedTarget))) {
+    row.removeAttribute("data-model-drop-pos");
+    externalDropRow = null;
+    externalDropPos = null;
+  }
   if (targetGesture?.over === row && !(e.relatedTarget instanceof Node && row.contains(e.relatedTarget))) setTargetDrop(null);
 }
 
 function onTargetDrop(e: DragEvent): void {
+  if (hasDraggedModel(e) && !targetGesture) {
+    e.preventDefault();
+    e.stopPropagation();
+    const row = e.currentTarget as HTMLElement;
+    const dropPos = externalDropPos ?? (e.clientY < row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2 ? "before" : "after");
+    const targetId = Number(row.dataset['dragId']);
+    const payload = parseDraggedModelFromEvent(e);
+    clearExternalDropVisuals();
+    setDraggedModel(null);
+    if (!payload) return;
+    const ordered = orderedTargets();
+    const idx = ordered.findIndex(t => t.id === targetId);
+    const insertIndex = idx >= 0 ? (dropPos === "after" ? idx + 1 : idx) : ordered.length;
+    void addDroppedModelAtPosition(payload, insertIndex);
+    return;
+  }
   if (!targetGesture || targetGesture.touch) return;
   e.preventDefault();
   finishTargetGesture(e.currentTarget as HTMLElement);
+}
+
+function onEmptyTargetsDragOver(e: DragEvent): void {
+  if (!hasDraggedModel(e) || targetGesture) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  const el = e.currentTarget as HTMLElement;
+  el.setAttribute("data-model-drop-empty", "");
+  externalDropEmpty = true;
+}
+
+function onEmptyTargetsDragLeave(e: DragEvent): void {
+  const el = e.currentTarget as HTMLElement;
+  if (!(e.relatedTarget instanceof Node && el.contains(e.relatedTarget))) {
+    el.removeAttribute("data-model-drop-empty");
+    externalDropEmpty = false;
+  }
+}
+
+function onEmptyTargetsDrop(e: DragEvent): void {
+  if (!hasDraggedModel(e) || targetGesture) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const payload = parseDraggedModelFromEvent(e);
+  clearExternalDropVisuals();
+  setDraggedModel(null);
+  if (!payload) return;
+  void addDroppedModelAtPosition(payload, null);
 }
 
 function onTouchEndHandle(): void {
@@ -1067,7 +1187,7 @@ function renderComboDetail(): TemplateResult {
     ${cds.length > 0 ? html`<div class="cooldown-banner">${icons.pause()} ${t("combos.detail.cooldown_banner", { count: cds.length, total: targets.length })}</div>` : html``}
     <section class="detail-section"><div class="section-header"><h3>${t("combos.detail.targets_heading", { count: targets.length })}</h3>
       <div class="actions"><button @click=${(e: Event) => detailComboId && testAllTargets(detailComboId, e)}>${icons.flask()} ${t("combos.detail.test_all")}</button><button class="primary" @click=${() => showAddTarget(combo.id)}>${icons.plus()} ${t("combos.detail.add_target")}</button></div></div>
-      ${targets.length === 0 ? html`<p class="empty">${t("combos.detail.targets_empty")}</p>` : html`<div class="table-wrap"><table class="combo-targets-table">
+      ${targets.length === 0 ? html`<p class="empty combo-targets-dropzone" @dragover=${onEmptyTargetsDragOver} @dragleave=${onEmptyTargetsDragLeave} @drop=${onEmptyTargetsDrop}>${t("combos.detail.targets_empty")}</p>` : html`<div class="table-wrap"><table class="combo-targets-table">
         <thead><tr><th></th><th>${t("combos.detail.col.priority")}</th><th>${t("combos.detail.col.provider")}</th><th>${t("combos.detail.col.account")}</th><th>${t("combos.detail.col.model")}</th><th>${t("combos.detail.col.context")}</th>${weightTh}<th>${t("combos.detail.col.thinking")}</th><th>${t("combos.detail.col.client_profile")}</th><th>${t("combos.detail.col.cooldown")}</th><th>${t("combos.detail.col.last_test")}</th><th>${t("combos.detail.col.actions")}</th></tr></thead>
         <tbody>${repeat(targets, target => target.id, target => renderTargetRow(target, showWeight))}</tbody></table></div>`}
     </section>`;

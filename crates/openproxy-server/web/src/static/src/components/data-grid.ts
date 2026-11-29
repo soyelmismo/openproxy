@@ -76,6 +76,9 @@ export interface DataGridProps<T> {
   rowKey: (row: T) => string | number;
   className?: string;
   rowClass?: (row: T) => string;
+  rowDraggable?: (row: T) => boolean;
+  onRowDragStart?: (row: T, e: DragEvent) => void;
+  onRowDragEnd?: (row: T, e: DragEvent) => void;
   emptyMessage?: string;
   /** Ghost buttons shown on hover / focus / selection. Nothing is permanent. */
   quickActions?: (row: T) => GridQuickAction<T>[];
@@ -423,6 +426,9 @@ export function renderDataGrid<T>(props: DataGridProps<T>): TemplateResult {
         data-row-key=${key}
         data-i=${idx}
         tabindex="-1"
+        draggable=${props.rowDraggable?.(row) ? "true" : nothing}
+        @dragstart=${props.onRowDragStart ? (e: DragEvent) => props.onRowDragStart!(row, e) : nothing}
+        @dragend=${props.onRowDragEnd ? (e: DragEvent) => props.onRowDragEnd!(row, e) : nothing}
         @focus=${() => { s.focused = key; }}
         @keydown=${(e: KeyboardEvent) => onRowKeydown(e, props, row, rowElOf(e))}
       >

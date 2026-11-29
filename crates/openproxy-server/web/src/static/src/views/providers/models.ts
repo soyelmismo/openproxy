@@ -13,6 +13,7 @@ import { statusPillClass } from '../../lib/constants.js';
 import { formatContextBadge } from '../../lib/format.js';
 import { renderCapabilityBadges } from './shared.js';
 import { renderDataGrid, toggleGridRowExpansion, type GridColumn } from '../../components/data-grid.js';
+import { MODEL_DRAG_MIME, setDraggedModel, type DraggedModelPayload } from '../../lib/drag-model.js';
 import type { Model, Provider } from '../../lib/types/api.js';
 import {
   getProviderUi,
@@ -486,6 +487,30 @@ export function renderModelsSection(
               rows: filtered,
               rowKey: (m) => m.row_id,
               rowClass: (m) => (m.active ? 'active' : 'inactive'),
+              rowDraggable: () => true,
+              onRowDragStart: (m, e) => {
+                if ((e.target as Element | null)?.closest('button, a, input, select, textarea, .dg-actions')) {
+                  e.preventDefault();
+                  return;
+                }
+                const payload: DraggedModelPayload = {
+                  provider_id: m.provider_id,
+                  model_row_id: m.row_id,
+                  model_id: m.model_id,
+                  display_name: m.display_name ?? null,
+                };
+                setDraggedModel(payload);
+                (e.currentTarget as HTMLElement | null)?.setAttribute('data-model-dragging', '');
+                if (e.dataTransfer) {
+                  e.dataTransfer.effectAllowed = 'copyMove';
+                  e.dataTransfer.setData(MODEL_DRAG_MIME, JSON.stringify(payload));
+                  e.dataTransfer.setData('text/plain', `${m.provider_id}/${m.model_id}`);
+                }
+              },
+              onRowDragEnd: (_m, e) => {
+                setDraggedModel(null);
+                (e.currentTarget as HTMLElement | null)?.removeAttribute('data-model-dragging');
+              },
               emptyMessage: 'No models match the filter.',
               // a plain click on a model opens its full config drawer:
               // format, client profile, modality, streaming, test harness

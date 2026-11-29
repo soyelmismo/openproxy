@@ -52,3 +52,11 @@
   opacity: 0.6;
 }
 
+
+.provider-models-table .dg-row[draggable="true"] {
+  cursor: grab;
+}
+.provider-models-table .dg-row[data-model-dragging] {
+  opacity: 0.45;
+  cursor: grabbing;
+}
