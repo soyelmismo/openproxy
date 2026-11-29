@@ -34,6 +34,9 @@ pub fn probe_duration_ms(bytes: &[u8]) -> Option<u32> {
     if bytes.starts_with(b"ID3") || looks_like_mpeg_audio(bytes) {
         return mp3_duration_ms(bytes);
     }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return webm_duration_ms(bytes);
+    }
     None
 }
 
@@ -228,6 +231,138 @@ fn find_box(b: &[u8], kind: [u8; 4], start: usize, end: usize) -> Option<usize> 
             }
         }
         off = off.checked_add(advance)?;
+    }
+    None
+}
+
+
+/// Read an EBML variable-size integer (VINT) used for element IDs (`preserve_marker = true`)
+/// or element data sizes (`preserve_marker = false`).
+fn read_ebml_vint(b: &[u8], off: usize, preserve_marker: bool) -> Option<(u64, usize)> {
+    let first = *b.get(off)?;
+    if first == 0 {
+        return None;
+    }
+    let leading_zeros = first.leading_zeros() as usize;
+    let width = leading_zeros + 1;
+    if width > 8 || off.checked_add(width)? > b.len() {
+        return None;
+    }
+    let mut val = if preserve_marker {
+        u64::from(first)
+    } else {
+        let mask = 0xFFu8 >> width;
+        u64::from(first & mask)
+    };
+    for i in 1..width {
+        val = (val << 8) | u64::from(b[off + i]);
+    }
+    Some((val, width))
+}
+
+fn read_ebml_uint(b: &[u8]) -> Option<u64> {
+    if b.is_empty() || b.len() > 8 {
+        return None;
+    }
+    let mut val = 0u64;
+    for &byte in b {
+        val = (val << 8) | u64::from(byte);
+    }
+    Some(val)
+}
+
+fn read_ebml_float(b: &[u8]) -> Option<f64> {
+    match b.len() {
+        4 => Some(f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))),
+        8 => Some(f64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ])),
+        _ => None,
+    }
+}
+
+/// WebM / Matroska: walk top-level EBML → Segment (`0x18538067`) → Info (`0x1549A966`)
+/// and compute `Duration * TimestampScale / 1_000_000` in milliseconds.
+///
+/// Note: WebM streams recorded live (e.g. MediaRecorder) often omit `Duration`
+/// in the Segment Info; in that case this returns `None` cleanly without panicking.
+fn webm_duration_ms(b: &[u8]) -> Option<u32> {
+    let scan_limit = b.len().min(1 << 20);
+    let mut off = 0usize;
+
+    while off < scan_limit {
+        let (id, id_len) = read_ebml_vint(b, off, true)?;
+        let (size, sz_len) = read_ebml_vint(b, off + id_len, false)?;
+        let body = off.checked_add(id_len)?.checked_add(sz_len)?;
+
+        if id == 0x1853_8067 {
+            // Segment container: unknown size (all 1s) is common in streaming WebM.
+            let seg_end = if size == (1u64 << (7 * sz_len)) - 1 {
+                scan_limit
+            } else {
+                body.saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
+                    .min(scan_limit)
+            };
+            let mut seg_off = body;
+            while seg_off < seg_end {
+                let (sub_id, sub_id_len) = read_ebml_vint(b, seg_off, true)?;
+                let (sub_size, sub_sz_len) = read_ebml_vint(b, seg_off + sub_id_len, false)?;
+                let sub_body = seg_off.checked_add(sub_id_len)?.checked_add(sub_sz_len)?;
+                let sub_len = usize::try_from(sub_size).ok()?;
+                let sub_end = sub_body.checked_add(sub_len)?.min(seg_end);
+
+                if sub_id == 0x1549_A966 {
+                    // Segment Info: default TimestampScale is 1_000_000 ns (1 ms).
+                    let mut ts_scale: u64 = 1_000_000;
+                    let mut duration_ticks: Option<f64> = None;
+                    let mut info_off = sub_body;
+                    while info_off < sub_end {
+                        let (f_id, f_id_len) = read_ebml_vint(b, info_off, true)?;
+                        let (f_size, f_sz_len) = read_ebml_vint(b, info_off + f_id_len, false)?;
+                        let f_body = info_off.checked_add(f_id_len)?.checked_add(f_sz_len)?;
+                        let f_len = usize::try_from(f_size).ok()?;
+                        let f_end = f_body.checked_add(f_len)?;
+                        if f_end > sub_end {
+                            break;
+                        }
+                        match f_id {
+                            0x2AD7_B1 => {
+                                if let Some(scale) = read_ebml_uint(&b[f_body..f_end]) {
+                                    ts_scale = scale;
+                                }
+                            }
+                            0x4489 => {
+                                duration_ticks = read_ebml_float(&b[f_body..f_end]);
+                            }
+                            _ => {}
+                        }
+                        info_off = f_end;
+                    }
+                    let ticks = duration_ticks?;
+                    if !ticks.is_finite() || ticks <= 0.0 || ts_scale == 0 {
+                        return None;
+                    }
+                    let ms = (ticks * (ts_scale as f64) / 1_000_000.0).round();
+                    if !ms.is_finite() || ms <= 0.0 || ms > f64::from(u32::MAX) {
+                        return None;
+                    }
+                    return Some(ms as u32).filter(|m| *m > 0);
+                }
+
+                if sub_end <= seg_off {
+                    break;
+                }
+                seg_off = sub_end;
+            }
+            return None;
+        }
+
+        let elem_len = usize::try_from(size).ok()?;
+        let next = body.checked_add(elem_len)?;
+        if next <= off {
+            break;
+        }
+        off = next;
     }
     None
 }
@@ -593,6 +728,36 @@ mod tests {
         b.extend_from_slice(b"ftyp");
         b.extend_from_slice(b"M4A ");
         b.extend_from_slice(&0u32.to_be_bytes());
+        for cut in 0..b.len() {
+            let _ = probe_duration_ms(&b[..cut]);
+        }
+    }
+
+    #[test]
+    fn webm_ebml_info_duration() {
+        // Minimal EBML header + Segment + Info with TimestampScale=1_000_000 and Duration=2500.0 (2.5s)
+        let mut info = Vec::new();
+        // TimestampScale (0x2AD7B1), size 3 (0x83), value 1_000_000 (0x0F4240)
+        info.extend_from_slice(&[0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40]);
+        // Duration (0x4489), size 8 (0x88), f64 2500.0
+        info.extend_from_slice(&[0x44, 0x89, 0x88]);
+        info.extend_from_slice(&2500.0_f64.to_be_bytes());
+
+        let mut segment = Vec::new();
+        // Info ID (0x1549A966), size (1-byte VINT)
+        segment.extend_from_slice(&[0x15, 0x49, 0xA9, 0x66, 0x80 | (info.len() as u8)]);
+        segment.extend_from_slice(&info);
+
+        let mut b = Vec::new();
+        // EBML header ID (0x1A45DFA3), size 4 (0x84), 4 dummy bytes
+        b.extend_from_slice(&[0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01]);
+        // Segment ID (0x18538067), size (1-byte VINT)
+        b.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x80 | (segment.len() as u8)]);
+        b.extend_from_slice(&segment);
+
+        assert_eq!(probe_duration_ms(&b), Some(2500));
+
+        // Truncated prefixes must not panic
         for cut in 0..b.len() {
             let _ = probe_duration_ms(&b[..cut]);
         }

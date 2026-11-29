@@ -325,6 +325,20 @@ fn build_openai_request_extra(
     if let Some(response_format) = extract_anthropic_json_schema_response_format(extra_req) {
         extra.insert("response_format".to_string(), response_format);
     }
+    if let Some(thinking) = extra_req.get("thinking") {
+        extra.insert("thinking".to_string(), thinking.clone());
+    }
+    if !extra.contains_key("reasoning_effort")
+        && let Some(effort) = extra_req
+            .get("output_config")
+            .and_then(|oc| oc.get("effort"))
+            .and_then(|v| v.as_str())
+    {
+        extra.insert(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String(effort.to_string()),
+        );
+    }
     extra
 }
 
@@ -359,11 +373,11 @@ pub fn anthropic_request_to_openai(req: AnthropicRequest) -> OpenAIRequest {
     }
 }
 
-fn map_openai_finish_reason_to_anthropic(finish_reason: Option<&str>) -> Option<String> {
+pub(super) fn map_openai_finish_reason_to_anthropic(finish_reason: Option<&str>) -> Option<String> {
     match finish_reason {
         Some("length") => Some("max_tokens".to_string()),
         Some("tool_calls" | "function_call") => Some("tool_use".to_string()),
-        Some("content_filter") => Some("stop_sequence".to_string()),
+        Some("content_filter") => Some("refusal".to_string()),
         Some(_) => Some("end_turn".to_string()),
         None => None,
     }
@@ -397,6 +411,22 @@ fn build_anthropic_content_from_openai_choice(
             "type": "text",
             "text": s.to_string()
         }));
+    } else if let Some(arr) = choice.message.content.as_ref().and_then(|c| c.as_array()) {
+        for part in arr {
+            let typ = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match typ {
+                "thinking" | "redacted_thinking" => content.push(part.clone()),
+                "text" => {
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        content.push(serde_json::json!({
+                            "type": "text",
+                            "text": t
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     if let Some(tool_calls) = &choice.message.tool_calls {
         for tc in tool_calls {

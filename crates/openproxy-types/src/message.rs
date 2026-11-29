@@ -394,13 +394,32 @@ pub fn sanitize_message_name(role: &str, name: Option<&str>) -> Option<String> {
     }
 }
 
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        String(String),
+        Vec(Vec<String>),
+    }
+
+    Option::<StringOrVec>::deserialize(deserializer).map(|opt| {
+        opt.map(|val| match val {
+            StringOrVec::String(s) => vec![s],
+            StringOrVec::Vec(v) => v,
+        })
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct OpenAIRequest {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub messages: Vec<OpenAIMessage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec", skip_serializing_if = "Option::is_none")]
     pub stop: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<serde_json::Value>>,
@@ -726,5 +745,22 @@ mod tests {
         let mut msg_spaces: OpenAIMessage = serde_json::from_value(json_spaces).unwrap();
         msg_spaces.sanitize_name();
         assert_eq!(msg_spaces.name, Some("My_Agent".into()));
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn test_openai_request_stop_string_array_null() {
+        let req_str: OpenAIRequest = serde_json::from_str(r#"{"model":"gpt-4","stop":"END"}"#).unwrap();
+        assert_eq!(req_str.stop, Some(vec!["END".to_string()]));
+
+        let req_arr: OpenAIRequest = serde_json::from_str(r#"{"model":"gpt-4","stop":["END","STOP"]}"#).unwrap();
+        assert_eq!(req_arr.stop, Some(vec!["END".to_string(), "STOP".to_string()]));
+
+        let req_null: OpenAIRequest = serde_json::from_str(r#"{"model":"gpt-4","stop":null}"#).unwrap();
+        assert_eq!(req_null.stop, None);
     }
 }

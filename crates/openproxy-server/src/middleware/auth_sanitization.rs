@@ -260,6 +260,32 @@ pub(crate) fn normalize_responses_tools(
 /// `handlers::responses::translate_responses_to_openai` but is
 /// invoked from `auth_middleware` so the routing layer can resolve
 /// the combo using the synthetic OpenAI payload.
+fn translate_responses_text_format_to_openai(
+    fmt: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let obj = fmt.as_object()?;
+    let kind = obj.get("type").and_then(serde_json::Value::as_str)?;
+    if kind != "json_schema" {
+        return Some(fmt);
+    }
+
+    let source = obj
+        .get("json_schema")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(obj);
+
+    let mut js = serde_json::Map::new();
+    for key in ["name", "description", "schema", "strict"] {
+        if let Some(val) = source.get(key) {
+            js.insert(key.to_string(), val.clone());
+        }
+    }
+    Some(serde_json::json!({
+        "type": "json_schema",
+        "json_schema": serde_json::Value::Object(js),
+    }))
+}
+
 pub(crate) fn translate_responses_to_openai(
     req: &openproxy_types::ResponsesRequest,
 ) -> openproxy_types::OpenAIRequest {
@@ -488,14 +514,21 @@ pub(crate) fn translate_responses_to_openai(
     let mut extra = req.extra.clone();
     extra.remove("input");
     extra.remove("max_output_tokens");
-    if let Some(reasoning) = extra.remove("reasoning")
-        && let Some(effort) = reasoning.get("effort").and_then(serde_json::Value::as_str)
-        && !extra.contains_key("reasoning_effort")
-    {
-        extra.insert(
-            "reasoning_effort".to_string(),
-            serde_json::Value::String(effort.to_string()),
-        );
+    if let Some(reasoning) = extra.remove("reasoning") {
+        if let Some(effort) = reasoning.get("effort").and_then(serde_json::Value::as_str)
+            && !extra.contains_key("reasoning_effort")
+        {
+            extra.insert(
+                "reasoning_effort".to_string(),
+                serde_json::Value::String(effort.to_string()),
+            );
+        }
+        if let Some(summary) = reasoning.get("summary")
+            && !summary.is_null()
+            && !extra.contains_key("reasoning_summary")
+        {
+            extra.insert("reasoning_summary".to_string(), summary.clone());
+        }
     }
     if let Some(instructions) = req.instructions.as_deref()
         && !instructions.is_empty()
@@ -504,6 +537,21 @@ pub(crate) fn translate_responses_to_openai(
             "instructions".to_string(),
             serde_json::Value::String(instructions.to_string()),
         );
+    }
+    if let Some(mut text_val) = extra.remove("text") {
+        if let Some(text_obj) = text_val.as_object_mut() {
+            if let Some(fmt) = text_obj.remove("format")
+                && !extra.contains_key("response_format")
+                && let Some(rf) = translate_responses_text_format_to_openai(fmt)
+            {
+                extra.insert("response_format".to_string(), rf);
+            }
+            if !text_obj.is_empty() {
+                extra.insert("text".to_string(), text_val);
+            }
+        } else {
+            extra.insert("text".to_string(), text_val);
+        }
     }
 
     openproxy_types::OpenAIRequest {

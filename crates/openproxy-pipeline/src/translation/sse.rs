@@ -386,7 +386,7 @@ impl<S> OpenAIToAnthropicSseStream<S> {
         let anthropic_stop = match finish_reason {
             "length" => "max_tokens",
             "tool_calls" | "function_call" => "tool_use",
-            "content_filter" => "stop_sequence",
+            "content_filter" => "refusal",
             _ => "end_turn",
         };
 

@@ -15,9 +15,23 @@ pub struct ImageGenerationRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_compression: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_identifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_images: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,9 +134,21 @@ pub struct ImageEditRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_compression: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -142,11 +168,43 @@ pub struct ImageData {
     pub revised_prompt: Option<String>,
 }
 
+/// Token usage breakdown returned by GPT Image models (`gpt-image-1`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ImageUsageInputTokensDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_tokens: Option<u32>,
+}
+
+/// Token usage reported in [`ImageGenerationResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ImageUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens_details: Option<ImageUsageInputTokensDetails>,
+}
+
 /// Response payload for image generation (`POST /v1/images/generations`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageGenerationResponse {
     pub created: i64,
     pub data: Box<[ImageData]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ImageUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
 }
 
 /// Async submit response from AI Horde `/generate/async` endpoint.
@@ -362,5 +420,109 @@ mod tests {
         let reserialized = serde_json::to_string(&status_res).expect("serialize status");
         assert!(reserialized.contains(r#""done":true"#));
         assert!(reserialized.contains(r#""worker_id":"worker_1""#));
+    }
+
+    #[test]
+    fn test_gpt_image_1_fields_serde() {
+        let gen_json = r#"{
+            "prompt": "a logo",
+            "model": "gpt-image-1",
+            "quality": "high",
+            "output_format": "webp",
+            "output_compression": 85,
+            "background": "transparent",
+            "moderation": "low"
+        }"#;
+        let gen_req: ImageGenerationRequest =
+            serde_json::from_str(gen_json).expect("deserialize gen");
+        assert_eq!(gen_req.output_format.as_deref(), Some("webp"));
+        assert_eq!(gen_req.output_compression, Some(85));
+        assert_eq!(gen_req.background.as_deref(), Some("transparent"));
+        assert_eq!(gen_req.moderation.as_deref(), Some("low"));
+        let gen_ser = serde_json::to_string(&gen_req).expect("serialize gen");
+        assert!(gen_ser.contains(r#""output_format":"webp""#));
+        assert!(gen_ser.contains(r#""output_compression":85"#));
+        assert!(gen_ser.contains(r#""background":"transparent""#));
+        assert!(gen_ser.contains(r#""moderation":"low""#));
+
+        let edit_json = r#"{
+            "prompt": "remove background",
+            "model": "gpt-image-1",
+            "quality": "medium",
+            "output_format": "png",
+            "output_compression": 90,
+            "background": "transparent",
+            "moderation": "auto"
+        }"#;
+        let edit_req: ImageEditRequest =
+            serde_json::from_str(edit_json).expect("deserialize edit");
+        assert_eq!(edit_req.quality.as_deref(), Some("medium"));
+        assert_eq!(edit_req.output_format.as_deref(), Some("png"));
+        assert_eq!(edit_req.output_compression, Some(90));
+        assert_eq!(edit_req.background.as_deref(), Some("transparent"));
+        assert_eq!(edit_req.moderation.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn test_image_generation_response_with_usage_and_metadata_serde() {
+        let json_str = r#"{
+            "created": 1713833628,
+            "data": [{"b64_json": "AAAA"}],
+            "background": "transparent",
+            "output_format": "png",
+            "quality": "high",
+            "size": "1024x1024",
+            "usage": {
+                "total_tokens": 100,
+                "input_tokens": 50,
+                "output_tokens": 50,
+                "input_tokens_details": {
+                    "text_tokens": 10,
+                    "image_tokens": 40
+                }
+            }
+        }"#;
+        let res: ImageGenerationResponse = serde_json::from_str(json_str).expect("deserialize");
+        assert_eq!(res.background.as_deref(), Some("transparent"));
+        assert_eq!(res.output_format.as_deref(), Some("png"));
+        assert_eq!(res.quality.as_deref(), Some("high"));
+        assert_eq!(res.size.as_deref(), Some("1024x1024"));
+        let usage = res.usage.as_ref().expect("usage present");
+        assert_eq!(usage.total_tokens, Some(100));
+        assert_eq!(usage.input_tokens, Some(50));
+        assert_eq!(usage.output_tokens, Some(50));
+        let details = usage.input_tokens_details.as_ref().expect("details present");
+        assert_eq!(details.text_tokens, Some(10));
+        assert_eq!(details.image_tokens, Some(40));
+
+        let serialized = serde_json::to_string(&res).expect("serialize");
+        assert!(serialized.contains(r#""input_tokens":50"#));
+        assert!(serialized.contains(r#""output_tokens":50"#));
+        assert!(serialized.contains(r#""background":"transparent""#));
+    }
+
+    #[test]
+    fn test_image_requests_safety_stream_and_input_fidelity_serde() {
+        let gen_json = r#"{
+            "prompt": "a sunset",
+            "model": "gpt-image-1",
+            "safety_identifier": "user_hash_123",
+            "stream": true,
+            "partial_images": 2
+        }"#;
+        let gen_req: ImageGenerationRequest =
+            serde_json::from_str(gen_json).expect("deserialize gen");
+        assert_eq!(gen_req.safety_identifier.as_deref(), Some("user_hash_123"));
+        assert_eq!(gen_req.stream, Some(true));
+        assert_eq!(gen_req.partial_images, Some(2));
+
+        let edit_json = r#"{
+            "prompt": "keep face",
+            "model": "gpt-image-1",
+            "input_fidelity": "high"
+        }"#;
+        let edit_req: ImageEditRequest =
+            serde_json::from_str(edit_json).expect("deserialize edit");
+        assert_eq!(edit_req.input_fidelity.as_deref(), Some("high"));
     }
 }

@@ -70,6 +70,10 @@ struct GeminiPartProbe {
     thought: Option<bool>,
     #[serde(default, rename = "functionCall")]
     function_call: Option<GeminiFunctionCallProbe>,
+    #[serde(default, rename = "thoughtSignature")]
+    thought_signature: Option<String>,
+    #[serde(default, rename = "thought_signature")]
+    thought_signature_snake: Option<String>,
 }
 
 /// Gemini usage counters. CamelCase and snake_case are separate fields on
@@ -94,6 +98,10 @@ struct GeminiUsageProbe {
     cached_tokens: Option<u64>,
     #[serde(default, rename = "cached_content_token_count")]
     cached_tokens_snake: Option<u64>,
+    #[serde(default, rename = "thoughtsTokenCount")]
+    thoughts_tokens: Option<u64>,
+    #[serde(default, rename = "thoughts_token_count")]
+    thoughts_tokens_snake: Option<u64>,
 }
 
 impl GeminiUsageProbe {
@@ -112,6 +120,10 @@ impl GeminiUsageProbe {
     fn cached(&self) -> Option<u64> {
         self.cached_tokens.or(self.cached_tokens_snake)
     }
+
+    fn thoughts(&self) -> Option<u64> {
+        self.thoughts_tokens.or(self.thoughts_tokens_snake)
+    }
 }
 
 /// Map a Gemini finishReason to an OpenAI finish_reason string.
@@ -119,8 +131,17 @@ fn map_gemini_finish_reason(reason: &str) -> String {
     match reason {
         "STOP" => "stop".to_string(),
         "MAX_TOKENS" => "length".to_string(),
-        "SAFETY" | "RECITATION" | "BLOCKLIST" => "content_filter".to_string(),
-        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => "tool_calls".to_string(),
+        "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "LANGUAGE" => "content_filter".to_string(),
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "TOO_MANY_TOOL_CALLS" => {
+            "tool_calls".to_string()
+        }
         _ => "stop".to_string(),
     }
 }
@@ -152,7 +173,11 @@ fn extract_gemini_usage_metadata(probe: &GeminiSseProbe) -> Option<&GeminiUsageP
 
 fn extract_gemini_parts(
     candidates: &[GeminiCandidateProbe],
-) -> (String, Option<String>, Vec<GeminiFunctionCallProbe>) {
+) -> (
+    String,
+    Option<String>,
+    Vec<(GeminiFunctionCallProbe, Option<String>)>,
+) {
     let mut content_parts = String::new();
     let mut reasoning_parts = String::new();
     let mut function_calls = Vec::new();
@@ -168,7 +193,11 @@ fn extract_gemini_parts(
                 }
             }
             if let Some(fc) = &part.function_call {
-                function_calls.push(fc.clone());
+                let sig = part
+                    .thought_signature
+                    .clone()
+                    .or_else(|| part.thought_signature_snake.clone());
+                function_calls.push((fc.clone(), sig));
             }
         }
     }
@@ -201,12 +230,14 @@ fn extract_gemini_usage_internal(usage_metadata: Option<&GeminiUsageProbe>) -> O
         && u.completion().is_none()
         && u.total().is_none()
         && u.cached().is_none()
+        && u.thoughts().is_none()
     {
         return None;
     }
+    let completion = u.completion().map(|c| c.saturating_add(u.thoughts().unwrap_or(0))).or_else(|| u.thoughts());
     Some(super::build_openai_usage(
         u.prompt(),
-        u.completion(),
+        completion,
         u.total(),
         u.cached()
             .map(|cached| openproxy_types::PromptTokensDetails {
@@ -217,13 +248,21 @@ fn extract_gemini_usage_internal(usage_metadata: Option<&GeminiUsageProbe>) -> O
 
 fn extract_gemini_usage(usage_metadata: Option<&GeminiUsageProbe>) -> Option<OpenAIUsage> {
     let u = usage_metadata?;
-    // Wire contract: only a complete observation is emitted. Partial usage
-    // metadata is dropped from the frame rather than emitting an `OpenAIUsage`
-    // of `0`s, which would corrupt downstream billing.
+    // Wire contract: only a complete observation is emitted (prompt + total + at least
+    // candidatesTokenCount or thoughtsTokenCount). Partial usage metadata without completion
+    // or thoughts is kept in internal usage_presence only, never fabricated on the wire.
+    let prompt = u.prompt()?;
+    let total = u.total()?;
+    let completion = match (u.completion(), u.thoughts()) {
+        (Some(c), Some(t)) => c.saturating_add(t),
+        (Some(c), None) => c,
+        (None, Some(t)) => t,
+        (None, None) => return None,
+    };
     Some(super::build_openai_usage(
-        Some(u.prompt()?),
-        Some(u.completion()?),
-        Some(u.total()?),
+        Some(prompt),
+        Some(completion),
+        Some(total),
         u.cached()
             .map(|cached| openproxy_types::PromptTokensDetails {
                 cached_tokens: Some(cached.try_into().unwrap_or(u32::MAX)),
@@ -254,6 +293,22 @@ pub fn parse_gemini_sse_line(
         super::SseDataOrDone::Skip => return Ok(None),
     };
 
+    if let Some(inline_err) = super::parse_inline_sse_error(payload) {
+        let provider = inline_err.provider.unwrap_or("gemini");
+        let class = crate::error_classification::classify_upstream_error(
+            inline_err.status_code,
+            inline_err.message,
+        );
+        return Err(openproxy_types::error::CoreError::upstream_error_classified(
+            inline_err.status_code,
+            provider,
+            model,
+            inline_err.message,
+            false,
+            class,
+        ));
+    }
+
     let probe: GeminiSseProbe = parse_provider_json(payload, "gemini")?;
 
     let candidates = extract_gemini_candidates(&probe);
@@ -266,7 +321,7 @@ pub fn parse_gemini_sse_line(
         .map(map_gemini_finish_reason);
 
     let mut delta_tool_calls = Vec::new();
-    for fc in function_calls {
+    for (fc, sig) in function_calls {
         let global_idx = *tool_call_index_counter;
         *tool_call_index_counter += 1;
         let call_id = fc
@@ -276,7 +331,7 @@ pub fn parse_gemini_sse_line(
             || "{}".to_string(),
             |a| serde_json::to_string(&a).unwrap_or_else(|_| "{}".to_string()),
         );
-        delta_tool_calls.push(json!({
+        let mut tc_val = json!({
             "index": global_idx,
             "id": call_id,
             "type": "function",
@@ -284,7 +339,13 @@ pub fn parse_gemini_sse_line(
                 "name": fc.name.unwrap_or_default(),
                 "arguments": args_str,
             }
-        }));
+        });
+        if let Some(sig) = sig
+            && let Some(obj) = tc_val.as_object_mut()
+        {
+            obj.insert("thought_signature".to_string(), json!(sig));
+        }
+        delta_tool_calls.push(tc_val);
     }
 
     // Synthesize tool_call if Gemini aborted with MALFORMED_FUNCTION_CALL
@@ -976,5 +1037,21 @@ mod tests {
         assert_eq!(tcs.len(), 1);
         assert_eq!(tcs[0]["function"]["name"], "weather_lookup");
         assert_eq!(chunk.stop_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn parse_gemini_inline_error_frame_returns_classified_upstream_error() {
+        let line = r#"data: {"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}"#;
+        let err = match parse_gemini_sse_line(line, "chunk-err", 0, "gemini-2.5-flash") {
+            Err(e) => e,
+            Ok(_) => panic!("inline error frame must fail instead of turning into liveness"),
+        };
+        assert_eq!(err.http_status(), 429);
+        let msg = err.to_string();
+        assert!(msg.contains("gemini"), "unexpected error string: {msg}");
+        assert!(
+            msg.contains("Resource has been exhausted"),
+            "unexpected error string: {msg}"
+        );
     }
 }

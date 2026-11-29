@@ -118,3 +118,49 @@ fn test_apply_responses_reasoning_and_tier_sets_include_for_muse() {
     assert_eq!(obj["reasoning"]["summary"], "auto");
     assert_eq!(obj["reasoning"]["effort"], "medium");
 }
+
+#[test]
+fn test_responses_formatter_preserves_max_output_tokens_and_reasoning_summary() {
+    use crate::formatting::test_helpers::{test_model, test_req};
+    use crate::formatting::TargetFormatter;
+    use openproxy_adapters::adapters::ProviderAdapterEnum;
+    use openproxy_types::OpenAIRequest;
+
+    let formatter = ResponsesFormatter;
+    let adapter = ProviderAdapterEnum::from_provider_id("codex").expect("codex adapter");
+    let model = test_model();
+
+    let mut extra = serde_json::Map::new();
+    extra.insert("reasoning_effort".to_string(), Value::String("high".to_string()));
+    extra.insert("reasoning_summary".to_string(), Value::String("concise".to_string()));
+
+    let openai_req = OpenAIRequest {
+        model: "gpt-5".to_string(),
+        messages: vec![OpenAIMessage {
+            role: "user".to_string(),
+            content: Some(Value::String("hi".to_string())),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            extra: serde_json::Map::new(),
+        }],
+        tools: None,
+        tool_choice: None,
+        user: None,
+        extra,
+        temperature: None,
+        max_tokens: Some(2048),
+        top_p: None,
+        top_k: None,
+        stream: false,
+        stop: None,
+    };
+    let pipeline_req = test_req(openai_req.clone());
+    let bytes = formatter
+        .format_request(&pipeline_req, &model, &openai_req.messages, false, &adapter)
+        .expect("format request");
+    let body: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(body["max_output_tokens"], json!(2048));
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert_eq!(body["reasoning"]["summary"], "concise");
+}

@@ -9,6 +9,8 @@ use openproxy_types::error::Result;
 #[derive(serde::Deserialize, Default)]
 struct AnthropicContentBlockDeltaProbe {
     #[serde(default)]
+    index: Option<u32>,
+    #[serde(default)]
     delta: Option<AnthropicDeltaProbe>,
 }
 
@@ -33,7 +35,15 @@ struct AnthropicDeltaProbe {
 #[derive(serde::Deserialize, Default)]
 struct AnthropicContentBlockStartProbe {
     #[serde(default)]
+    index: Option<u32>,
+    #[serde(default)]
     content_block: Option<AnthropicContentBlockProbe>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct AnthropicContentBlockStopProbe {
+    #[serde(default)]
+    index: Option<u32>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -167,18 +177,25 @@ fn translate_anthropic_content_block_delta(
     chunk_id: &str,
     created: u64,
     model: &str,
-    tool_use_acc: &mut Option<AnthropicToolUseAccumulator>,
+    tool_use_acc: &mut std::collections::HashMap<u32, AnthropicToolUseAccumulator>,
 ) -> Result<Option<UpstreamSseChunk>> {
     let probe: AnthropicContentBlockDeltaProbe =
         super::super::parse_provider_json(data_json, "anthropic")?;
+    let block_index = probe.index.unwrap_or(0);
     let delta = probe.delta.unwrap_or_default();
     let delta_type = delta.delta_type.as_deref().unwrap_or("");
 
     let chunk = match delta_type {
-        "input_json_delta" => tool_use_acc
-            .as_mut()
-            .map(|acc| handle_anthropic_input_json_delta(&delta, chunk_id, created, model, acc)),
+        "input_json_delta" => {
+            let acc_opt = if tool_use_acc.contains_key(&block_index) {
+                tool_use_acc.get_mut(&block_index)
+            } else {
+                tool_use_acc.values_mut().next()
+            };
+            acc_opt.map(|acc| handle_anthropic_input_json_delta(&delta, chunk_id, created, model, acc))
+        }
         "thinking_delta" => handle_anthropic_thinking_delta(&delta, chunk_id, created, model),
+        "signature_delta" => None,
         _ => handle_anthropic_text_delta(&delta, chunk_id, created, model),
     };
 
@@ -190,11 +207,12 @@ fn translate_anthropic_content_block_start(
     chunk_id: &str,
     created: u64,
     model: &str,
-    tool_use_acc: &mut Option<AnthropicToolUseAccumulator>,
+    tool_use_acc: &mut std::collections::HashMap<u32, AnthropicToolUseAccumulator>,
     tool_call_index_counter: &mut u32,
 ) -> Result<Option<UpstreamSseChunk>> {
     let probe: AnthropicContentBlockStartProbe =
         super::super::parse_provider_json(data_json, "anthropic")?;
+    let block_index = probe.index.unwrap_or(0);
     let block = probe.content_block.unwrap_or_default();
     let block_type = block.block_type.as_deref().unwrap_or("");
 
@@ -212,6 +230,7 @@ fn translate_anthropic_content_block_start(
     // (spec sends `{}` here; MiniMax may send the full object). Any later
     // `input_json_delta` fragments simply append — vendors that seed inline
     // do not also stream deltas for the same block.
+    let mut inline_args = String::new();
     if let Some(input) = block.input.as_ref()
         && let Ok(serialized) = serde_json::to_string(input)
         && !serialized.is_empty()
@@ -219,9 +238,11 @@ fn translate_anthropic_content_block_start(
         && serialized.len() <= MAX_TOOL_ARGUMENTS_BYTES
     {
         acc.arguments.push_str(&serialized);
+        inline_args = serialized;
     }
-    *tool_use_acc = Some(acc);
+    tool_use_acc.insert(block_index, acc);
 
+    let has_inline_args = !inline_args.is_empty();
     let chunk = serde_json::json!({
         "id": chunk_id,
         "object": "chat.completion.chunk",
@@ -236,7 +257,7 @@ fn translate_anthropic_content_block_start(
                     "type": "function",
                     "function": {
                         "name": name,
-                        "arguments": ""
+                        "arguments": inline_args
                     }
                 }]
             },
@@ -250,7 +271,7 @@ fn translate_anthropic_content_block_start(
         "type": "function",
         "function": {
             "name": name,
-            "arguments": ""
+            "arguments": inline_args
         }
     });
 
@@ -263,7 +284,7 @@ fn translate_anthropic_content_block_start(
         stop_reason: None,
         delta_reasoning: None,
         delta_tool_calls: vec![tool_call_obj],
-        has_content: false,
+        has_content: has_inline_args,
     }))
 }
 
@@ -272,7 +293,7 @@ pub fn translate_anthropic_sse_event(
     chunk_id: &str,
     created: u64,
     model: &str,
-    tool_use_acc: &mut Option<AnthropicToolUseAccumulator>,
+    tool_use_acc: &mut std::collections::HashMap<u32, AnthropicToolUseAccumulator>,
     tool_call_index_counter: &mut u32,
 ) -> Result<Option<UpstreamSseChunk>> {
     let Some((event_type, data_json)) = payload.split_once('\n') else {
@@ -297,7 +318,18 @@ pub fn translate_anthropic_sse_event(
             tool_call_index_counter,
         ),
         "content_block_stop" => {
-            *tool_use_acc = None;
+            if let Ok(stop_probe) =
+                super::super::parse_provider_json::<AnthropicContentBlockStopProbe, _>(
+                    data_json,
+                    "anthropic",
+                )
+            {
+                if let Some(idx) = stop_probe.index {
+                    tool_use_acc.remove(&idx);
+                } else {
+                    tool_use_acc.clear();
+                }
+            }
             Ok(None)
         }
         "message" => translate_anthropic_full_message(data_json, chunk_id, created, model),
@@ -423,7 +455,7 @@ mod tests {
             "chatcmpl-1",
             1_700_000_000,
             "claude-opus-5-5",
-            &mut None,
+            &mut std::collections::HashMap::new(),
             &mut 0,
         )
     }
@@ -557,7 +589,7 @@ mod tests {
     /// not silently empty.
     #[test]
     fn tool_use_with_inline_input_seeds_arguments() {
-        let mut acc: Option<AnthropicToolUseAccumulator> = None;
+        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
         let mut counter = 0u32;
         let payload = format!(
             "{}\n{}",
@@ -575,7 +607,7 @@ mod tests {
         .expect("content_block_start must translate")
         .expect("tool_use start must emit a chunk");
         assert!(!chunk.done);
-        let acc = acc.expect("tool_use accumulator must be created");
+        let acc = acc.values().next().expect("tool_use accumulator must be created");
         assert_eq!(acc.arguments, r#"{"code":"print(1)"}"#);
     }
 
@@ -584,7 +616,7 @@ mod tests {
     /// fragments own the arguments string.
     #[test]
     fn tool_use_with_empty_inline_input_stays_empty() {
-        let mut acc: Option<AnthropicToolUseAccumulator> = None;
+        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
         let mut counter = 0u32;
         let payload = format!(
             "{}\n{}",
@@ -600,7 +632,7 @@ mod tests {
             &mut counter,
         )
         .expect("content_block_start must translate");
-        let acc = acc.expect("tool_use accumulator must be created");
+        let acc = acc.values().next().expect("tool_use accumulator must be created");
         assert!(acc.arguments.is_empty());
     }
 
@@ -610,7 +642,7 @@ mod tests {
     /// never a silent `Ok(None)` drop.
     #[test]
     fn whole_message_event_produces_done_chunk() {
-        let mut acc: Option<AnthropicToolUseAccumulator> = None;
+        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
         let mut counter = 0u32;
         let payload = format!(
             "{}\n{}",
@@ -642,7 +674,7 @@ mod tests {
     /// `base_resp` + `content`). The message branch must still translate it.
     #[test]
     fn whole_message_without_type_tag_produces_done_chunk() {
-        let mut acc: Option<AnthropicToolUseAccumulator> = None;
+        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
         let mut counter = 0u32;
         let payload = format!(
             "{}\n{}",
@@ -668,7 +700,7 @@ mod tests {
     /// a silently dropped `Ok(None)`.
     #[test]
     fn error_event_surfaces_failure() {
-        let mut acc: Option<AnthropicToolUseAccumulator> = None;
+        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
         let mut counter = 0u32;
         let payload = format!(
             "{}\n{}",

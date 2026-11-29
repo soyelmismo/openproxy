@@ -64,6 +64,7 @@ fn test_gemini_to_openai_standard() {
             candidates_token_count: 20,
             total_token_count: 30,
             cached_content_token_count: None,
+            thoughts_token_count: None,
         }),
         response: None,
     };
@@ -361,3 +362,117 @@ fn test_openai_to_gemini_max_completion_tokens_fallback() {
     );
 }
 mod systemone;
+
+#[test]
+fn test_response_format_json_object() {
+    let mut extra = serde_json::Map::new();
+    extra.insert("response_format".to_string(), json!({"type": "json_object"}));
+    let req = openproxy_types::OpenAIRequest {
+        model: "gemini-2.5-flash".into(),
+        extra,
+        ..Default::default()
+    };
+    let gemini_req = openai_to_gemini_with_model(&req, &[], Some("gemini-2.5-flash"));
+    let val = serde_json::to_value(&gemini_req).unwrap();
+    assert_eq!(
+        val["generationConfig"]["responseMimeType"],
+        json!("application/json")
+    );
+    assert!(val["generationConfig"].get("responseSchema").is_none());
+}
+
+#[test]
+fn test_response_format_json_schema_cleaned() {
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "response_format".to_string(),
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "x",
+                "strict": true,
+                "schema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string"}
+                    },
+                    "additionalProperties": false
+                }
+            }
+        }),
+    );
+    let req = openproxy_types::OpenAIRequest {
+        model: "gemini-2.5-flash".into(),
+        extra,
+        ..Default::default()
+    };
+    let gemini_req = openai_to_gemini_with_model(&req, &[], Some("gemini-2.5-flash"));
+    let val = serde_json::to_value(&gemini_req).unwrap();
+    assert_eq!(
+        val["generationConfig"]["responseMimeType"],
+        json!("application/json")
+    );
+    let schema = &val["generationConfig"]["responseSchema"];
+    assert!(schema.is_object(), "responseSchema must be present");
+    assert!(
+        schema.get("$schema").is_none(),
+        "$schema must be stripped by clean_json_schema"
+    );
+    assert!(
+        schema.get("additionalProperties").is_none(),
+        "additionalProperties must be stripped by clean_json_schema"
+    );
+    assert_eq!(schema["properties"]["a"]["type"], json!("string"));
+}
+
+#[test]
+fn test_response_format_text_omits_fields() {
+    let mut extra = serde_json::Map::new();
+    extra.insert("response_format".to_string(), json!({"type": "text"}));
+    let req = openproxy_types::OpenAIRequest {
+        model: "gemini-2.5-flash".into(),
+        extra,
+        ..Default::default()
+    };
+    let gemini_req = openai_to_gemini_with_model(&req, &[], Some("gemini-2.5-flash"));
+    let val = serde_json::to_value(&gemini_req).unwrap();
+    assert!(val["generationConfig"].get("responseMimeType").is_none());
+    assert!(val["generationConfig"].get("responseSchema").is_none());
+}
+
+#[test]
+fn test_gemini_function_calling_mode_uppercase_thoughts_token_and_signature() {
+    let mode_json = serde_json::to_string(&GeminiFunctionCallingMode::Auto).unwrap();
+    assert_eq!(mode_json, "\"AUTO\"");
+    let mode_any = serde_json::to_string(&GeminiFunctionCallingMode::Any).unwrap();
+    assert_eq!(mode_any, "\"ANY\"");
+
+    let resp_json = r#"{
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{
+                    "functionCall": {"name": "get_weather", "args": {"city": "NYC"}},
+                    "thoughtSignature": "sig_roundtrip_123"
+                }]
+            },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 5,
+            "totalTokenCount": 20,
+            "thoughtsTokenCount": 5
+        }
+    }"#;
+    let resp: GeminiResponse = serde_json::from_str(resp_json).unwrap();
+    assert_eq!(resp.usage_metadata.as_ref().unwrap().thoughts_token_count, Some(5));
+    let openai_resp = gemini_to_openai(&resp);
+    let tc = &openai_resp.choices[0].message.tool_calls.as_ref().unwrap()[0];
+    assert_eq!(tc["thought_signature"], "sig_roundtrip_123");
+    let usage = openai_resp.usage.unwrap();
+    assert_eq!(usage.prompt_tokens, 10);
+    assert_eq!(usage.completion_tokens, 10);
+    assert_eq!(usage.total_tokens, 20);
+}

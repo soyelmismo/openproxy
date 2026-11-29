@@ -259,3 +259,30 @@ fn test_consolidate_image_targets_merges_horde_same_account() {
     assert_eq!(consolidated[1].provider.as_str(), "openai");
     assert_eq!(consolidated[1].upstream_model, "dall-e-3");
 }
+
+#[test]
+fn test_dispatch_horde_img2img_selects_image_array_before_mask() {
+    let body = crate::images::multipart::ParsedImageMultipartBody {
+        model_name: "SDXL 1.0".into(),
+        files: vec![
+            crate::images::multipart::MultipartFile {
+                name: "mask".into(),
+                file_name: "mask.png".into(),
+                content_type: "image/png".into(),
+                bytes: bytes::Bytes::from_static(b"mask-bytes"),
+            },
+            crate::images::multipart::MultipartFile {
+                name: "image[]".into(),
+                file_name: "source.png".into(),
+                content_type: "image/png".into(),
+                bytes: bytes::Bytes::from_static(b"source-bytes"),
+            },
+        ],
+        form_fields: vec![("prompt".into(), "edit".into())],
+    };
+
+    let selected = crate::images::multipart_exec::select_horde_source_image(&body)
+        .expect("should select source image");
+    assert_eq!(selected.name, "image[]");
+    assert_eq!(&selected.bytes[..], b"source-bytes");
+}

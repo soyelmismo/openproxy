@@ -126,7 +126,7 @@ fn anthropic_tool_use_full_stream_simulation() {
     let mut current_event = None;
     let mut chunks = Vec::new();
     let mut chunk_idx = 0;
-    let mut tool_use_acc: Option<AnthropicToolUseAccumulator> = None;
+    let mut tool_use_acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
     let mut tool_call_index_counter: u32 = 0;
     let mut acc = crate::sse_accumulator::ResponseAccumulator::new();
 
@@ -206,7 +206,7 @@ async fn sse_translation_isolates_parallel_requests() {
         joins.spawn(async move {
             let chunk_id = format!("chatcmpl-{i}");
             let model = format!("claude-isolated-{i}");
-            let mut tool_use_acc: Option<AnthropicToolUseAccumulator> = None;
+            let mut tool_use_acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
             let mut tool_call_index_counter: u32 = 0;
 
             // All tasks race at once rather than running sequentially.

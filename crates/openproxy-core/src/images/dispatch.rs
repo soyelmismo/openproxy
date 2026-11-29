@@ -309,11 +309,18 @@ pub async fn execute_image_generation(
             crate::unary::serialize_recorded_bodies(true, &req, &parsed_response);
         let delivered_images =
             super::multipart::effective_delivered_images(Some(images), parsed_response.data.len());
+        let (prompt_tokens, completion_tokens) = match parsed_response.usage.as_ref() {
+            Some(u) if u.input_tokens.is_some() || u.output_tokens.is_some() => (
+                u.input_tokens.or(delivered_images),
+                u.output_tokens,
+            ),
+            _ => (delivered_images, None),
+        };
         // `effective_delivered_images` already returns Option<u32>.
         let args = UnaryUsageArgs::from_target(target, EndpointKind::Image, status_code, total_ms)
             .with_request_id(request_id)
             .with_api_key_id(api_key_id)
-            .with_tokens(delivered_images, None)
+            .with_tokens(prompt_tokens, completion_tokens)
             .with_json(req_json, resp_json);
         // The debit rides on this row; persist it before releasing the key.
         credit.settle_quoted(db_pool, &args, bound.as_ref()).await?;

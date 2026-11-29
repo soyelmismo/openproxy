@@ -247,9 +247,16 @@ fn image_request(model: &str, images: u32) -> ImageGenerationRequest {
         n: Some(images),
         quality: None,
         response_format: None,
+        output_format: None,
+        output_compression: None,
+        background: None,
+        moderation: None,
         size: None,
         style: None,
         user: None,
+        safety_identifier: None,
+        stream: None,
+        partial_images: None,
         aspect_ratio: None,
         seed: None,
         negative_prompt: None,
@@ -267,6 +274,7 @@ fn system_one_request(model: &str) -> SystemOneRequest {
 
 fn audio_body(model: &str, bytes: Vec<u8>) -> ParsedAudioBody {
     ParsedAudioBody {
+        endpoint: crate::audio::AudioEndpointKind::Transcription,
         model_name: model.to_string(),
         file_bytes: Bytes::from(bytes),
         file_name: "clip.wav".to_string(),

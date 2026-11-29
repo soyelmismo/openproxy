@@ -59,6 +59,7 @@ impl GeminiEmbedTask {
 /// One entry of the `requests` array Gemini expects.
 #[derive(Debug, Clone, serde::Serialize)]
 struct GeminiEmbedRequest {
+    model: String,
     content: GeminiContent,
     #[serde(rename = "taskType")]
     task_type: &'static str,
@@ -178,7 +179,13 @@ pub fn serialize_gemini_embedding_request(
                 ));
             }
         };
+        let model_path = if upstream_model.starts_with("models/") {
+            upstream_model.to_string()
+        } else {
+            format!("models/{upstream_model}")
+        };
         requests.push(GeminiEmbedRequest {
+            model: model_path,
             content: item_to_content(&parts)?,
             task_type: task.as_str(),
             output_dimensionality,
@@ -298,6 +305,7 @@ mod tests {
 
         let requests = val["requests"].as_array().unwrap();
         assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["model"], "models/gemini-embedding-2");
         assert_eq!(requests[0]["taskType"], "RETRIEVAL_QUERY");
         assert_eq!(requests[0]["outputDimensionality"], 768);
         assert_eq!(requests[0]["content"]["role"], "user");

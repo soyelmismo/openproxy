@@ -559,3 +559,107 @@ fn text_only_message_still_collapses_to_a_string() {
         json!([{"type": "input_text", "text": "just text"}])
     );
 }
+
+#[test]
+fn responses_formatter_translates_response_format_json_schema_and_json_object() {
+    use crate::formatting::test_helpers::{test_model, test_req};
+    use crate::formatting::{ResponsesFormatter, TargetFormatter};
+    use openproxy_adapters::adapters::ProviderAdapterEnum;
+    use openproxy_types::{ModelId, OpenAIRequest};
+
+    let formatter = ResponsesFormatter;
+    let adapter = ProviderAdapterEnum::from_provider_id("codex").expect("codex adapter");
+    let mut model = test_model();
+    model.model_id = ModelId::new("gpt-5");
+
+    let mut extra_schema = serde_json::Map::new();
+    extra_schema.insert(
+        "response_format".to_string(),
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "strict": true,
+                "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+            }
+        }),
+    );
+    let openai_req = OpenAIRequest {
+        model: "gpt-5".to_string(),
+        messages: media_user(json!("hi")),
+        tools: None,
+        tool_choice: None,
+        user: None,
+        extra: extra_schema,
+        temperature: None,
+        max_tokens: None,
+        top_p: None,
+        top_k: None,
+        stream: false,
+        stop: None,
+    };
+    let pipeline_req = test_req(openai_req.clone());
+    let bytes = formatter
+        .format_request(&pipeline_req, &model, &openai_req.messages, false, &adapter)
+        .expect("format json_schema");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert!(body.get("response_format").is_none());
+    assert_eq!(
+        body["text"]["format"],
+        json!({
+            "type": "json_schema",
+            "name": "answer",
+            "strict": true,
+            "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+        })
+    );
+
+    let mut openai_req_obj = openai_req;
+    openai_req_obj.extra.insert(
+        "response_format".to_string(),
+        json!({ "type": "json_object" }),
+    );
+    let pipeline_req_obj = test_req(openai_req_obj.clone());
+    let bytes_obj = formatter
+        .format_request(&pipeline_req_obj, &model, &openai_req_obj.messages, false, &adapter)
+        .expect("format json_object");
+    let body_obj: serde_json::Value = serde_json::from_slice(&bytes_obj).expect("json");
+    assert!(body_obj.get("response_format").is_none());
+    assert_eq!(body_obj["text"]["format"], json!({ "type": "json_object" }));
+}
+
+#[test]
+fn test_responses_formatter_maps_max_completion_tokens_and_stop() {
+    let adapter = ProviderAdapterEnum::NvidiaNim(Box::new(NvidiaNimAdapter::new()));
+    let mut extra = serde_json::Map::new();
+    extra.insert("max_completion_tokens".into(), json!(2048));
+
+    let messages = vec![OpenAIMessage {
+        role: "user".into(),
+        content: Some(json!("Hello")),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+        extra: Default::default(),
+    }];
+
+    let req = test_req(OpenAIRequest {
+        model: "gpt-4o".into(),
+        messages: messages.clone(),
+        stop: Some(vec!["END".into()]),
+        extra,
+        ..Default::default()
+    });
+
+    let mut model = test_model();
+    model.target_format = TargetFormat::Responses;
+
+    let formatted = ResponsesFormatter
+        .format_request(&req, &model, &messages, false, &adapter)
+        .expect("formatted");
+    let val: Value = serde_json::from_slice(&formatted).unwrap();
+
+    assert!(val.get("max_completion_tokens").is_none());
+    assert_eq!(val.get("max_output_tokens").and_then(Value::as_u64), Some(2048));
+    assert_eq!(val.get("stop"), Some(&json!(["END"])));
+}

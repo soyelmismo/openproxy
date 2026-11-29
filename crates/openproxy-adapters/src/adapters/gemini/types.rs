@@ -148,6 +148,24 @@ pub struct GeminiGenerationConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub thinking_config: Option<GeminiThinkingConfig>,
+    #[serde(
+        default,
+        rename = "responseMimeType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response_mime_type: Option<String>,
+    #[serde(
+        default,
+        rename = "responseSchema",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response_schema: Option<serde_json::Value>,
+    #[serde(
+        default,
+        rename = "responseJsonSchema",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response_json_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
@@ -173,7 +191,7 @@ pub struct GeminiTool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "UPPERCASE")]
 pub enum GeminiFunctionCallingMode {
     Auto,
     None,
@@ -247,4 +265,6 @@ pub struct GeminiUsageMetadata {
     pub total_token_count: u32,
     #[serde(rename = "cachedContentTokenCount", default)]
     pub cached_content_token_count: Option<u32>,
+    #[serde(rename = "thoughtsTokenCount", default)]
+    pub thoughts_token_count: Option<u32>,
 }

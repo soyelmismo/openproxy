@@ -92,8 +92,39 @@ pub fn openai_to_anthropic(
         (0, None)
     };
 
+    let thinking_active = thinking_val.is_some();
     if let Some(tv) = thinking_val {
         extra.insert("thinking".to_string(), tv);
+    }
+
+    if let Some(effort) = effort_opt
+        && matches!(effort, "low" | "medium" | "high" | "max")
+    {
+        match extra.get_mut("output_config").and_then(|v| v.as_object_mut()) {
+            Some(oc) => {
+                oc.entry("effort".to_string()).or_insert_with(|| json!(effort));
+            }
+            None => {
+                extra.insert("output_config".to_string(), json!({ "effort": effort }));
+            }
+        }
+    }
+
+    let rf_opt = req
+        .extra
+        .get("response_format")
+        .or_else(|| req.extra.get("text").and_then(|t| t.get("format")));
+    if let Some(rf) = rf_opt
+        && let Some(format) = translate_openai_response_format_to_anthropic(rf)
+    {
+        match extra.get_mut("output_config").and_then(|v| v.as_object_mut()) {
+            Some(oc) => {
+                oc.entry("format".to_string()).or_insert(format);
+            }
+            None => {
+                extra.insert("output_config".to_string(), json!({ "format": format }));
+            }
+        }
     }
 
     let base_max_tokens = req
@@ -111,14 +142,22 @@ pub fn openai_to_anthropic(
         base_max_tokens
     };
 
+    let (temperature, top_p, top_k) = if thinking_active {
+        let temp = req.temperature.filter(|&t| (t - 1.0).abs() < f32::EPSILON);
+        let tp = req.top_p.filter(|&p| (0.95..=1.0).contains(&p));
+        (temp, tp, None)
+    } else {
+        (req.temperature, req.top_p, req.top_k)
+    };
+
     AnthropicRequest {
         model: override_model.to_string(),
         messages: conversation,
         max_tokens: effective_max_tokens,
         system,
-        temperature: req.temperature,
-        top_p: req.top_p,
-        top_k: req.top_k,
+        temperature,
+        top_p,
+        top_k,
         stop_sequences: req.stop.clone(),
         tools,
         tool_choice: req
@@ -131,6 +170,35 @@ pub fn openai_to_anthropic(
             .map(|u| serde_json::json!({ "user_id": u })),
         stream: override_stream,
         extra,
+    }
+}
+
+fn translate_openai_response_format_to_anthropic(
+    rf: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let obj = rf.as_object()?;
+    let kind = obj.get("type").and_then(|v| v.as_str())?;
+    match kind {
+        "json_schema" => {
+            let schema = obj
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .or_else(|| obj.get("schema"))
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object" }));
+            Some(json!({
+                "type": "json_schema",
+                "schema": schema
+            }))
+        }
+        // Anthropic output_config.format does not have a bare `json_object` variant;
+        // mapping it to a generic object json_schema forces valid JSON output and
+        // activates the structured-outputs beta header automatically.
+        "json_object" => Some(json!({
+            "type": "json_schema",
+            "schema": { "type": "object" }
+        })),
+        _ => None,
     }
 }
 
@@ -501,14 +569,25 @@ fn build_anthropic_conversation(
 /// The `function` and `name` fields are required: MiniMax rejects a tool with an
 /// empty name with `(2013)`.
 fn translate_openai_tool_to_anthropic(tool: &serde_json::Value) -> Option<serde_json::Value> {
-    let function = tool.get("function")?;
-    let name = function.get("name").and_then(|v| v.as_str())?;
+    if let Some(tool_type) = tool.get("type").and_then(|v| v.as_str())
+        && tool_type != "function"
+        && tool.get("name").and_then(|v| v.as_str()).is_some_and(|n| !n.is_empty())
+    {
+        return Some(tool.clone());
+    }
+
+    let source = tool.get("function").unwrap_or(tool);
+    let name = source.get("name").and_then(|v| v.as_str())?;
     if name.is_empty() {
         return None;
     }
-    let description = function.get("description").and_then(|v| v.as_str());
+    let description = source.get("description").and_then(|v| v.as_str());
     // Anthropic requires input_schema to be a present, valid schema object.
-    let input_schema = function.get("parameters").cloned().unwrap_or(json!({}));
+    let input_schema = source
+        .get("input_schema")
+        .or_else(|| source.get("parameters"))
+        .cloned()
+        .unwrap_or(json!({}));
     Some(json!({
         "name": name,
         "description": description,

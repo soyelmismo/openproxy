@@ -247,6 +247,11 @@ pub(crate) async fn poll_horde_image_generation(
     Ok(ImageGenerationResponse {
         created,
         data: data.into_boxed_slice(),
+        usage: None,
+        background: None,
+        output_format: None,
+        quality: None,
+        size: None,
     })
 }
 

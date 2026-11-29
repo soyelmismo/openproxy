@@ -114,7 +114,7 @@ pub fn parse_sse_stream_to_openai_response_with_presence(
         }
         TargetFormat::Anthropic => {
             let mut current_event_type: Option<String> = None;
-            let mut tool_use_acc: Option<crate::sse::AnthropicToolUseAccumulator> = None;
+            let mut tool_use_acc: std::collections::HashMap<u32, crate::sse::AnthropicToolUseAccumulator> = std::collections::HashMap::new();
             let mut tool_call_index_counter = 0u32;
 
             for line in body_str.lines() {

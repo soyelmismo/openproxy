@@ -13,6 +13,7 @@ pub const USAGE_RECENT_MAX_SINCE_ID: i64 = i64::MAX / 2;
 pub struct ClientWsMessage {
     #[serde(rename = "type")]
     pub msg_type: String,
+    #[serde(alias = "cursor")]
     pub since_id: Option<i64>,
 }
 
@@ -570,5 +571,23 @@ mod tests {
         assert!(is_allowed_origin("http://localhost:3000", "localhost:8787"));
         assert!(is_allowed_origin("http://127.0.0.1:8000", "127.0.0.1:8787"));
         assert!(!is_allowed_origin("http://example.com", ""));
+    }
+
+    #[test]
+    fn test_client_ws_message_deserializes_cursor_and_since_id() {
+        let with_since_id: ClientWsMessage =
+            serde_json::from_str(r#"{"type":"subscribe","since_id":42}"#).unwrap();
+        assert_eq!(with_since_id.msg_type, "subscribe");
+        assert_eq!(with_since_id.since_id, Some(42));
+
+        let with_cursor: ClientWsMessage =
+            serde_json::from_str(r#"{"type":"subscribe","cursor":99}"#).unwrap();
+        assert_eq!(with_cursor.msg_type, "subscribe");
+        assert_eq!(with_cursor.since_id, Some(99));
+
+        let without_cursor: ClientWsMessage =
+            serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
+        assert_eq!(without_cursor.msg_type, "ping");
+        assert_eq!(without_cursor.since_id, None);
     }
 }

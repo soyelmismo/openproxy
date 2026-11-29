@@ -46,6 +46,8 @@ macro_rules! define_provider_adapter { ( pub enum ProviderAdapterEnum { builtins
             pub fn build_chat_url(&self, target_format: openproxy_types::TargetFormat, model: &openproxy_types::ModelId) -> String { __dispatch_adapter!(self, inner => inner.build_chat_url(target_format, model)) }
             pub fn build_chat_url_for_account(&self, target_format: openproxy_types::TargetFormat, model: &openproxy_types::ModelId, account_label: &str) -> String { __dispatch_adapter!(self, inner => inner.build_chat_url_for_account(target_format, model, account_label)) }
             pub fn build_transcription_url(&self) -> String { __dispatch_adapter!(self, inner => inner.build_transcription_url()) }
+            pub fn build_translation_url(&self) -> String { __dispatch_adapter!(self, inner => inner.build_translation_url()) }
+            pub fn build_speech_url(&self) -> String { __dispatch_adapter!(self, inner => inner.build_speech_url()) }
             pub fn build_embeddings_url(&self, model: &openproxy_types::ModelId) -> String { __dispatch_adapter!(self, inner => inner.build_embeddings_url(model)) }
             pub fn format_embedding_request(&self, target_format: TargetFormat, req: &openproxy_types::embeddings::EmbeddingRequest, upstream_model: &str) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError> {
                 __dispatch_adapter!(self, inner => inner.format_embedding_request(target_format, req, upstream_model)) }
@@ -91,6 +93,8 @@ macro_rules! define_provider_adapter { ( pub enum ProviderAdapterEnum { builtins
             fn build_chat_url(&self, target_format: openproxy_types::TargetFormat, model: &openproxy_types::ModelId) -> String { self.build_chat_url(target_format, model) }
             fn build_chat_url_for_account(&self, target_format: openproxy_types::TargetFormat, model: &openproxy_types::ModelId, account_label: &str) -> String { self.build_chat_url_for_account(target_format, model, account_label) }
             fn build_transcription_url(&self) -> String { self.build_transcription_url() }
+            fn build_translation_url(&self) -> String { self.build_translation_url() }
+            fn build_speech_url(&self) -> String { self.build_speech_url() }
             fn build_embeddings_url(&self, model: &openproxy_types::ModelId) -> String { self.build_embeddings_url(model) }
             fn format_embedding_request(&self, target_format: openproxy_types::TargetFormat, req: &openproxy_types::embeddings::EmbeddingRequest, upstream_model: &str) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError> { self.format_embedding_request(target_format, req, upstream_model) }
             fn translate_embedding_response(&self, response_body: serde_json::Value) -> std::result::Result<openproxy_types::embeddings::EmbeddingResponse, openproxy_types::error::CoreError> { self.translate_embedding_response(response_body) }

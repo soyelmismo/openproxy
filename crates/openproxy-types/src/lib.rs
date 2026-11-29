@@ -54,7 +54,8 @@ pub use endpoint::EndpointKind;
 pub mod images;
 pub use images::{
     HordeAsyncSubmitResponse, HordeCheckResponse, HordeGenerationItem, HordeStatusResponse,
-    ImageData, ImageEditRequest, ImageGenerationRequest, ImageGenerationResponse,
+    ImageData, ImageEditRequest, ImageGenerationRequest, ImageGenerationResponse, ImageUsage,
+    ImageUsageInputTokensDetails,
 };
 pub mod embeddings;
 pub use embeddings::{

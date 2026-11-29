@@ -97,8 +97,24 @@ impl TargetFormatter for ResponsesFormatter {
         {
             obj.insert("tool_choice".to_string(), choice);
         }
+        if let Some(stop) = &req.openai_request.stop
+            && !stop.is_empty()
+            && !obj.contains_key("stop")
+        {
+            obj.insert("stop".to_string(), json!(stop));
+        }
 
+        let max_completion_tokens_fallback = obj
+            .get("max_completion_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
         strip_responses_disallowed_keys(&mut obj);
+        if let Some(m) = req.openai_request.max_tokens.or(max_completion_tokens_fallback)
+            && !obj.contains_key("max_output_tokens")
+        {
+            obj.insert("max_output_tokens".to_string(), json!(m));
+        }
+        apply_responses_text_format(&mut obj);
         apply_responses_reasoning_and_tier(&mut obj, effort_from_model);
 
         if obj
@@ -223,11 +239,53 @@ pub(crate) fn strip_responses_disallowed_keys(obj: &mut serde_json::Map<String, 
     }
 }
 
+pub(crate) fn normalize_responses_text_format(fmt: Value) -> Option<Value> {
+    let obj = fmt.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return Some(fmt);
+    }
+
+    let source = obj
+        .get("json_schema")
+        .and_then(Value::as_object)
+        .unwrap_or(obj);
+
+    let mut out = serde_json::Map::new();
+    out.insert("type".to_string(), Value::String("json_schema".to_string()));
+    for key in ["name", "description", "schema", "strict"] {
+        if let Some(value) = source.get(key) {
+            out.insert(key.to_string(), value.clone());
+        }
+    }
+    out.entry("name".to_string())
+        .or_insert_with(|| Value::String("response".to_string()));
+    out.entry("schema".to_string())
+        .or_insert_with(|| json!({ "type": "object" }));
+    Some(Value::Object(out))
+}
+
+pub(crate) fn apply_responses_text_format(obj: &mut serde_json::Map<String, Value>) {
+    if let Some(fmt) = obj.remove("response_format")
+        && let Some(format) = normalize_responses_text_format(fmt)
+    {
+        if obj.contains_key("text") {
+            if let Some(text) = obj.get_mut("text").and_then(Value::as_object_mut) {
+                text.entry("format".to_string()).or_insert(format);
+            }
+        } else {
+            obj.insert("text".to_string(), json!({ "format": format }));
+        }
+    }
+}
+
 pub(crate) fn apply_responses_reasoning_and_tier(
     obj: &mut serde_json::Map<String, Value>,
     effort_from_model: Option<&'static str>,
 ) {
     let effort_val = obj.remove("reasoning_effort");
+    let summary_val = obj.remove("reasoning_summary");
+    let summary = summary_val
+        .unwrap_or_else(|| Value::String("auto".to_string()));
     let effort = effort_val
         .as_ref()
         .and_then(|v| v.as_str())
@@ -238,7 +296,7 @@ pub(crate) fn apply_responses_reasoning_and_tier(
             "reasoning".to_string(),
             json!({
                 "effort": effort,
-                "summary": "auto"
+                "summary": summary
             }),
         );
     }
@@ -259,7 +317,7 @@ pub(crate) fn apply_responses_reasoning_and_tier(
                 "reasoning".to_string(),
                 json!({
                     "effort": eff,
-                    "summary": "auto"
+                    "summary": summary
                 }),
             );
         }

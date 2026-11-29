@@ -13,8 +13,16 @@ use openproxy_types::{CoreError, EndpointKind, Result, ids::ApiKeyId};
 
 use crate::routing::{self, RoutingPlan};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AudioEndpointKind {
+    #[default]
+    Transcription,
+    Translation,
+}
+
 #[derive(Clone, Debug)]
 pub struct ParsedAudioBody {
+    pub endpoint: AudioEndpointKind,
     pub model_name: String,
     pub file_bytes: Bytes,
     pub file_name: String,
@@ -27,6 +35,24 @@ pub struct AudioTranscriptionResponse {
     pub content_type: String,
     pub body_bytes: Bytes,
 }
+
+/// Request payload for Text-to-Speech (`POST /v1/audio/speech`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SpeechRequest {
+    pub model: String,
+    pub input: String,
+    pub voice: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_format: Option<String>,
+}
+
+pub type AudioSpeechResponse = AudioTranscriptionResponse;
 
 pub use crate::unary::{
     UnaryCharge, UnaryCreditLease, UnaryTarget as AudioTargets, UnaryTarget, UnaryUsageArgs,
@@ -95,7 +121,10 @@ async fn dispatch_single_transcribe(
     target: &crate::unary::AudioTarget,
     parsed_body: &ParsedAudioBody,
 ) -> Result<AudioTranscriptionResponse> {
-    let upstream_url = adapter.build_transcription_url();
+    let upstream_url = match parsed_body.endpoint {
+        AudioEndpointKind::Transcription => adapter.build_transcription_url(),
+        AudioEndpointKind::Translation => adapter.build_translation_url(),
+    };
     let api_key = crate::unary::resolve_api_key_async(
         db_pool,
         master_key,
@@ -261,6 +290,157 @@ pub async fn execute_transcribe(
     Err(last_error.unwrap_or_else(|| CoreError::Internal("No valid targets found".into())))
 }
 
+
+async fn dispatch_single_speech(
+    db_pool: &DbPool,
+    upstream_client: &Arc<UpstreamClient>,
+    circuit_breaker: &CircuitBreakerRegistry,
+    master_key: &MasterKey,
+    adapter: ProviderAdapterEnum,
+    target: &crate::unary::AudioTarget,
+    req: &SpeechRequest,
+) -> Result<AudioSpeechResponse> {
+    let upstream_url = adapter.build_speech_url();
+    let api_key = crate::unary::resolve_api_key_async(
+        db_pool,
+        master_key,
+        target.account_id,
+        &target.provider,
+    )
+    .await?;
+
+    let mut payload_req = req.clone();
+    payload_req.model = target.upstream_model.clone();
+    let payload = serde_json::to_vec(&payload_req)
+        .map(Bytes::from)
+        .map_err(|e| CoreError::Internal(format!("serialize speech request: {e}")))?;
+
+    let response = crate::unary::call_unary_upstream(
+        upstream_client,
+        &adapter,
+        &upstream_url,
+        &api_key,
+        &target.upstream_model,
+        payload,
+        false,
+    )
+    .await
+    .map_err(|e| {
+        crate::guarded_unary_target!(record_failure: circuit_breaker, target);
+        tracing::warn!(
+            "Speech target failed (connection error): provider={}, error={:?}",
+            target.provider,
+            e
+        );
+        e
+    })?;
+
+    let default_ct = match req.response_format.as_deref() {
+        Some("opus") => "audio/opus",
+        Some("aac") => "audio/aac",
+        Some("flac") => "audio/flac",
+        Some("wav") => "audio/wav",
+        Some("pcm") => "audio/pcm",
+        _ => "audio/mpeg",
+    };
+    let content_type = response
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(default_ct)
+        .to_string();
+
+    let (body_bytes, status_code) =
+        crate::unary::collect_unary_response(response, circuit_breaker, target, "Speech").await?;
+
+    Ok(AudioSpeechResponse {
+        status_code,
+        content_type,
+        body_bytes,
+    })
+}
+
+pub async fn execute_speech(
+    db_pool: &DbPool,
+    adapters: &[ProviderAdapterEnum],
+    upstream_client: &Arc<UpstreamClient>,
+    circuit_breaker: &CircuitBreakerRegistry,
+    master_key: &MasterKey,
+    req: SpeechRequest,
+    api_key_id: Option<ApiKeyId>,
+) -> Result<AudioSpeechResponse> {
+    let started = Instant::now();
+    let mut credit = UnaryCreditLease::admit(db_pool, api_key_id).await?;
+    let routing_plan = routing::resolve_routing(db_pool, &req.model).await?;
+
+    let targets = crate::unary::resolve_unary_targets_async(
+        db_pool,
+        routing_plan,
+        &req.model,
+        openproxy_types::EndpointKind::Audio,
+        api_key_id,
+        started,
+    )
+    .await?;
+
+    let mut last_error = None;
+    let mut attempt = 0;
+
+    for target in targets {
+        attempt += 1;
+
+        crate::guarded_unary_target!(check_async: db_pool, circuit_breaker, target);
+
+        let Some(adapter) = adapters
+            .iter()
+            .find(|a| a.id() == &target.provider)
+            .cloned()
+        else {
+            last_error = Some(CoreError::Internal(format!(
+                "no adapter registered for provider '{}'",
+                target.provider
+            )));
+            continue;
+        };
+
+        match dispatch_single_speech(
+            db_pool,
+            upstream_client,
+            circuit_breaker,
+            master_key,
+            adapter,
+            &target,
+            &req,
+        )
+        .await
+        {
+            Ok(resp) => {
+                let total_ms = started.elapsed().as_millis() as u64;
+                let audio_ms = crate::audio_duration::probe_duration_ms(&resp.body_bytes);
+                let mut args = UnaryUsageArgs::from_target(
+                    &target,
+                    EndpointKind::Audio,
+                    resp.status_code,
+                    total_ms,
+                )
+                .with_api_key_id(api_key_id);
+                if let Some(ms) = audio_ms {
+                    args = args.with_audio_ms(Some(ms));
+                }
+                credit.settle(db_pool, &args).await?;
+
+                tracing::info!("Speech request succeeded after {} attempts", attempt);
+                return Ok(resp);
+            }
+            Err(e) => {
+                last_error = Some(e);
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| CoreError::Internal("No valid targets found".into())))
+}
+
 /// Generate a clean synthetic 16kHz 16-bit mono PCM WAV buffer of a spoken "hello"
 /// for testing Speech-to-Text (STT/Whisper) models without external file dependencies.
 pub fn generate_test_speech_wav() -> Vec<u8> {
@@ -359,5 +539,26 @@ mod tests {
         assert_eq!(sample_rate, 16000);
         assert_eq!(bits_per_sample, 16);
         assert_eq!(&wav[36..40], b"data");
+    }
+
+    #[test]
+    fn audio_endpoint_kind_default_and_variants() {
+        assert_eq!(AudioEndpointKind::default(), AudioEndpointKind::Transcription);
+        assert_ne!(AudioEndpointKind::Transcription, AudioEndpointKind::Translation);
+    }
+
+    #[test]
+    fn parsed_audio_body_preserves_translation_endpoint() {
+        let body = ParsedAudioBody {
+            endpoint: AudioEndpointKind::Translation,
+            model_name: "whisper-1".to_string(),
+            file_bytes: Bytes::from_static(b"RIFFdata"),
+            file_name: "clip.wav".to_string(),
+            file_content_type: "audio/wav".to_string(),
+            form_fields: vec![("response_format".to_string(), "json".to_string())],
+        };
+        assert_eq!(body.endpoint, AudioEndpointKind::Translation);
+        assert_eq!(body.model_name, "whisper-1");
+        assert_eq!(body.file_name, "clip.wav");
     }
 }

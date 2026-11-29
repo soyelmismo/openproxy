@@ -81,10 +81,14 @@ fn patch_minimax_thinking_object(
         serde_json::json!({"type": "adaptive"}),
     );
     if let Some(effort) = effort.filter(|e| *e != "none") {
-        obj.insert(
-            "output_config".to_string(),
-            serde_json::json!({"effort": effort}),
-        );
+        let output_cfg = obj
+            .entry("output_config".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(map) = output_cfg.as_object_mut() {
+            map.insert("effort".to_string(), serde_json::json!(effort));
+        } else {
+            *output_cfg = serde_json::json!({"effort": effort});
+        }
     }
 }
 

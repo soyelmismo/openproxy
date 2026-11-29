@@ -83,7 +83,7 @@ fn validate_image_edit_body(body: &ParsedImageMultipartBody) -> Result<(), ApiEr
     if !body
         .files
         .iter()
-        .any(|f| f.name == "image" && !f.bytes.is_empty())
+        .any(|f| (f.name == "image" || f.name == "image[]") && !f.bytes.is_empty())
     {
         return Err(ApiError(CoreError::Validation(
             "missing or empty 'image' in request body".into(),
@@ -141,7 +141,7 @@ pub async fn create_image_variation(
     if !parsed_body
         .files
         .iter()
-        .any(|f| f.name == "image" && !f.bytes.is_empty())
+        .any(|f| (f.name == "image" || f.name == "image[]") && !f.bytes.is_empty())
     {
         return Err(ApiError(CoreError::Validation(
             "missing or empty 'image' in request body".into(),
@@ -196,9 +196,17 @@ async fn parse_image_json(
 
     if let Some(map) = json.as_object() {
         for (k, v) in map {
-            if k == "image" || k == "mask" {
+            if k == "image" || k == "image[]" || k == "mask" {
                 if let Some(s) = v.as_str() {
                     files.push(resolve_image_input(s, k, upstream_client).await?);
+                } else if (k == "image" || k == "image[]")
+                    && let Some(arr) = v.as_array()
+                {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            files.push(resolve_image_input(s, "image[]", upstream_client).await?);
+                        }
+                    }
                 }
             } else if let Some(val_str) = json_value_to_form_string(v) {
                 form_fields.push((k.clone(), val_str));
@@ -263,11 +271,38 @@ async fn parse_and_authorize_image_request(
     parse_image_json(state, headers, json, upstream_client).await
 }
 
-fn png_multipart_file(field_name: &str, bytes: bytes::Bytes) -> MultipartFile {
+fn extension_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    }
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}
+
+fn build_image_multipart_file(
+    field_name: &str,
+    content_type: &str,
+    bytes: bytes::Bytes,
+) -> MultipartFile {
+    let base_name = field_name.trim_end_matches("[]");
+    let ext = extension_for_mime(content_type);
     MultipartFile {
         name: field_name.to_string(),
-        file_name: format!("{field_name}.png"),
-        content_type: "image/png".to_string(),
+        file_name: format!("{base_name}.{ext}"),
+        content_type: content_type.to_string(),
         bytes,
     }
 }
@@ -385,23 +420,31 @@ async fn fetch_remote_image(
     Ok(buf.freeze())
 }
 
-fn decode_base64_image(raw: &str) -> Result<bytes::Bytes, ApiError> {
+fn decode_base64_image(raw: &str) -> Result<(bytes::Bytes, String), ApiError> {
     use base64::Engine as _;
-    let b64_clean = if raw.starts_with("data:image/")
-        && let Some((_, b64_part)) = raw.split_once(";base64,")
+    let (explicit_mime, b64_clean) = if let Some(rest) = raw.strip_prefix("data:")
+        && let Some((mime_part, b64_part)) = rest.split_once(";base64,")
     {
-        b64_part.trim()
+        let mime = mime_part.trim();
+        let explicit = if mime.starts_with("image/") {
+            Some(mime.to_ascii_lowercase())
+        } else {
+            None
+        };
+        (explicit, b64_part.trim())
     } else {
-        raw.trim()
+        (None, raw.trim())
     };
-    let bytes = base64::engine::general_purpose::STANDARD
+    let bytes: bytes::Bytes = base64::engine::general_purpose::STANDARD
         .decode(b64_clean)
         .map_err(|e| {
             ApiError(CoreError::Validation(format!(
                 "invalid base64 image data: {e}"
             )))
-        })?;
-    Ok(bytes.into())
+        })?
+        .into();
+    let mime = explicit_mime.unwrap_or_else(|| sniff_image_mime(&bytes).to_string());
+    Ok((bytes, mime))
 }
 
 async fn resolve_image_input(
@@ -410,12 +453,15 @@ async fn resolve_image_input(
     upstream_client: &Arc<openproxy_adapters::UpstreamClient>,
 ) -> Result<MultipartFile, ApiError> {
     let trimmed = raw.trim();
-    let bytes = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        fetch_remote_image(trimmed, upstream_client).await?
+    let (bytes, content_type) = if trimmed.starts_with("http://") || trimmed.starts_with("https://")
+    {
+        let b = fetch_remote_image(trimmed, upstream_client).await?;
+        let mime = sniff_image_mime(&b).to_string();
+        (b, mime)
     } else {
         decode_base64_image(trimmed)?
     };
-    Ok(png_multipart_file(field_name, bytes))
+    Ok(build_image_multipart_file(field_name, &content_type, bytes))
 }
 
 async fn process_multipart_field(
@@ -425,7 +471,8 @@ async fn process_multipart_field(
     model_name: &mut String,
 ) {
     let name = field.name().unwrap_or("").to_string();
-    let is_file = field.file_name().is_some() || name == "image" || name == "mask";
+    let is_file =
+        field.file_name().is_some() || name == "image" || name == "image[]" || name == "mask";
     if is_file && name != "model" {
         let file_name = field.file_name().unwrap_or("image.png").to_string();
         let content_type = field.content_type().unwrap_or("image/png").to_string();
@@ -473,4 +520,74 @@ async fn parse_image_multipart(
         files,
         form_fields,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_base64_image_preserves_jpeg_and_webp_mime() {
+        use base64::Engine as _;
+        let payload = base64::engine::general_purpose::STANDARD.encode(b"dummy");
+
+        let (bytes_jpg, mime_jpg) =
+            decode_base64_image(&format!("data:image/jpeg;base64,{payload}")).expect("jpeg");
+        assert_eq!(&bytes_jpg[..], b"dummy");
+        assert_eq!(mime_jpg, "image/jpeg");
+        let file_jpg = build_image_multipart_file("image", &mime_jpg, bytes_jpg);
+        assert_eq!(file_jpg.file_name, "image.jpg");
+        assert_eq!(file_jpg.content_type, "image/jpeg");
+
+        let (bytes_webp, mime_webp) =
+            decode_base64_image(&format!("data:image/webp;base64,{payload}")).expect("webp");
+        assert_eq!(&bytes_webp[..], b"dummy");
+        assert_eq!(mime_webp, "image/webp");
+        let file_webp = build_image_multipart_file("image[]", &mime_webp, bytes_webp);
+        assert_eq!(file_webp.name, "image[]");
+        assert_eq!(file_webp.file_name, "image.webp");
+        assert_eq!(file_webp.content_type, "image/webp");
+    }
+
+    #[test]
+    fn validate_image_edit_body_accepts_image_array_field() {
+        let body = ParsedImageMultipartBody {
+            model_name: "gpt-image-1".into(),
+            files: vec![MultipartFile {
+                name: "image[]".into(),
+                file_name: "image.png".into(),
+                content_type: "image/png".into(),
+                bytes: bytes::Bytes::from_static(b"pngdata"),
+            }],
+            form_fields: vec![("prompt".into(), "combine".into())],
+        };
+        assert!(validate_image_edit_body(&body).is_ok());
+    }
+
+    #[tokio::test]
+    async fn parse_image_multipart_accepts_image_array_without_filename() {
+        use axum::body::Body;
+        use axum::http::Request;
+
+        let boundary = "BOUNDARY123";
+        let raw_body = format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-1\r\n--{b}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nadd sunglasses\r\n--{b}\r\nContent-Disposition: form-data; name=\"image[]\"\r\n\r\nrawpngbytes\r\n--{b}--\r\n",
+            b = boundary
+        );
+
+        let req = Request::builder()
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(raw_body))
+            .unwrap();
+
+        let multipart = Multipart::from_request(req, &()).await.unwrap();
+        let parsed = parse_image_multipart(multipart).await.unwrap();
+
+        assert_eq!(parsed.model_name, "gpt-image-1");
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].name, "image[]");
+        assert_eq!(parsed.files[0].file_name, "image.png");
+        assert_eq!(&parsed.files[0].bytes[..], b"rawpngbytes");
+        assert!(validate_image_edit_body(&parsed).is_ok());
+    }
 }

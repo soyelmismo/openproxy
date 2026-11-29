@@ -56,6 +56,79 @@ pub fn resolve_embedding_targets(
     )
 }
 
+
+fn encode_floats_base64(floats: &[f32]) -> String {
+    use base64::Engine as _;
+    let mut bytes = Vec::with_capacity(floats.len() * 4);
+    for &f in floats {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(&bytes)
+}
+
+fn decode_base64_floats(encoded: &str) -> Option<Box<[f32]>> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let floats: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    Some(floats.into_boxed_slice())
+}
+
+fn finalize_embedding_response(
+    mut response: EmbeddingResponse,
+    req: &EmbeddingRequest,
+) -> EmbeddingResponse {
+    if response.model.is_empty() {
+        response.model = req.model.clone();
+    }
+    match req.encoding_format.as_deref() {
+        Some("base64") => {
+            let converted: Vec<openproxy_types::embeddings::EmbeddingObject> = response
+                .data
+                .into_vec()
+                .into_iter()
+                .map(|mut obj| {
+                    if let openproxy_types::embeddings::EmbeddingVector::Floats(ref floats) =
+                        obj.embedding
+                    {
+                        obj.embedding = openproxy_types::embeddings::EmbeddingVector::Base64(
+                            encode_floats_base64(floats),
+                        );
+                    }
+                    obj
+                })
+                .collect();
+            response.data = converted.into_boxed_slice();
+        }
+        None | Some("float") => {
+            let converted: Vec<openproxy_types::embeddings::EmbeddingObject> = response
+                .data
+                .into_vec()
+                .into_iter()
+                .map(|mut obj| {
+                    if let openproxy_types::embeddings::EmbeddingVector::Base64(ref encoded) =
+                        obj.embedding
+                    {
+                        if let Some(floats) = decode_base64_floats(encoded) {
+                            obj.embedding =
+                                openproxy_types::embeddings::EmbeddingVector::Floats(floats);
+                        }
+                    }
+                    obj
+                })
+                .collect();
+            response.data = converted.into_boxed_slice();
+        }
+        Some(_) => {}
+    }
+    response
+}
+
 pub async fn dispatch_embedding_request(
     upstream_client: &Arc<UpstreamClient>,
     adapter: &ProviderAdapterEnum,
@@ -131,15 +204,16 @@ async fn dispatch_single_embedding(
                 },
             )
             .collect();
-        return Ok((
+        let resp = finalize_embedding_response(
             EmbeddingResponse {
                 object: "list".to_string(),
                 data,
                 model: req.model.clone(),
                 usage: openproxy_types::embeddings::EmbeddingUsage::default(),
             },
-            200,
-        ));
+            req,
+        );
+        return Ok((resp, 200));
     }
 
     // The wire format is derived from the provider, not the request: Gemini
@@ -194,6 +268,8 @@ async fn dispatch_single_embedding(
                 .ctx_parse("failed to parse embedding response body")?,
         )
         .ctx_parse("failed to translate embedding response")?;
+
+    let parsed_response = finalize_embedding_response(parsed_response, req);
 
     crate::guarded_unary_target!(record_success: circuit_breaker, target);
 
@@ -350,5 +426,77 @@ mod tests {
             )
             .expect("query usage");
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn test_finalize_embedding_response_fills_empty_model_and_encodes_base64() {
+        use base64::Engine as _;
+        use openproxy_types::embeddings::{
+            EmbeddingInput, EmbeddingObject, EmbeddingUsage, EmbeddingVector,
+        };
+
+        let req = EmbeddingRequest {
+            model: "gemini-embedding-2".into(),
+            input: EmbeddingInput::Single("hello".into()),
+            encoding_format: Some("base64".into()),
+            dimensions: None,
+            user: None,
+        };
+        let raw = EmbeddingResponse {
+            object: "list".into(),
+            data: vec![EmbeddingObject {
+                object: "embedding".into(),
+                embedding: EmbeddingVector::Floats(vec![1.0_f32, -2.5_f32].into_boxed_slice()),
+                index: 0,
+            }]
+            .into_boxed_slice(),
+            model: String::new(),
+            usage: EmbeddingUsage::default(),
+        };
+
+        let finalized = finalize_embedding_response(raw, &req);
+        assert_eq!(finalized.model, "gemini-embedding-2");
+        let EmbeddingVector::Base64(b64) = &finalized.data[0].embedding else {
+            panic!("expected base64 embedding vector");
+        };
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        assert_eq!(decoded.len(), 8);
+        assert_eq!(f32::from_le_bytes(decoded[0..4].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(decoded[4..8].try_into().unwrap()), -2.5);
+    }
+
+    #[test]
+    fn test_finalize_embedding_response_decodes_base64_when_float_requested() {
+        use openproxy_types::embeddings::{
+            EmbeddingInput, EmbeddingObject, EmbeddingUsage, EmbeddingVector,
+        };
+
+        let encoded = encode_floats_base64(&[1.0_f32, -2.5_f32]);
+        let req = EmbeddingRequest {
+            model: "text-embedding-3-small".into(),
+            input: EmbeddingInput::Single("hello".into()),
+            encoding_format: Some("float".into()),
+            dimensions: None,
+            user: None,
+        };
+        let raw = EmbeddingResponse {
+            object: "list".into(),
+            data: vec![EmbeddingObject {
+                object: "embedding".into(),
+                embedding: EmbeddingVector::Base64(encoded),
+                index: 0,
+            }]
+            .into_boxed_slice(),
+            model: "text-embedding-3-small".into(),
+            usage: EmbeddingUsage::default(),
+        };
+
+        let finalized = finalize_embedding_response(raw, &req);
+        let EmbeddingVector::Floats(floats) = &finalized.data[0].embedding else {
+            panic!("expected float embedding vector");
+        };
+        assert_eq!(&**floats, &[1.0_f32, -2.5_f32]);
     }
 }

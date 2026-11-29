@@ -18,6 +18,8 @@
 //! | `POST /v1/images/edits`        | `handlers::images::edit_images`           |
 //! | `POST /v1/images/variations`   | `handlers::images::create_image_variation`|
 //! | `POST /v1/audio/transcriptions` | `handlers::audio::transcribe` (Whisper) |
+//! | `POST /v1/audio/translations`   | `handlers::audio::translate` (Whisper)  |
+//! | `POST /v1/audio/speech`         | `handlers::audio::speech` (TTS)         |
 //! | `GET  /admin`                 | SPA shell (`admin_ui::index_html`)        |
 //! | `GET  /admin/`                | SPA shell (`admin_ui::index_html`)        |
 //! | `GET  /admin/panel`           | embedded tile SPA shell (`admin_ui::index_html`) |

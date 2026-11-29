@@ -89,7 +89,7 @@ fn claude_code_tool_names_roundtrip_through_chain() {
 
     // Streaming direction: a real upstream content_block_start carrying the
     // cloaked name, translated by the real SSE translator.
-    let mut tool_use_acc = None;
+    let mut tool_use_acc = std::collections::HashMap::new();
     let mut tool_call_index_counter = 0;
     let chunk = crate::sse::translate_anthropic_sse_event(
         "content_block_start\n{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"ReadFile\",\"input\":{}}}",

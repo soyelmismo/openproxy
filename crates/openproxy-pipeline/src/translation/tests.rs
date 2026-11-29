@@ -69,6 +69,7 @@ fn make_gemini_resp(text: &str, finish_reason: &str, in_tok: u32, out_tok: u32) 
             candidates_token_count: out_tok,
             total_token_count: in_tok + out_tok,
             cached_content_token_count: None,
+            thoughts_token_count: None,
         }),
         response: None,
     }
@@ -658,7 +659,7 @@ fn gemini_to_openai_preserves_thought_as_reasoning_content() {
 #[test]
 fn anthropic_sse_thinking_delta_emits_reasoning_content() {
     let payload_str = "content_block_delta\n{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Cogitando...\"}}";
-    let mut tool_use_acc = None;
+    let mut tool_use_acc = std::collections::HashMap::new();
     let mut tool_call_counter = 0;
     let chunk = crate::sse::translate_anthropic_sse_event(
         payload_str,

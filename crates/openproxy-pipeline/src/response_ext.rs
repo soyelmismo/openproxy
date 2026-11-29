@@ -128,6 +128,7 @@ impl ResponseExt for OpenAIResponse {
             "object": "response",
             "status": "completed",
             "created": self.created,
+            "created_at": self.created,
             "model": self.model,
             "output": output,
             "usage": usage_val,
@@ -174,6 +175,7 @@ mod tests {
         assert_eq!(v["id"], "chatcmpl-xyz");
         assert_eq!(v["model"], "gpt-x");
         assert_eq!(v["created"], 1_700_000_000u64);
+        assert_eq!(v["created_at"], 1_700_000_000u64);
         let output = v["output"].as_array().expect("output[]");
         assert_eq!(output.len(), 1);
         assert_eq!(output[0]["type"], "message");

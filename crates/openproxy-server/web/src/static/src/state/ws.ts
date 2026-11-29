@@ -96,12 +96,12 @@ export function isStageEvent(x: unknown): x is StageEvent {
   const o: Record<string, unknown> = x as Record<string, unknown>;
   if (typeof o["request_id"] !== "string") return false;
   if (typeof o["trace_id"] !== "string") return false;
-  if (typeof o["provider_id"] !== "string") return false;
-  if (typeof o["upstream_model_id"] !== "string") return false;
+  if (o["provider_id"] !== undefined && typeof o["provider_id"] !== "string") return false;
+  if (o["upstream_model_id"] !== undefined && typeof o["upstream_model_id"] !== "string") return false;
   if (typeof o["stage"] !== "string") return false;
   if (typeof o["elapsed_ms"] !== "number") return false;
-  if (typeof o["status_code"] !== "number") return false;
-  if (typeof o["timestamp"] !== "string") return false;
+  if (o["status_code"] !== undefined && typeof o["status_code"] !== "number") return false;
+  if (o["timestamp"] !== undefined && typeof o["timestamp"] !== "string") return false;
   // `connect_ms`, `ttft_ms`, `error` are nullable.
   return true;
 }

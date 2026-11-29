@@ -6,7 +6,7 @@ fn anthropic_tool_use_start_emits_id_and_name() {
     // following content_block_delta events.
     let payload = r#"content_block_start
 {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01ABC","name":"get_weather","input":{}}}"#;
-    let mut acc: Option<AnthropicToolUseAccumulator> = None;
+    let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
     let mut counter: u32 = 0;
     let chunk =
         translate_anthropic_sse_event(payload, "chunk-1", 1000, "claude-3", &mut acc, &mut counter)
@@ -22,9 +22,9 @@ fn anthropic_tool_use_start_emits_id_and_name() {
         "get_weather"
     );
     assert_eq!(tool_call["function"]["arguments"].as_str().unwrap(), "");
-    assert!(acc.is_some());
-    assert_eq!(acc.as_ref().unwrap().id, "toolu_01ABC");
-    assert_eq!(acc.as_ref().unwrap().name, "get_weather");
+    assert!(!acc.is_empty());
+    assert_eq!(acc.values().next().unwrap().id, "toolu_01ABC");
+    assert_eq!(acc.values().next().unwrap().name, "get_weather");
     assert_eq!(counter, 1);
     // The pipeline's accumulator reads delta_tool_calls, so the
     // record is mirrored there.
@@ -53,7 +53,9 @@ fn anthropic_tool_use_start_emits_id_and_name() {
 
 #[test]
 fn anthropic_tool_use_input_json_delta_accumulates() {
-    let mut acc = Some(
+    let mut acc = std::collections::HashMap::new();
+    acc.insert(
+        1,
         AnthropicToolUseAccumulator::new_with_bounds(
             0,
             "toolu_01ABC".to_string(),
@@ -123,14 +125,16 @@ fn anthropic_tool_use_input_json_delta_accumulates() {
 
     // The accumulator keeps the full string for validation.
     assert_eq!(
-        acc.as_ref().unwrap().arguments,
+        acc.values().next().unwrap().arguments,
         "{\"location\": \"San Francisco\"}"
     );
 }
 
 #[test]
 fn anthropic_tool_use_block_stop_clears_accumulator() {
-    let mut acc = Some(
+    let mut acc = std::collections::HashMap::new();
+    acc.insert(
+        1,
         AnthropicToolUseAccumulator::new_with_bounds(
             0,
             "toolu_01ABC".to_string(),
@@ -148,7 +152,7 @@ fn anthropic_tool_use_block_stop_clears_accumulator() {
     // No chunk here: the downstream pipeline flushes on the next
     // message_delta or at stream end.
     assert!(chunk.is_none());
-    assert!(acc.is_none());
+    assert!(acc.is_empty());
 }
 
 #[test]
@@ -158,13 +162,13 @@ fn anthropic_text_block_passthrough_does_not_open_accumulator() {
 {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
     let delta = r#"content_block_delta
 {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}"#;
-    let mut acc: Option<AnthropicToolUseAccumulator> = None;
+    let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
     let mut counter: u32 = 0;
     let start_chunk =
         translate_anthropic_sse_event(start, "chunk-1", 1000, "claude-3", &mut acc, &mut counter)
             .unwrap();
     assert!(start_chunk.is_none());
-    assert!(acc.is_none());
+    assert!(acc.is_empty());
     let delta_chunk =
         translate_anthropic_sse_event(delta, "chunk-2", 1000, "claude-3", &mut acc, &mut counter)
             .unwrap()
@@ -175,14 +179,14 @@ fn anthropic_text_block_passthrough_does_not_open_accumulator() {
             .unwrap(),
         "hello"
     );
-    assert!(acc.is_none());
+    assert!(acc.is_empty());
 }
 
 #[test]
 fn anthropic_input_json_delta_without_open_accumulator_is_dropped() {
     // A stream with no prior tool_use content_block_start must neither panic
     // nor emit a phantom chunk.
-    let mut acc: Option<AnthropicToolUseAccumulator> = None;
+    let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
     let mut counter: u32 = 0;
 
     let payload = "content_block_delta\n{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"foo\\\":1}\"}}";
@@ -194,7 +198,7 @@ fn anthropic_input_json_delta_without_open_accumulator_is_dropped() {
 
 #[test]
 fn anthropic_message_start_still_works_via_stateful_translator() {
-    let mut acc: Option<AnthropicToolUseAccumulator> = None;
+    let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
     let mut counter: u32 = 0;
 
     let payload = r#"message_start

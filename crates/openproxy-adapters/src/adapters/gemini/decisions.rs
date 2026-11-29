@@ -15,10 +15,26 @@ pub(super) fn prepare(
     if !(1..=1000).contains(&req.questions.len()) {
         return Err(invalid("requires 1 to 1000 questions"));
     }
-    // SystemOne state is arbitrary JSON, not a native Gemini Content union.
-    let state = match &req.state {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+    let input = match &req.state {
+        Value::Array(items)
+            if !items.is_empty()
+                && items
+                    .iter()
+                    .all(|item| item.as_object().is_some_and(|o| o.contains_key("type"))) =>
+        {
+            Value::Array(items.clone())
+        }
+        Value::Object(obj)
+            if obj.get("parts").is_some_and(Value::is_array) || obj.contains_key("type") =>
+        {
+            if obj.contains_key("type") {
+                Value::Array(vec![Value::Object(obj.clone())])
+            } else {
+                obj.get("parts").cloned().unwrap_or_else(|| json!([]))
+            }
+        }
+        Value::String(text) => json!([{"type": "text", "text": text}]),
+        other => json!([{"type": "text", "text": other.to_string()}]),
     };
     let mut questions = Map::with_capacity(req.questions.len());
     let mut response_context = SystemOneResponseContext::default();
@@ -40,7 +56,7 @@ pub(super) fn prepare(
     response_context.question_ids = Some(question_ids);
     let body = serde_json::to_vec(&json!({
         "model": upstream_model,
-        "input": [{"type": "text", "text": state}],
+        "input": input,
         "questions": questions,
     }))
     .map_err(|e| CoreError::Internal(format!("serialize decisions payload: {e}")))?;
@@ -197,7 +213,8 @@ pub(super) fn translate(mut response: Value) -> Result<SystemOneResponse> {
 fn parse_usage(usage: &Value) -> Result<Option<SystemOneUsage>> {
     let count = |key| usage.get(key).and_then(Value::as_u64);
     let total = count("total_tokens");
-    let output = count("total_output_tokens").unwrap_or(0);
+    let explicit_output = count("total_output_tokens");
+    let output = explicit_output.unwrap_or(0);
     let input = count("total_input_tokens")
         .or_else(|| {
             let parts = usage.get("input_tokens_by_modality")?.as_array()?;
@@ -209,8 +226,10 @@ fn parse_usage(usage: &Value) -> Result<Option<SystemOneUsage>> {
             })
         })
         .or_else(|| total.and_then(|total| total.checked_sub(output)));
-    let Some(input) = input else {
-        return Ok(None);
+    let input = match (input, explicit_output) {
+        (Some(i), _) => i,
+        (None, Some(_)) => 0,
+        (None, None) => return Ok(None),
     };
     // The usage ledger stores u32 counts. Reject out-of-range counters rather
     // than letting malformed upstream data wrap during billing.

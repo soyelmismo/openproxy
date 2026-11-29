@@ -496,6 +496,42 @@ pub fn openai_to_gemini(
 }
 
 /// Convert an OpenAI-format chat completion request to Gemini format with explicit target model awareness.
+pub fn translate_response_format_to_gemini(
+    req: &openproxy_types::OpenAIRequest,
+) -> (Option<String>, Option<serde_json::Value>) {
+    let fmt = req
+        .extra
+        .get("response_format")
+        .or_else(|| req.extra.get("text").and_then(|t| t.get("format")));
+
+    let Some(fmt) = fmt else {
+        return (None, None);
+    };
+
+    let Some(fmt_type) = fmt.get("type").and_then(|v| v.as_str()) else {
+        return (None, None);
+    };
+
+    match fmt_type {
+        "json_object" => (Some("application/json".to_string()), None),
+        "json_schema" => {
+            let schema_opt = fmt
+                .get("json_schema")
+                .and_then(|j| j.get("schema"))
+                .or_else(|| fmt.get("schema"));
+
+            if let Some(raw_schema) = schema_opt {
+                let mut schema = raw_schema.clone();
+                crate::schema_cleaner::clean_json_schema(&mut schema);
+                (Some("application/json".to_string()), Some(schema))
+            } else {
+                (Some("application/json".to_string()), None)
+            }
+        }
+        _ => (None, None),
+    }
+}
+
 pub fn openai_to_gemini_with_model(
     req: &openproxy_types::OpenAIRequest,
     override_messages: &[openproxy_types::OpenAIMessage],
@@ -541,12 +577,17 @@ pub fn openai_to_gemini_with_model(
         })
         .or(Some(DEFAULT_GEMINI_MAX_OUTPUT_TOKENS));
 
+    let (response_mime_type, response_schema) = translate_response_format_to_gemini(req);
+
     let generation_config = GeminiGenerationConfig {
         temperature: req.temperature,
         top_p: req.top_p,
         max_output_tokens,
         stop_sequences: req.stop.clone(),
         thinking_config,
+        response_mime_type,
+        response_schema,
+        response_json_schema: None,
     };
 
     let (tools, tool_config) =
@@ -624,14 +665,23 @@ pub fn gemini_to_openai(resp: &GeminiResponse) -> openproxy_types::OpenAIRespons
                 } else {
                     serde_json::to_string(&fc.args).unwrap_or_else(|_| "{}".to_string())
                 };
-                tool_calls.push(serde_json::json!({
+                let mut tc_obj = serde_json::json!({
                     "id": call_id,
                     "type": "function",
                     "function": {
                         "name": fc.name,
                         "arguments": args_str,
                     }
-                }));
+                });
+                if let Some(sig) = &p.thought_signature
+                    && let Some(obj) = tc_obj.as_object_mut()
+                {
+                    obj.insert(
+                        "thought_signature".to_string(),
+                        serde_json::Value::String(sig.clone()),
+                    );
+                }
+                tool_calls.push(tc_obj);
             }
         }
     }
@@ -671,7 +721,9 @@ pub fn gemini_to_openai(resp: &GeminiResponse) -> openproxy_types::OpenAIRespons
 
     let usage = usage_metadata.map(|u| openproxy_types::OpenAIUsage {
         prompt_tokens: u.prompt_token_count,
-        completion_tokens: u.candidates_token_count,
+        completion_tokens: u
+            .candidates_token_count
+            .saturating_add(u.thoughts_token_count.unwrap_or(0)),
         total_tokens: u.total_token_count,
         prompt_tokens_details: u.cached_content_token_count.map(|c| {
             openproxy_types::message::PromptTokensDetails {

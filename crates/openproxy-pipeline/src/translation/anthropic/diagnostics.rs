@@ -119,13 +119,24 @@ pub(super) fn translate_anthropic_tool_choice_to_openai(
     tc: serde_json::Value,
 ) -> serde_json::Value {
     if let Some(obj) = tc.as_object()
-        && obj.get("type").and_then(|v| v.as_str()) == Some("tool")
-        && let Some(name) = obj.get("name")
+        && let Some(kind) = obj.get("type").and_then(|v| v.as_str())
     {
-        return serde_json::json!({
-            "type": "function",
-            "function": { "name": name }
-        });
+        return match kind {
+            "auto" => serde_json::Value::String("auto".to_string()),
+            "none" => serde_json::Value::String("none".to_string()),
+            "any" => serde_json::Value::String("required".to_string()),
+            "tool" => {
+                if let Some(name) = obj.get("name") {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": { "name": name }
+                    })
+                } else {
+                    tc
+                }
+            }
+            _ => tc,
+        };
     }
     tc
 }

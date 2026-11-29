@@ -542,4 +542,56 @@ mod tests {
             Some("Plan: read file")
         );
     }
+
+    #[test]
+    fn translate_responses_text_format_to_openai_response_format() {
+        let p_schema = json!({
+            "model": "gpt-5",
+            "input": "hello",
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "result",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": { "value": { "type": "string" } }
+                    }
+                }
+            }
+        });
+        let req_schema: ResponsesRequest = serde_json::from_value(p_schema).unwrap();
+        let openai_schema = crate::middleware::auth::translate_responses_to_openai(&req_schema);
+        assert_eq!(
+            openai_schema.extra.get("response_format"),
+            Some(&json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "result",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": { "value": { "type": "string" } }
+                    }
+                }
+            }))
+        );
+        assert!(openai_schema.extra.get("text").is_none());
+
+        let p_obj = json!({
+            "model": "gpt-5",
+            "input": "hello",
+            "text": {
+                "format": { "type": "json_object" },
+                "verbosity": "low"
+            }
+        });
+        let req_obj: ResponsesRequest = serde_json::from_value(p_obj).unwrap();
+        let openai_obj = crate::middleware::auth::translate_responses_to_openai(&req_obj);
+        assert_eq!(
+            openai_obj.extra.get("response_format"),
+            Some(&json!({ "type": "json_object" }))
+        );
+        assert_eq!(openai_obj.extra.get("text"), Some(&json!({ "verbosity": "low" })));
+    }
 }

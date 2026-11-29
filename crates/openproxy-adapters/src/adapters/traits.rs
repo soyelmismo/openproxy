@@ -263,6 +263,14 @@ pub trait ProviderAdapter: Send + Sync {
         format!("{}/audio/transcriptions", self.config().base_url)
     }
 
+    fn build_translation_url(&self) -> String {
+        format!("{}/audio/translations", self.config().base_url)
+    }
+
+    fn build_speech_url(&self) -> String {
+        format!("{}/audio/speech", self.config().base_url)
+    }
+
     fn build_embeddings_url(&self, model: &ModelId) -> String {
         let _ = model;
         format!("{}/embeddings", self.config().base_url)

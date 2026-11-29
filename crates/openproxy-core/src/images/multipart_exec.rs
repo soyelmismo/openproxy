@@ -24,6 +24,15 @@ use crate::unary::{
     map_upstream_status_error, resolve_api_key_async,
 };
 
+pub(crate) fn select_horde_source_image(
+    body: &ParsedImageMultipartBody,
+) -> Option<&crate::images::multipart::MultipartFile> {
+    body.files
+        .iter()
+        .find(|f| f.name == "image" || f.name == "image[]" || f.name == "file")
+        .or_else(|| body.files.first())
+}
+
 pub(crate) async fn dispatch_horde_img2img(
     upstream_client: &std::sync::Arc<UpstreamClient>,
     adapter: &ProviderAdapterEnum,
@@ -39,11 +48,7 @@ pub(crate) async fn dispatch_horde_img2img(
         return Err(CoreError::Internal("expected horde adapter".into()));
     };
 
-    let source_image = body
-        .files
-        .iter()
-        .find(|f| f.name == "image" || f.name == "file")
-        .or_else(|| body.files.first())
+    let source_image = select_horde_source_image(body)
         .ok_or_else(|| CoreError::Validation("missing source image for horde img2img".into()))?;
 
     use base64::Engine as _;
@@ -106,9 +111,16 @@ pub(crate) async fn dispatch_horde_img2img(
         n,
         quality,
         response_format: None,
+        output_format: None,
+        output_compression: None,
+        background: None,
+        moderation: None,
         size,
         style: None,
         user: None,
+        safety_identifier: None,
+        stream: None,
+        partial_images: None,
         aspect_ratio: None,
         seed,
         negative_prompt,
@@ -478,6 +490,13 @@ pub(crate) async fn execute_image_multipart(
             images,
             parsed_response.data.len(),
         );
+        let (prompt_tokens, completion_tokens) = match parsed_response.usage.as_ref() {
+            Some(u) if u.input_tokens.is_some() || u.output_tokens.is_some() => (
+                u.input_tokens.or(delivered_images),
+                u.output_tokens,
+            ),
+            _ => (delivered_images, None),
+        };
         let args = UnaryUsageArgs {
             request_id,
             attempt_meta: None,
@@ -488,8 +507,8 @@ pub(crate) async fn execute_image_multipart(
             combo_target_id: target.combo_target_id,
             model_row_id: target.model_row_id,
             upstream_model_id: &target.upstream_model,
-            prompt_tokens: delivered_images,
-            completion_tokens: None,
+            prompt_tokens,
+            completion_tokens,
             status_code,
             error_msg: None,
             total_ms,

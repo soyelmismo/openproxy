@@ -96,7 +96,15 @@ describe("ws store — validation and urls", () => {
       upstream_model_id: "m1", stage: "request_start", elapsed_ms: 10,
       status_code: 200, timestamp: "2026-01-01T00:00:00Z",
     };
+    const minimal = {
+      request_id: "req-2", trace_id: "tr-2", stage: "request_start", elapsed_ms: 0,
+    };
     expect(isStageEvent(valid)).toBe(true);
+    expect(isStageEvent(minimal)).toBe(true);
+    expect(isStageEvent({ ...minimal, provider_id: 123 })).toBe(false);
+    expect(isStageEvent({ ...minimal, upstream_model_id: 123 })).toBe(false);
+    expect(isStageEvent({ ...minimal, status_code: "200" })).toBe(false);
+    expect(isStageEvent({ ...minimal, timestamp: 123 })).toBe(false);
     expect(isStageEvent({ ...valid, request_id: 123 })).toBe(false);
     expect(isStageEvent(null)).toBe(false);
     expect(isStageEvent("string")).toBe(false);
