@@ -1,12 +1,14 @@
 // components/log-row.ts — single row of the live-logs table (declarative, takes AttemptState).
 
-import { html, type TemplateResult } from 'lit-html';
+import { html, nothing, type TemplateResult } from 'lit-html';
+import { styleMap } from 'lit-html/directives/style-map.js';
+import { formatRequestAge, parseRequestTime, requestGrayscale } from '../lib/request-age.js';
 import { formatContext, formatAudioDuration, formatUsageCost } from "../lib/format.js";
 import { getStageLabel } from "../lib/constants.js";
 import { icons, endpointIcon } from "../lib/icons.js";
 import type { AttemptState } from "../state/live-logs-store.js";
 
-export function renderLogPhaseHtml(attempt: AttemptState): TemplateResult {
+function renderLogPhaseHtml(attempt: AttemptState, age: TemplateResult | typeof nothing): TemplateResult {
   const phase = attempt.stage || "started";
   const label = getStageLabel(phase);
   const cls = `log-phase log-phase--${phase}`;
@@ -27,24 +29,25 @@ export function renderLogPhaseHtml(attempt: AttemptState): TemplateResult {
     }
   }
 
-  return html`<span class="${cls}" title="${label} (${sublabel})">${label}<span class="log-phase-sub">${sublabel}</span></span>`;
+  return html`<span class="${cls}" title="${label} (${sublabel})"><span class="log-phase-label">${label}${age}</span><span class="log-phase-sub">${sublabel}</span></span>`;
 }
 
 function buildLogRowCells(
   attempt: AttemptState,
-  visibleColumns: Set<string> | null
+  visibleColumns: Set<string> | null,
+  age: TemplateResult,
+  statusClass: string
 ): TemplateResult[] {
   const cells: TemplateResult[] = [];
   const has = (k: string): boolean => !visibleColumns || visibleColumns.has(k);
   const row = attempt.row;
 
-  if (has("time")) {
-    const timeStr = row ? (row.created_at || "") : new Date(attempt.startedAtMs).toISOString();
-    cells.push(html`<span class="log-time">${timeStr}</span>`);
+  if (has("time") && !has("phase")) {
+    cells.push(html`<span class="log-time">${age}</span>`);
   }
-  
+
   if (has("phase")) {
-    cells.push(renderLogPhaseHtml(attempt));
+    cells.push(renderLogPhaseHtml(attempt, has("time") ? age : nothing));
   }
 
   if (has("type")) {
@@ -77,7 +80,7 @@ function buildLogRowCells(
   if (has("status")) {
     const isSkipped = attempt.stage === "predict_skipped" || attempt.terminalKind === "predict_skipped";
     const statusText = isSkipped ? "skip" : (attempt.statusCode != null && attempt.statusCode > 0 ? String(attempt.statusCode) : "—");
-    cells.push(html`<span class="log-status ${isSkipped ? "log-status--skipped" : ""}">${statusText}</span>`);
+    cells.push(html`<span class="log-status ${isSkipped ? "log-status--skipped" : ""}"><span class="status-pill ${statusClass}">${statusText}</span></span>`);
   }
   
   if (has("provider")) {
@@ -155,27 +158,16 @@ function buildLogRowCells(
 function buildMobileCardView(
   attempt: AttemptState,
   isPredictSkipped: boolean,
-  statusErr: boolean
+  statusClass: string,
+  age: TemplateResult
 ): TemplateResult {
   const row = attempt.row;
   const statusText = isPredictSkipped
     ? "skip"
     : (attempt.statusCode != null && attempt.statusCode > 0 ? String(attempt.statusCode) : "—");
-  const statusClass = isPredictSkipped ? "skip" : (statusErr ? "err" : "ok");
 
   const rawKind = (attempt.endpointKind || row?.endpoint_kind || "chat").toLowerCase();
   
-  const fullTime = row?.created_at || (attempt.startedAtMs ? new Date(attempt.startedAtMs).toISOString() : "");
-  let timeShort = "";
-  if (fullTime) {
-    const tIdx = fullTime.indexOf("T");
-    if (tIdx >= 0) {
-      timeShort = fullTime.slice(tIdx + 1, tIdx + 9);
-    } else {
-      timeShort = fullTime.slice(0, 8);
-    }
-  }
-
   let tokensTitle = "";
   let tokensText = "—";
   if (row && row.endpoint_kind === "audio") {
@@ -216,7 +208,7 @@ function buildMobileCardView(
           <span class="log-status-badge status-pill ${statusClass}">${statusText}</span>
           <span class="log-type-tag log-type-tag--${rawKind}" title="${rawKind}">${endpointIcon(rawKind)}</span>
           ${pii ? html`<span class="log-type-tag log-type-tag--pii" title="PII Redacted: ${pii}">${icons.eye()}</span>` : ""}
-          <span class="log-time-short">${timeShort}</span>
+          <span class="log-time-short">${age}</span>
         </div>
         <div class="m-line-right">
           <span class="log-tokens-tag" title="${tokensTitle}">${tokensText}</span>
@@ -257,11 +249,19 @@ export function renderLogRowHtml(
     streaming ? "streaming" : "",
   ].filter(Boolean).join(" ");
   
-  const cells = buildLogRowCells(attempt, visibleColumns);
-  const mobileCard = buildMobileCardView(attempt, isPredictSkipped, statusErr);
+  const recordedAt = parseRequestTime(attempt.row?.created_at ?? "");
+  const fallbackAt = attempt.terminal ? (attempt.updatedAtMs || attempt.startedAtMs) : attempt.startedAtMs;
+  const timestamp = Number.isFinite(recordedAt) ? recordedAt : fallbackAt || NaN;
+  const ageMs = nowMs - timestamp;
+  const iso = Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : nothing;
+  const age = html`<time class="log-request-age" datetime=${iso} title=${iso}>${formatRequestAge(ageMs)}</time>`;
+  const tint = styleMap({ "--request-grayscale": processing ? "0%" : requestGrayscale(ageMs) });
+  const statusClass = isPredictSkipped ? "skipped" : processing ? "" : statusErr ? "err" : "ok";
+  const cells = buildLogRowCells(attempt, visibleColumns, age, statusClass);
+  const mobileCard = buildMobileCardView(attempt, isPredictSkipped, statusClass, age);
   
   const dataId = attempt.rowId || "";
   const dataAttemptKey = attempt.attemptKey || "";
   
-  return html`<button class="${cls}" data-id=${dataId} data-attempt-key=${dataAttemptKey} data-request-id=${attempt.requestId || ""} data-trace-id=${attempt.traceId || ""} aria-label="Open usage detail"><div class="desktop-cells">${cells}</div>${mobileCard}</button>`;
+  return html`<button class="${cls}" style=${tint} data-id=${dataId} data-attempt-key=${dataAttemptKey} data-request-id=${attempt.requestId || ""} data-trace-id=${attempt.traceId || ""} aria-label="Open usage detail"><div class="desktop-cells">${cells}</div>${mobileCard}</button>`;
 }

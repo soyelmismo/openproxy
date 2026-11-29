@@ -36,10 +36,10 @@
     overflow: hidden;
   }
 
-  .logs-scroll-area button.log-row.ok { border-left-color: var(--color-success); }
+  .logs-scroll-area button.log-row.ok { border-left-color: color-mix(in srgb, var(--color-border) var(--request-grayscale, 0%), var(--color-success)); }
   .logs-scroll-area button.log-row.error {
-    border-left-color: var(--color-error);
-    background: rgba(178, 31, 31, 0.05);
+    border-left-color: color-mix(in srgb, var(--color-border) var(--request-grayscale, 0%), var(--color-error));
+    background: color-mix(in srgb, var(--color-bg) var(--request-grayscale, 0%), var(--color-error-soft));
   }
 
   .m-card-view {

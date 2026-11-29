@@ -62,6 +62,8 @@
   border: var(--border-w) var(--border-style) currentColor;
   border-radius: var(--radius-sm);
   background: transparent;
+  filter: grayscale(var(--request-grayscale, 0%));
+  white-space: nowrap;
 }
 .status-pill.ok, .status-pill.on, .status-pill.success {
   color: var(--color-success);

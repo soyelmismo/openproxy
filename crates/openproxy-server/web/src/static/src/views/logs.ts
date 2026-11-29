@@ -4,6 +4,7 @@ import { live } from "lit-html/directives/live.js";
 import { state } from "../state/index.js";
 import { renderLogRowHtml } from "../components/log-row.js";
 import { icons } from "../lib/icons.js";
+import { formatRequestAge } from "../lib/request-age.js";
 import { LOG_COLUMNS, LOGS_VISIBLE_COLUMNS_STORAGE_KEY } from "../lib/constants.js";
 import { connectLogsWebSocket, setMessageHandler, disconnectLogsWebSocket } from "../state/ws.js";
 import { fetchRecordingState, toggleRecording, exportLogsCSV } from "../handlers/log-handlers.js";
@@ -93,15 +94,6 @@ function onSessionPage(key: string, delta: number): void {
   requestUpdate();
 }
 
-function formatRelativeAge(msAgo: number): string {
-  if (!Number.isFinite(msAgo) || msAgo < 0) return "now";
-  if (msAgo < 5_000) return "now";
-  if (msAgo < 60_000) return `${Math.floor(msAgo / 1_000)}s ago`;
-  if (msAgo < 3_600_000) return `${Math.floor(msAgo / 60_000)}m ago`;
-  if (msAgo < 86_400_000) return `${Math.floor(msAgo / 3_600_000)}h ago`;
-  return `${Math.floor(msAgo / 86_400_000)}d ago`;
-}
-
 function onSearchInput(e: Event): void {
   const val = (e.target as HTMLInputElement).value.trim().toLowerCase();
   if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
@@ -175,8 +167,8 @@ function getFilteredFinishedRows(): AttemptState[] {
 
 function renderHeaderRow(visibleColKeys: Set<string>): TemplateResult {
   return html`<div class="log-row desktop-table-header" style="cursor:default;border-bottom:1px solid var(--color-border);font-weight:600;font-size:max(10px,0.72rem);text-transform:uppercase;color:var(--color-log-header-fg);background:var(--color-log-header-bg);position:sticky;top:0;z-index:1;">${LOG_COLUMNS
-    .filter((c) => visibleColKeys.has(c.key))
-    .map((c) => html`<span class="log-${c.key}" data-col=${c.key}>${c.label}</span>`)}</div>`;
+    .filter((c) => visibleColKeys.has(c.key) && (c.key !== "time" || !visibleColKeys.has("phase")))
+    .map((c) => html`<span class="log-${c.key}" data-col=${c.key}>${c.key === "phase" && visibleColKeys.has("time") ? "Phase / Age" : c.label}</span>`)}</div>`;
 }
 
 function renderPagination(totalRows: number, totalP: number): TemplateResult {
@@ -234,7 +226,7 @@ function renderSessionGroup(g: SessionGroup, visibleColKeys: Set<string>, nowOff
         ${g.total} req${g.total !== 1 ? "s" : ""}
         ${g.inflightCount > 0 ? html`<span class="logs-session-inflight">${g.inflightCount} in flight</span>` : null}
       </span>
-      <span class="logs-session-age">${formatRelativeAge(ageMs)}</span>
+      <span class="logs-session-age">${formatRequestAge(ageMs)}</span>
     </button>
     ${open ? html`<div class="logs-session-rows">${renderSessionGroupRows(g, visibleColKeys, nowOffsetMs)}</div>` : null}
   </div>`;

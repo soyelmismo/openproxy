@@ -5,6 +5,8 @@ import { html, type TemplateResult } from "lit-html";
 import type uPlot from "uplot";
 
 import { mountView, requestUpdate } from "../../state/reactive.js";
+import { clockStore } from "../../state/clock-store.js";
+import { tileRootActive } from "../../lib/tile-active.js";
 import { t } from "../../i18n/index.js";
 import {
   mountLiveStore,
@@ -181,6 +183,15 @@ export async function mountHome(
   unsubLive = subscribe(onLiveUpdate);
 
   cleanupReactive = mountView(container, renderHome);
+  let lastAgeTick = -1;
+  const onAgeTick = (): void => {
+    if (!currentSnapshot?.recentRows.length || !tileRootActive(container)) return;
+    const second = Math.floor(clockStore.nowMs / 1_000);
+    if (second === lastAgeTick) return;
+    lastAgeTick = second;
+    requestUpdate();
+  };
+  clockStore.subscribe(onAgeTick);
   document.addEventListener("themechange", refreshChartTheme);
   onLiveUpdate();
 
@@ -194,6 +205,7 @@ export async function mountHome(
   // Cleanup order: charts, subscription, store, lit-html container.
   return () => {
     destroyAllCharts();
+    clockStore.unsubscribe(onAgeTick);
     document.removeEventListener("themechange", refreshChartTheme);
     if (unsubLive) { unsubLive(); unsubLive = null; }
     if (disposeStore) { disposeStore(); disposeStore = null; }

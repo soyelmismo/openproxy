@@ -1,8 +1,11 @@
 // views/home/activity-feed.ts — last 20 usage rows with scroll
 // preservation across re-renders (new rows prepend without moving the user).
 
-import { html, type TemplateResult } from "lit-html";
+import { html, nothing, type TemplateResult } from "lit-html";
 import { ref } from "lit-html/directives/ref.js";
+import { repeat } from "lit-html/directives/repeat.js";
+import { styleMap } from "lit-html/directives/style-map.js";
+import { formatRequestAge, parseRequestTime, requestGrayscale } from "../../lib/request-age.js";
 
 import { t } from "../../i18n/index.js";
 import { statusPillClass } from "../../lib/constants.js";
@@ -28,19 +31,14 @@ function activityFeedRef(el: Element | undefined): void {
 
 // Row rendering
 
-function formatTime(iso: string): string {
-  if (!iso) return "—";
-  const d: Date = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "—";
-  const hh: string = String(d.getHours()).padStart(2, "0");
-  const mm: string = String(d.getMinutes()).padStart(2, "0");
-  const ss: string = String(d.getSeconds()).padStart(2, "0");
-  return `${hh}:${mm}:${ss}`;
-}
-
-function renderActivityRow(r: RecentUsageRow): TemplateResult {
-  const cls: string = statusPillClass(r.status_code);
-  const timeStr: string = formatTime(r.created_at);
+function renderActivityRow(r: RecentUsageRow, nowMs: number): TemplateResult {
+  const cls = statusPillClass(r.status_code);
+  const createdAt = parseRequestTime(r.created_at);
+  const ageMs = nowMs - createdAt;
+  const iso = Number.isFinite(createdAt) ? new Date(createdAt).toISOString() : nothing;
+  const age = html`<time class="home-activity-time" datetime=${iso} title=${iso}>${formatRequestAge(ageMs)}</time>`;
+  const statusCode = r.status_code ?? "—";
+  const tint = styleMap({ "--request-grayscale": requestGrayscale(ageMs) });
   const tokensStr: string = formatTokensInOut(r.prompt_tokens, r.completion_tokens);
   const latencyStr: string = formatLatency(r.total_ms);
   const cost: number = r.cost_usd ?? 0;
@@ -48,12 +46,11 @@ function renderActivityRow(r: RecentUsageRow): TemplateResult {
   const model: string = r.upstream_model_id || "—";
   const provModel: string = `${provider} / ${model}`;
 
-  return html`<a class="home-activity-row" href=${`#/logs?request_id=${encodeURIComponent(r.request_id || "")}`} data-id=${r.id}>
+  return html`<a class="home-activity-row" href=${`#/logs?request_id=${encodeURIComponent(r.request_id || "")}`} data-id=${r.id} style=${tint}>
     <div class="home-desktop-cells">
-      <span class="home-activity-time">${timeStr}</span>
       <span class="home-activity-model" title="${model}">${model}</span>
       <span class="home-activity-provider" title="${provider}">${provider}</span>
-      <span class="home-activity-status"><span class="status-pill ${cls}">${r.status_code ?? "—"}</span></span>
+      <span class="home-activity-status"><span class="status-pill ${cls}">${statusCode} ${age}</span></span>
       <span class="home-activity-latency">${latencyStr}</span>
       <span class="home-activity-tokens">${tokensStr}</span>
       <span class="home-activity-cost">${formatCost(r.cost_usd)}</span>
@@ -61,8 +58,8 @@ function renderActivityRow(r: RecentUsageRow): TemplateResult {
     <div class="home-mobile-card">
       <div class="home-m-line-1">
         <div class="home-m-left">
-          <span class="home-activity-status"><span class="status-pill ${cls}">${r.status_code ?? "—"}</span></span>
-          <span class="home-activity-time">${timeStr}</span>
+          <span class="home-activity-status"><span class="status-pill ${cls}">${statusCode}</span></span>
+          ${age}
         </div>
         <div class="home-m-right">
           <span class="home-activity-tokens">${tokensStr}</span>
@@ -87,16 +84,16 @@ function renderActivityRow(r: RecentUsageRow): TemplateResult {
  *  required for scroll preservation. */
 export function renderActivityFeed(snapshot: Snapshot | null): TemplateResult {
   const rows: RecentUsageRow[] = snapshot ? snapshot.recentRows : [];
+  const nowMs = Date.now();
   const body: TemplateResult = rows.length === 0
     ? html`<div class="home-activity-empty muted">${t("home.activity_feed.empty")}</div>`
     : html`<div class="home-activity-list" ${ref(activityFeedRef)}>
-        ${rows.map((r: RecentUsageRow) => renderActivityRow(r))}
+        ${repeat(rows, (r) => r.id, (r) => renderActivityRow(r, nowMs))}
       </div>`;
 
   return html`<section class="card home-activity-card">
     <div class="home-card-heading"><div><h3>${t("home.activity_feed")}</h3><p>${t("home.activity_feed.subtitle")}</p></div><a href="#/logs">${t("home.activity_feed.view_all")} →</a></div>
     <div class="home-activity-header">
-      <span class="col-act-time">${t("home.activity_feed.col_time") || "Time"}</span>
       <span class="col-act-model">${t("home.activity_feed.col_model") || "Model"}</span>
       <span class="col-act-provider">${t("home.activity_feed.col_provider") || "Provider"}</span>
       <span class="col-act-status">${t("home.activity_feed.col_status") || "Status"}</span>

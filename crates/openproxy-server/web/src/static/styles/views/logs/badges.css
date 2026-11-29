@@ -80,6 +80,16 @@
   box-sizing: border-box;
   overflow: hidden;
 }
+button.log-row .log-phase {
+  filter: grayscale(var(--request-grayscale, 0%));
+}
+.log-phase-label {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45em;
+  white-space: nowrap;
+}
+.log-request-age { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .log-phase-sub {
   font-size: var(--fs-2xs);
   color: var(--color-text-muted);

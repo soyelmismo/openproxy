@@ -314,7 +314,7 @@
 }
 .home-activity-header {
   display: grid;
-  grid-template-columns: 80px 1fr 120px 70px 80px 100px 80px;
+  grid-template-columns: minmax(0, 1fr) 120px 120px 80px 100px 80px;
   gap: var(--space-2);
   height: 28px;
   box-sizing: border-box;
@@ -356,7 +356,7 @@
 }
 .home-desktop-cells {
   display: grid;
-  grid-template-columns: 80px 1fr 120px 70px 80px 100px 80px;
+  grid-template-columns: minmax(0, 1fr) 120px 120px 80px 100px 80px;
   gap: var(--space-2);
   width: 100%;
   align-items: center;
@@ -396,6 +396,10 @@
   display: flex;
   align-items: center;
 }
+.home-desktop-cells .home-activity-time {
+  color: inherit;
+  font-size: inherit;
+}
 .home-activity-status .status-pill {
   font-size: 10.5px;
   font-weight: 700;
@@ -429,7 +433,7 @@
   }
   .home-activity-header,
   .home-desktop-cells {
-    grid-template-columns: 70px 1fr 80px 60px 70px 90px 70px;
+    grid-template-columns: minmax(0, 1fr) 80px 110px 70px 90px 70px;
   }
 }
 

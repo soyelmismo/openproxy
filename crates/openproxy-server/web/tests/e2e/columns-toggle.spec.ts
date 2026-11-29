@@ -9,7 +9,7 @@ const STORAGE_KEY = 'openproxy:logs:visibleColumns';
 // All 12 columns defined in lib/constants.ts. Order matches the
 // header rendering, so we can assert index-based positions.
 const ALL_COLUMNS: readonly string[] = ['time', 'phase', 'type', 'client', 'status', 'provider', 'model', 'tokens', 'latency', 'cost', 'cache', 'compression'];
-const HEADER_LABELS: readonly string[] = ['Time', 'Phase', 'Endpoint', 'Client', 'Status', 'Provider', 'Model', 'Tokens', 'Latency', 'Cost', 'API Cache', 'Compress'];
+const HEADER_LABELS: readonly string[] = ['Phase / Age', 'Endpoint', 'Client', 'Status', 'Provider', 'Model', 'Tokens', 'Latency', 'Cost', 'API Cache', 'Compress'];
 
 async function gotoLogs(page: Page): Promise<void> {
   // The column table only renders above a 1400px tile; a narrow viewport
@@ -18,7 +18,7 @@ async function gotoLogs(page: Page): Promise<void> {
   await page.goto('http://localhost:8790/#/logs');
   // Wait for the logs view to render the header row. Once a header
   // span with `data-col` exists, the view has fully mounted.
-  await page.waitForSelector('#logs .log-row [data-col="time"]', { timeout: 10000 });
+  await page.waitForSelector('#logs .log-row [data-col="phase"]', { timeout: 10000 });
   // And give the WS a tick so any in-flight rows don't race the
   // first assertion (they shouldn't, since the table is empty on
   // a fresh load, but the existing e2e spec does this too).
@@ -44,9 +44,9 @@ test('Columns toggle: show/hide + localStorage persistence', async ({ page }: { 
   await gotoLogs(page);
   const header = page.locator('#logs .log-row').first();
   const headerCols = header.locator('[data-col]');
-  await expect(headerCols).toHaveCount(12);
-  for (let i = 0; i < ALL_COLUMNS.length; i++) {
-    await expect(headerCols.nth(i)).toHaveAttribute('data-col', ALL_COLUMNS[i]!);
+  await expect(headerCols).toHaveCount(11);
+  for (let i = 0; i < HEADER_LABELS.length; i++) {
+    await expect(headerCols.nth(i)).toHaveAttribute('data-col', ALL_COLUMNS[i + 1]!);
     await expect(headerCols.nth(i)).toHaveText(HEADER_LABELS[i]!);
   }
 
@@ -80,7 +80,7 @@ test('Columns toggle: show/hide + localStorage persistence', async ({ page }: { 
   await page.reload();
   await gotoLogs(page);
   const header2 = page.locator('#logs .log-row').first();
-  await expect(header2.locator('[data-col]')).toHaveCount(11);
+  await expect(header2.locator('[data-col]')).toHaveCount(10);
   await expect(header2.locator('.log-cost')).toHaveCount(0);
   await page.locator('#logs-columns-toggle').click();
   await expect(page.locator('.columns-menu')).toHaveClass(/open/);
@@ -103,5 +103,6 @@ test('Columns toggle: show/hide + localStorage persistence', async ({ page }: { 
   await page.waitForTimeout(100);
   const storedMin = await page.evaluate((k: string) => JSON.parse(localStorage.getItem(k) || '[]'), STORAGE_KEY);
   expect(storedMin).toEqual(['time']);
+  await expect(page.locator('#logs .desktop-table-header [data-col="time"]').first()).toHaveText('Time');
   await expect(page.locator('.columns-menu input[data-arg1="time"]')).toBeChecked();
 });
