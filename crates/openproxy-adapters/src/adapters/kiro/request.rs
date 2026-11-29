@@ -9,33 +9,63 @@ pub const KIRO_DEFAULT_MODEL: &str = "kiro-default-model";
 
 /// Build a [`KiroRequest`] from an OpenAI [`OpenAIRequest`].
 pub fn build_kiro_request(openai: &OpenAIRequest, profile_arn: Option<&str>) -> KiroRequest {
-    let tools = openai.tools.as_ref().map(|tool_list| {
-        tool_list
-            .iter()
-            .filter_map(|t| {
-                let func = t.get("function")?;
-                let name = func.get("name")?.as_str()?;
-                let description = func
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or(name);
-                let params = func
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
+    let tool_choice_none = openai
+        .tool_choice
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "none");
 
-                Some(serde_json::json!({
-                    "toolSpecification": {
-                        "name": name,
-                        "description": description,
-                        "inputSchema": {
-                            "json": params
-                        }
-                    }
-                }))
+    let forced_tool_name = openai.tool_choice.as_ref().and_then(|tc| {
+        let is_func = tc.get("type").and_then(Value::as_str) == Some("function");
+        is_func
+            .then(|| {
+                tc.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
             })
-            .collect::<Vec<_>>()
+            .flatten()
     });
+
+    let tools = if tool_choice_none {
+        None
+    } else {
+        openai
+            .tools
+            .as_ref()
+            .map(|tool_list| {
+                tool_list
+                    .iter()
+                    .filter_map(|t| {
+                        let func = t.get("function")?;
+                        let name = func.get("name")?.as_str()?;
+                        if let Some(target) = forced_tool_name {
+                            if name != target {
+                                return None;
+                            }
+                        }
+                        let description = func
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or(name);
+                        let params = func
+                            .get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+
+                        Some(serde_json::json!({
+                            "toolSpecification": {
+                                "name": name,
+                                "description": description,
+                                "inputSchema": {
+                                    "json": params
+                                }
+                            }
+                        }))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+    };
 
     let (history, current_user_msg) = convert_messages(&openai.messages, &openai.model, tools);
     let inference_config = build_kiro_inference_config(openai);
