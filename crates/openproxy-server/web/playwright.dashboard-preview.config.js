@@ -2,7 +2,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './tests/e2e',
-  testMatch: ['combo-subcombo-drag.spec.ts', 'notifications-live.spec.ts'],
+  testMatch: ['combo-subcombo-drag.spec.ts', 'notifications-live.spec.ts', 'systemone-live-log.spec.ts'],
   reporter: 'list',
   use: { baseURL: 'http://127.0.0.1:5194', locale: 'en-US' },
   webServer: {

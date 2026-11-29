@@ -9,6 +9,7 @@
 
 import { html, type TemplateResult } from "lit-html";
 import { formatJson } from "./json-prune.js";
+import { isSystemOneRequest, isSystemOneResponse, renderSystemOneRequest, renderSystemOneResponse } from "./systemone.js";
 import { renderLogMessageContent, renderLogMessagePayload } from "./message-content.js";
 import { renderEmbeddingVectorCards, type EmbeddingEntry } from "../embedding-vectors.js";
 import {
@@ -463,7 +464,7 @@ function renderEmbeddingResponseLog(response: Record<string, unknown>): Template
  *
  *  With a null body, `createdAt` dates the row so the message can say whether
  *  the TTL prune took it (past 5 min) or recording was simply off. */
-export function renderRequestTab(requestBody: unknown, createdAt?: string): TemplateResult {
+export function renderRequestTab(requestBody: unknown, createdAt?: string, endpointKind?: string): TemplateResult {
 
   const hasRequestBody: boolean = requestBody != null
     && !(typeof requestBody === "string" && requestBody.trim() === "")
@@ -499,8 +500,10 @@ export function renderRequestTab(requestBody: unknown, createdAt?: string): Temp
 
 
   if (body != null && typeof body === "object" && !Array.isArray(body)) {
-    const blocks = renderObjectRequestBody(body as Record<string, unknown>);
-    return html`<section class="log-detail-section" role="tabpanel" data-log-tab="request">
+    const objectBody = body as Record<string, unknown>;
+    const isDecision = isSystemOneRequest(objectBody, endpointKind);
+    const blocks = isDecision ? renderSystemOneRequest(objectBody) : renderObjectRequestBody(objectBody);
+    return html`<section class=${isDecision ? "log-detail-section decision-log-panel" : "log-detail-section"} role="tabpanel" data-log-tab="request">
       <h4>Request</h4>
       ${blocks}
     </section>`;
@@ -576,66 +579,21 @@ export function renderResponseTab(
 
 
   const parsed = parseResponsePayload(response);
+  const decisionBody = parsed == null && isSystemOneResponse(response) ? response : null;
   const blocks: TemplateResult[] = parsed != null
     ? renderParsedResponseBlocks(parsed, response)
-    : isEmbeddingResponse(response)
-      ? [renderEmbeddingResponseLog(response), renderRawResponseBlock(response)]
-      : isDecisionResponse(response)
-        ? [renderDecisionResponseLog(response), renderRawResponseBlock(response)]
+    : decisionBody != null
+      ? [renderSystemOneResponse(decisionBody)]
+      : isEmbeddingResponse(response)
+        ? [renderEmbeddingResponseLog(response), renderRawResponseBlock(response)]
         : renderFallbackResponseBlocks(response);
 
-  return html`<section class="log-detail-section" role="tabpanel" data-log-tab="response">
+  return html`<section class=${decisionBody != null ? "log-detail-section decision-log-panel" : "log-detail-section"} role="tabpanel" data-log-tab="response">
     <h4>Response</h4>
     ${partialBanner}
     ${rawResponseBodyBlock}
     ${blocks}
   </section>`;
-}
-
-/** A response body that is a decision / SystemOne answer map (`{answers:{…}}`). */
-function isDecisionResponse(response: unknown): response is Record<string, unknown> {
-  if (response == null || typeof response !== "object" || Array.isArray(response)) return false;
-  const r = response as Record<string, unknown>;
-  const answers = r["answers"];
-  return answers != null && typeof answers === "object" && !Array.isArray(answers);
-}
-
-/** Structured collapsible for decision / SystemOne answers. */
-function renderDecisionResponseLog(response: Record<string, unknown>): TemplateResult {
-  const answers = (response["answers"] || {}) as Record<string, unknown>;
-  const entries = Object.entries(answers);
-  if (entries.length === 0) {
-    return html`<p class="muted">No decision answers in response.</p>`;
-  }
-  return html`<details class="log-detail-collapsible" open>
-    <summary><span class="log-detail-key">Decisions / Answers</span> <span class="log-detail-key-meta">${entries.length} question(s)</span></summary>
-    <div class="log-detail-collapsible-body" style="display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-2);">
-      ${entries.map(([key, val]) => {
-        const v = val as Record<string, unknown>;
-        const choice = v?.["choice"] ?? v?.["response"] ?? "—";
-        const conf = typeof v?.["confidence"] === "number" ? Math.round((v["confidence"] as number) * 100) : null;
-        const probs = v?.["probabilities"] && typeof v["probabilities"] === "object" ? v["probabilities"] as Record<string, number> : null;
-        const isYes = String(choice).toLowerCase() === "yes";
-        const badgeColor = isYes ? "var(--color-success)" : "var(--color-text-muted)";
-        const badgeBg = isYes ? "rgba(16, 185, 129, 0.15)" : "var(--color-surface-2)";
-
-        return html`
-          <div style="display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-2); background: var(--color-surface-2); border-radius: var(--radius-sm); border: 1px solid var(--color-border);">
-            <div style="display: flex; align-items: center; justify-content: space-between;">
-              <span style="font-weight: 600; font-family: var(--font-mono); font-size: var(--fs-sm); color: var(--color-text);">${key}</span>
-              <span class="badge" style="font-weight: 700; font-family: var(--font-mono); font-size: var(--fs-xs); padding: 2px 8px; border-radius: 4px; background: ${badgeBg}; color: ${badgeColor}; border: 1px solid var(--color-border);">${String(choice).toUpperCase()}</span>
-            </div>
-            ${conf != null || probs != null ? html`
-              <div style="display: flex; gap: var(--space-3); font-size: var(--fs-xs); color: var(--color-text-muted); margin-top: 2px;">
-                ${conf != null ? html`<span>confidence: <strong style="color: var(--color-text);">${conf}%</strong></span>` : null}
-                ${probs != null ? Object.entries(probs).map(([opt, p]) => html`<span>${opt}: ${Math.round(p * 100)}%</span>`) : null}
-              </div>
-            ` : null}
-          </div>
-        `;
-      })}
-    </div>
-  </details>`;
 }
 
 /** A response body that is an embedding vector list (`{data:[{embedding:[…]}]}`),

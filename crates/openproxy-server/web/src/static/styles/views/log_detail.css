@@ -508,3 +508,70 @@
 .log-detail-embedding-media { display: flex; flex-direction: column; gap: var(--space-1); align-items: flex-start; }
 .log-detail-embedding-badge { display: inline-block; padding: 1px 6px; border-radius: var(--radius-sm); background: var(--color-surface); border: 1px solid var(--color-border); font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--color-text-muted); }
 .log-detail-embedding-media-part { display: flex; flex-direction: column; gap: var(--space-1); }
+
+/* SystemOne payloads must stay inside the modal even with unbroken IDs. */
+.log-detail-modal .log-detail-content,
+.log-detail-modal .decision-log-panel {
+  min-inline-size: 0;
+}
+.decision-log {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.decision-log-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background: var(--color-surface-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+}
+.decision-log-card > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+}
+.decision-log h5, .decision-log h6, .decision-log p { margin: 0; }
+.decision-log h5 { font-size: var(--fs-sm); }
+.decision-log h6, .decision-log dt { color: var(--color-text-muted); font-size: var(--fs-xs); }
+.decision-log .decision-log-heading { margin-block-start: var(--space-2); }
+.decision-log-type {
+  padding: 0 var(--space-1);
+  color: var(--color-primary);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  font: 600 var(--fs-xs) var(--font-mono);
+}
+.decision-log-text { white-space: pre-wrap; margin: 0; }
+.decision-log-list { margin: 0; padding-inline-start: var(--space-5, 1.25rem); }
+.decision-log-fields { display: grid; gap: var(--space-1); margin: 0; }
+.decision-log-fields > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: var(--space-1) var(--space-2);
+  align-items: baseline;
+}
+.decision-log-fields dd { margin: 0; }
+.decision-log-results:empty { display: none; }
+.decision-log-results dd { font-weight: 600; }
+.decision-log-group { display: grid; gap: var(--space-1); }
+.decision-log-fraction { color: var(--color-text-muted); font-size: var(--fs-xs); }
+.decision-log-fraction > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 var(--space-2);
+}
+.decision-log-fraction strong { color: var(--color-text); }
+.decision-log-fraction meter { display: block; inline-size: 100%; block-size: 0.65rem; }
+.decision-log-extra > summary { cursor: pointer; color: var(--color-text-muted); font-size: var(--fs-xs); }
+.decision-log-raw .json-viewer { height: auto; max-inline-size: 100%; }
+@media (max-width: 768px) {
+  .log-detail-modal .decision-log-panel { overflow: auto; }
+  .decision-log-fields > div { grid-template-columns: minmax(0, 1fr); }
+}

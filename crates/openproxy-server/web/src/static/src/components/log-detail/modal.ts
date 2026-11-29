@@ -344,7 +344,7 @@ export function renderLogDetailModal(log: LogDetailLog): TemplateResult {
 
           ${renderLogDetailTabs(currentActiveTab, log)}
           <div class="log-detail-content" id="log-detail-content">
-            ${renderRequestTab(requestBody, createdAt)}
+            ${renderRequestTab(requestBody, createdAt, endpointKind)}
             ${renderResponseTab(response, isStreaming, createdAt, isPartial)}
             ${errors != null
       ? jsonSection("Errors", errors, "errors")
