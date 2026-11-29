@@ -1,10 +1,10 @@
 // views/notifications/index.ts — mount entry point for the tray view.
 
-import { mountView, requestUpdate } from "../../state/reactive.js";
-import { onUnreadCountChange } from "../../state/notifications-store.js";
+import { mountView, requestViewUpdate } from "../../state/reactive.js";
+import { initNotificationsStore, onUnreadCountChange } from "../../state/notifications-store.js";
 import {
   resetListState,
-  fetchInitial,
+  refreshNotificationHead,
   renderView,
   hasUnread,
   markAllReadOnClose,
@@ -13,8 +13,9 @@ import {
 } from "./list.js";
 import { closeOverlay, resetDndState, setDndOnMarkAsRead } from "./dnd-overlay.js";
 
-let unsubCount: (() => void) | null = null;
-let unsubEvents: (() => void) | null = null;
+import { subscribeLogsStatus } from "../../state/ws.js";
+import { subscribeWs } from "../../state/ws-bus.js";
+import { createVisibilityAwareInterval } from "../../lib/visibility-aware-interval.js";
 
 export async function mountNotifications(
   target?: HTMLElement | null | string,
@@ -29,20 +30,29 @@ export async function mountNotifications(
 
   const cleanupReactive: () => void = mountView(container, renderView);
 
-  unsubEvents = subscribeNotificationEvents();
-  unsubCount = onUnreadCountChange(() => {
-    requestUpdate();
-  });
+  const unsubEvents = subscribeNotificationEvents();
+  const unsubCount = onUnreadCountChange(() => requestViewUpdate(container));
+  initNotificationsStore();
 
-  void fetchInitial();
+  const refresh = () => container.isConnected ? refreshNotificationHead() : Promise.resolve();
+  let wasConnected = false;
+  const unsubStatus = subscribeLogsStatus((status) => {
+    const connected = status === "connected";
+    if (connected && !wasConnected) void refresh();
+    wasConnected = connected;
+  });
+  const unsubLag = subscribeWs("lag_warning", (msg) => {
+    if (msg.channel === "notifications") void refresh();
+  });
+  // Recover rows when WS delivery is unavailable, including on tab resume.
+  const poll = createVisibilityAwareInterval(refresh, 15_000);
+  void refresh();
 
   return () => {
-    if (unsubEvents) { unsubEvents(); unsubEvents = null; }
-    if (unsubCount) { unsubCount(); unsubCount = null; }
+    unsubEvents(); unsubCount(); unsubStatus(); unsubLag(); poll.stop();
     closeOverlay();
     cleanupReactive();
-    if (hasUnread()) {
-      void markAllReadOnClose();
-    }
+    if (hasUnread()) void markAllReadOnClose();
+    resetListState();
   };
 }

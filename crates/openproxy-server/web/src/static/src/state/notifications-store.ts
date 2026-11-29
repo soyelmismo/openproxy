@@ -291,12 +291,12 @@ export function formatRelativeAgo(iso: string, nowMs: number = Date.now()): stri
  *  30s poll and primes the unread count from the server. */
 export function initNotificationsStore(): void {
   if (initialized) return;
-  initialized = true;
 
   // Admin-only surface: the notifications feed and the live-logs WS live behind
   // `manage` scope. A client (analytics) key would take a 403 on every boot and
   // every 5s reconnect tick, so the store stays dormant for it.
   if (!isFullAdmin()) return;
+  initialized = true;
 
   // Open the live-logs WS at boot so `notification` events arrive with no WS-owning view
   // mounted. `connectLogsWebSocket` is idempotent — a later call from views/logs.ts is a no-op.

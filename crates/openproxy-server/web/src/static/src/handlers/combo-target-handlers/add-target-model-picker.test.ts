@@ -75,7 +75,9 @@ beforeEach(async () => {
   await showAddTarget(8);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // Submitting the modal lazily imports the combo view and router.
+  await vi.dynamicImportSettled();
   closeAddTarget();
   document.body.replaceChildren();
   vi.unstubAllGlobals();

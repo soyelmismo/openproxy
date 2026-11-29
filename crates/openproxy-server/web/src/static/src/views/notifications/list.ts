@@ -1,4 +1,5 @@
 import { html, type TemplateResult, nothing } from "lit-html";
+import { repeat } from "lit-html/directives/repeat.js";
 import { api } from "../../state/api.js";
 import { requestUpdate } from "../../state/reactive.js";
 import { showToast } from "../../components/toast.js";
@@ -33,6 +34,24 @@ let oldestLoadedId: number | null = null;
 let loadError: string | null = null;
 let filter: "all" | "unread" | NotificationKind = "all";
 let providerFilter: string = "all";
+let listGeneration = 0;
+let headRequest: Promise<void> | null = null;
+let headLoaded = false;
+let clearingAll = false;
+const removedIds = new Set<number>();
+
+function mergeRows(incoming: NotificationRow[], preferIncoming = false): boolean {
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  let changed = false;
+  for (const row of incoming) {
+    if (!removedIds.has(row.id) && (preferIncoming || !byId.has(row.id))) {
+      byId.set(row.id, row);
+      changed = true;
+    }
+  }
+  if (changed) rows = [...byId.values()].sort((a, b) => b.id - a.id);
+  return changed;
+}
 
 function matchesFilter(r: NotificationRow): boolean {
   if (filter !== "all") {
@@ -90,42 +109,59 @@ function notificationKindLabel(r: NotificationRow): string {
   return rendered === key ? t("notifications.kind.system") : rendered;
 }
 
-async function fetchInitial(): Promise<void> {
-  isLoadingMore = false; oldestLoadedId = null; hasMore = false;
-  try {
-    const raw = await api(`/notifications?limit=${PAGE_LIMIT}`);
-    if (Array.isArray(raw)) {
-      rows = raw as NotificationRow[];
-      if (rows.length > 0 && rows[0]) oldestLoadedId = rows.reduce((min, r) => Math.min(min, r.id), rows[0].id);
-      hasMore = rows.length >= PAGE_LIMIT;
-    } else { rows = []; hasMore = false; }
-    loadError = null;
-  } catch (e: unknown) {
-    loadError = e instanceof Error ? e.message : String(e); rows = []; hasMore = false;
-  }
-  markIdsSeen(rows.map((r) => r.id));
-  requestUpdate();
+/** Reconcile the newest page without resetting filters or the older-page cursor. */
+export function refreshNotificationHead(): Promise<void> {
+  if (headRequest) return headRequest;
+  if (clearingAll) return Promise.resolve();
+  const generation = listGeneration;
+  headRequest = (async () => {
+    try {
+      const raw = await api(`/notifications?limit=${PAGE_LIMIT}`);
+      if (generation !== listGeneration || clearingAll) return;
+      if (!Array.isArray(raw)) throw new Error("Invalid notifications response");
+      const page = raw as NotificationRow[];
+      // The initial page has authoritative read/archive fields, but must not erase WS-only rows.
+      const changed = mergeRows(page, !headLoaded);
+      const needsRender = changed || !headLoaded || loadError !== null;
+      if (oldestLoadedId === null) oldestLoadedId = page.at(-1)?.id ?? null;
+      if (!headLoaded) hasMore = page.length >= PAGE_LIMIT;
+      headLoaded = true;
+      markIdsSeen(page.map((row) => row.id));
+      loadError = null;
+      if (needsRender) requestUpdate();
+    } catch (e: unknown) {
+      if (generation === listGeneration && !headLoaded && rows.length === 0) {
+        loadError = e instanceof Error ? e.message : String(e);
+        requestUpdate();
+      }
+    } finally {
+      if (generation === listGeneration) headRequest = null;
+    }
+  })();
+  return headRequest;
 }
 
 async function loadMore(): Promise<void> {
   if (isLoadingMore || !hasMore) return;
+  const generation = listGeneration;
   isLoadingMore = true; requestUpdate();
   try {
     const q = oldestLoadedId !== null ? `/notifications?limit=${PAGE_LIMIT}&before_id=${oldestLoadedId}` : `/notifications?limit=${PAGE_LIMIT}`;
     const raw = await api(q);
+    if (generation !== listGeneration || clearingAll) return;
     if (Array.isArray(raw)) {
       const next = raw as NotificationRow[];
       if (next.length > 0 && next[0]) {
         const nextMin = next.reduce((min, r) => Math.min(min, r.id), next[0].id);
         oldestLoadedId = oldestLoadedId !== null ? Math.min(oldestLoadedId, nextMin) : nextMin;
-        const ids = new Set(rows.map((r) => r.id));
-        const toAdd = next.filter((r) => !ids.has(r.id));
-        rows = [...rows, ...toAdd];
-        markIdsSeen(toAdd.map((r) => r.id));
+        mergeRows(next);
+        markIdsSeen(next.map((r) => r.id));
       }
       hasMore = next.length >= PAGE_LIMIT;
     } else { hasMore = false; }
-  } catch { /* retain */ } finally { isLoadingMore = false; requestUpdate(); }
+  } catch { /* retain */ } finally {
+    if (generation === listGeneration) { isLoadingMore = false; requestUpdate(); }
+  }
 }
 
 export async function markAsRead(id: number): Promise<void> {
@@ -147,20 +183,60 @@ async function markAllRead(): Promise<void> {
 }
 
 async function archiveAll(): Promise<void> {
-  const snapshot = rows; const unreadBefore = getUnreadCount();
+  if (clearingAll) return;
+  const generation = ++listGeneration;
+  const snapshot = rows;
+  headRequest = null; isLoadingMore = false;
+  clearingAll = true;
+  for (const row of snapshot) removedIds.add(row.id);
   rows = []; setUnreadCount(0); requestUpdate();
-  try { await api("/notifications/archive-all", { method: "POST" }); void refreshUnreadCount(); }
-  catch (e: unknown) { rows = snapshot; setUnreadCount(unreadBefore); requestUpdate(); void refreshUnreadCount(); showToast("Error: " + (e instanceof Error ? e.message : String(e)), "error"); }
+  try {
+    await api("/notifications/archive-all", { method: "POST" });
+    if (generation === listGeneration) {
+      headLoaded = false; hasMore = false; oldestLoadedId = null;
+    }
+  }
+  catch (e: unknown) {
+    if (generation === listGeneration) {
+      for (const row of snapshot) removedIds.delete(row.id);
+      mergeRows(snapshot);
+      requestUpdate();
+    }
+    showToast("Error: " + (e instanceof Error ? e.message : String(e)), "error");
+  } finally {
+    if (generation === listGeneration) {
+      clearingAll = false;
+      void refreshNotificationHead();
+    }
+    void refreshUnreadCount();
+  }
 }
 
-async function archive(id: number): Promise<void> {
-  const snapshot = rows; const wasUnread = rows.find((x) => x.id === id)?.read_at === null;
+async function removeRow(id: number, mutate: () => Promise<unknown>, errorMessage: (e: unknown) => string): Promise<void> {
+  const row = rows.find((x) => x.id === id);
+  if (!row) return;
+  const generation = listGeneration;
+  const wasUnread = isUnread(row);
+  removedIds.add(id);
   rows = rows.filter((x) => x.id !== id);
   if (wasUnread) decrementUnread(1);
   requestUpdate();
   if (hasMore && !isLoadingMore && (rows.length < 10 || (filter !== "all" && rows.filter(matchesFilter).length === 0))) void loadMore();
-  try { await api(`/notifications/${id}/archive`, { method: "POST" }); void refreshUnreadCount(); }
-  catch (e: unknown) { rows = snapshot; if (wasUnread) setUnreadCount(getUnreadCount() + 1); requestUpdate(); void refreshUnreadCount(); showToast("Error: " + (e instanceof Error ? e.message : String(e)), "error"); }
+  try { await mutate(); }
+  catch (e: unknown) {
+    if (generation === listGeneration) {
+      removedIds.delete(id);
+      mergeRows([row]);
+      if (wasUnread) setUnreadCount(getUnreadCount() + 1);
+      requestUpdate();
+    }
+    showToast(errorMessage(e), "error");
+  } finally { void refreshUnreadCount(); }
+}
+
+async function archive(id: number): Promise<void> {
+  await removeRow(id, () => api(`/notifications/${id}/archive`, { method: "POST" }),
+    (e) => "Error: " + (e instanceof Error ? e.message : String(e)));
 }
 
 let pendingDndOpen: ReturnType<typeof setTimeout> | null = null;
@@ -182,13 +258,8 @@ function isDeletable(r: NotificationRow): boolean {
 
 async function onDelete(r: NotificationRow): Promise<void> {
   if (!isDeletable(r)) return;
-  const snapshot = rows; const wasUnread = rows.find((x) => x.id === r.id)?.read_at === null;
-  rows = rows.filter((x) => x.id !== r.id);
-  if (wasUnread) decrementUnread(1);
-  requestUpdate();
-  if (hasMore && !isLoadingMore && (rows.length < 10 || (filter !== "all" && rows.filter(matchesFilter).length === 0))) void loadMore();
-  try { await api(`/notifications/${r.id}`, { method: "DELETE" }); void refreshUnreadCount(); }
-  catch { rows = snapshot; if (wasUnread) setUnreadCount(getUnreadCount() + 1); requestUpdate(); void refreshUnreadCount(); showToast(t("notifications.error.delete_failed"), "error"); }
+  await removeRow(r.id, () => api(`/notifications/${r.id}`, { method: "DELETE" }),
+    () => t("notifications.error.delete_failed"));
 }
 
 function openNotificationMenu(r: NotificationRow, x: number, y: number): void {
@@ -333,7 +404,7 @@ function renderHeader(): TemplateResult {
         ${providers.map((p) => html`<option value=${p} ?selected=${providerFilter === p}>${p}</option>`)}
       </select>
       <button class="small" ?disabled=${unread === 0} @click=${() => { void markAllRead(); }}>${t("notifications.mark_all_read")}</button>
-      <button class="small danger" ?disabled=${rows.length === 0} @click=${() => { void archiveAll(); }}>${t("notifications.clear_all")}</button>
+      <button class="small danger" ?disabled=${clearingAll || rows.length === 0} @click=${() => { void archiveAll(); }}>${t("notifications.clear_all")}</button>
     </div>
   </div>`;
 }
@@ -349,21 +420,28 @@ function renderList(): TemplateResult {
   if (filtered.length === 0) {
     return html`${noUnread}<div class="notification-empty"><div class="notification-empty-icon" aria-hidden="true">${icons.search()}</div><p>${t("common.empty")}</p>${hasMore ? html`<button class="small" ?disabled=${isLoadingMore} @click=${() => { void loadMore(); }}>${isLoadingMore ? t("common.loading") : t("notifications.load_more")}</button>` : nothing}</div>`;
   }
-  return html`${noUnread}<div class="notification-list" role="list">${filtered.map(renderRow)}</div>${hasMore ? html`<div style="display:flex;justify-content:center;margin:var(--space-4, 1rem) 0;"><button class="small" ?disabled=${isLoadingMore} @click=${() => { void loadMore(); }}>${isLoadingMore ? t("common.loading") : t("notifications.load_more")}</button></div>` : nothing}`;
+  return html`${noUnread}<div class="notification-list" role="list">${repeat(filtered, (row) => row.id, renderRow)}</div>${hasMore ? html`<div style="display:flex;justify-content:center;margin:var(--space-4, 1rem) 0;"><button class="small" ?disabled=${isLoadingMore} @click=${() => { void loadMore(); }}>${isLoadingMore ? t("common.loading") : t("notifications.load_more")}</button></div>` : nothing}`;
 }
 
 export function renderView(): TemplateResult { return html`${renderHeader()}${renderList()}`; }
-export function resetListState(): void { rows = []; loadError = null; filter = "all"; providerFilter = "all"; hasMore = false; isLoadingMore = false; oldestLoadedId = null; }
+export function resetListState(): void {
+  listGeneration++;
+  headRequest = null; headLoaded = false; clearingAll = false; removedIds.clear();
+  rows = []; loadError = null; filter = "all"; providerFilter = "all";
+  hasMore = false; isLoadingMore = false; oldestLoadedId = null;
+}
 export function hasUnread(): boolean { return rows.some((r) => r.read_at === null && r.archived_at === null); }
 
 export function subscribeNotificationEvents(): () => void {
   return onNotificationEvent((evt: import("../../lib/types/notifications.js").NotificationEvent) => {
     const row: NotificationRow = { id: evt.id, kind: evt.kind, payload: evt.payload, read_at: null, archived_at: null, created_at: evt.created_at, dedup_key: null, provider_id: null };
-    if (!rows.some((r) => r.id === row.id)) { rows = [row, ...rows]; requestUpdate(); }
+    if (removedIds.has(row.id) || rows.some((r) => r.id === row.id)) return;
+    mergeRows([row]);
+    loadError = null;
+    requestUpdate();
   });
 }
 
-export { fetchInitial };
 
 export async function markAllReadOnClose(): Promise<void> {
   try { await api("/notifications/read-all", { method: "POST" }); setUnreadCount(0); void refreshUnreadCount(); } catch { /* swallow */ }
