@@ -585,9 +585,10 @@ async fn concurrent_requests_cannot_spend_the_same_balance() {
 
     let first = harness.request().0;
     let second = harness.request().0;
+    // Keep the two large pipeline futures off the test thread's stack.
     let (a, b) = tokio::join!(
-        harness.run_with_timeout(first),
-        harness.run_with_timeout(second)
+        Box::pin(harness.run_with_timeout(first)),
+        Box::pin(harness.run_with_timeout(second))
     );
 
     let mut codes = [a.status_code, b.status_code];

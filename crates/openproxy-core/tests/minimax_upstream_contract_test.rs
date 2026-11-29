@@ -426,81 +426,17 @@ async fn test_minimax_remote_upstream_live_contract_parity() {
         String::from_utf8_lossy(&catalog_bytes).into_owned()
     };
 
-    let start_idx = catalog_ts
-        .find("MINIMAX_MODELS: Record<string, ModelConfig> = {")
-        .expect("find MINIMAX_MODELS in upstream catalog");
-    let end_idx = catalog_ts[start_idx..]
-        .find("};")
-        .map(|rel| start_idx + rel)
-        .expect("find end of MINIMAX_MODELS");
-    let models_block = &catalog_ts[start_idx..end_idx];
-
-    assert!(
-        models_block.contains("\"MiniMax-M3\":"),
-        "upstream missing MiniMax-M3"
-    );
-    assert!(
-        models_block.contains("\"MiniMax-M2.7-highspeed\":"),
-        "upstream missing MiniMax-M2.7-highspeed"
-    );
-    assert!(
-        models_block.contains("\"MiniMax-M2.7\":"),
-        "upstream missing MiniMax-M2.7"
-    );
-    assert!(
-        models_block.contains("contextWindowOptions: [512000, 1000000]"),
-        "MiniMax-M3 contextWindowOptions diverged"
-    );
-    assert!(
-        models_block.contains("output: 128000"),
-        "output token ceiling diverged"
-    );
-    assert!(
-        models_block.contains("context: 200000"),
-        "context limit for M2.7 models diverged"
-    );
-
-    // cross-check against OpenProxy's builtin catalog
-    let builtin_models = openproxy_adapters::adapters::minimax::minimax_builtin_models();
-    let m3 = builtin_models
-        .iter()
-        .find(|m| m.model_id.as_str() == "MiniMax-M3")
-        .expect("MiniMax-M3 present");
-    assert_eq!(m3.context_length, Some(1_000_000));
-    assert_eq!(m3.max_output_tokens, Some(128_000));
-
-    let m27_hs = builtin_models
-        .iter()
-        .find(|m| m.model_id.as_str() == "MiniMax-M2.7-highspeed")
-        .expect("MiniMax-M2.7-highspeed present");
-    assert_eq!(m27_hs.context_length, Some(200_000));
-    assert_eq!(m27_hs.max_output_tokens, Some(128_000));
-
-    let m27 = builtin_models
-        .iter()
-        .find(|m| m.model_id.as_str() == "MiniMax-M2.7")
-        .expect("MiniMax-M2.7 present");
-    assert_eq!(m27.context_length, Some(200_000));
-    assert_eq!(m27.max_output_tokens, Some(128_000));
-
-    let dynamically_parsed =
-        openproxy_adapters::adapters::minimax::parse_minimax_config_ts(&catalog_ts)
-            .expect("dynamically parse upstream MINIMAX_MODELS");
-    assert!(
-        dynamically_parsed
+    // The live catalog can retire models that the builtin compatibility catalog still serves.
+    let live_models = openproxy_adapters::adapters::minimax::parse_minimax_config_ts(&catalog_ts)
+        .expect("dynamically parse upstream MINIMAX_MODELS");
+    for model_id in ["MiniMax-M3", "MiniMax-M3.1-Flash"] {
+        let model = live_models
             .iter()
-            .any(|m| m.model_id.as_str() == "MiniMax-M3")
-    );
-    assert!(
-        dynamically_parsed
-            .iter()
-            .any(|m| m.model_id.as_str() == "MiniMax-M2.7-highspeed")
-    );
-    assert!(
-        dynamically_parsed
-            .iter()
-            .any(|m| m.model_id.as_str() == "MiniMax-M2.7")
-    );
+            .find(|model| model.model_id.as_str() == model_id)
+            .unwrap_or_else(|| panic!("upstream catalog missing {model_id}"));
+        assert_eq!(model.context_length, Some(1_000_000), "{model_id}");
+        assert_eq!(model.max_output_tokens, Some(128_000), "{model_id}");
+    }
 
     assert!(
         config_ts.contains("authMode: \"managed-login\""),

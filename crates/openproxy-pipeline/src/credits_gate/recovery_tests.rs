@@ -34,9 +34,10 @@ async fn key_without_ledger_rows_keeps_full_concurrency() {
     let upstream = Upstream::start(UpstreamMode::Ok).await;
     let harness = Harness::start(&upstream, None, true);
 
+    // Keep the two large pipeline futures off the test thread's stack.
     let (a, b) = tokio::join!(
-        harness.run_with_timeout(harness.request().0),
-        harness.run_with_timeout(harness.request().0)
+        Box::pin(harness.run_with_timeout(harness.request().0)),
+        Box::pin(harness.run_with_timeout(harness.request().0))
     );
     assert_eq!(a.status_code, 200, "{:?}", a.error);
     assert_eq!(b.status_code, 200, "{:?}", b.error);

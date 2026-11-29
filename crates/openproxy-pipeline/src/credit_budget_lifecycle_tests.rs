@@ -79,11 +79,10 @@ async fn affordable_request_is_dispatched_and_billed_once() {
         .expect("usage row was recorded");
     assert_eq!(client_response, 1);
     assert_eq!(debited, 1);
-    // 100 prompt tokens at 2.5 USD/M = 250 units, plus the delivered "ok"
-    // completion (the upstream reported 0, so the recorder estimates 1 token
-    // at 10 USD/M = 10 units): 260 units.
-    assert!((cost - 0.00026).abs() < 1e-12, "unexpected cost {cost}");
-    assert_eq!(harness.balance(), 10_000_000 - 260);
+    // 100 prompt tokens at 2.5 USD/M = 250 units. The explicit upstream
+    // zero for completion is authoritative, even with visible content.
+    assert!((cost - 0.00025).abs() < 1e-12, "unexpected cost {cost}");
+    assert_eq!(harness.balance(), 10_000_000 - 250);
 }
 
 #[tokio::test]
@@ -118,9 +117,9 @@ async fn streaming_commits_delivery_evidence_and_bills_the_actual_usage() {
         harness.usage_row(&request_id).expect("streaming usage row");
     assert_eq!(client_response, 1);
     assert_eq!(debited, 1);
-    // Same arithmetic as the unary test: 250 prompt + 10 for the estimated
-    // 1-token completion delivered before the usage frame reported 0.
-    assert!((cost - 0.00026).abs() < 1e-12, "unexpected cost {cost}");
+    // The final usage frame reports an explicit zero for completion, so
+    // the delivered text does not add estimated tokens to the final bill.
+    assert!((cost - 0.00025).abs() < 1e-12, "unexpected cost {cost}");
 
     let (generated_units, delivery_started, reserved_units, state, outcome, _charged) = harness
         .reservation(&request_id)
@@ -136,7 +135,7 @@ async fn streaming_commits_delivery_evidence_and_bills_the_actual_usage() {
     assert!(reserved_units <= 10_000_000);
     assert_eq!(state, "settled");
     assert_eq!(outcome.as_deref(), Some("billed"));
-    assert_eq!(harness.balance(), 10_000_000 - 260);
+    assert_eq!(harness.balance(), 10_000_000 - 250);
 }
 
 #[tokio::test]
