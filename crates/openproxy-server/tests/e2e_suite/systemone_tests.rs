@@ -8,6 +8,8 @@ use openproxy_core::usage;
 use serde_json::json;
 use std::time::Duration;
 
+#[path = "systemone_choice_ids.rs"]
+mod choice_ids;
 #[path = "systemone_fixture.rs"]
 mod fixture;
 
@@ -600,6 +602,30 @@ fn test_systemone_public_combo_uses_gemini_first_and_records_tokens() {
 }
 
 #[test]
+fn test_systemone_public_combo_records_original_upstream_http_failure() {
+    crate::run_with_big_stack(|| async {
+        let harness = public_gemini_combo().await;
+        *harness.mock_handle.0.decisions_error.lock() = Some(StatusCode::FORBIDDEN);
+        let (status, _) = harness.client_systemone_call(public_gemini_payload()).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let rows = usage::recent_desc(&harness.db_pool.reader(), 10).expect("read usage");
+        let gemini = rows
+            .iter()
+            .find(|row| row.provider_id.as_str() == "gemini")
+            .unwrap();
+        assert_eq!(
+            gemini.status_code, 403,
+            "do not replace upstream 403 with mapped 401"
+        );
+        assert_eq!(gemini.error_message.as_deref(), Some("auth"));
+        assert!(gemini.request_body_json.is_none());
+        assert!(gemini.response_body_json.is_none());
+        assert!(!gemini.credits_debited);
+    });
+}
+
+#[test]
 fn test_systemone_public_combo_rejects_invalid_gemini_answers_and_falls_back() {
     crate::run_with_big_stack(|| async {
         for (case, key, answer) in [
@@ -643,6 +669,24 @@ fn test_systemone_public_combo_rejects_invalid_gemini_answers_and_falls_back() {
             assert_gemini_request(gemini);
             assert_eq!(fallback.path, "/v1/systemone", "{case}");
             assert_eq!(fallback.body["model"], FALLBACK_MODEL, "{case}");
+
+            let rows = usage::recent_desc(&harness.db_pool.reader(), 10).expect("read usage");
+            let rows: Vec<_> = rows
+                .iter()
+                .filter(|row| row.endpoint_kind == openproxy_types::EndpointKind::SystemOne)
+                .collect();
+            let [winner, failed] = rows.as_slice() else {
+                panic!("{case}: expected one row per attempt, got {rows:?}");
+            };
+            let client_response = openproxy_types::usage::USAGE_FLAG_CLIENT_RESPONSE;
+            assert_eq!(failed.provider_id.as_str(), "gemini", "{case}");
+            assert_eq!(failed.status_code, 502, "{case}");
+            assert_eq!(failed.charged_units, None, "{case}");
+            assert!(!failed.has_flag(client_response), "{case}");
+            assert_eq!(winner.status_code, 200, "{case}");
+            assert!(winner.has_flag(client_response), "{case}");
+            assert_eq!(winner.request_id, failed.request_id, "{case}");
+            assert_ne!(winner.trace_id, failed.trace_id, "{case}");
         }
     });
 }

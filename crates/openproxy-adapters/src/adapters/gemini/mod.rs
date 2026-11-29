@@ -1,10 +1,10 @@
 use super::{
-    AdapterAuthType, AdapterFormat, Arc, CoreError, DiscoveredModel, ModelId, ProviderAdapter,
-    ProviderAdapterConfig, ProviderId, Result, TargetFormat, UpstreamClient,
-    build_discovered_model_full, fetch_models_with_auth,
+    AdapterAuthType, AdapterFormat, Arc, CoreError, DiscoveredModel, ModelId,
+    PreparedSystemOneRequest, ProviderAdapter, ProviderAdapterConfig, ProviderId, Result,
+    SystemOneChoiceIds, TargetFormat, UpstreamClient, build_discovered_model_full,
+    fetch_models_with_auth,
 };
-use bytes::Bytes;
-use openproxy_types::systemone::{SystemOneRequest, SystemOneResponse};
+use openproxy_types::systemone::{SystemOneQuestionType, SystemOneRequest, SystemOneResponse};
 
 pub mod embeddings;
 pub mod media;
@@ -18,6 +18,9 @@ pub use embeddings::*;
 pub use media::*;
 pub use translate::*;
 pub use types::*;
+
+// Gemini Decisions allows at most 128 characters per choice criterion ID.
+const MAX_CHOICE_ID_CHARS: usize = 128;
 
 /// Adapter for Google's Gemini API (`generativelanguage.googleapis.com`).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -179,17 +182,18 @@ impl ProviderAdapter for GeminiAdapter {
     ///   "questions": { "<name>": { "type": "...", "instructions": "...", "criteria": ... } }
     /// }
     /// ```
-    fn format_system_one_request(
+    fn prepare_system_one_request(
         &self,
         req: &SystemOneRequest,
         upstream_model: &str,
-    ) -> Result<Bytes> {
+    ) -> Result<PreparedSystemOneRequest> {
         let state_text = match &req.state {
             serde_json::Value::String(s) => s.clone(),
             other => serde_json::to_string(other)
                 .map_err(|e| CoreError::Internal(format!("serialize systemone state: {e}")))?,
         };
         let mut questions = serde_json::Map::with_capacity(req.questions.len());
+        let mut choice_ids = SystemOneChoiceIds::default();
         for (name, q) in &req.questions {
             let mut obj = serde_json::Map::new();
             obj.insert(
@@ -201,7 +205,13 @@ impl ProviderAdapter for GeminiAdapter {
                 serde_json::Value::String(q.instructions.clone()),
             );
             if let Some(criteria) = q.effective_criteria() {
-                obj.insert("criteria".into(), criteria.into_owned());
+                let mut criteria = criteria.into_owned();
+                if q.question_type == SystemOneQuestionType::Choice
+                    && let Some(options) = criteria.as_object_mut()
+                {
+                    choice_ids.shorten(name, options, MAX_CHOICE_ID_CHARS);
+                }
+                obj.insert("criteria".into(), criteria);
             }
             questions.insert(name.clone(), serde_json::Value::Object(obj));
         }
@@ -210,9 +220,10 @@ impl ProviderAdapter for GeminiAdapter {
             "input": [{ "type": "text", "text": state_text }],
             "questions": serde_json::Value::Object(questions),
         });
-        serde_json::to_vec(&payload)
+        let body = serde_json::to_vec(&payload)
             .map(bytes::Bytes::from)
-            .map_err(|e| CoreError::Internal(format!("serialize decisions payload: {e}")))
+            .map_err(|e| CoreError::Internal(format!("serialize decisions payload: {e}")))?;
+        Ok(PreparedSystemOneRequest { body, choice_ids })
     }
 
     fn format_request(

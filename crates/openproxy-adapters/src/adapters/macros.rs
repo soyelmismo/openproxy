@@ -58,6 +58,8 @@ macro_rules! define_provider_adapter { ( pub enum ProviderAdapterEnum { builtins
                 __dispatch_adapter!(self, inner => inner.format_image_request(req, upstream_model)) }
             pub fn local_system_one_executor(&self) -> Option<$crate::adapters::traits::LocalSystemOneExecutor> { __dispatch_adapter!(self, inner => inner.local_system_one_executor()) }
             pub fn build_system_one_url(&self) -> String { __dispatch_adapter!(self, inner => inner.build_system_one_url()) }
+            pub fn prepare_system_one_request(&self, req: &openproxy_types::systemone::SystemOneRequest, upstream_model: &str) -> openproxy_types::Result<$crate::adapters::PreparedSystemOneRequest> {
+                __dispatch_adapter!(self, inner => inner.prepare_system_one_request(req, upstream_model)) }
             pub fn format_system_one_request(&self, req: &openproxy_types::systemone::SystemOneRequest, upstream_model: &str) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError> {
                 __dispatch_adapter!(self, inner => inner.format_system_one_request(req, upstream_model)) }
             pub fn build_auth_header(&self, api_key: &str) -> Option<(String, String)> { __dispatch_adapter!(self, inner => inner.build_auth_header(api_key)) }
@@ -113,6 +115,7 @@ macro_rules! define_provider_adapter { ( pub enum ProviderAdapterEnum { builtins
             fn is_anonymous_fallback(&self) -> bool { self.is_anonymous_fallback() }
             fn translate_non_streaming_response(&self, target_format: openproxy_types::TargetFormat, response_body: serde_json::Value) -> std::result::Result<openproxy_types::OpenAIResponse, openproxy_types::error::CoreError> { self.translate_non_streaming_response(target_format, response_body) }
             fn local_system_one_executor(&self) -> Option<$crate::adapters::traits::LocalSystemOneExecutor> { self.local_system_one_executor() }
+            fn prepare_system_one_request(&self, req: &openproxy_types::systemone::SystemOneRequest, upstream_model: &str) -> openproxy_types::Result<$crate::adapters::PreparedSystemOneRequest> { self.prepare_system_one_request(req, upstream_model) }
             fn translate_system_one_response(&self, response_body: serde_json::Value) -> std::result::Result<openproxy_types::systemone::SystemOneResponse, openproxy_types::error::CoreError> { __dispatch_adapter!(self, inner => inner.translate_system_one_response(response_body)) }
         } }; }
 macro_rules! derive_default_from_new {

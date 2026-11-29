@@ -651,6 +651,7 @@ async fn system_one_without_usage_bills_the_model_output_bound() {
         system_one_request(&fx.route),
         fx.key(),
         false,
+        openproxy_types::ids::RequestId::new(),
     )
     .await
     .expect("the request fits the balance");
@@ -680,6 +681,7 @@ async fn system_one_request_over_the_balance_runs_the_last_draw() {
         system_one_request(&fx.route),
         fx.key(),
         false,
+        openproxy_types::ids::RequestId::new(),
     )
     .await
     .expect("a positive balance is admitted (last-draw)");
@@ -702,6 +704,7 @@ async fn system_one_with_a_priced_output_and_no_ceiling_is_refused() {
         system_one_request(&fx.route),
         fx.key(),
         false,
+        openproxy_types::ids::RequestId::new(),
     )
     .await
     .expect_err("an unbounded output slot must fail closed");

@@ -11,7 +11,7 @@ use openproxy_db::secrets::MasterKey;
 use openproxy_pipeline::circuit_breaker::CircuitBreakerRegistry;
 use openproxy_types::{
     CoreError, EndpointKind, Result,
-    ids::ApiKeyId,
+    ids::{ApiKeyId, RequestId, TraceId},
     systemone::{SystemOneRequest, SystemOneResponse},
 };
 
@@ -43,25 +43,29 @@ pub fn resolve_system_one_targets(
     )
 }
 
-pub async fn dispatch_system_one_request(
+async fn dispatch_system_one_request(
     upstream_client: &Arc<UpstreamClient>,
     adapter: &ProviderAdapterEnum,
     upstream_url: &str,
     api_key: &str,
     upstream_model_id: &str,
     req: &SystemOneRequest,
-) -> Result<UpstreamResponse> {
-    let payload = adapter.format_system_one_request(req, upstream_model_id)?;
-    crate::unary::call_unary_upstream(
+) -> Result<(
+    UpstreamResponse,
+    openproxy_adapters::adapters::SystemOneChoiceIds,
+)> {
+    let prepared = adapter.prepare_system_one_request(req, upstream_model_id)?;
+    let response = crate::unary::call_unary_upstream(
         upstream_client,
         adapter,
         upstream_url,
         api_key,
         upstream_model_id,
-        payload,
+        prepared.body,
         false,
     )
-    .await
+    .await?;
+    Ok((response, prepared.choice_ids))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -74,6 +78,7 @@ async fn dispatch_single_system_one(
     target: &UnaryTarget,
     req: &SystemOneRequest,
     local_executor: Option<openproxy_adapters::adapters::LocalSystemOneExecutor>,
+    upstream_error_status: &mut Option<u16>,
 ) -> Result<(SystemOneResponse, u16)> {
     if let Some(execute) = local_executor {
         let mut req_clone = req.clone();
@@ -98,7 +103,7 @@ async fn dispatch_single_system_one(
     )
     .await?;
 
-    let response = dispatch_system_one_request(
+    let (response, choice_ids) = dispatch_system_one_request(
         upstream_client,
         adapter,
         &upstream_url,
@@ -117,6 +122,8 @@ async fn dispatch_single_system_one(
         e
     })?;
 
+    let http_status = response.status.as_u16();
+    *upstream_error_status = (http_status >= 400).then_some(http_status);
     let (body_bytes, status_code) =
         crate::unary::collect_unary_response(response, circuit_breaker, target, "SystemOne")
             .await?;
@@ -124,7 +131,8 @@ async fn dispatch_single_system_one(
     let parsed_response = serde_json::from_slice(&body_bytes)
         .map_err(|e| CoreError::Parse(format!("systemone response: {e}")))
         .and_then(|json| adapter.translate_system_one_response(json))
-        .and_then(|parsed| {
+        .and_then(|mut parsed| {
+            choice_ids.restore(&mut parsed)?;
             parsed.validate_answers(req)?;
             Ok(parsed)
         })
@@ -151,6 +159,7 @@ pub async fn execute_system_one(
     req: SystemOneRequest,
     api_key_id: Option<ApiKeyId>,
     recording: bool,
+    request_id: RequestId,
 ) -> Result<SystemOneResponse> {
     let crate::unary::UnaryDeps {
         db_pool,
@@ -176,7 +185,7 @@ pub async fn execute_system_one(
     .await?;
 
     let mut last_error = None;
-    let mut attempt = 0;
+    let mut attempt = 0_u8;
 
     for target in targets {
         crate::guarded_unary_target!(check_async: db_pool, circuit_breaker, target);
@@ -203,7 +212,41 @@ pub async fn execute_system_one(
             }
         };
 
-        attempt += 1;
+        attempt = attempt.saturating_add(1);
+        let trace_id = TraceId::new();
+        let attempt_started = Instant::now();
+        let emit = |stage: &str, status_code: Option<u16>, error: Option<&str>| {
+            openproxy_types::emit_stage_event!(
+                request_id: request_id,
+                trace_id: trace_id,
+                stage: stage,
+                elapsed_ms: attempt_started.elapsed().as_millis() as u64,
+                provider_id: &target.provider,
+                upstream_model_id: target.upstream_model.as_str(),
+                status_code: status_code,
+                error: error,
+                endpoint_kind: EndpointKind::SystemOne,
+                api_key_id: api_key_id,
+            );
+        };
+        let usage_args = |status_code, client_response| {
+            let mut args = crate::unary::UnaryUsageArgs::from_target(
+                &target,
+                EndpointKind::SystemOne,
+                status_code,
+                attempt_started.elapsed().as_millis() as u64,
+            )
+            .with_request_id(request_id)
+            .with_api_key_id(api_key_id);
+            args.attempt_meta = Some(crate::unary::UnaryAttemptMeta {
+                trace_id,
+                attempt,
+                client_response,
+            });
+            args
+        };
+        emit("attempt_started", None, None);
+        let mut upstream_error_status = None;
         match dispatch_single_system_one(
             db_pool,
             upstream_client,
@@ -213,11 +256,11 @@ pub async fn execute_system_one(
             &target,
             &req,
             local_executor,
+            &mut upstream_error_status,
         )
         .await
         {
             Ok((parsed_response, status_code)) => {
-                let total_ms = started.elapsed().as_millis() as u64;
                 let (input_tokens, output_tokens) =
                     parsed_response.usage.as_ref().map_or((None, None), |u| {
                         (Some(u.input_tokens as u32), Some(u.output_tokens as u32))
@@ -226,23 +269,30 @@ pub async fn execute_system_one(
                 let (request_body, response_body) =
                     crate::unary::serialize_recorded_bodies(recording, &req, &parsed_response);
 
-                let mut args = crate::unary::UnaryUsageArgs::from_target(
-                    &target,
-                    EndpointKind::SystemOne,
-                    status_code,
-                    total_ms,
-                )
-                .with_api_key_id(api_key_id)
-                .with_json(request_body, response_body);
+                let mut args = usage_args(status_code, true).with_json(request_body, response_body);
                 if input_tokens.is_some() || output_tokens.is_some() {
                     args = args.with_tokens(input_tokens, output_tokens);
                 }
-                credit.settle_quoted(db_pool, &args, bound.as_ref()).await?;
+                if let Err(error) = credit.settle_quoted(db_pool, &args, bound.as_ref()).await {
+                    emit("failed", Some(error.http_status()), Some(error.code()));
+                    return Err(error);
+                }
+                emit("completed", Some(status_code), None);
 
                 tracing::info!("SystemOne request succeeded after {attempt} attempts");
                 return Ok(parsed_response);
             }
             Err(e) => {
+                let status = upstream_error_status.unwrap_or_else(|| e.http_status());
+                // Keep provider response bodies and supplied criteria out of the event/usage feed.
+                let label = e.code();
+                emit("failed", Some(status), Some(label));
+                let mut args = usage_args(status, false);
+                args.error_msg = Some(label.to_owned());
+                if let Err(error) = record_unary_usage_async(db_pool, &args).await {
+                    // Observability failures must not prevent fallback to an eligible target.
+                    tracing::error!(%request_id, %trace_id, %error, "Failed to persist SystemOne attempt");
+                }
                 last_error = Some(e);
             }
         }

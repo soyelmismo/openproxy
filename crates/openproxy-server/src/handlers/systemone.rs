@@ -4,13 +4,13 @@
 //! and usage recording to [`openproxy_core::systemone::execute_system_one`].
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::State,
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
 use openproxy_core::systemone::execute_system_one;
-use openproxy_types::{CoreError, systemone::SystemOneRequest};
+use openproxy_types::{CoreError, ids::RequestId, systemone::SystemOneRequest};
 
 use crate::{error::ApiError, state::AppState};
 
@@ -33,6 +33,7 @@ pub fn router(state: &crate::state::AppState) -> axum::Router<AppState> {
 /// `POST /v1/systemone`.
 pub async fn handle_system_one(
     State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
     headers: HeaderMap,
     Json(req): Json<SystemOneRequest>,
 ) -> Result<Response, ApiError> {
@@ -55,7 +56,7 @@ pub async fn handle_system_one(
         circuit_breaker: &state.circuit_breaker(),
         master_key: state.master_key().as_ref(),
     };
-    let response = execute_system_one(deps, req, api_key_id, state.is_recording())
+    let response = execute_system_one(deps, req, api_key_id, state.is_recording(), request_id)
         .await
         .map_err(crate::error::ApiError)?;
 

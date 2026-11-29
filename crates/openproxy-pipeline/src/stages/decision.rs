@@ -548,13 +548,13 @@ pub(crate) async fn execute_system_one_decision(
                 .map(|keys| keys.into_iter().next().unwrap_or_default())
         })
         .await?;
-    let body = adapter.format_system_one_request(req, &upstream_model)?;
+    let prepared = adapter.prepare_system_one_request(req, &upstream_model)?;
     let headers = adapter.build_headers(
         &api_key,
         openproxy_types::TargetFormat::SystemOne,
         &openproxy_types::ModelId::new(upstream_model),
     );
-    let mut upstream_req = UpstreamRequest::post_json(&url, body);
+    let mut upstream_req = UpstreamRequest::post_json(&url, prepared.body);
     upstream_req.allow_loopback = adapter.config().allow_loopback;
     for (key, value) in headers {
         if let (Ok(name), Ok(value)) = (
@@ -592,7 +592,8 @@ pub(crate) async fn execute_system_one_decision(
             .map_err(|e| CoreError::UpstreamConnection(format!("{url}: {e:?}")))?;
         let json = serde_json::from_slice(&body)
             .map_err(|e| CoreError::Parse(format!("systemone response: {e}")))?;
-        let parsed: SystemOneResponse = adapter.translate_system_one_response(json)?;
+        let mut parsed: SystemOneResponse = adapter.translate_system_one_response(json)?;
+        prepared.choice_ids.restore(&mut parsed)?;
         parsed.validate_answers(req)?;
         Ok::<_, CoreError>(parsed)
     })

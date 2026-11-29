@@ -480,6 +480,7 @@ pub(crate) async fn execute_image_multipart(
         );
         let args = UnaryUsageArgs {
             request_id,
+            attempt_meta: None,
             api_key_id,
             provider_id: &target.provider,
             account_id: target.account_id,

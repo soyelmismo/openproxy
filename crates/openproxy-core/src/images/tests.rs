@@ -30,6 +30,7 @@ fn test_record_image_usage_row() {
         &pool,
         &UnaryUsageArgs {
             request_id: RequestId::new(),
+            attempt_meta: None,
             api_key_id: None,
             provider_id: &provider,
             account_id: None,
@@ -75,6 +76,7 @@ async fn async_usage_waits_for_writer_without_blocking_tokio() {
     let provider = ProviderId::new("openai");
     let args = UnaryUsageArgs {
         request_id: RequestId::new(),
+        attempt_meta: None,
         api_key_id: None,
         provider_id: &provider,
         account_id: None,

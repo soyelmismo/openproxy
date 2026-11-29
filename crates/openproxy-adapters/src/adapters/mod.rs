@@ -5,6 +5,7 @@
 #[macro_use]
 pub mod macros;
 pub mod discovery;
+mod systemone;
 pub mod traits;
 
 #[cfg(test)]
@@ -21,6 +22,7 @@ pub use std::sync::Arc;
 
 pub use discovery::*;
 pub use macros::*;
+pub use systemone::{PreparedSystemOneRequest, SystemOneChoiceIds};
 pub use traits::*;
 
 pub mod antigravity;

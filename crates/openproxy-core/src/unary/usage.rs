@@ -11,6 +11,7 @@ use super::UnaryTarget;
 #[derive(Debug, Clone)]
 pub struct UnaryUsageArgs<'a> {
     pub request_id: RequestId,
+    pub attempt_meta: Option<UnaryAttemptMeta>,
     pub api_key_id: Option<ApiKeyId>,
     pub provider_id: &'a ProviderId,
     pub account_id: Option<AccountId>,
@@ -30,6 +31,13 @@ pub struct UnaryUsageArgs<'a> {
     /// transcription path, where billing is per hour of audio rather than per
     /// token.
     pub audio_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UnaryAttemptMeta {
+    pub trace_id: TraceId,
+    pub attempt: u8,
+    pub client_response: bool,
 }
 
 impl<'a> UnaryUsageArgs<'a> {
@@ -189,6 +197,7 @@ impl<'a> UnaryUsageArgsBuilder<'a> {
     pub fn build(self) -> UnaryUsageArgs<'a> {
         UnaryUsageArgs {
             request_id: self.request_id,
+            attempt_meta: None,
             api_key_id: self.api_key_id,
             provider_id: self.provider_id,
             account_id: self.account_id,
@@ -216,8 +225,11 @@ pub(crate) fn unary_usage_input(args: &UnaryUsageArgs<'_>) -> UsageInput {
         proxy_url: None,
         proxy_status: None,
         request_id: args.request_id,
-        trace_id: TraceId::new().to_string(),
-        attempt: 1,
+        trace_id: args
+            .attempt_meta
+            .map_or_else(TraceId::new, |meta| meta.trace_id)
+            .to_string(),
+        attempt: args.attempt_meta.map_or(1, |meta| meta.attempt),
         provider_id: args.provider_id.clone(),
         account_id: args.account_id,
         combo_id: args.combo_id,
@@ -246,7 +258,11 @@ pub(crate) fn unary_usage_input(args: &UnaryUsageArgs<'_>) -> UsageInput {
         compression_savings_pct: None,
         compression_techniques: None,
         pii_redacted: None,
-        flags: openproxy_types::usage::USAGE_FLAG_CLIENT_RESPONSE,
+        flags: if args.attempt_meta.is_none_or(|meta| meta.client_response) {
+            openproxy_types::usage::USAGE_FLAG_CLIENT_RESPONSE
+        } else {
+            0
+        },
         endpoint_kind: args.endpoint_kind,
         audio_ms: args.audio_ms,
         session_hash: None,

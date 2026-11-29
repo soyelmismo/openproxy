@@ -275,7 +275,9 @@ curl -s -X POST http://localhost:8787/v1/systemone \
   }'
 ```
 
-For `choice`, `options` is shorthand for a `criteria` object that maps each option to itself. For `score`, it supplies the criteria array. Explicit `criteria` always takes precedence. OpenProxy applies this normalization to both native SystemOne upstreams and Gemini Decisions.
+For `choice`, `options` is shorthand for a `criteria` object that maps each option to itself. For `score`, it supplies the criteria array. Explicit `criteria` always takes precedence. OpenProxy applies this normalization to both native SystemOne upstreams and Gemini Decisions. Gemini limits choice IDs to 128 characters. OpenProxy replaces oversized IDs on the Gemini wire only, preserves the full descriptions, and restores original IDs in `choice`, `probabilities`, and `legend` before returning the answer.
+
+Public `POST /v1/systemone` emits Live Logs attempt events and stores a usage row for each dispatched attempt. Rows share the HTTP request ID and have distinct trace IDs. Failures retain the upstream status, use a safe error label without the upstream body, and are not billed; only the response delivered to the caller is eligible for billing.
 
 An upstream response must provide an answer of the requested type, with its corresponding value, for every question. An invalid response is treated as a failed attempt so the public endpoint can try the next eligible target.
 

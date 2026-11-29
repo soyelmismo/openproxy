@@ -48,6 +48,7 @@ pub struct MockState {
     pub recorded_requests: Mutex<Vec<RecordedRequest>>,
     pub custom_chat_response: Mutex<Option<String>>,
     pub decisions_response: Mutex<Option<Value>>,
+    pub decisions_error: Mutex<Option<StatusCode>>,
 }
 
 impl MockState {
@@ -362,6 +363,9 @@ async fn mock_decisions_handler(
             .collect(),
         body,
     });
+    if let Some(status) = *state.decisions_error.lock() {
+        return (status, "upstream-only diagnostic").into_response();
+    }
     match state.decisions_response.lock().clone() {
         Some(body) => AxumJson(body).into_response(),
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),

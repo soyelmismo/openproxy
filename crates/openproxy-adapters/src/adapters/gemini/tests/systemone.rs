@@ -211,3 +211,142 @@ fn test_enum_dispatch_translate_system_one_response_usage() {
     assert_eq!(usage.output_tokens, 0);
     assert_eq!(usage.total_tokens, Some(100));
 }
+
+#[test]
+fn test_long_choice_ids_round_trip_without_colliding_or_leaking() {
+    use crate::adapters::ProviderAdapterEnum;
+    use serde_json::{Value, json};
+
+    let gemini = ProviderAdapterEnum::from_provider_id("gemini").unwrap();
+    let typesafe = ProviderAdapterEnum::from_provider_id("typesafe").unwrap();
+    let shared_prefix = "é".repeat(128);
+    let first_id = format!("{shared_prefix}a");
+    let second_id = format!("{shared_prefix}b");
+    let other_id = "z".repeat(129);
+    let explicit = json!({
+        (&first_id): "First route",
+        (&second_id): "Second route",
+        (&shared_prefix): "Exactly 128 characters",
+        "op_00000000": "Existing short ID",
+    });
+    let request: SystemOneRequest = serde_json::from_value(json!({
+        "state": "test",
+        "questions": {
+            "routing": {"criteria": explicit, "options": ["ignored"]},
+            "secondary": {"options": [other_id, "normal"]},
+            "numeric": {"type": "score", "options": [first_id, second_id]},
+            "yes_no": {"type": "noul", "criteria": {"true": first_id}}
+        }
+    }))
+    .unwrap();
+
+    let prepared = gemini
+        .prepare_system_one_request(&request, "gemini-decision-1")
+        .unwrap();
+    let wire: Value = serde_json::from_slice(&prepared.body).unwrap();
+    let criteria = wire["questions"]["routing"]["criteria"]
+        .as_object()
+        .unwrap();
+    assert_eq!(criteria.len(), 4);
+    assert_eq!(criteria[&shared_prefix], "Exactly 128 characters");
+    assert_eq!(criteria["op_00000000"], "Existing short ID");
+    assert!(criteria.keys().all(|id| id.chars().count() <= 128));
+    let first_wire_id = criteria
+        .iter()
+        .find(|(_, value)| **value == "First route")
+        .unwrap()
+        .0;
+    let second_wire_id = criteria
+        .iter()
+        .find(|(_, value)| **value == "Second route")
+        .unwrap()
+        .0;
+    assert!(first_wire_id.is_ascii() && second_wire_id.is_ascii());
+    assert_ne!(first_wire_id, second_wire_id);
+    let other_wire_id = wire["questions"]["secondary"]["criteria"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, value)| value.as_str() == Some(other_id.as_str()))
+        .unwrap()
+        .0;
+    assert_ne!(other_wire_id, &other_id);
+    assert_eq!(
+        wire["questions"]["numeric"]["criteria"],
+        json!([first_id, second_id])
+    );
+    assert_eq!(
+        wire["questions"]["yes_no"]["criteria"],
+        json!({"true": first_id})
+    );
+
+    let upstream = json!({"answers": {
+        "routing": {
+            "type": "choice", "choice": first_wire_id, "confidence": 0.95,
+            "probabilities": {(first_wire_id): 0.79, (second_wire_id): 0.19, "op_00000000": 0.01, (&shared_prefix): 0.01},
+            "legend": {(first_wire_id): "First route"}
+        },
+        "secondary": {"choice": other_wire_id, "probabilities": {(other_wire_id): 0.8, "normal": 0.2}},
+        "numeric": {"type": "score", "score": 0.9, "legend": {"0": "low", "1": "high"}},
+        "yes_no": {"type": "noul", "noul": 0.9}
+    }});
+    let mut response = gemini.translate_system_one_response(upstream).unwrap();
+    prepared.choice_ids.restore(&mut response).unwrap();
+    response.validate_answers(&request).unwrap();
+    let answers = serde_json::to_value(response).unwrap();
+    assert_eq!(
+        answers["answers"]["routing"],
+        json!({
+            "type": "choice", "choice": first_id, "confidence": 0.95,
+            "probabilities": {(&first_id): 0.79, (&second_id): 0.19, "op_00000000": 0.01, (&shared_prefix): 0.01},
+            "legend": {(&first_id): "First route"}
+        })
+    );
+    assert_eq!(answers["answers"]["secondary"]["choice"], other_id);
+    assert_eq!(
+        answers["answers"]["secondary"]["probabilities"][&other_id],
+        0.8
+    );
+    assert_eq!(
+        answers["answers"]["numeric"]["legend"],
+        json!({"0": "low", "1": "high"})
+    );
+
+    let legacy = typesafe
+        .prepare_system_one_request(&request, "jev-latest")
+        .unwrap();
+    let wire: Value = serde_json::from_slice(&legacy.body).unwrap();
+    assert_eq!(wire["questions"]["routing"]["criteria"], explicit);
+    assert_eq!(
+        wire["questions"]["secondary"]["criteria"],
+        json!({(&other_id): other_id, "normal": "normal"})
+    );
+}
+
+#[test]
+fn test_unknown_remapped_choice_ids_are_rejected() {
+    use serde_json::json;
+
+    let gemini = GeminiAdapter::new();
+    let id = "x".repeat(129);
+    let request = serde_json::from_value(json!({
+        "state": "test",
+        "questions": {"routing": {"options": [&id, "short"]}}
+    }))
+    .unwrap();
+    let prepared = gemini
+        .prepare_system_one_request(&request, "gemini-decision-1")
+        .unwrap();
+    for answer in [
+        json!({"choice": &id}),
+        json!({"choice": "op_unknown"}),
+        json!({"choice": "short", "probabilities": {"op_unknown": 0.1}}),
+        json!({"choice": "short", "legend": {"op_unknown": "unknown"}}),
+    ] {
+        let mut response = gemini
+            .translate_system_one_response(json!({"answers": {"routing": answer}}))
+            .unwrap();
+        let error = prepared.choice_ids.restore(&mut response).unwrap_err();
+        assert!(error.to_string().contains("unknown choice ID"));
+    }
+}
