@@ -7,7 +7,7 @@
 // pinned to the right on wide containers, quota below, and every action
 // visible — no hidden editor form.
 
-import { html, type TemplateResult } from 'lit-html';
+import { html, nothing, type TemplateResult } from 'lit-html';
 import { repeat } from 'lit-html/directives/repeat.js';
 import { state } from '../../state/index.js';
 import { api } from '../../state/api.js';
@@ -25,7 +25,8 @@ import {
 } from '../../handlers/account-handlers.js';
 import { renderQuotaCell } from '../quota-cell.js';
 import { resolveAccountTier } from '../../lib/view-utils.js';
-import { initAccountDrag } from './account-drag.js';
+import { initAccountDrag, promptAccountPriority } from './account-drag.js';
+import { ACCOUNT_PAGE_SIZE, accountPageFor, renderAccountPagination } from './account-pagination.js';
 import type { Account, HealthStatus, Provider } from '../../lib/types/api.js';
 
 async function onSetHealth(id: number, e: Event | null): Promise<void> {
@@ -270,12 +271,15 @@ export function renderConnectionsSection(
   accounts: Account[],
 ): TemplateResult {
   const hasQuota = provider.metadata?.supports_quota ?? false;
+  const page = accountPageFor(provider.id, accounts.length);
+  const offset = (page - 1) * ACCOUNT_PAGE_SIZE;
+  const paginated = accounts.length > ACCOUNT_PAGE_SIZE;
   const body: TemplateResult =
     accounts.length === 0
       ? html`<div class="empty-text">No accounts. Add an API key to start using this provider.</div>`
-      : html`<div class="accounts-list" role="list">
+      : html`<div class="accounts-list" role="list" data-page-offset=${offset}>
           ${repeat(
-            accounts,
+            accounts.slice(offset, offset + ACCOUNT_PAGE_SIZE),
             (a) => a.id,
             (a, aIdx) => {
               const isOAuth =
@@ -294,6 +298,8 @@ export function renderConnectionsSection(
                 class=${'provider-entry account-card-row' +
                 (paused ? ' account-row-paused' : '')}
                 role="listitem"
+                aria-posinset=${offset + aIdx + 1}
+                aria-setsize=${accounts.length}
                 data-drag-id=${String(a.id)}
                 data-provider=${provider.id}>
                 <div class="account-heading">
@@ -303,7 +309,7 @@ export function renderConnectionsSection(
                     aria-label=${t('providers.detail.entry.drag_label', {
                       name: displayName,
                     })}
-                    title=${t('providers.detail.entry.drag_hint')}>
+                    title=${paginated ? 'Drag within this page, or use Arrow keys, Home, End or Move to change global priority.' : t('providers.detail.entry.drag_hint')}>
                     ${icons.dragHandle()}
                   </button>
                   <div class="account-identity">
@@ -354,7 +360,7 @@ export function renderConnectionsSection(
                       <span>${authLabel}</span>
                       <span class="account-priority">${t(
                         'providers.detail.entry.priority',
-                        { index: aIdx + 1 },
+                        { index: offset + aIdx + 1 },
                       )}</span>
                       <span title=${a.created_at || ''}>${a.created_at?.slice(
                         0,
@@ -424,6 +430,12 @@ export function renderConnectionsSection(
                         @click=${() => onShowUpdateAccountKey(a.id)}>
                         ${icons.key()} Key
                       </button>`}
+                  ${paginated ? html`<button type="button" class="small"
+                    title="Move to a priority on any page"
+                    aria-label=${`Move ${displayName} to a priority`}
+                    @click=${(event: MouseEvent) => promptAccountPriority(provider.id, a.id, event.currentTarget as HTMLElement)}>
+                    Move
+                  </button>` : nothing}
                   <button class="small danger" @click=${() => onDeleteAccount(a.id)}>
                     Delete
                   </button>
@@ -444,6 +456,7 @@ export function renderConnectionsSection(
     </div>`;
   return html`<section class="detail-section">
     <div class="section-header"><h3>Connections (${accounts.length})</h3>${toolbar}</div>
+    ${paginated ? renderAccountPagination(provider.id, accounts.length, page, offset) : nothing}
     ${body}
   </section>`;
 }

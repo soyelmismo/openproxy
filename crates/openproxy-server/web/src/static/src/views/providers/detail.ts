@@ -3,7 +3,7 @@
 // connections live in oauth.ts, models in models.ts / models-row.ts /
 // models-bulk.ts / custom-model.ts, UI state in shared.ts.
 
-import { html, type TemplateResult } from 'lit-html';
+import { html, nothing, type TemplateResult } from 'lit-html';
 import { state } from '../../state/index.js';
 import { api } from '../../state/api.js';
 import { requestUpdate } from '../../state/reactive.js';
@@ -23,7 +23,6 @@ import {
   renderProviderIcon,
   getProviderUi,
   setProviderUi,
-  type ProviderDetailUiState,
   type ProviderDetailTab,
 } from './shared.js';
 import { renderConnectionsSection } from './oauth.js';
@@ -710,41 +709,21 @@ export function renderProviderDetail(): TemplateResult {
     }
     return html`<div class="banner banner-error">Provider ${detailProviderId} not found. <a href="#/providers">← Back</a></div>`;
   }
-  const accounts = (state.accounts || []).filter(
-    (a) => a.provider_id === detailProviderId,
-  );
-  const providerModels = (state.models || []).filter(
-    (m) => m.provider_id === detailProviderId,
-  );
-  if (!state.providerDetail[detailProviderId]) {
-    setProviderUi(detailProviderId, {
-      filter: 'all',
-      search: '',
-      sort: null,
-      page: 1,
-      pageSize: 50,
-    });
-  } else if (
-    (state.providerDetail[detailProviderId] as Partial<ProviderDetailUiState>)
-      .sort === undefined
-  ) {
-    const existing = state.providerDetail[detailProviderId] as Partial<ProviderDetailUiState>;
-    setProviderUi(detailProviderId, {
-      filter: existing.filter ?? 'all',
-      tab: existing.tab ?? 'accounts',
-      search: existing.search ?? '',
-      sort: null,
-      page: existing.page ?? 1,
-      pageSize: existing.pageSize ?? 50,
-    });
-  }
-  const ui = getProviderUi(detailProviderId);
+  const ui = getProviderUi(provider.id);
   const tab = ui.tab ?? 'accounts';
+  const belongsToProvider = (row: { provider_id: string }): boolean => row.provider_id === provider.id;
+  const countRows = (rows: readonly { provider_id: string }[]): number =>
+    rows.reduce((count, row) => count + Number(belongsToProvider(row)), 0);
+  const accounts = tab === 'accounts' ? state.accounts.filter(belongsToProvider) : null;
+  const providerModels = tab === 'models' ? state.models.filter(belongsToProvider) : null;
   const tabs: Array<{ id: ProviderDetailTab; label: string; count?: number }> = [
-    { id: 'accounts', label: t('providers.detail.tabs.accounts'), count: accounts.length },
-    { id: 'models', label: t('providers.detail.tabs.models'), count: providerModels.length },
+    { id: 'accounts', label: t('providers.detail.tabs.accounts'), count: accounts?.length ?? countRows(state.accounts) },
+    { id: 'models', label: t('providers.detail.tabs.models'), count: providerModels?.length ?? countRows(state.models) },
     { id: 'config', label: t('providers.detail.tabs.config') },
   ];
+  const content = accounts ? renderConnectionsSection(provider, accounts)
+    : providerModels ? renderModelsSection(provider, providerModels, ui)
+    : html`<div class="provider-config">${renderDetailHeader(provider)}${renderProviderModelSettings(provider)}</div>`;
   return html`
     <div class="provider-detail-view">
       <div class="cx-detail-topbar">
@@ -785,9 +764,7 @@ export function renderProviderDetail(): TemplateResult {
       ${tabs.map(item => html`<div class="provider-detail-panel" role="tabpanel" tabindex="0"
         id=${`provider-${provider.id}-panel-${item.id}`}
         aria-labelledby=${`provider-${provider.id}-tab-${item.id}`} ?hidden=${tab !== item.id}>
-        ${item.id === 'accounts' ? renderConnectionsSection(provider, accounts)
-          : item.id === 'models' ? renderModelsSection(provider, providerModels, ui)
-          : html`<div class="provider-config">${renderDetailHeader(provider)}${renderProviderModelSettings(provider)}</div>`}
+        ${item.id === tab ? content : nothing}
       </div>`)}
     </div>
   `;

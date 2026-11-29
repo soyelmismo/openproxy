@@ -13,6 +13,11 @@
 // disables lift scale and landing glide while keeping direct pointer tracking.
 
 import { reorderAccounts } from '../../handlers/account-handlers.js';
+import { state } from '../../state/index.js';
+import { showPrompt } from '../../lib/show-confirm.js';
+import { showApiError } from '../../lib/ui-utils.js';
+import { t } from '../../i18n/index.js';
+import { ACCOUNT_PAGE_SIZE, setAccountPage } from './account-pagination.js';
 
 interface DragState {
   list: HTMLElement;
@@ -28,6 +33,7 @@ interface DragState {
   width: number;
   active: boolean;
   ghost: HTMLElement | null;
+  original: HTMLElement[];
   order: HTMLElement[];
 }
 
@@ -53,15 +59,79 @@ function accountIdOf(row: HTMLElement): number {
   return Number(row.getAttribute('data-drag-id'));
 }
 
+function pageStillMatches(d: DragState): boolean {
+  const rows = rowsOf(d.list);
+  return rows.length === d.original.length && rows.every((row, index) => row === d.original[index]);
+}
+
 function prioritySpanOf(row: HTMLElement): HTMLElement | null {
   return row.querySelector<HTMLElement>('.account-priority');
 }
 
-function refreshPriorities(list: HTMLElement): void {
-  rowsOf(list).forEach((row, i) => {
-    const span = prioritySpanOf(row);
-    if (span) span.textContent = `Priority ${i + 1}`;
+function pageOffset(list: HTMLElement): number {
+  return Number(list.dataset['pageOffset'] ?? 0);
+}
+
+function previewOrder(list: HTMLElement, order: HTMLElement[], reset = false): void {
+  const offset = pageOffset(list);
+  order.forEach((row, i) => {
+    // Leave Lit's keyed DOM ranges intact; only change the visual layout mid-drag.
+    row.style.order = reset ? '' : String(i);
+    const label = prioritySpanOf(row);
+    if (!label) return;
+    if (reset) delete label.dataset['previewPriority'];
+    else label.dataset['previewPriority'] = t('providers.detail.entry.priority', { index: offset + i + 1 });
   });
+}
+
+function providerAccountIds(providerId: string): number[] {
+  return state.accounts.filter((a) => a.provider_id === providerId).map((a) => a.id);
+}
+
+const savingOrder = new Set<string>();
+
+async function persistOrder(providerId: string, ids: number[]): Promise<void> {
+  savingOrder.add(providerId);
+  try {
+    await reorderAccounts(providerId, ids);
+  } catch (err: unknown) {
+    showApiError(err, 'Failed to reload account order');
+  } finally {
+    savingOrder.delete(providerId);
+  }
+}
+
+function moveToPriority(providerId: string, accountId: number, target: number, source: HTMLElement): void {
+  if (!source.isConnected || savingOrder.has(providerId)) return;
+  const ids = providerAccountIds(providerId);
+  const from = ids.indexOf(accountId);
+  if (from < 0 || target === from || target < 0 || target >= ids.length) return;
+  ids.splice(from, 1);
+  ids.splice(target, 0, accountId);
+  const list = source.closest<HTMLElement>('.accounts-list');
+  const positions = list && capturePositions(list);
+  setAccountPage(providerId, Math.floor(target / ACCOUNT_PAGE_SIZE) + 1);
+  void persistOrder(providerId, ids);
+  queueMicrotask(() => {
+    if (!list?.isConnected) return;
+    if (positions) animatePositions(list, positions);
+    const row = rowsOf(list).find((el) => accountIdOf(el) === accountId);
+    row?.querySelector<HTMLElement>('.account-drag-handle')?.focus();
+  });
+}
+
+export async function promptAccountPriority(providerId: string, accountId: number, source: HTMLElement): Promise<void> {
+  const ids = providerAccountIds(providerId);
+  const current = ids.indexOf(accountId);
+  if (current < 0 || savingOrder.has(providerId)) return;
+  const value = await showPrompt('Move account', `Enter a priority from 1 to ${ids.length}:`, String(current + 1));
+  if (value === null) return;
+  const priority = Number(value);
+  if (!Number.isInteger(priority) || priority < 1 || priority > ids.length) {
+    showApiError(new Error(`Enter a whole number from 1 to ${ids.length}.`), 'Invalid priority');
+    return;
+  }
+  moveToPriority(providerId, accountId, priority - 1, source);
 }
 
 function capturePositions(list: HTMLElement): Map<HTMLElement, number> {
@@ -158,6 +228,10 @@ function liftCard(d: DragState): void {
 function moveDrag(x: number, y: number): void {
   const d = drag;
   if (!d) return;
+  if (!d.row.isConnected || !pageStillMatches(d)) {
+    void finishDrag(true);
+    return;
+  }
   d.x = x;
   d.y = y;
   if (!d.active && Math.hypot(x - d.startX, y - d.startY) < 6) return;
@@ -171,23 +245,19 @@ function moveDrag(x: number, y: number): void {
   // rectangles: transformed siblings would oscillate around the pointer.
   const listTop = d.list.getBoundingClientRect().top;
   const before =
-    rowsOf(d.list)
-      .filter((n) => n !== d.row)
-      .find((n) => y < listTop + n.offsetTop + n.offsetHeight / 2) ?? null;
-  const currentNext = d.row.nextElementSibling;
-  if ((before || null) !== currentNext) {
+    d.order.find((n) => n !== d.row && y < listTop + n.offsetTop + n.offsetHeight / 2);
+  const currentNext = d.order[d.order.indexOf(d.row) + 1];
+  if (before !== currentNext) {
     const positions = capturePositions(d.list);
-    if (before) d.list.insertBefore(d.row, before);
-    else d.list.append(d.row);
+    d.order = d.order.filter((row) => row !== d.row);
+    d.order.splice(before ? d.order.indexOf(before) : d.order.length, 0, d.row);
+    previewOrder(d.list, d.order);
     animatePositions(d.list, positions, d.row);
-    if (!d.handle.hasPointerCapture(d.pointer)) {
-      d.handle.setPointerCapture(d.pointer);
-    }
-    refreshPriorities(d.list);
     const ghostPriority = d.ghost?.querySelector('.account-priority');
-    const rowPriority = prioritySpanOf(d.row);
-    if (ghostPriority && rowPriority) {
-      ghostPriority.textContent = rowPriority.textContent;
+    if (ghostPriority instanceof HTMLElement) {
+      ghostPriority.dataset['previewPriority'] = t('providers.detail.entry.priority', {
+        index: pageOffset(d.list) + d.order.indexOf(d.row) + 1,
+      });
     }
   }
 }
@@ -233,7 +303,7 @@ function autoScroll(): void {
     view.scrollBy(delta);
     moveDrag(d.x, d.y);
   }
-  scrollFrame = requestAnimationFrame(autoScroll);
+  if (drag?.active) scrollFrame = requestAnimationFrame(autoScroll);
 }
 
 async function finishDrag(cancel = false): Promise<void> {
@@ -251,8 +321,7 @@ async function finishDrag(cancel = false): Promise<void> {
 
   if (cancel) {
     const positions = capturePositions(d.list);
-    d.order.forEach((node) => d.list.append(node));
-    refreshPriorities(d.list);
+    previewOrder(d.list, d.original, true);
     animatePositions(d.list, positions, d.row);
   }
 
@@ -284,15 +353,22 @@ async function finishDrag(cancel = false): Promise<void> {
   landing = false;
 
   if (d.active && !cancel) {
-    const originalIds = d.order.map(accountIdOf);
-    const ids = rowsOf(d.list).map(accountIdOf);
-    const changed = originalIds.some((id, i) => id !== ids[i]);
-    const providerId = d.row.getAttribute('data-provider') || '';
-    if (changed && providerId && ids.every((id) => Number.isFinite(id))) {
-      await reorderAccounts(providerId, ids);
+    previewOrder(d.list, d.original, true);
+    if (d.row.isConnected && pageStillMatches(d)) {
+      const originalIds = d.original.map(accountIdOf);
+      const reorderedPage = d.order.map(accountIdOf);
+      const providerId = d.row.dataset['provider'] ?? '';
+      const ids = providerAccountIds(providerId);
+      const offset = pageOffset(d.list);
+      // Ignore a stale drag if a refresh changed the underlying page while dragging.
+      if (originalIds.some((id, i) => id !== reorderedPage[i]) &&
+          originalIds.every((id, i) => id === ids[offset + i]) && !savingOrder.has(providerId)) {
+        ids.splice(offset, originalIds.length, ...reorderedPage);
+        void persistOrder(providerId, ids);
+      }
     }
   }
-  d.handle.focus({ preventScroll: true });
+  if (d.handle.isConnected) d.handle.focus({ preventScroll: true });
 }
 
 function accountDragContext(
@@ -315,8 +391,9 @@ function accountDragContext(
 function onPointerDown(e: PointerEvent): void {
   if (e.button !== 0 || drag || landing) return;
   const ctx = accountDragContext(e.target);
-  if (!ctx) return;
+  if (!ctx || savingOrder.has(ctx.row.dataset['provider'] ?? '')) return;
   e.preventDefault();
+  const original = rowsOf(ctx.list);
   drag = {
     list: ctx.list,
     row: ctx.row,
@@ -331,7 +408,8 @@ function onPointerDown(e: PointerEvent): void {
     width: 0,
     active: false,
     ghost: null,
-    order: rowsOf(ctx.list),
+    original,
+    order: original,
   };
   ctx.handle.setPointerCapture(e.pointerId);
 }
@@ -362,37 +440,18 @@ function onKeydown(e: KeyboardEvent): void {
     return;
   }
   if (drag || landing) return;
-  const target = e.target;
-  if (!(target instanceof Element)) return;
-  const handle = target.closest<HTMLElement>('.account-drag-handle');
-  if (!(handle instanceof HTMLElement)) return;
-  if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
-  const row = handle.closest<HTMLElement>(
-    '.provider-entry.account-card-row',
-  );
-  if (!(row instanceof HTMLElement)) return;
-  const list = row.parentElement;
-  if (!(list instanceof HTMLElement)) return;
+  const ctx = accountDragContext(e.target);
+  if (!ctx || !['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+  const providerId = ctx.row.dataset['provider'] ?? '';
+  const accountId = accountIdOf(ctx.row);
+  const ids = providerAccountIds(providerId);
+  const index = ids.indexOf(accountId);
+  if (index < 0) return;
   e.preventDefault();
 
-  const positions = capturePositions(list);
-  if (e.key === 'ArrowUp' && row.previousElementSibling) {
-    list.insertBefore(row, row.previousElementSibling);
-  }
-  if (e.key === 'ArrowDown' && row.nextElementSibling) {
-    list.insertBefore(row.nextElementSibling!, row);
-  }
-  if (e.key === 'Home') list.prepend(row);
-  if (e.key === 'End') list.append(row);
-  refreshPriorities(list);
-  animatePositions(list, positions);
-  handle.focus();
-
-  const providerId = row.getAttribute('data-provider') || '';
-  const ids = rowsOf(list).map(accountIdOf);
-  if (providerId && ids.length > 1 && ids.every((id) => Number.isFinite(id))) {
-    void reorderAccounts(providerId, ids);
-  }
+  const target = e.key === 'Home' ? 0 : e.key === 'End' ? ids.length - 1
+    : index + (e.key === 'ArrowUp' ? -1 : 1);
+  moveToPriority(providerId, accountId, target, ctx.handle);
 }
 
 export function initAccountDrag(): void {

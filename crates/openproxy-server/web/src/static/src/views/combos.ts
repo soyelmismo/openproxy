@@ -1,4 +1,5 @@
 import { html, type TemplateResult } from 'lit-html';
+import { repeat } from 'lit-html/directives/repeat.js';
 import { state } from "../state/index.js";
 import { api } from "../state/api.js";
 import { requestUpdate } from "../state/reactive.js";
@@ -299,18 +300,11 @@ async function onDeleteTarget(targetId: number): Promise<void> {
   } catch (err: unknown) { showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error"); }
 }
 
-async function onChangePriority(targetId: number, delta: number): Promise<void> {
-  try {
-    const currentTargets = await api(`/combos/${detailComboId}/targets`) as ComboTargetWithModel[];
-    const ordered = [...currentTargets].sort((a, b) => a.priority_order - b.priority_order);
-    const idx = ordered.findIndex((t) => t.id === targetId);
-    const newIdx = idx + delta;
-    if (idx < 0 || newIdx < 0 || newIdx >= ordered.length) return;
-    const tmp = ordered[idx]!; ordered[idx] = ordered[newIdx]!; ordered[newIdx] = tmp;
-    await api(`/combos/${detailComboId}/targets/reorder`, { method: "POST", body: JSON.stringify({ target_ids: ordered.map((t) => t.id) }) });
-    detailTargets = await api(`/combos/${detailComboId}/targets`) as ComboTargetWithModel[];
-    requestUpdate();
-  } catch (err: unknown) { showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error"); }
+function onChangePriority(targetId: number, delta: number): void {
+  const ordered = orderedTargets();
+  const from = ordered.findIndex(target => target.id === targetId);
+  const destination = from < 0 ? undefined : ordered[from + delta];
+  if (destination) void executeTargetReorder(targetId, destination.id);
 }
 
 async function onResetCooldown(targetId: number): Promise<void> {
@@ -464,80 +458,130 @@ function renderSanitizeResponseBar(combo: Combo): TemplateResult {
   </div>`;
 }
 
-let touchDragState: { draggedId: number; rowEl: HTMLElement; currentOverEl: HTMLElement | null } | null = null;
+const pendingReorders = new Set<number>();
+type TargetGesture = { id: number; row: HTMLElement; over: HTMLElement | null; touch: boolean };
+let targetGesture: TargetGesture | null = null;
 
-function onTouchStartHandle(targetId: number, e: TouchEvent): void {
-  const row = (e.currentTarget as HTMLElement).closest(".combo-target-card-row") as HTMLElement | null;
-  if (!row) return;
-  touchDragState = { draggedId: targetId, rowEl: row, currentOverEl: null };
-  row.classList.add("touch-dragging");
+function orderedTargets(): ComboTargetWithModel[] {
+  return [...detailTargets].sort((a, b) => a.priority_order - b.priority_order);
+}
+
+function clearTargetGesture(): void {
+  targetGesture?.row.removeAttribute("data-target-dragging");
+  targetGesture?.over?.removeAttribute("data-target-drop");
+  targetGesture = null;
+}
+
+function startTargetGesture(row: HTMLElement, touch: boolean): boolean {
+  if (detailComboId == null || pendingReorders.has(detailComboId)) return false;
+  const id = Number(row.dataset['dragId']);
+  if (!id) return false;
+  clearTargetGesture();
+  targetGesture = { id, row, over: null, touch };
+  row.setAttribute("data-target-dragging", "");
+  return true;
+}
+
+function setTargetDrop(row: HTMLElement | null): void {
+  const gesture = targetGesture;
+  if (!gesture) return;
+  const next = row && row !== gesture.row && row.parentElement === gesture.row.parentElement ? row : null;
+  if (gesture.over === next) return;
+  gesture.over?.removeAttribute("data-target-drop");
+  gesture.over = next;
+  next?.setAttribute("data-target-drop", "");
+}
+
+function finishTargetGesture(row: HTMLElement | null): void {
+  const gesture = targetGesture;
+  clearTargetGesture();
+  if (!gesture?.row.isConnected || Number(gesture.row.dataset['dragId']) !== gesture.id ||
+      !row?.isConnected || row.parentElement !== gesture.row.parentElement) return;
+  void executeTargetReorder(gesture.id, Number(row.dataset['dragId']));
+}
+
+function onTouchStartHandle(e: TouchEvent): void {
+  const row = (e.currentTarget as HTMLElement).closest<HTMLElement>(".combo-target-card-row");
+  if (row && e.touches.length === 1) startTargetGesture(row, true);
 }
 
 function onTouchMoveHandle(e: TouchEvent): void {
-  if (!touchDragState) return;
+  if (!targetGesture?.touch) return;
   const touch = e.touches[0];
   if (!touch) return;
   if (e.cancelable) e.preventDefault();
-  const el = document.elementFromPoint(touch.clientX, touch.clientY);
-  const overRow = el?.closest(".combo-target-card-row") as HTMLElement | null;
-  if (touchDragState.currentOverEl && touchDragState.currentOverEl !== overRow) {
-    touchDragState.currentOverEl.classList.remove("drag-over");
-    touchDragState.currentOverEl = null;
-  }
-  if (overRow && overRow !== touchDragState.rowEl) {
-    overRow.classList.add("drag-over");
-    touchDragState.currentOverEl = overRow;
-  }
-}
-
-async function onTouchEndHandle(): Promise<void> {
-  if (!touchDragState) return;
-  const { draggedId, rowEl, currentOverEl } = touchDragState;
-  rowEl.classList.remove("touch-dragging");
-  if (currentOverEl) {
-    currentOverEl.classList.remove("drag-over");
-    const dropTargetId = parseInt(currentOverEl.getAttribute("data-drag-id") || "0", 10);
-    if (dropTargetId && dropTargetId !== draggedId) await executeTargetReorder(draggedId, dropTargetId);
-  }
-  touchDragState = null;
+  setTargetDrop(document.elementFromPoint(touch.clientX, touch.clientY)?.closest<HTMLElement>(".combo-target-card-row") ?? null);
 }
 
 async function executeTargetReorder(draggedId: number, dropTargetId: number): Promise<void> {
-  if (!detailComboId || draggedId === dropTargetId) return;
+  const comboId = detailComboId;
+  if (comboId == null || pendingReorders.has(comboId) || draggedId === dropTargetId) return;
+  const previous = detailTargets;
+  const ordered = orderedTargets();
+  const from = ordered.findIndex(target => target.id === draggedId);
+  const to = ordered.findIndex(target => target.id === dropTargetId);
+  if (from < 0 || to < 0 || new Set(ordered.map(target => target.id)).size !== ordered.length) return;
+  ordered.splice(to, 0, ordered.splice(from, 1)[0]!);
+  // The server assigns 1-based positions in the submitted complete order.
+  const optimistic = ordered.map((target, i) => ({ ...target, priority_order: i + 1 }));
+  pendingReorders.add(comboId);
+  detailTargets = optimistic;
+  requestUpdate();
   try {
-    const currentTargets = await api(`/combos/${detailComboId}/targets`) as ComboTargetWithModel[];
-    const ordered = [...currentTargets].sort((a, b) => a.priority_order - b.priority_order);
-    const fromIdx = ordered.findIndex((x) => x.id === draggedId);
-    const toIdx = ordered.findIndex((x) => x.id === dropTargetId);
-    if (fromIdx < 0 || toIdx < 0) return;
-    const [moved] = ordered.splice(fromIdx, 1);
-    if (!moved) return;
-    ordered.splice(toIdx, 0, moved);
-    await api(`/combos/${detailComboId}/targets/reorder`, { method: "POST", body: JSON.stringify({ target_ids: ordered.map((x) => x.id) }) });
-    detailTargets = await api(`/combos/${detailComboId}/targets`) as ComboTargetWithModel[];
-    requestUpdate();
-    showToast(t("combos.toast.target_priority_updated"), "success");
-  } catch (err: unknown) { showToast(t("combos.toast.reorder_failed", { message: err instanceof Error ? err.message : String(err) }), "error"); }
+    await api(`/combos/${comboId}/targets/reorder`, { method: "POST", body: JSON.stringify({ target_ids: optimistic.map(target => target.id) }) });
+    if (detailComboId === comboId) showToast(t("combos.toast.target_priority_updated"), "success");
+  } catch (err: unknown) {
+    if (detailComboId !== comboId) return;
+    if (detailTargets === optimistic) {
+      // Keep edits to the target objects that completed while the POST was pending.
+      const oldPriority = new Map(previous.map(target => [target.id, target.priority_order]));
+      detailTargets = optimistic.map(target => ({ ...target, priority_order: oldPriority.get(target.id)! }));
+      requestUpdate();
+    }
+    showToast(t("combos.toast.reorder_failed", { message: err instanceof Error ? err.message : String(err) }), "error");
+    // Resync after a stale order or an ambiguous network failure, without
+    // overwriting a newer mount or target-list mutation.
+    const snapshot = detailTargets;
+    try {
+      const fresh = await api(`/combos/${comboId}/targets`) as ComboTargetWithModel[];
+      if (detailComboId === comboId && detailTargets === snapshot) { detailTargets = fresh; requestUpdate(); }
+    } catch { /* The rollback is already visible. */ }
+  } finally {
+    pendingReorders.delete(comboId);
+  }
 }
 
-function onTargetDragStart(targetId: number, e: DragEvent): void {
-  const targetEl = e.target as HTMLElement | null;
-  if (
-    targetEl &&
-    (targetEl.closest("input, select, textarea, button, a, .target-desc-row, .cw-input, .weight-input") ||
-     targetEl.tagName === "INPUT" ||
-     targetEl.tagName === "SELECT" ||
-     targetEl.tagName === "BUTTON")
-  ) {
+function onTargetDragStart(e: DragEvent): void {
+  if ((e.target as Element | null)?.closest("input, select, textarea, button, a, .target-desc-row") ||
+      !startTargetGesture(e.currentTarget as HTMLElement, false)) {
     e.preventDefault();
     return;
   }
-  e.dataTransfer?.setData("text/plain", String(targetId));
-  (e.currentTarget as HTMLElement).classList.add("dragging");
+  e.dataTransfer?.setData("text/plain", String(targetGesture?.id));
+  if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
 }
 
-function onTargetDragEnd(e: DragEvent): void {
-  (e.currentTarget as HTMLElement).classList.remove("dragging");
+function onTargetDragOver(e: DragEvent): void {
+  const row = e.currentTarget as HTMLElement;
+  if (!targetGesture || targetGesture.touch || row.parentElement !== targetGesture.row.parentElement) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+  setTargetDrop(row);
+}
+
+function onTargetDragLeave(e: DragEvent): void {
+  const row = e.currentTarget as HTMLElement;
+  if (targetGesture?.over === row && !(e.relatedTarget instanceof Node && row.contains(e.relatedTarget))) setTargetDrop(null);
+}
+
+function onTargetDrop(e: DragEvent): void {
+  if (!targetGesture || targetGesture.touch) return;
+  e.preventDefault();
+  finishTargetGesture(e.currentTarget as HTMLElement);
+}
+
+function onTouchEndHandle(): void {
+  if (targetGesture?.touch) finishTargetGesture(targetGesture.over);
 }
 
 function renderTargetRow(target: ComboTargetWithModel, showWeight: boolean): TemplateResult {
@@ -577,6 +621,7 @@ function renderTargetRow(target: ComboTargetWithModel, showWeight: boolean): Tem
         <button
           type="button"
           class="subcombo-toggle-btn"
+          aria-expanded=${isExpanded ? "true" : "false"}
           title=${isExpanded ? "Collapse sub-combo" : "Expand sub-combo models"}
           @click=${() => void toggleSubCombo(target.id, target.sub_combo_id!, () => requestUpdate())}>
           ${isExpanded ? icons.caretDown() : icons.chevronRight()}
@@ -642,16 +687,9 @@ function renderTargetRow(target: ComboTargetWithModel, showWeight: boolean): Tem
 
     return html`
       <tr draggable="true" data-drag-id=${String(target.id)} class="combo-target-card-row subcombo-group-row ${isExpanded ? "subcombo-expanded" : ""}"
-        @dragstart=${(e: DragEvent) => onTargetDragStart(target.id, e)}
-        @dragend=${onTargetDragEnd}
-        @dragover=${(e: DragEvent) => { e.preventDefault(); (e.currentTarget as HTMLElement).classList.add("drag-over"); }}
-        @dragleave=${(e: DragEvent) => (e.currentTarget as HTMLElement).classList.remove("drag-over")}
-        @drop=${async (e: DragEvent) => {
-          e.preventDefault(); (e.currentTarget as HTMLElement).classList.remove("drag-over");
-          const draggedId = parseInt(e.dataTransfer?.getData("text/plain") || "0", 10);
-          if (draggedId && draggedId !== target.id && detailComboId) await executeTargetReorder(draggedId, target.id);
-        }}>
-        <td class="drag-handle col-target-drag" @touchstart=${(e: TouchEvent) => onTouchStartHandle(target.id, e)} @touchmove=${(e: TouchEvent) => onTouchMoveHandle(e)} @touchend=${() => void onTouchEndHandle()}>${icons.dragHandle()}</td>
+        @dragstart=${onTargetDragStart} @dragend=${clearTargetGesture}
+        @dragover=${onTargetDragOver} @dragleave=${onTargetDragLeave} @drop=${onTargetDrop}>
+        <td class="drag-handle col-target-drag" @touchstart=${onTouchStartHandle} @touchmove=${onTouchMoveHandle} @touchend=${onTouchEndHandle} @touchcancel=${clearTargetGesture}>${icons.dragHandle()}</td>
         <td class="col-target-order">${target.priority_order}</td>
         <td class="col-target-provider"><span class="virtual-provider">${target.provider_id}</span></td>
         <td class="col-target-account"><em>${t("combos.target.na")}</em></td>
@@ -683,7 +721,7 @@ function renderTargetRow(target: ComboTargetWithModel, showWeight: boolean): Tem
         <td class="last-test-cell col-target-test-status"><span class="muted">—</span></td>
         <td class="col-target-actions">${actionsCell}</td>
       </tr>
-      ${isExpanded ? renderSubComboAccordion(target, () => requestUpdate()) : html``}
+      ${isExpanded ? renderSubComboAccordion(target, showWeight ? 12 : 11, () => requestUpdate()) : html``}
     `;
   }
 
@@ -884,16 +922,9 @@ function renderTargetRow(target: ComboTargetWithModel, showWeight: boolean): Tem
   const lastTestCell = !tr ? html`<span class="muted">—</span>` : (tr.skipped ? html`<span class="status-pill off">skipped</span>` : html`<span class=${"status-pill " + statusPillClass(tr.status)}>${String(tr.status)}</span>${tr.elapsed_ms != null ? html` <small>${tr.elapsed_ms}ms</small>` : html``}`);
 
   return html`<tr draggable="true" data-drag-id=${String(target.id)} class="combo-target-card-row ${target.is_missing ? "target-ghost" : ""}"
-    @dragstart=${(e: DragEvent) => onTargetDragStart(target.id, e)}
-    @dragend=${onTargetDragEnd}
-    @dragover=${(e: DragEvent) => { e.preventDefault(); (e.currentTarget as HTMLElement).classList.add("drag-over"); }}
-    @dragleave=${(e: DragEvent) => (e.currentTarget as HTMLElement).classList.remove("drag-over")}
-    @drop=${async (e: DragEvent) => {
-      e.preventDefault(); (e.currentTarget as HTMLElement).classList.remove("drag-over");
-      const draggedId = parseInt(e.dataTransfer?.getData("text/plain") || "0", 10);
-      if (draggedId && draggedId !== target.id && detailComboId) await executeTargetReorder(draggedId, target.id);
-    }}>
-    <td class="drag-handle col-target-drag" @touchstart=${(e: TouchEvent) => onTouchStartHandle(target.id, e)} @touchmove=${(e: TouchEvent) => onTouchMoveHandle(e)} @touchend=${() => void onTouchEndHandle()}>${icons.dragHandle()}</td>
+    @dragstart=${onTargetDragStart} @dragend=${clearTargetGesture}
+        @dragover=${onTargetDragOver} @dragleave=${onTargetDragLeave} @drop=${onTargetDrop}>
+    <td class="drag-handle col-target-drag" @touchstart=${onTouchStartHandle} @touchmove=${onTouchMoveHandle} @touchend=${onTouchEndHandle} @touchcancel=${clearTargetGesture}>${icons.dragHandle()}</td>
     <td class="col-target-order">${target.priority_order}</td>
     <td class="col-target-provider">${providerCell}</td>
     <td class="col-target-account">${accountCell}</td>
@@ -1038,7 +1069,7 @@ function renderComboDetail(): TemplateResult {
       <div class="actions"><button @click=${(e: Event) => detailComboId && testAllTargets(detailComboId, e)}>${icons.flask()} ${t("combos.detail.test_all")}</button><button class="primary" @click=${() => showAddTarget(combo.id)}>${icons.plus()} ${t("combos.detail.add_target")}</button></div></div>
       ${targets.length === 0 ? html`<p class="empty">${t("combos.detail.targets_empty")}</p>` : html`<div class="table-wrap"><table class="combo-targets-table">
         <thead><tr><th></th><th>${t("combos.detail.col.priority")}</th><th>${t("combos.detail.col.provider")}</th><th>${t("combos.detail.col.account")}</th><th>${t("combos.detail.col.model")}</th><th>${t("combos.detail.col.context")}</th>${weightTh}<th>${t("combos.detail.col.thinking")}</th><th>${t("combos.detail.col.client_profile")}</th><th>${t("combos.detail.col.cooldown")}</th><th>${t("combos.detail.col.last_test")}</th><th>${t("combos.detail.col.actions")}</th></tr></thead>
-        <tbody>${targets.map((t) => renderTargetRow(t, showWeight))}</tbody></table></div>`}
+        <tbody>${repeat(targets, target => target.id, target => renderTargetRow(target, showWeight))}</tbody></table></div>`}
     </section>`;
 }
 
@@ -1071,6 +1102,7 @@ export async function mountCombos(
   if (!container) return;
 
   if (opts.detailId) {
+    clearTargetGesture();
     detailComboId = opts.detailId; detailCombo = null; detailTargets = [];
     return createView<{ combo: Combo | null; targets: ComboTargetWithModel[] }>({
       container,

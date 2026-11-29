@@ -9,7 +9,7 @@ import { LOG_COLUMNS, LOGS_VISIBLE_COLUMNS_STORAGE_KEY } from "../lib/constants.
 import { connectLogsWebSocket, setMessageHandler, disconnectLogsWebSocket } from "../state/ws.js";
 import { fetchRecordingState, toggleRecording, exportLogsCSV } from "../handlers/log-handlers.js";
 import { api } from "../lib/api.js";
-import { mountView, requestUpdate } from "../state/reactive.js";
+import { mountView, requestUpdate, requestViewUpdate } from "../state/reactive.js";
 import { openLogDetail } from "../components/log-detail/index.js";
 import { liveLogsStore, sessionGroupState, NO_SESSION_KEY, type AttemptState, type SessionGroup } from "../state/live-logs-store.js";
 import { tileRootActive } from "../lib/tile-active.js";
@@ -115,6 +115,7 @@ function onSetApiKeyFilter(keyId: string): void {
 // scrolling. Messages land immediately (order preserved), the view paints
 // at most once per animation frame.
 let logsFrameQueued = false;
+let logsContainer: HTMLElement | null = null;
 
 function handleLogsMessage(event: MessageEvent): void {
   if (isPaused) return;
@@ -124,7 +125,10 @@ function handleLogsMessage(event: MessageEvent): void {
   try { liveLogsStore.dispatch(JSON.parse(event.data) as WsEnvelope); } catch { /* ignore */ }
   if (logsFrameQueued) return;
   logsFrameQueued = true;
-  requestAnimationFrame(() => { logsFrameQueued = false; requestUpdate(); });
+  requestAnimationFrame(() => {
+    logsFrameQueued = false;
+    if (logsContainer) requestViewUpdate(logsContainer);
+  });
 }
 
 function matchesLogFilter(r: { upstreamModelId?: string; providerId?: string; requestId?: string; traceId?: string; error?: string | null; statusCode?: number | null; terminalKind?: string | null; apiKeyId?: number | null }): boolean {
@@ -478,10 +482,16 @@ export async function mountLogs(
       requestUpdate();
     }).catch(() => { /* non-fatal */ });
   }
+  logsContainer = container;
   setMessageHandler(handleLogsMessage); connectLogsWebSocket();
+  let lastAgeSecond = -1;
   const onClockTick = () => {
-    if (!tileRootActive(document.querySelector('.tile-view[data-view="logs"]'))) return;
-    requestUpdate();
+    if (!tileRootActive(container)) return;
+    const second = Math.floor(clockStore.nowMs / 1_000);
+    // Keep the 250 ms elapsed counter only while there are visible live rows.
+    if (second === lastAgeSecond && !container.querySelector('.log-row.processing')) return;
+    lastAgeSecond = second;
+    requestViewUpdate(container);
   };
   clockStore.subscribe(onClockTick);
 
@@ -501,6 +511,7 @@ export async function mountLogs(
     document.removeEventListener("keydown", onDocKeydownForMenu);
     window.removeEventListener("resize", onResizeForMenu);
     disconnectLogsWebSocket();
+    if (logsContainer === container) logsContainer = null;
     clockStore.unsubscribe(onClockTick);
     cleanupReactive();
   };

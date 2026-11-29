@@ -553,36 +553,35 @@ export async function showEditSubComboModal(
 
 export function renderSubComboAccordion(
   target: ComboTargetWithModel,
+  columnCount: number,
   onUpdate: () => void,
 ): TemplateResult {
   const subComboId = target.sub_combo_id;
   if (!subComboId) return html``;
 
+  const renderRow = (content: TemplateResult): TemplateResult => html`
+    <tr class="subcombo-accordion-row">
+      <td colspan=${columnCount} class="subcombo-accordion-cell">${content}</td>
+    </tr>
+  `;
+
   const entry = subComboCache.get(subComboId);
   if (!entry || entry.loading) {
-    return html`
-      <tr class="subcombo-accordion-row">
-        <td colspan="11" class="subcombo-accordion-cell">
-          <div class="subcombo-nested-container loading">
-            <span class="subcombo-loading-spinner">${icons.refresh()}</span>
-            <span>Loading sub-combo details & models...</span>
-          </div>
-        </td>
-      </tr>
-    `;
+    return renderRow(html`
+      <div class="subcombo-nested-container loading">
+        <span class="subcombo-loading-spinner">${icons.refresh()}</span>
+        <span>Loading sub-combo details & models...</span>
+      </div>
+    `);
   }
 
   if (entry.error || !entry.combo) {
-    return html`
-      <tr class="subcombo-accordion-row">
-        <td colspan="11" class="subcombo-accordion-cell">
-          <div class="subcombo-nested-container error">
-            <p class="error-msg">Failed to load sub-combo: ${entry.error || "Unknown error"}</p>
-            <button class="small" @click=${() => refreshSubCombo(subComboId, onUpdate)}>Retry</button>
-          </div>
-        </td>
-      </tr>
-    `;
+    return renderRow(html`
+      <div class="subcombo-nested-container error">
+        <p class="error-msg">Failed to load sub-combo: ${entry.error || "Unknown error"}</p>
+        <button class="small" @click=${() => refreshSubCombo(subComboId, onUpdate)}>Retry</button>
+      </div>
+    `);
   }
 
   const sub = entry.combo;
@@ -597,9 +596,7 @@ export function renderSubComboAccordion(
     ? Math.min(sub.context_window, subAutoCw)
     : (sub.context_window ?? subAutoCw);
 
-  return html`
-    <tr class="subcombo-accordion-row">
-      <td colspan="11" class="subcombo-accordion-cell">
+  return renderRow(html`
         <div class="subcombo-nested-container">
           <div class="subcombo-nested-header">
             <div class="subcombo-header-info">
@@ -758,7 +755,5 @@ export function renderSubComboAccordion(
                 `}
           </div>
         </div>
-      </td>
-    </tr>
-  `;
+  `);
 }

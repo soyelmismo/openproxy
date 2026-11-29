@@ -7,6 +7,7 @@ import {
   mountView,
   unmountView,
   requestUpdate,
+  requestViewUpdate,
   forceUpdate,
 } from "./reactive.js";
 
@@ -84,6 +85,34 @@ describe("multi-container reactivity", () => {
     expect(renderCount2).toBe(2);
     expect(container1.textContent).toBe("b");
     expect(container2.textContent).toBe("y");
+  });
+
+  it("coalesces targeted requests without rendering other mounts", async () => {
+    const first = vi.fn(() => html`<span>one</span>`);
+    const second = vi.fn(() => html`<span>two</span>`);
+    mountView(container1, first);
+    mountView(container2, second);
+    requestViewUpdate(container1);
+    requestViewUpdate(container1);
+    await flushMicrotasks();
+    expect(first).toHaveBeenCalledTimes(2);
+    expect(second).toHaveBeenCalledTimes(1);
+
+    requestViewUpdate(container1);
+    requestUpdate();
+    await flushMicrotasks();
+    expect(first).toHaveBeenCalledTimes(3);
+    expect(second).toHaveBeenCalledTimes(2);
+  });
+
+  it("discards a targeted update queued for a previous mount", async () => {
+    const cleanup = mountView(container1, () => html`old`);
+    requestViewUpdate(container1);
+    cleanup();
+    const replacement = vi.fn(() => html`new`);
+    mountView(container1, replacement);
+    await flushMicrotasks();
+    expect(replacement).toHaveBeenCalledTimes(1);
   });
 
   it("forceUpdate re-renders all mounted containers synchronously", () => {

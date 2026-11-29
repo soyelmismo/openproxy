@@ -128,6 +128,26 @@ export function requestUpdate(): void {
   });
 }
 
+// Keep recurring updates local to their view; a broadcast already covers them.
+const pendingLocalUpdates = new Map<HTMLElement, MountEntry>();
+
+export function requestViewUpdate(container: HTMLElement): void {
+  const entry = mounts.get(container);
+  if (!entry || updateScheduled) return;
+  if (pendingLocalUpdates.has(container)) {
+    pendingLocalUpdates.set(container, entry);
+    return;
+  }
+  pendingLocalUpdates.set(container, entry);
+  queueMicrotask(() => {
+    const pending = pendingLocalUpdates.get(container);
+    pendingLocalUpdates.delete(container);
+    if (!updateScheduled && pending && mounts.get(container) === pending) {
+      renderEntry(container, pending);
+    }
+  });
+}
+
 /** Force an immediate synchronous re-render across all mounted containers. */
 export function forceUpdate(): void {
   updateScheduled = false;

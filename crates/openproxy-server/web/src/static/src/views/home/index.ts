@@ -4,7 +4,7 @@
 import { html, type TemplateResult } from "lit-html";
 import type uPlot from "uplot";
 
-import { mountView, requestUpdate } from "../../state/reactive.js";
+import { mountView, requestViewUpdate } from "../../state/reactive.js";
 import { clockStore } from "../../state/clock-store.js";
 import { tileRootActive } from "../../lib/tile-active.js";
 import { t } from "../../i18n/index.js";
@@ -31,6 +31,7 @@ import {
 } from "./charts.js";
 import {
   renderActivityFeed,
+  updateActivityAges,
   saveActivityScroll,
   restoreActivityScroll,
   resetActivityScroll,
@@ -49,6 +50,7 @@ let resizeDisposers: Array<() => void> = [];
 
 let unsubLive: (() => void) | null = null;
 let disposeStore: (() => void) | null = null;
+let homeContainer: HTMLElement | null = null;
 let cleanupReactive: (() => void) | null = null;
 
 // Main render function
@@ -83,7 +85,7 @@ function onLiveUpdate(): void {
   saveActivityScroll();
   currentSnapshot = getSnapshot(windowSecs);
   currentConnectionState = getConnectionState();
-  requestUpdate();
+  if (homeContainer) requestViewUpdate(homeContainer);
   requestAnimationFrame(() => {
     pushSnapshotToCharts();
     restoreActivityScroll();
@@ -104,7 +106,7 @@ function onWindowChange(newWindow: SnapshotWindow): void {
   if (newWindow === windowSecs) return;
   windowSecs = newWindow;
   currentSnapshot = getSnapshot(windowSecs);
-  requestUpdate();
+  if (homeContainer) requestViewUpdate(homeContainer);
   requestAnimationFrame(() => {
     pushSnapshotToCharts();
     restoreActivityScroll();
@@ -182,6 +184,7 @@ export async function mountHome(
   // Subscribers fire on a throttled cadence (max 4 Hz).
   unsubLive = subscribe(onLiveUpdate);
 
+  homeContainer = container;
   cleanupReactive = mountView(container, renderHome);
   let lastAgeTick = -1;
   const onAgeTick = (): void => {
@@ -189,7 +192,7 @@ export async function mountHome(
     const second = Math.floor(clockStore.nowMs / 1_000);
     if (second === lastAgeTick) return;
     lastAgeTick = second;
-    requestUpdate();
+    updateActivityAges(clockStore.nowMs);
   };
   clockStore.subscribe(onAgeTick);
   document.addEventListener("themechange", refreshChartTheme);
@@ -210,6 +213,7 @@ export async function mountHome(
     if (unsubLive) { unsubLive(); unsubLive = null; }
     if (disposeStore) { disposeStore(); disposeStore = null; }
     if (cleanupReactive) { cleanupReactive(); cleanupReactive = null; }
+    if (homeContainer === container) homeContainer = null;
     resetActivityScroll();
   };
 }

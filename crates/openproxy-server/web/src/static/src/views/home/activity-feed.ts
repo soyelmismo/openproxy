@@ -105,6 +105,27 @@ export function renderActivityFeed(snapshot: Snapshot | null): TemplateResult {
   </section>`;
 }
 
+// The clock only touches the live text and tint; charts and row templates are
+// driven by snapshots, not by time passing.
+export function updateActivityAges(nowMs: number): void {
+  if (!activityFeedEl?.isConnected) return;
+  for (const row of activityFeedEl.querySelectorAll<HTMLElement>(".home-activity-row")) {
+    const labels = row.querySelectorAll<HTMLTimeElement>("time.home-activity-time");
+    const timestamp = Date.parse(labels[0]?.dateTime ?? "");
+    const ageMs = nowMs - timestamp;
+    const label = formatRequestAge(ageMs);
+    const tint = requestGrayscale(ageMs);
+    if (row.style.getPropertyValue("--request-grayscale") !== tint) {
+      row.style.setProperty("--request-grayscale", tint);
+    }
+    for (const time of labels) {
+      // Keep Lit's text node connected so later snapshot renders can update it.
+      const text = time.lastChild;
+      if (text && text.nodeValue !== label) text.nodeValue = label;
+    }
+  }
+}
+
 // Scroll preservation
 
 /** Save the activity feed scroll state BEFORE a lit-html re-render. */

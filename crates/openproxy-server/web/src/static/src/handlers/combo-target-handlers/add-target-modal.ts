@@ -1,26 +1,32 @@
-// handlers/combo-target-handlers/add-target-modal.ts — add-target modal: templates, model
-// search/checkbox, global search, add logic. Split from combo-target-handlers.ts to keep
-// each module < 600 LOC.
-// Split from combo-target-handlers.ts to keep each module < 600 LOC.
+// Add-target modal shell and submission for model and sub-combo targets.
 
 import { state } from "../../state/index.js";
 import { api } from "../../state/api.js";
 import { html, render, type TemplateResult } from "lit-html";
-import type { Account, Model, Combo, ComboSummary, ComboTargetWithModel, Provider } from "../../lib/types/api.js";
+import type { Account, Combo, ComboSummary, ComboTargetWithModel, Provider } from "../../lib/types/api.js";
 import { showToast } from "../../components/toast.js";
-import { ensureModalRoot, flashButton, showApiError } from "../../lib/ui-utils.js";
-import { WindowedList } from "../../components/windowed-list.js";
+import { ensureModalRoot, showApiError } from "../../lib/ui-utils.js";
 import { invalidateSubCombo } from "../../views/combos/subcombo-group.js";
-import { beginButtonBusy, resolveBusyButton, withButtonBusy } from "../../lib/button-busy.js";
+import { resolveBusyButton, withButtonBusy } from "../../lib/button-busy.js";
+import { AddTargetModelPicker } from "./add-target-model-picker.js";
 
-// Local helper type for the model shape this modal deals with.
-type ModelWithFallbacks = Model & { id?: string; owned_by?: string };
+const modelPickers = new WeakMap<HTMLElement, AddTargetModelPicker>();
 
-// ── Add-target modal: existing-targets cache ───────────────────────────────
-// The combo's current target `model_row_id` values; `buildGlobalSearchGroups` skips any
-// model whose `row_id` is in this set.
-let existingTargetModelRowIds: Set<number> = new Set();
-let nextTargetPriority: number = 1;
+export { modelMatchesSearch, buildGlobalSearchGroups } from "./add-target-search.js";
+
+function modalOf(element?: Element | null): HTMLElement | null {
+  return element?.closest("#add-target-modal") ?? document.getElementById("add-target-modal");
+}
+
+function modelPickerOf(element?: Element | null): AddTargetModelPicker | undefined {
+  const modal = modalOf(element);
+  return modal ? modelPickers.get(modal) : undefined;
+}
+
+function removeModal(wrapper: HTMLElement): void {
+  modelPickerOf(wrapper.querySelector("#add-target-modal"))?.cancelSearch();
+  wrapper.remove();
+}
 
 export function computeNextTargetPriority(targets: Array<{ priority_order?: number }>): number {
   if (!targets || targets.length === 0) return 1;
@@ -61,15 +67,15 @@ function addTargetTemplate(
   validSubCombos: ComboSummary[],
   totalOtherCombos: number,
   wrapper: HTMLElement,
-  initialPriority: number = nextTargetPriority,
+  initialPriority: number,
 ): TemplateResult {
   return html`
     <div class="modal-bg" id="add-target-modal"
-         @click=${(e: Event) => { if (e.target === e.currentTarget) wrapper.remove(); }}>
+         @click=${(e: Event) => { if (e.target === e.currentTarget) removeModal(wrapper); }}>
       <div class="modal">
         <div class="modal-header">
           <h2>Add target to combo ${comboId}</h2>
-          <button type="button" class="close-btn" @click=${() => wrapper.remove()} aria-label="Close">&times;</button>
+          <button type="button" class="close-btn" @click=${() => removeModal(wrapper)} aria-label="Close">&times;</button>
         </div>
         <form @submit=${(e: Event) => { e.preventDefault(); void addTarget(comboId, e, wrapper); }}>
           <div class="modal-body">
@@ -84,16 +90,16 @@ function addTargetTemplate(
               <div class="field">
                 <label for="target-model-search">Search Models</label>
                 <div class="model-search-bar">
-                  <input type="text" id="target-model-search" placeholder="Search all models across providers (e.g. gpt)…" @input=${onTargetModelSearch}>
-                  <small class="model-search-hint">Grouped by provider. Long lists load in chunks — type to narrow or tap "Show more".</small>
+                  <input type="text" id="target-model-search" placeholder="Search all models across providers (e.g. gpt)…" @input=${onTargetModelSearch} @compositionend=${onTargetModelSearch}>
+                  <small class="model-search-hint">Grouped by provider. Type to search all models, or use "Previous" and "Show more" to browse pages.</small>
                 </div>
                 <div class="model-checkbox-header">
-                  <button type="button" class="link" @click=${selectAllModelsInModal}>Select all</button>
+                  <button type="button" class="link" @click=${selectAllModelsInModal}>Select this page</button>
                   <button type="button" class="link" @click=${deselectAllModelsInModal}>Deselect all</button>
-                  <span class="model-checkbox-count" id="model-checkbox-count">0 selected</span>
+                  <span class="model-checkbox-count" id="model-checkbox-count" aria-live="polite">0 selected</span>
                 </div>
-                <div class="model-checkbox-list" id="target-model-list">
-                </div>
+                <div class="model-checkbox-list" id="target-model-list"></div>
+                <div id="target-model-pager"></div>
               </div>
             </div>
             <div id="combo-fields" style="display: none">
@@ -106,7 +112,7 @@ function addTargetTemplate(
               ` : ""}
               <div class="field">
                 <label for="target-sub-combo">Sub-combo</label>
-                <select id="target-sub-combo" name="sub_combo_id" ?disabled=${validSubCombos.length === 0} @change=${updateAddButtonLabel}>
+                <select id="target-sub-combo" name="sub_combo_id" ?disabled=${validSubCombos.length === 0} @change=${(e: Event) => { const modal = modalOf(e.currentTarget as Element); if (modal) updateAddButtonLabel(modal); }}>
                   ${subComboOptionsTemplate(validSubCombos, totalOtherCombos)}
                 </select>
                 ${subComboHelpTemplate(validSubCombos.length, totalOtherCombos, comboId)}
@@ -122,7 +128,7 @@ function addTargetTemplate(
             </div>
           </div>
           <div class="modal-footer">
-            <button type="button" @click=${() => wrapper.remove()}>Cancel</button>
+            <button type="button" @click=${() => removeModal(wrapper)}>Cancel</button>
             <button type="submit" class="primary">Add</button>
           </div>
         </form>
@@ -131,242 +137,20 @@ function addTargetTemplate(
   `;
 }
 
-// Filter accounts to those owned by the given provider.
-function accountsForProviderTemplate(providerId: string): TemplateResult {
-  const matches = (state.accounts || []).filter((a) => a.provider_id === providerId);
-  return html`
-    <option value="">— rotate —</option>
-    ${matches.map((a) => html`<option value=${String(a.id)}>${a.provider_id}/${a.label || a.email || String(a.id)}</option>`)}
-  `;
-}
-
-function modelCheckboxItemTemplate(m: ModelWithFallbacks, initialPriority: number = nextTargetPriority): TemplateResult {
-  {
-    const rowId = m.row_id;
-    const upstreamId = m.model_id || m.id;
-    const providerId = m.provider_id;
-    if (rowId == null) return html``;
-    return html`
-      <div class="model-checkbox-item">
-        <label class="model-checkbox-main">
-          <input type="checkbox" name="model_row_ids" value=${String(rowId)} @change=${onModelCheckboxChange}>
-          <span class="model-checkbox-id">${m.display_name ? html`${upstreamId} — ${m.display_name}` : html`${String(upstreamId)}`}</span>
-          <button type="button" class="small model-test-btn" title="Test this model" @click=${async (e: Event) => {
-            e.preventDefault();
-            e.stopPropagation();
-            // Capture the button before the first await: lit nulls `currentTarget` after dispatch.
-            const btn = e.currentTarget as HTMLButtonElement;
-            const originalHtml = btn.innerHTML;
-            const busy = beginButtonBusy(btn, { label: "Testing…" });
-            let flash: { text: string; color: string } | null = null;
-            try {
-              const result = await api(`/models/${rowId}/test`, { method: "POST" }) as { status: number; elapsed_ms?: number };
-              flash = result.status >= 200 && result.status < 300
-                ? { text: "OK", color: "var(--color-success)" }
-                : { text: "ERR", color: "var(--color-error)" };
-            } catch {
-              flash = { text: "ERR", color: "var(--color-error)" };
-            } finally {
-              busy.release();
-              if (flash) {
-                flashButton(btn, flash.text, flash.color);
-                btn.disabled = true;
-                setTimeout(() => {
-                  btn.disabled = false;
-                  if (btn.isConnected) btn.innerHTML = originalHtml;
-                }, 3000);
-              }
-            }
-          }}>Test</button>
-        </label>
-        <div class="model-checkbox-controls"
-             style="display: none"
-             @click=${(e: Event) => e.stopPropagation()}>
-          <select class="target-per-model-account"
-                  name="target_account_${rowId}"
-                  data-model-row=${String(rowId)}
-                  title="Account (rotate if blank)">
-            ${accountsForProviderTemplate(providerId)}
-          </select>
-          <input class="target-per-model-priority"
-                 name="target_priority_${rowId}"
-                 data-model-row=${String(rowId)}
-                 type="number"
-                 value=${String(initialPriority)}
-                 min="1"
-                 step="1"
-                 title="Priority (lower = preferred)">
-          <input class="target-per-model-description cw-input"
-                 name="target_description_${rowId}"
-                 data-model-row=${String(rowId)}
-                 type="text"
-                 placeholder="Routing description (optional)..."
-                 title="Semantic routing criteria / description for decision mode">
-        </div>
-      </div>
-    `;
-  }
-}
-
-// ── Shared list engine (windowed-list.ts) ──────────────────────────────────
-// The catalog is 5k+ models: painting it whole froze mobile at 0fps. The
-// WindowedList caps the initial DOM and pages the rest; extension is
-// append-only so checkbox state survives.
-
-let targetModelList: WindowedList<ModelWithFallbacks> | null = null;
-
-function litItemToNode(t: TemplateResult): HTMLElement {
-  const tmp = document.createElement("div");
-  render(t, tmp);
-  return tmp.firstElementChild as HTMLElement;
-}
-
-function renderTargetModelList(groups: Map<string, ModelWithFallbacks[]>): void {
-  const modelList = document.getElementById("target-model-list");
-  if (!modelList) return;
-  targetModelList = null;
-  modelList.innerHTML = "";
-  // Flat, provider-grouped, in first-seen order (same order the old template used).
-  const flat: ModelWithFallbacks[] = [];
-  const providerIds = [...groups.keys()].sort();
-  for (const p of providerIds) flat.push(...(groups.get(p) ?? []));
-  targetModelList = new WindowedList<ModelWithFallbacks>({
-    container: modelList,
-    items: flat,
-    groupIdOf: (m) => m.provider_id,
-    renderGroupHeader: (gid) => {
-      const h = document.createElement("div");
-      h.className = "model-checkbox-group-header";
-      h.textContent = gid;
-      return h;
-    },
-    renderItem: (m) => litItemToNode(modelCheckboxItemTemplate(m)),
-    className: "model-checkbox-group",
-  });
-  let emptyNote = modelList.querySelector(".model-checkbox-empty");
-  if (!emptyNote) {
-    emptyNote = document.createElement("p");
-    emptyNote.className = "model-checkbox-empty";
-    modelList.appendChild(emptyNote);
-  }
-  emptyNote.textContent = flat.length === 0
-    ? "No active models match your search."
-    : `Showing ${targetModelList.renderedCount} of ${flat.length} models — type to narrow, or tap "Show more".`;
-}
-
-/** Whether a model matches the search query. Supports a direct model id or display name
- *  ("Qwen3.8", "gpt-4o"), provider-prefixed searches ("hcnsec/Qwen3.8-Flash-Next",
- *  "openai:gpt-4o"), a partial provider + model token ("hcnsec/flash"), quoted queries
- *  ('"hcnsec/Qwen3.8-Flash-Next"') and a provider-only prefix ("hcnsec/"). */
-export function modelMatchesSearch(
-  m: { provider_id?: string; model_id?: string; display_name?: string | null; id?: string },
-  query: string,
-): boolean {
-  const q = query.replace(/["']/g, "").trim().toLowerCase();
-  if (!q) return true;
-
-  const provider = (m.provider_id || "").toLowerCase();
-  const modelId = (m.model_id || m.id || "").toLowerCase();
-  const displayName = (m.display_name || "").toLowerCase();
-
-  const qualifiedSlash = `${provider}/${modelId}`;
-  const qualifiedColon = `${provider}:${modelId}`;
-  const qualifiedName = `${provider}/${displayName}`;
-  const haystack = `${qualifiedSlash} ${qualifiedColon} ${qualifiedName} ${modelId} ${displayName} ${provider}`;
-
-  const tokens = q.split(/\s+/).filter(Boolean);
-  return tokens.every((token) => {
-    if (haystack.includes(token)) return true;
-    const sep = token.includes("/") ? "/" : token.includes(":") ? ":" : null;
-    if (sep) {
-      const idx = token.indexOf(sep);
-      const provPart = token.slice(0, idx);
-      const modelPart = token.slice(idx + 1);
-      if (provPart && modelPart) {
-        const provMatches = provider.includes(provPart);
-        const modelMatches = modelId.includes(modelPart) || displayName.includes(modelPart);
-        if (provMatches && modelMatches) return true;
-      }
-    }
-    return false;
-  });
-}
-
-// Group the models matching the search query by provider.
-export function buildGlobalSearchGroups(
-  query: string,
-  models: ModelWithFallbacks[] = (state.models || []) as ModelWithFallbacks[],
-  excludedRowIds: Set<number> = existingTargetModelRowIds,
-  providers: Provider[] = (state.providers || []) as Provider[],
-): Map<string, ModelWithFallbacks[]> {
-  const activeProviders = new Set<string>();
-  const hasProvidersList = Array.isArray(providers) && providers.length > 0;
-  if (hasProvidersList) {
-    for (const p of providers) {
-      if (p.active !== false) {
-        activeProviders.add(p.id);
-      }
-    }
-  }
-
-  const groups = new Map<string, ModelWithFallbacks[]>();
-  for (const m of models) {
-    if (!m.active) continue;
-    if (hasProvidersList && !activeProviders.has(m.provider_id)) continue;
-    if (m.row_id != null && excludedRowIds.has(m.row_id)) continue;
-    if (!modelMatchesSearch(m, query)) continue;
-    const p: string = m.provider_id;
-    if (!groups.has(p)) groups.set(p, []);
-    groups.get(p)!.push(m);
-  }
-  return groups;
-}
-
-// Show or hide the per-model account + priority controls.
-function updateModelControlsVisibility(checked: boolean, item: HTMLElement): void {
-  const controls = item.querySelector(".model-checkbox-controls") as HTMLElement | null;
-  if (controls) controls.style.display = checked ? "" : "none";
-}
-
-function updateAddButtonLabel(): void {
-  const btn = document.querySelector<HTMLButtonElement>(
-    "#add-target-modal button[type='submit']"
-  );
-  if (!btn) return;
-  const checked = document.querySelectorAll<HTMLInputElement>(
-    "#target-model-list input[name='model_row_ids']:checked"
-  );
-  const kind = (document.querySelector('input[name="target_kind"]:checked') as HTMLInputElement)?.value;
+function updateAddButtonLabel(modal: HTMLElement): void {
+  const btn = modal.querySelector<HTMLButtonElement>("button[type='submit']");
+  if (!btn || btn.hasAttribute("aria-busy")) return;
+  const kind = modal.querySelector<HTMLInputElement>('input[name="target_kind"]:checked')?.value;
   if (kind === "combo") {
-    const subComboSelect = document.getElementById("target-sub-combo") as HTMLSelectElement | null;
-    const isSubComboDisabled = Boolean(subComboSelect?.disabled);
-    const hasSelection = Boolean(subComboSelect?.value);
-    btn.disabled = isSubComboDisabled || !hasSelection;
+    const select = modal.querySelector<HTMLSelectElement>("#target-sub-combo");
+    btn.disabled = Boolean(select?.disabled) || !select?.value;
     btn.textContent = "Add";
   } else {
+    const count = modelPickerOf(modal)?.count ?? 0;
     btn.disabled = false;
-    btn.textContent = checked.length > 0 ? `Add ${checked.length} target${checked.length > 1 ? "s" : ""}` : "Add";
+    btn.textContent = count > 0 ? `Add ${count} target${count === 1 ? "" : "s"}` : "Add";
   }
 }
-
-function renderInitialModelList(): void {
-  const modelList = document.getElementById("target-model-list");
-  const countEl = document.getElementById("model-checkbox-count");
-  if (!modelList) return;
-  targetModelList = null;
-  modelList.innerHTML = "";
-  const groups = buildGlobalSearchGroups("");
-  renderTargetModelList(groups);
-  if (countEl) {
-    const checked = document.querySelectorAll<HTMLInputElement>(
-      "#target-model-list input[name='model_row_ids']:checked"
-    );
-    countEl.textContent = `${checked.length} selected`;
-  }
-  updateAddButtonLabel();
-}
-
-// ── Exported handlers ──────────────────────────────────────────────────────
 
 export async function showAddTarget(comboId: number): Promise<void> {
   const [modelsResp, accountsResp, providersResp, sResp, allCombosResp] = await Promise.all([
@@ -385,125 +169,66 @@ export async function showAddTarget(comboId: number): Promise<void> {
     state.combos = allCombosResp;
   }
   const totalOtherCombos = (allCombosResp || []).filter((c) => c && c.id !== comboId).length;
-  let existingTargets: ComboTargetWithModel[] = [];
-  try {
-    const existing: unknown = await api(`/combos/${comboId}/targets`);
-    existingTargets = Array.isArray(existing) ? (existing as ComboTargetWithModel[]) : [];
-    existingTargetModelRowIds = new Set(
-      existingTargets
-        .map((t) => t.model_row_id)
-        .filter((id): id is number => typeof id === "number"),
-    );
-  } catch {
-    existingTargetModelRowIds = new Set();
-    existingTargets = [];
-  }
-  nextTargetPriority = computeNextTargetPriority(existingTargets);
+  const existing: unknown = await api(`/combos/${comboId}/targets`).catch(() => []);
+  const existingTargets: ComboTargetWithModel[] = Array.isArray(existing) ? existing : [];
+  const excludedRows = new Set(existingTargets.map((t) => t.model_row_id).filter((id): id is number => typeof id === "number"));
+  const nextTargetPriority = computeNextTargetPriority(existingTargets);
 
+  closeAddTarget();
   const wrapper = document.createElement("div");
   ensureModalRoot().appendChild(wrapper);
   render(addTargetTemplate(comboId, validSubCombos, totalOtherCombos, wrapper, nextTargetPriority), wrapper);
-  renderInitialModelList();
+  const modal = wrapper.querySelector<HTMLElement>("#add-target-modal");
+  const list = modal?.querySelector<HTMLElement>("#target-model-list");
+  const pager = modal?.querySelector<HTMLElement>("#target-model-pager");
+  if (!modal || !list || !pager) return;
+  const picker = new AddTargetModelPicker(list, pager, () => {
+    const count = modal.querySelector("#model-checkbox-count");
+    if (count) count.textContent = `${picker.count} selected`;
+    updateAddButtonLabel(modal);
+  }, modelsResp, providersResp, accountsResp, excludedRows, nextTargetPriority);
+  modelPickers.set(modal, picker);
 }
 
-export function onTargetKindChange(): void {
-  const checked = document.querySelector('input[name="target_kind"]:checked') as HTMLInputElement | null;
-  const kind = checked ? checked.value : "";
-  const modelFields = document.getElementById("model-fields");
-  const comboFields = document.getElementById("combo-fields");
+export function onTargetKindChange(e?: Event): void {
+  const modal = modalOf(e?.currentTarget as Element | undefined);
+  if (!modal) return;
+  const kind = modal.querySelector<HTMLInputElement>('input[name="target_kind"]:checked')?.value;
+  const modelFields = modal.querySelector<HTMLElement>("#model-fields");
+  const comboFields = modal.querySelector<HTMLElement>("#combo-fields");
   if (!modelFields || !comboFields) return;
-  if (kind === "combo") {
-    modelFields.style.display = "none"; comboFields.style.display = "";
-  } else {
-    modelFields.style.display = ""; comboFields.style.display = "none";
-  }
-  updateAddButtonLabel();
+  modelFields.style.display = kind === "combo" ? "none" : "";
+  comboFields.style.display = kind === "combo" ? "" : "none";
+  updateAddButtonLabel(modal);
 }
 
 export function closeAddTarget(): void {
-  const m = document.getElementById("add-target-modal");
-  if (m) {
-    const wrapper = m.parentElement;
-    m.remove();
-    if (wrapper && wrapper.children.length === 0 && wrapper.parentElement?.id === "modal-root") {
-      wrapper.remove();
-    }
+  const modal = document.getElementById("add-target-modal");
+  if (!modal) return;
+  if (modal.parentElement?.parentElement?.id === "modal-root") removeModal(modal.parentElement);
+  else {
+    modelPickerOf(modal)?.cancelSearch();
+    modal.remove();
   }
 }
 
-export function onTargetModelSearch(): void {
-  const searchEl = document.getElementById("target-model-search") as HTMLInputElement | null;
-  const modelList = document.getElementById("target-model-list");
-  const countEl = document.getElementById("model-checkbox-count");
-  if (!searchEl || !modelList) return;
-
-  const query = searchEl.value;
-  if (query.trim() === "") {
-    renderInitialModelList();
-    return;
-  }
-
-  const groups = buildGlobalSearchGroups(query);
-  renderTargetModelList(groups);
-  if (countEl) {
-    const checked = document.querySelectorAll<HTMLInputElement>(
-      "#target-model-list input[name='model_row_ids']:checked"
-    );
-    countEl.textContent = `${checked.length} selected`;
-  }
-  updateAddButtonLabel();
+export function onTargetModelSearch(e?: InputEvent): void {
+  if (e?.isComposing) return;
+  const input = e?.currentTarget ?? document.getElementById("target-model-search");
+  if (input instanceof HTMLInputElement) modelPickerOf(input)?.queueSearch(input.value);
 }
 
-export function onModelCheckboxChange(): void {
-  const countEl = document.getElementById("model-checkbox-count");
-  if (!countEl) return;
-  const checked = document.querySelectorAll<HTMLInputElement>(
-    "#target-model-list input[name='model_row_ids']:checked"
-  );
-  countEl.textContent = `${checked.length} selected`;
-  updateAddButtonLabel();
-  const allCheckboxes = document.querySelectorAll<HTMLInputElement>(
-    "#target-model-list input[name='model_row_ids']"
-  );
-  let checkedOrder = 0;
-  allCheckboxes.forEach((cb) => {
-    const item = cb.closest(".model-checkbox-item") as HTMLElement | null;
-    if (item) {
-      updateModelControlsVisibility(cb.checked, item);
-      if (cb.checked) {
-        const priorityInput = item.querySelector(".target-per-model-priority") as HTMLInputElement | null;
-        if (priorityInput && (!priorityInput.value || priorityInput.value === "100" || priorityInput.value === String(nextTargetPriority))) {
-          priorityInput.value = String(nextTargetPriority + checkedOrder);
-        }
-        checkedOrder++;
-      }
-    }
-  });
+export function onModelCheckboxChange(e?: Event): void {
+  const input = e?.currentTarget;
+  if (input instanceof HTMLInputElement) modelPickerOf(input)?.setChecked(Number(input.value), input.checked);
 }
 
-export function selectAllModelsInModal(): void {
-  const checkboxes = document.querySelectorAll<HTMLInputElement>(
-    "#target-model-list input[name='model_row_ids']"
-  );
-  let checkedIndex = 0;
-  checkboxes.forEach((cb) => {
-    cb.checked = true;
-    const item = cb.closest(".model-checkbox-item") as HTMLElement | null;
-    const priorityInput = item?.querySelector(".target-per-model-priority") as HTMLInputElement | null;
-    if (priorityInput) {
-      priorityInput.value = String(nextTargetPriority + checkedIndex);
-    }
-    checkedIndex++;
-  });
-  onModelCheckboxChange();
+export function selectAllModelsInModal(e?: Event): void {
+  modelPickerOf(e?.currentTarget as Element | undefined)?.selectPage();
 }
 
-export function deselectAllModelsInModal(): void {
-  const checkboxes = document.querySelectorAll<HTMLInputElement>(
-    "#target-model-list input[name='model_row_ids']"
-  );
-  checkboxes.forEach((cb) => { cb.checked = false; });
-  onModelCheckboxChange();
+export function deselectAllModelsInModal(e?: Event): void {
+  modelPickerOf(e?.currentTarget as Element | undefined)?.deselectAll();
 }
 
 /** Read the "add as sub-combo" branch of the add-target form into the JSON body for
@@ -517,37 +242,28 @@ export function deselectAllModelsInModal(): void {
 export function buildSubComboTargetBodyFromForm(form: HTMLFormElement) {
   const f = new FormData(form);
   const desc = String(f.get("description") || "").trim();
-  const body: {
-    provider_id: string;
-    account_id: null;
-    model_row_id: null;
-    sub_combo_id: number;
-    priority_order: number;
-    description?: string;
-  } = {
+  const body = {
     provider_id: "combo",
     account_id: null,
     model_row_id: null,
     sub_combo_id: parseInt(String(f.get("sub_combo_id"))),
     priority_order: parseInt(String(f.get("priority_order"))),
   };
-  if (desc) {
-    body.description = desc;
-  }
-  return body;
+  return desc ? { ...body, description: desc } : body;
 }
 
 export async function addTarget(comboId: number, e: Event, wrapper?: HTMLElement): Promise<void> {
   const target = e.target;
   if (!(target instanceof HTMLFormElement)) return;
-  await withButtonBusy(resolveBusyButton(e), { label: "Adding…" }, () =>
-    addTargetInner(comboId, target, wrapper),
-  );
+  const button = resolveBusyButton(e);
+  if (button?.hasAttribute("aria-busy")) return;
+  await withButtonBusy(button, { label: "Adding…" }, () => addTargetInner(comboId, target, wrapper));
+  const modal = target.closest<HTMLElement>("#add-target-modal");
+  if (modal?.isConnected) updateAddButtonLabel(modal);
 }
 
 async function addTargetInner(comboId: number, target: HTMLFormElement, wrapper?: HTMLElement): Promise<void> {
-  const checked = document.querySelector('input[name="target_kind"]:checked') as HTMLInputElement | null;
-  const kind = checked ? checked.value : "";
+  const kind = target.querySelector<HTMLInputElement>('input[name="target_kind"]:checked')?.value;
 
   if (kind === "combo") {
     const body = buildSubComboTargetBodyFromForm(target);
@@ -555,7 +271,7 @@ async function addTargetInner(comboId: number, target: HTMLFormElement, wrapper?
     try {
       await api(`/combos/${comboId}/targets`, { method: "POST", body: JSON.stringify(body) });
       invalidateSubCombo(comboId);
-      if (wrapper) wrapper.remove(); else closeAddTarget();
+      if (wrapper) removeModal(wrapper); else closeAddTarget();
       const { refreshComboDetail } = await import("../../views/combos.js");
       await refreshComboDetail();
       const { forceRerenderCurrentView } = await import("../../state/router.js");
@@ -566,68 +282,33 @@ async function addTargetInner(comboId: number, target: HTMLFormElement, wrapper?
     return;
   }
 
-  // Model: multi-select batch add.
-  const checkedBoxes = document.querySelectorAll<HTMLInputElement>(
-    "#target-model-list input[name='model_row_ids']:checked"
-  );
-  const modelRowIds = Array.from(checkedBoxes).map((cb) => parseInt(cb.value, 10))
-    .filter((id) => !Number.isNaN(id));
-
-  if (modelRowIds.length === 0) {
+  // Snapshot selected targets, including rows no longer mounted or matching the query.
+  const bodies = modelPickerOf(target)?.targetBodies() ?? [];
+  if (bodies.length === 0) {
     showToast("Select at least one model.", "error");
     return;
   }
 
-  const rowIdToProvider = new Map<number, string>();
-  for (const m of (state.models || [])) {
-    if (m.row_id != null) rowIdToProvider.set(m.row_id, m.provider_id);
-  }
-
   let added = 0;
   const errors: string[] = [];
-
-  for (let i = 0; i < checkedBoxes.length; i++) {
-    const cb = checkedBoxes[i]!;
-    const modelRowId = parseInt(cb.value, 10);
-    if (Number.isNaN(modelRowId)) continue;
-    const item = cb.closest(".model-checkbox-item") as HTMLElement | null;
-    const accountSel = item?.querySelector(".target-per-model-account") as HTMLSelectElement | null;
-    const priorityInput = item?.querySelector(".target-per-model-priority") as HTMLInputElement | null;
-    const descInput = item?.querySelector(".target-per-model-description") as HTMLInputElement | null;
-    const accountIdRaw = accountSel && accountSel.value ? parseInt(accountSel.value, 10) : NaN;
-    const accountId: number | null = Number.isNaN(accountIdRaw) ? null : accountIdRaw;
-    const priorityOrder = priorityInput ? (parseInt(priorityInput.value, 10) || nextTargetPriority + i) : (nextTargetPriority + i);
-    const description = descInput && descInput.value.trim() ? descInput.value.trim() : null;
-    const providerForModel = rowIdToProvider.get(modelRowId) ?? "";
-    if (!providerForModel) {
-      errors.push(`Model row #${modelRowId}: could not determine provider — ensure the model exists in the models cache.`);
-      continue;
-    }
-    const body = {
-      provider_id: providerForModel,
-      account_id: accountId,
-      model_row_id: modelRowId,
-      sub_combo_id: null,
-      priority_order: priorityOrder,
-      description,
-    };
+  for (const body of bodies) {
     try {
       await api(`/combos/${comboId}/targets`, { method: "POST", body: JSON.stringify(body) });
       added++;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`Model row #${modelRowId}: ${msg}`);
+      errors.push(`Model row #${body.model_row_id}: ${msg}`);
     }
   }
 
   if (errors.length > 0 && added > 0) {
     showToast(`Added ${added} target(s), but ${errors.length} failed: ${errors.join("; ")}`, "warning");
-    if (wrapper) wrapper.remove(); else closeAddTarget();
+    if (wrapper) removeModal(wrapper); else closeAddTarget();
   } else if (errors.length > 0) {
     showToast(`All ${errors.length} target(s) failed: ${errors.join("; ")}`, "error");
   } else {
     showToast(`Added ${added} target(s) successfully.`, "success");
-    if (wrapper) wrapper.remove(); else closeAddTarget();
+    if (wrapper) removeModal(wrapper); else closeAddTarget();
   }
 
   if (added > 0 && comboId) {

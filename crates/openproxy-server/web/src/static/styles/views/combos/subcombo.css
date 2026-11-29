@@ -305,3 +305,86 @@
   opacity: 0.85;
 }
 
+
+@container tile-view (max-width: 840px) {
+  .subcombo-accordion-row {
+    display: block;
+    box-sizing: border-box;
+  }
+
+  .subcombo-accordion-cell,
+  .subcombo-nested-table,
+  .subcombo-nested-table > tbody {
+    display: block;
+  }
+
+  .subcombo-nested-container {
+    margin: var(--space-1) 0 var(--space-2) 0;
+    padding: var(--space-2);
+    border-radius: var(--radius-sm);
+  }
+
+  .subcombo-nested-table > thead {
+    display: none;
+  }
+
+  .subcombo-child-row {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    gap: var(--space-1);
+    padding: var(--space-2) var(--space-3);
+    background: var(--color-surface-2);
+    border: 1px solid var(--color-border-soft);
+    border-left: 3px solid var(--chart-indigo, #6366f1);
+    border-radius: var(--radius-sm);
+    margin-bottom: var(--space-2);
+  }
+
+  .subcombo-child-row td {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space-2);
+    align-items: center;
+    padding: 3px 0;
+    font-size: var(--fs-xs);
+    border-bottom: 1px dashed var(--color-border-soft);
+  }
+
+  .subcombo-child-row td:last-child {
+    border-bottom: none;
+  }
+
+  .subcombo-child-row .sub-col-order::before    { content: "Priority"; font-weight: 500; color: var(--color-text-muted); }
+  .subcombo-child-row .sub-col-provider::before { content: "Provider"; font-weight: 500; color: var(--color-text-muted); }
+  .subcombo-child-row .sub-col-account::before  { content: "Account"; font-weight: 500; color: var(--color-text-muted); }
+  .subcombo-child-row .sub-col-ctx::before      { content: "Context"; font-weight: 500; color: var(--color-text-muted); }
+  .subcombo-child-row .sub-col-thinking::before { content: "Thinking"; font-weight: 500; color: var(--color-text-muted); }
+  .subcombo-child-row .sub-col-cooldown::before { content: "Cooldown"; font-weight: 500; color: var(--color-text-muted); }
+  .subcombo-child-row .sub-col-test::before     { content: "Status"; font-weight: 500; color: var(--color-text-muted); }
+
+  .sub-actions-wrap {
+    display: flex;
+    gap: var(--space-2);
+    width: 100%;
+    justify-content: flex-end;
+    padding-top: var(--space-1);
+  }
+
+  .sub-actions-wrap button {
+    height: 28px;
+    min-height: 28px;
+    padding: 0 10px;
+    font-size: var(--fs-xs);
+    border-radius: var(--radius-sm);
+  }
+}
+
+.subcombo-nested-container,
+.subcombo-title-wrap {
+  overflow-wrap: anywhere;
+}
+
+.subcombo-header-info .chip-subcombo-accent {
+  white-space: normal;
+}

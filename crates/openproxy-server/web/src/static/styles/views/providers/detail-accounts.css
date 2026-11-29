@@ -96,3 +96,21 @@
   font-size: 11px;
 }
 
+
+#main .provider-detail-view .account-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+#main .provider-detail-view .account-pagination input { inline-size: 5em; }
+#main .provider-detail-view .account-pagination [aria-disabled="true"] { opacity: 0.5; cursor: default; }
+
+#main .provider-detail-view .account-priority[data-preview-priority],
+.account-drag-ghost .account-priority[data-preview-priority] { font-size: 0; }
+#main .provider-detail-view .account-priority[data-preview-priority]::after,
+.account-drag-ghost .account-priority[data-preview-priority]::after {
+  content: attr(data-preview-priority);
+  font-size: var(--fs-xs);
+}

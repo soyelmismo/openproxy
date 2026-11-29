@@ -71,3 +71,12 @@
   .combo-targets-table .combo-table-select-sm { max-width: 92px; }
 }
 .col-target-weight, .col-target-thinking, .col-target-cooldown { font-size: var(--fs-xs); }
+
+/* Separate from Lit's class attribute. Paint-only feedback avoids table
+   relayout when the pointer crosses controls or moves between rows. */
+.combo-target-card-row[data-target-dragging] { opacity: 0.45; }
+.combo-target-card-row[data-target-drop] {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+}
+.combo-targets-table .drag-handle { touch-action: none; }

@@ -10,9 +10,7 @@ import type { ModelSort } from '../../components/model-table.js';
 import type { Provider } from '../../lib/types/api.js';
 
 
-/** Per-detail-view UI state, stored on `state.providerDetail[providerId]`
- *  so the filter / search / sort / page choice survives navigation.
- *  index.ts seeds the defaults, detail.ts reads and writes them. */
+/** Per-provider detail state, normalized here so it survives navigation. */
 export type ProviderDetailTab = 'accounts' | 'models' | 'config';
 
 export interface ProviderDetailUiState {
@@ -22,6 +20,7 @@ export interface ProviderDetailUiState {
   sort: ModelSort | null;
   page: number;
   pageSize: number;
+  accountPage: number;
   // Index signature kept for source-compatibility with callers reaching
   // into arbitrary keys (none in this codebase).
   [key: string]: unknown;
@@ -42,6 +41,7 @@ export function getProviderUi(providerId: string): ProviderDetailUiState {
     sort: raw?.sort ?? null,
     page: raw?.page ?? 1,
     pageSize: raw?.pageSize ?? 50,
+    accountPage: raw?.accountPage ?? 1,
   };
 }
 
