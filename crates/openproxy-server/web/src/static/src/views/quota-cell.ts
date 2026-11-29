@@ -106,10 +106,9 @@ function renderMetaBadges(meta: ProviderSpecificMeta | null, account?: Account):
     // pending, so keying this off `last_checkin_date` alone hid the badge
     // entirely on fresh accounts.
     const supportsCheckin =
-      account?.provider_id === "zai" &&
-      (meta?.autoclaw_access_token != null ||
-        meta?.last_checkin_date != null ||
-        meta?.streak_days != null);
+      meta?.last_checkin_date != null ||
+      meta?.streak_days != null ||
+      (account?.provider_id === "zai" && meta?.autoclaw_access_token != null);
     if (supportsCheckin) {
       const todayStr = new Date().toISOString().slice(0, 10);
       const isToday = meta?.last_checkin_date === todayStr;

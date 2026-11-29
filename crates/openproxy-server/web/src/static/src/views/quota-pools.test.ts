@@ -587,15 +587,29 @@ describe("daily check-in badge", () => {
     expect(dom.querySelector(".quota-tag.checkin-pending")).not.toBeNull();
   });
 
-  it("does not render the badge for providers without a daily check-in", () => {
+  it("renders the badge for other providers (e.g. minimax) when check-in metadata exists", () => {
+    const dom = toDom(
+      renderQuotaCell(
+        makeAccount({
+          provider_id: "minimax",
+          oauth_provider_specific: JSON.stringify({
+            last_checkin_date: isoDay(),
+            streak_days: 4,
+          }),
+        }),
+      ),
+    );
+    const badge = dom.querySelector(".quota-tag.checkin-done");
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toContain("4d streak");
+  });
+
+  it("does not render the badge for providers without check-in metadata", () => {
     const dom = toDom(
       renderQuotaCell(
         makeAccount({
           provider_id: "codex",
-          oauth_provider_specific: JSON.stringify({
-            last_checkin_date: isoDay(-86_400_000),
-            streak_days: 4,
-          }),
+          oauth_provider_specific: null,
         }),
       ),
     );
