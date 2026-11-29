@@ -3,13 +3,14 @@
 use axum::{
     Router,
     body::Body,
-    extract::State as AxumState,
+    extract::{OriginalUri, State as AxumState},
     http::{HeaderMap, Method, Request, StatusCode, header},
     response::{IntoResponse, Json as AxumJson, Response},
     routing::{get, post},
 };
 use bytes::Bytes;
 use http_body_util::BodyExt;
+use openproxy_adapters::adapters::ProviderAdapterEnum;
 use openproxy_core::{
     AppConfig,
     admin::{self, CreateCustomModelInput},
@@ -46,6 +47,7 @@ pub struct MockState {
     pub model_delays: Mutex<std::collections::HashMap<String, Duration>>,
     pub recorded_requests: Mutex<Vec<RecordedRequest>>,
     pub custom_chat_response: Mutex<Option<String>>,
+    pub decisions_response: Mutex<Option<Value>>,
 }
 
 impl MockState {
@@ -63,6 +65,9 @@ pub struct MockHandle(pub Arc<MockState>);
 impl MockHandle {
     pub fn set_custom_chat_response(&self, body: Option<&str>) {
         *self.0.custom_chat_response.lock() = body.map(ToString::to_string);
+    }
+    pub fn set_decisions_response(&self, body: Value) {
+        *self.0.decisions_response.lock() = Some(body);
     }
     pub fn replace_catalog(&self, ids: Vec<String>) {
         *self.0.catalog.lock() = ids;
@@ -222,6 +227,7 @@ async fn mock_embeddings_handler(
 
 async fn mock_systemone_handler(
     AxumState(state): AxumState<Arc<MockState>>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -247,7 +253,7 @@ async fn mock_systemone_handler(
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
     state.recorded_requests.lock().push(RecordedRequest {
-        path: "/systemone".into(),
+        path: uri.path().into(),
         method: "POST".into(),
         headers: rec_headers,
         body: parsed.clone(),
@@ -259,6 +265,20 @@ async fn mock_systemone_handler(
     let mut answers = serde_json::Map::new();
     if let Some(q_map) = questions {
         for (q_id, q_val) in q_map {
+            match q_val["type"].as_str() {
+                Some("score") => {
+                    answers.insert(q_id.clone(), json!({"type": "score", "score": 0.6}));
+                    continue;
+                }
+                Some("noul") => {
+                    answers.insert(
+                        q_id.clone(),
+                        json!({"type": "noul", "noul": 0.4, "response": "mock answer"}),
+                    );
+                    continue;
+                }
+                _ => {}
+            }
             let opt_strs: Vec<&str> =
                 if let Some(opts) = q_val.get("options").and_then(Value::as_array) {
                     opts.iter().filter_map(Value::as_str).collect()
@@ -305,8 +325,8 @@ async fn mock_systemone_handler(
             answers.insert(
                 q_id.clone(),
                 json!({
+                    "type": "choice",
                     "choice": choice,
-                    "response": if choice.is_none() { Some("mock answer") } else { None },
                     "probabilities": {
                         choice.as_deref().unwrap_or("choice_1"): 0.98
                     }
@@ -327,6 +347,27 @@ async fn mock_systemone_handler(
     (StatusCode::OK, AxumJson(resp)).into_response()
 }
 
+async fn mock_decisions_handler(
+    AxumState(state): AxumState<Arc<MockState>>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    AxumJson(body): AxumJson<Value>,
+) -> Response {
+    state.recorded_requests.lock().push(RecordedRequest {
+        path: uri.path().into(),
+        method: "POST".into(),
+        headers: headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect(),
+        body,
+    });
+    match state.decisions_response.lock().clone() {
+        Some(body) => AxumJson(body).into_response(),
+        None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 pub async fn spawn_mock_server(initial_models: Vec<String>) -> (SocketAddr, MockHandle) {
     let state = MockState::new(initial_models);
     let handle = MockHandle(Arc::clone(&state));
@@ -339,6 +380,7 @@ pub async fn spawn_mock_server(initial_models: Vec<String>) -> (SocketAddr, Mock
         .route("/embeddings", post(mock_embeddings_handler))
         .route("/v1/systemone", post(mock_systemone_handler))
         .route("/systemone", post(mock_systemone_handler))
+        .route("/v1beta/decisions", post(mock_decisions_handler))
         .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -368,6 +410,12 @@ pub struct TestHarness {
 
 impl TestHarness {
     pub async fn new() -> Self {
+        Self::new_with_adapter_overrides(|_, _| {}).await
+    }
+
+    pub async fn new_with_adapter_overrides(
+        override_adapters: impl FnOnce(SocketAddr, &mut Vec<ProviderAdapterEnum>),
+    ) -> Self {
         let temp_dir = TempDir::new("openproxy-e2e").expect("temp dir");
         let db_pool =
             Arc::new(DbPool::open(&temp_dir.path().join("e2e.db")).expect("open db pool"));
@@ -470,12 +518,13 @@ impl TestHarness {
             app_config,
             Arc::clone(&db_pool),
             Arc::clone(&master_key),
-            adapters,
+            Arc::clone(&adapters),
         );
         app_state
             .rebuild_adapters()
             .await
             .expect("rebuild adapters");
+        override_adapters(mock_addr, Arc::make_mut(&mut adapters.write()));
 
         let (admin_key_record, admin_key_plaintext) = app_state
             .services()

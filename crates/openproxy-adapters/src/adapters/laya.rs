@@ -33,6 +33,11 @@ crate::adapters::derive_default_from_new!(LayaAdapter);
 impl ProviderAdapter for LayaAdapter {
     crate::adapters::impl_adapter_config!();
 
+    #[cfg(feature = "laya-engine")]
+    fn local_system_one_executor(&self) -> Option<super::traits::LocalSystemOneExecutor> {
+        super::laya_engine::is_enabled().then_some(super::laya_engine::execute_decision)
+    }
+
     fn is_anonymous_fallback(&self) -> bool {
         true
     }

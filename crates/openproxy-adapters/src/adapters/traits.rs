@@ -165,6 +165,10 @@ pub(crate) fn target_format_path(target_format: TargetFormat) -> &'static str {
     }
 }
 
+pub type LocalSystemOneExecutor = fn(
+    &openproxy_types::systemone::SystemOneRequest,
+) -> Result<openproxy_types::systemone::SystemOneResponse>;
+
 pub trait ProviderAdapter: Send + Sync {
     fn id(&self) -> &ProviderId {
         &self.config().id
@@ -314,8 +318,13 @@ pub trait ProviderAdapter: Send + Sync {
         format!("{}/video/generations", self.config().base_url)
     }
 
+    /// A host-local decision engine, when present and ready. No upstream is contacted.
+    fn local_system_one_executor(&self) -> Option<LocalSystemOneExecutor> {
+        None
+    }
+
     fn build_system_one_url(&self) -> String {
-        format!("{}/systemone", self.config().base_url)
+        format!("{}/systemone", self.config().base_url.trim_end_matches('/'))
     }
 
     /// Parse an upstream SystemOne/decisions response body into
@@ -325,10 +334,13 @@ pub trait ProviderAdapter: Send + Sync {
     fn translate_system_one_response(
         &self,
         response_body: serde_json::Value,
-    ) -> std::result::Result<openproxy_types::systemone::SystemOneResponse, openproxy_types::error::CoreError>
-    {
-        serde_json::from_value(response_body)
-            .map_err(|e| openproxy_types::error::CoreError::Parse(format!("systemone response: {e}")))
+    ) -> std::result::Result<
+        openproxy_types::systemone::SystemOneResponse,
+        openproxy_types::error::CoreError,
+    > {
+        serde_json::from_value(response_body).map_err(|e| {
+            openproxy_types::error::CoreError::Parse(format!("systemone response: {e}"))
+        })
     }
 
     fn format_system_one_request(
@@ -338,22 +350,8 @@ pub trait ProviderAdapter: Send + Sync {
     ) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError> {
         let mut normalized = req.clone();
         for q in normalized.questions.values_mut() {
-            if q.criteria.is_none()
-                && let Some(opts) = &q.options
-            {
-                match q.question_type {
-                    openproxy_types::systemone::SystemOneQuestionType::Choice => {
-                        let mut map = serde_json::Map::with_capacity(opts.len());
-                        for opt in opts {
-                            map.insert(opt.clone(), serde_json::Value::String(opt.clone()));
-                        }
-                        q.criteria = Some(serde_json::Value::Object(map));
-                    }
-                    openproxy_types::systemone::SystemOneQuestionType::Score => {
-                        q.criteria = Some(serde_json::json!(opts));
-                    }
-                    openproxy_types::systemone::SystemOneQuestionType::Noul => {}
-                }
+            if q.criteria.is_none() {
+                q.criteria = q.effective_criteria().map(std::borrow::Cow::into_owned);
             }
         }
         inject_model_and_serialize(&normalized, upstream_model)

@@ -5,12 +5,12 @@
 //! the optimal model at index 0.
 
 use crate::context::{PipelineContext, ResolvedTarget};
-use openproxy_adapters::upstream::UpstreamRequest;
-use openproxy_types::combos::Combo;
+use openproxy_adapters::{ProviderAdapter, upstream::UpstreamRequest};
 use openproxy_types::ids::ComboTargetId;
 use openproxy_types::systemone::{
     SystemOneQuestion, SystemOneQuestionType, SystemOneRequest, SystemOneResponse,
 };
+use openproxy_types::{CoreError, combos::Combo};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -476,150 +476,134 @@ pub(crate) async fn execute_system_one_decision(
     decision_model: &str,
     req: &SystemOneRequest,
     timeout_ms: u64,
-) -> Result<Option<openproxy_types::systemone::SystemOneAnswer>, openproxy_types::error::CoreError>
-{
+) -> Result<Option<openproxy_types::systemone::SystemOneAnswer>, CoreError> {
     let decision_model_owned = decision_model.to_string();
     let (resolved_prov, upstream_model) = ctx
         .pipeline
         .read_db(move |conn| {
-            Ok(
-                openproxy_db::models::resolve_model_identity(conn, &decision_model_owned)
-                    .unwrap_or((None, decision_model_owned)),
-            )
+            openproxy_db::models::resolve_model_identity(conn, &decision_model_owned)
         })
-        .await
-        .unwrap_or((None, decision_model.to_string()));
+        .await?;
 
-    #[cfg(feature = "laya-engine")]
-    {
-        let is_laya = resolved_prov.as_deref() == Some("laya")
-            || decision_model.to_ascii_lowercase().contains("laya");
-
-        if is_laya && openproxy_adapters::laya_engine::is_enabled() {
-            let req_clone = req.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                openproxy_adapters::laya_engine::execute_decision(&req_clone)
+    let adapters = &ctx.pipeline.config.adapters;
+    let adapter = if let Some(ref provider) = resolved_prov {
+        adapters.iter().find(|a| a.id() == provider)
+    } else {
+        adapters
+            .iter()
+            .find(|a| a.id().as_str() == decision_model)
+            .or_else(|| {
+                adapters
+                    .iter()
+                    .find(|a| a.format() == openproxy_types::ProviderFormat::SystemOne)
             })
-            .await;
+    }
+    .ok_or_else(|| {
+        CoreError::Validation(format!(
+            "No configured SystemOne adapter for {decision_model}"
+        ))
+    })?;
 
-            match res {
-                Ok(Ok(mut resp)) => {
-                    let answer = resp
-                        .answers
-                        .remove("action")
-                        .or_else(|| resp.answers.into_values().next());
-                    return Ok(answer);
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "Laya worker inference failed, falling back to HTTP");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "Laya spawn_blocking join error, falling back to HTTP");
-                }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let timeout_error =
+        |_| CoreError::Internal(format!("systemone decision timed out after {timeout_ms}ms"));
+    if let Some(execute) = adapter.local_system_one_executor() {
+        let mut req_clone = req.clone();
+        req_clone.model = Some(upstream_model.clone());
+        let res = tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || {
+                let response = execute(&req_clone)?;
+                response.validate_answers(&req_clone)?;
+                Ok::<_, CoreError>(response)
+            }),
+        )
+        .await
+        .map_err(timeout_error)?;
+
+        match res {
+            Ok(Ok(mut resp)) => {
+                return Ok(req
+                    .questions
+                    .keys()
+                    .next()
+                    .and_then(|key| resp.answers.remove(key)));
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "Local decision inference failed, falling back to configured HTTP adapter")
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Local decision worker join error, falling back to configured HTTP adapter")
             }
         }
     }
 
-    let adapter = ctx
+    let url = adapter.build_system_one_url();
+    let master_key = std::sync::Arc::clone(&ctx.pipeline.config.master_key);
+    let prov_id = adapter.id().clone();
+    let api_key = ctx
         .pipeline
-        .config
-        .adapters
-        .iter()
-        .find(|a| {
-            if let Some(ref p) = resolved_prov {
-                a.id() == p || a.config().id == *p
-            } else {
-                a.id().as_str() == decision_model
-            }
+        .read_db(move |conn| {
+            openproxy_db::accounts::list_api_keys_for_provider(conn, &prov_id, &master_key)
+                .map(|keys| keys.into_iter().next().unwrap_or_default())
         })
-        .or_else(|| {
-            ctx.pipeline
-                .config
-                .adapters
-                .iter()
-                .find(|a| a.format() == openproxy_types::ProviderFormat::SystemOne)
-        })
-        .cloned();
-
-    let (url, auth_header, body_bytes) = if let Some(a) = adapter {
-        let base_url = if a.format() == openproxy_types::ProviderFormat::SystemOne {
-            a.build_system_one_url()
-        } else {
-            let b = a.config().base_url.trim_end_matches('/');
-            format!("{b}/systemone")
-        };
-        let master_key = std::sync::Arc::clone(&ctx.pipeline.config.master_key);
-        let prov_id = a.id().clone();
-        let api_key = ctx
-            .pipeline
-            .read_db(move |conn| {
-                Ok(
-                    openproxy_db::accounts::list_api_keys_for_provider(conn, &prov_id, &master_key)
-                        .ok()
-                        .and_then(|keys| keys.into_iter().next())
-                        .unwrap_or_default(),
-                )
-            })
-            .await
-            .unwrap_or_default();
-        let auth = a.build_auth_header(&api_key);
-        let formatted = a.format_system_one_request(req, &upstream_model)?;
-        (base_url, auth, formatted)
-    } else {
-        let raw = serde_json::to_vec(req)
-            .map(bytes::Bytes::from)
-            .map_err(|e| openproxy_types::error::CoreError::Validation(e.to_string()))?;
-        ("http://localhost:8770/v1/systemone".to_string(), None, raw)
-    };
-
-    let mut upstream_req = UpstreamRequest::post_json(&url, body_bytes);
-    if let Some((k, v)) = auth_header
-        && let (Ok(name), Ok(val)) = (
-            http::header::HeaderName::from_bytes(k.as_bytes()),
-            http::header::HeaderValue::from_str(&v),
-        )
-    {
-        upstream_req.headers.insert(name, val);
+        .await?;
+    let body = adapter.format_system_one_request(req, &upstream_model)?;
+    let headers = adapter.build_headers(
+        &api_key,
+        openproxy_types::TargetFormat::SystemOne,
+        &openproxy_types::ModelId::new(upstream_model),
+    );
+    let mut upstream_req = UpstreamRequest::post_json(&url, body);
+    upstream_req.allow_loopback = adapter.config().allow_loopback;
+    for (key, value) in headers {
+        if let (Ok(name), Ok(value)) = (
+            http::header::HeaderName::from_bytes(key.as_bytes()),
+            http::header::HeaderValue::from_str(&value),
+        ) {
+            upstream_req.headers.insert(name, value);
+        }
     }
 
     let cancel = openproxy_adapters::upstream::CancellationToken::new();
-    let fut = ctx.pipeline.config.upstream_client.call(
-        upstream_req,
-        openproxy_adapters::upstream::TimeoutProfile::Quota,
-        cancel,
-    );
-    let resp = tokio::time::timeout(Duration::from_millis(timeout_ms), fut)
-        .await
-        .map_err(|_| {
-            openproxy_types::error::CoreError::Internal(format!(
-                "systemone decision timed out after {timeout_ms}ms"
-            ))
-        })?
-        .map_err(|e| {
-            openproxy_types::error::CoreError::UpstreamConnection(format!("{url}: {e:?}"))
-        })?;
+    let mut parsed = tokio::time::timeout_at(deadline, async {
+        let resp = ctx
+            .pipeline
+            .config
+            .upstream_client
+            .call(
+                upstream_req,
+                openproxy_adapters::upstream::TimeoutProfile::Quota,
+                cancel,
+            )
+            .await
+            .map_err(|e| CoreError::UpstreamConnection(format!("{url}: {e:?}")))?;
 
-    if resp.status != 200 {
-        return Err(openproxy_types::error::CoreError::Internal(format!(
-            "systemone upstream status {}",
-            resp.status
-        )));
-    }
+        if resp.status != 200 {
+            return Err(CoreError::Internal(format!(
+                "systemone upstream status {}",
+                resp.status
+            )));
+        }
+        let body = resp
+            .body
+            .collect_all()
+            .await
+            .map_err(|e| CoreError::UpstreamConnection(format!("{url}: {e:?}")))?;
+        let json = serde_json::from_slice(&body)
+            .map_err(|e| CoreError::Parse(format!("systemone response: {e}")))?;
+        let parsed: SystemOneResponse = adapter.translate_system_one_response(json)?;
+        parsed.validate_answers(req)?;
+        Ok::<_, CoreError>(parsed)
+    })
+    .await
+    .map_err(timeout_error)??;
 
-    let body_bytes = resp.body.collect_all().await.map_err(|e| {
-        openproxy_types::error::CoreError::UpstreamConnection(format!("{url}: {e:?}"))
-    })?;
-
-    let mut parsed: SystemOneResponse = serde_json::from_slice(&body_bytes).map_err(|e| {
-        openproxy_types::error::CoreError::Validation(format!("invalid systemone response: {e}"))
-    })?;
-
-    let answer = parsed
-        .answers
-        .remove("target_selection")
-        .or_else(|| parsed.answers.remove("prefix_selection"))
-        .or_else(|| parsed.answers.into_values().next());
-    Ok(answer)
+    Ok(req
+        .questions
+        .keys()
+        .next()
+        .and_then(|key| parsed.answers.remove(key)))
 }
 
 #[cfg(test)]

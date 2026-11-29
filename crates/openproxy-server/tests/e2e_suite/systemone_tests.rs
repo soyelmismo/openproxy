@@ -1,12 +1,21 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::harness::TestHarness;
+use super::harness::{RecordedRequest, TestHarness};
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
-use openproxy_core::admin::{self, AddTargetInput, CreateComboInput, CreateCustomModelInput};
+use openproxy_core::admin;
 use openproxy_core::usage;
 use serde_json::json;
 use std::time::Duration;
+
+#[path = "systemone_fixture.rs"]
+mod fixture;
+
+use fixture::{
+    FALLBACK_MODEL, GEMINI_MODEL, assert_gemini_request, create_model, create_named_model,
+    gemini_decision_response, gemini_harness, priority_combo, public_gemini_combo,
+    public_gemini_payload, target, valid_gemini_answers,
+};
 
 #[test]
 fn test_systemone_direct_call_success_and_records_usage() {
@@ -18,18 +27,14 @@ async fn test_systemone_direct_call_success_and_records_usage_body() {
 
     {
         let w = harness.db_pool.writer();
-        admin::create_custom_model(
+        create_named_model(
             &w,
-            CreateCustomModelInput {
-                provider_id: harness.provider_id.as_str().into(),
-                model_id: "mock-jev".into(),
-                display_name: Some("Mock Jev".into()),
-                target_format: "systemone".into(),
-                ttl_seconds: 3600,
-                model_type: Some("decision".into()),
-            },
-        )
-        .expect("create mock-jev model");
+            &harness.provider_id,
+            "mock-jev",
+            Some("Mock Jev"),
+            "systemone",
+            "decision",
+        );
     }
 
     let payload = json!({
@@ -121,18 +126,14 @@ async fn test_systemone_upstream_error_handling_body() {
 
     {
         let w = harness.db_pool.writer();
-        admin::create_custom_model(
+        create_named_model(
             &w,
-            CreateCustomModelInput {
-                provider_id: harness.provider_id.as_str().into(),
-                model_id: "mock-jev-err".into(),
-                display_name: Some("Mock Jev Err".into()),
-                target_format: "systemone".into(),
-                ttl_seconds: 3600,
-                model_type: Some("decision".into()),
-            },
-        )
-        .expect("create mock-jev-err model");
+            &harness.provider_id,
+            "mock-jev-err",
+            Some("Mock Jev Err"),
+            "systemone",
+            "decision",
+        );
     }
 
     harness.mock_handle.set_error(
@@ -171,98 +172,63 @@ async fn test_combo_decision_routing_simple_vs_complex_body() {
 
     {
         let w = harness.db_pool.writer();
-        admin::create_custom_model(
+        create_named_model(
             &w,
-            CreateCustomModelInput {
-                provider_id: harness.provider_id.as_str().into(),
-                model_id: "mock-decision-model".into(),
-                display_name: Some("Decision Jev".into()),
-                target_format: "systemone".into(),
-                ttl_seconds: 3600,
-                model_type: Some("decision".into()),
-            },
-        )
-        .expect("create decision model");
+            &harness.provider_id,
+            "mock-decision-model",
+            Some("Decision Jev"),
+            "systemone",
+            "decision",
+        );
 
-        let fast_row_id = admin::create_custom_model(
+        let fast_row_id = create_named_model(
             &w,
-            CreateCustomModelInput {
-                provider_id: harness.provider_id.as_str().into(),
-                model_id: "mock-fast".into(),
-                display_name: Some("Fast Model".into()),
-                target_format: "openai".into(),
-                ttl_seconds: 3600,
-                model_type: Some("chat".into()),
-            },
-        )
-        .expect("create mock-fast");
+            &harness.provider_id,
+            "mock-fast",
+            Some("Fast Model"),
+            "openai",
+            "chat",
+        );
 
-        let deep_row_id = admin::create_custom_model(
+        let deep_row_id = create_named_model(
             &w,
-            CreateCustomModelInput {
-                provider_id: harness.provider_id.as_str().into(),
-                model_id: "mock-deep".into(),
-                display_name: Some("Deep Model".into()),
-                target_format: "openai".into(),
-                ttl_seconds: 3600,
-                model_type: Some("chat".into()),
-            },
-        )
-        .expect("create mock-deep");
+            &harness.provider_id,
+            "mock-deep",
+            Some("Deep Model"),
+            "openai",
+            "chat",
+        );
 
         let combo_id = admin::create_combo(
             &w,
-            &CreateComboInput {
-                name: "smart-combo".into(),
-                strategy: "priority".into(),
-                race_size: None,
-                priority_mode: Some("decision".into()),
-                decision_model: Some(format!("{}/mock-decision-model", harness.provider_id)),
-                decision_timeout_ms: Some(500),
-                pricing_input_per_1m: None,
-                pricing_output_per_1m: None,
-                pricing_cached_per_1m: None,
-                pricing_schedule: None,
-                timeout_overrides: None,
-                cooldown_mode: None,
-                cooldown_base_secs: None,
-                cooldown_max_secs: None,
-                cooldown_factor: None,
-                lkgp_exploration_rate: None,
-                selection_window_secs: None,
-            },
+            &priority_combo(
+                "smart-combo",
+                Some((format!("{}/mock-decision-model", harness.provider_id), 500)),
+            ),
         )
         .expect("create combo");
 
         admin::add_target_to_combo(
             &w,
             combo_id,
-            AddTargetInput {
-                provider_id: harness.provider_id.as_str().into(),
-                account_id: None,
-                model_row_id: Some(fast_row_id),
-                sub_combo_id: None,
-                priority_order: 1,
-                description: Some("Fast simple questions and casual conversation".into()),
-                selected_accounts: None,
-                client_profile: None,
-            },
+            target(
+                &harness.provider_id,
+                fast_row_id,
+                1,
+                Some("Fast simple questions and casual conversation"),
+            ),
         )
         .expect("add fast target");
 
         admin::add_target_to_combo(
             &w,
             combo_id,
-            AddTargetInput {
-                provider_id: harness.provider_id.as_str().into(),
-                account_id: None,
-                model_row_id: Some(deep_row_id),
-                sub_combo_id: None,
-                priority_order: 2,
-                description: Some("Complex deep coding in Rust and advanced architecture".into()),
-                selected_accounts: None,
-                client_profile: None,
-            },
+            target(
+                &harness.provider_id,
+                deep_row_id,
+                2,
+                Some("Complex deep coding in Rust and advanced architecture"),
+            ),
         )
         .expect("add deep target");
     }
@@ -326,69 +292,42 @@ async fn test_combo_decision_fallback_on_timeout_body() {
 
     {
         let w = harness.db_pool.writer();
-        admin::create_custom_model(
+        create_named_model(
             &w,
-            CreateCustomModelInput {
-                provider_id: harness.provider_id.as_str().into(),
-                model_id: "mock-slow-jev".into(),
-                display_name: Some("Slow Jev".into()),
-                target_format: "systemone".into(),
-                ttl_seconds: 3600,
-                model_type: Some("decision".into()),
-            },
-        )
-        .expect("create slow decision model");
+            &harness.provider_id,
+            "mock-slow-jev",
+            Some("Slow Jev"),
+            "systemone",
+            "decision",
+        );
 
-        let default_row_id = admin::create_custom_model(
+        let default_row_id = create_named_model(
             &w,
-            CreateCustomModelInput {
-                provider_id: harness.provider_id.as_str().into(),
-                model_id: "mock-default-model".into(),
-                display_name: Some("Default Model".into()),
-                target_format: "openai".into(),
-                ttl_seconds: 3600,
-                model_type: Some("chat".into()),
-            },
-        )
-        .expect("create default model");
+            &harness.provider_id,
+            "mock-default-model",
+            Some("Default Model"),
+            "openai",
+            "chat",
+        );
 
         let combo_id = admin::create_combo(
             &w,
-            &CreateComboInput {
-                name: "timeout-combo".into(),
-                strategy: "priority".into(),
-                race_size: None,
-                priority_mode: Some("decision".into()),
-                decision_model: Some(format!("{}/mock-slow-jev", harness.provider_id)),
-                decision_timeout_ms: Some(50),
-                pricing_input_per_1m: None,
-                pricing_output_per_1m: None,
-                pricing_cached_per_1m: None,
-                pricing_schedule: None,
-                timeout_overrides: None,
-                cooldown_mode: None,
-                cooldown_base_secs: None,
-                cooldown_max_secs: None,
-                cooldown_factor: None,
-                lkgp_exploration_rate: None,
-                selection_window_secs: None,
-            },
+            &priority_combo(
+                "timeout-combo",
+                Some((format!("{}/mock-slow-jev", harness.provider_id), 50)),
+            ),
         )
         .expect("create combo");
 
         admin::add_target_to_combo(
             &w,
             combo_id,
-            AddTargetInput {
-                provider_id: harness.provider_id.as_str().into(),
-                account_id: None,
-                model_row_id: Some(default_row_id),
-                sub_combo_id: None,
-                priority_order: 1,
-                description: Some("Default target".into()),
-                selected_accounts: None,
-                client_profile: None,
-            },
+            target(
+                &harness.provider_id,
+                default_row_id,
+                1,
+                Some("Default target"),
+            ),
         )
         .expect("add target");
     }
@@ -415,18 +354,14 @@ async fn test_admin_model_tester_decision_model_body() {
 
     let model_row_id = {
         let w = harness.db_pool.writer();
-        admin::create_custom_model(
+        create_named_model(
             &w,
-            CreateCustomModelInput {
-                provider_id: harness.provider_id.as_str().into(),
-                model_id: "jev-test-model".into(),
-                display_name: Some("Jev Test Model".into()),
-                target_format: "systemone".into(),
-                ttl_seconds: 3600,
-                model_type: Some("decision".into()),
-            },
+            &harness.provider_id,
+            "jev-test-model",
+            Some("Jev Test Model"),
+            "systemone",
+            "decision",
         )
-        .expect("create jev model")
     };
 
     harness.mock_handle.clear_recorded_requests();
@@ -472,18 +407,14 @@ async fn test_admin_model_tester_rejects_empty_dummy_completion_body() {
     // Create a chat model
     let model_row_id = {
         let w = harness.db_pool.writer();
-        admin::create_custom_model(
+        create_named_model(
             &w,
-            CreateCustomModelInput {
-                provider_id: harness.provider_id.as_str().into(),
-                model_id: "dummy-chat-model".into(),
-                display_name: Some("Dummy Chat Model".into()),
-                target_format: "openai".into(),
-                ttl_seconds: 3600,
-                model_type: Some("chat".into()),
-            },
+            &harness.provider_id,
+            "dummy-chat-model",
+            Some("Dummy Chat Model"),
+            "openai",
+            "chat",
         )
-        .expect("create dummy chat model")
     };
 
     // Configure mock to return 200 with content=null (exact dummy payload from xkiro/upstream)
@@ -548,58 +479,20 @@ async fn test_systemone_routing_supports_provider_prefixed_and_combo_models_body
 
     let _model_row_id = {
         let w = harness.db_pool.writer();
-        let mid = admin::create_custom_model(
+        let mid = create_named_model(
             &w,
-            CreateCustomModelInput {
-                provider_id: harness.provider_id.as_str().into(),
-                model_id: "jev-routed".into(),
-                display_name: Some("Jev Routed".into()),
-                target_format: "systemone".into(),
-                ttl_seconds: 3600,
-                model_type: Some("decision".into()),
-            },
-        )
-        .expect("create jev-routed model");
+            &harness.provider_id,
+            "jev-routed",
+            Some("Jev Routed"),
+            "systemone",
+            "decision",
+        );
 
-        let combo_id = admin::create_combo(
-            &w,
-            &CreateComboInput {
-                name: "decision-combo".into(),
-                strategy: "priority".into(),
-                race_size: None,
-                priority_mode: None,
-                decision_model: None,
-                decision_timeout_ms: None,
-                pricing_input_per_1m: None,
-                pricing_output_per_1m: None,
-                pricing_cached_per_1m: None,
-                pricing_schedule: None,
-                timeout_overrides: None,
-                cooldown_mode: None,
-                cooldown_base_secs: None,
-                cooldown_max_secs: None,
-                cooldown_factor: None,
-                lkgp_exploration_rate: None,
-                selection_window_secs: None,
-            },
-        )
-        .expect("create decision-combo");
+        let combo_id = admin::create_combo(&w, &priority_combo("decision-combo", None))
+            .expect("create decision-combo");
 
-        admin::add_target_to_combo(
-            &w,
-            combo_id,
-            AddTargetInput {
-                provider_id: harness.provider_id.as_str().into(),
-                account_id: None,
-                model_row_id: Some(mid),
-                sub_combo_id: None,
-                priority_order: 1,
-                description: None,
-                selected_accounts: None,
-                client_profile: None,
-            },
-        )
-        .expect("add target to combo");
+        admin::add_target_to_combo(&w, combo_id, target(&harness.provider_id, mid, 1, None))
+            .expect("add target to combo");
 
         mid
     };
@@ -653,4 +546,163 @@ async fn test_systemone_routing_supports_provider_prefixed_and_combo_models_body
         combo_row.endpoint_kind,
         openproxy_types::EndpointKind::SystemOne
     );
+}
+
+#[test]
+fn test_systemone_public_combo_uses_gemini_first_and_records_tokens() {
+    crate::run_with_big_stack(|| async {
+        let harness = public_gemini_combo().await;
+        let answers = valid_gemini_answers();
+        harness
+            .mock_handle
+            .set_decisions_response(gemini_decision_response(answers.clone()));
+        let payload = public_gemini_payload();
+        let (status, response) = harness.client_systemone_call(payload.clone()).await;
+        assert_eq!(status, StatusCode::OK, "Gemini combo response: {response}");
+        assert_eq!(response["answers"], answers);
+        assert_eq!(
+            response["usage"],
+            json!({"input_tokens": 70, "output_tokens": 0, "total_tokens": 73})
+        );
+
+        let requests = harness.mock_handle.recorded_requests();
+        let [request] = requests.as_slice() else {
+            panic!("only Gemini may be called: {requests:?}")
+        };
+        assert_gemini_request(request);
+        assert_eq!(
+            request.body["input"],
+            json!([{"type": "text", "text": payload["state"].to_string()}])
+        );
+        assert!(request.body.get("state").is_none());
+        assert_eq!(
+            request.body["questions"],
+            json!({
+                "urgency": {"type": "choice", "instructions": "Classify urgency", "criteria": {"normal": "normal", "urgent": "urgent"}},
+                "impact": {"type": "score", "instructions": "Rate impact", "criteria": ["low", "high"]},
+                "certainty": {"type": "noul", "instructions": "Assess certainty"}
+            })
+        );
+
+        let rows = usage::recent_desc(&harness.db_pool.reader(), 10).expect("read usage");
+        let row = rows
+            .iter()
+            .find(|row| row.upstream_model_id == GEMINI_MODEL)
+            .expect("Gemini usage");
+        assert_eq!(row.provider_id.as_str(), "gemini");
+        assert_eq!(row.endpoint_kind, openproxy_types::EndpointKind::SystemOne);
+        assert_eq!(row.status_code, 200);
+        assert_eq!(
+            (row.prompt_tokens, row.completion_tokens),
+            (Some(70), Some(0))
+        );
+    });
+}
+
+#[test]
+fn test_systemone_public_combo_rejects_invalid_gemini_answers_and_falls_back() {
+    crate::run_with_big_stack(|| async {
+        for (case, key, answer) in [
+            ("wrong question key", "urgency", None),
+            (
+                "wrong type",
+                "impact",
+                Some(json!({"type": "choice", "score": 0.8})),
+            ),
+            ("missing choice", "urgency", Some(json!({"type": "choice"}))),
+            ("missing score", "impact", Some(json!({"type": "score"}))),
+            (
+                "missing noul",
+                "certainty",
+                Some(json!({"type": "noul", "response": "not a numeric answer"})),
+            ),
+        ] {
+            // A fresh breaker ensures each invalid payload reaches Gemini.
+            let harness = public_gemini_combo().await;
+            let mut answers = valid_gemini_answers();
+            if let Some(answer) = answer {
+                answers[key] = answer;
+            } else {
+                let answer = answers.as_object_mut().unwrap().remove(key).unwrap();
+                answers["unexpected"] = answer;
+            }
+            harness
+                .mock_handle
+                .set_decisions_response(gemini_decision_response(answers));
+            let (status, response) = harness.client_systemone_call(public_gemini_payload()).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {response}");
+            assert_eq!(response["answers"]["urgency"]["choice"], "normal", "{case}");
+            assert_eq!(response["answers"]["impact"]["score"], 0.6, "{case}");
+            assert_eq!(response["answers"]["certainty"]["noul"], 0.4, "{case}");
+            assert_eq!(response["usage"]["input_tokens"], 15, "{case}");
+
+            let requests = harness.mock_handle.recorded_requests();
+            let [gemini, fallback] = requests.as_slice() else {
+                panic!("{case}: expected Gemini then fallback: {requests:?}")
+            };
+            assert_gemini_request(gemini);
+            assert_eq!(fallback.path, "/v1/systemone", "{case}");
+            assert_eq!(fallback.body["model"], FALLBACK_MODEL, "{case}");
+        }
+    });
+}
+
+#[test]
+fn test_systemone_internal_gemini_decision_promotes_lower_priority_chat_target() {
+    crate::run_with_big_stack(|| async {
+        let (harness, _) = gemini_harness().await;
+        let first = create_model(&harness, "chat-first", "openai", "chat");
+        let second = create_model(&harness, "chat-selected", "openai", "chat");
+        let (first_target, selected_target) = {
+            let w = harness.db_pool.writer();
+            let combo = admin::create_combo(
+                &w,
+                &priority_combo(
+                    "gemini-chat",
+                    Some((format!("gemini/{GEMINI_MODEL}"), 1_000)),
+                ),
+            )
+            .expect("create chat combo");
+            let first = admin::add_target_to_combo(
+                &w,
+                combo,
+                target(&harness.provider_id, first, 1, Some("Default route")),
+            )
+            .expect("add default chat target");
+            let second = admin::add_target_to_combo(
+                &w,
+                combo,
+                target(&harness.provider_id, second, 2, Some("Technical route")),
+            )
+            .expect("add technical chat target");
+            (first.0.to_string(), second.0.to_string())
+        };
+        harness.mock_handle.set_decisions_response(gemini_decision_response(json!({
+            "target_selection": {"type": "choice", "choice": selected_target, "confidence": 0.99}
+        })));
+        let (status, response) = harness
+            .client_chat_call("gemini-chat", "Explain the parser", false)
+            .await;
+        assert_eq!(status, StatusCode::OK, "chat combo response: {response}");
+        let requests = harness.mock_handle.recorded_requests();
+        let [gemini, chat] = requests.as_slice() else {
+            panic!("expected Gemini then selected chat: {requests:?}")
+        };
+        assert_gemini_request(gemini);
+        assert!(
+            gemini.body["input"][0]["text"]
+                .as_str()
+                .expect("input text")
+                .contains("Explain the parser")
+        );
+        let question = &gemini.body["questions"]["target_selection"];
+        assert_eq!(question["type"], "choice");
+        assert_eq!(question["criteria"][first_target.as_str()], "Default route");
+        assert_eq!(
+            question["criteria"][selected_target.as_str()],
+            "Technical route"
+        );
+        assert_eq!(chat.path, "/chat/completions");
+        assert_eq!(chat.body["model"], "chat-selected");
+    });
 }

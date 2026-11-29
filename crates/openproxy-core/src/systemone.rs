@@ -26,22 +26,6 @@ pub use crate::unary::{
 
 pub type SystemOneUsageArgs<'a> = UnaryUsageArgs<'a>;
 
-/// Whether this target is answered by the host-local decision engine rather
-/// than an HTTP upstream.
-///
-/// Must stay the same predicate as the short-circuit in
-/// [`dispatch_single_system_one`]: the budget gate relies on it to know that no
-/// metered upstream is spent.
-#[cfg(feature = "laya-engine")]
-fn is_native_system_one_target(target: &UnaryTarget) -> bool {
-    target.provider.as_str() == "laya" && openproxy_adapters::laya_engine::is_enabled()
-}
-
-#[cfg(not(feature = "laya-engine"))]
-fn is_native_system_one_target(_target: &UnaryTarget) -> bool {
-    false
-}
-
 pub fn resolve_system_one_targets(
     db_pool: &DbPool,
     routing_plan: RoutingPlan,
@@ -80,6 +64,7 @@ pub async fn dispatch_system_one_request(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_single_system_one(
     db_pool: &DbPool,
     upstream_client: &Arc<UpstreamClient>,
@@ -88,19 +73,18 @@ async fn dispatch_single_system_one(
     adapter: &ProviderAdapterEnum,
     target: &UnaryTarget,
     req: &SystemOneRequest,
+    local_executor: Option<openproxy_adapters::adapters::LocalSystemOneExecutor>,
 ) -> Result<(SystemOneResponse, u16)> {
-    #[cfg(feature = "laya-engine")]
-    if is_native_system_one_target(target) {
+    if let Some(execute) = local_executor {
         let mut req_clone = req.clone();
-        if req_clone.model.is_none() {
-            req_clone.model = Some(target.upstream_model.clone());
-        }
-        let parsed_response = tokio::task::spawn_blocking(move || {
-            openproxy_adapters::laya_engine::execute_decision(&req_clone)
-        })
-        .await
-        .map_err(|e| CoreError::Internal(format!("laya_engine join error: {e}")))??;
+        req_clone.model = Some(target.upstream_model.clone());
+        let parsed_response = tokio::task::spawn_blocking(move || execute(&req_clone))
+            .await
+            .map_err(|e| {
+                CoreError::Internal(format!("local SystemOne worker join error: {e}"))
+            })??;
 
+        parsed_response.validate_answers(req)?;
         crate::guarded_unary_target!(record_success: circuit_breaker, target);
         return Ok((parsed_response, 200));
     }
@@ -137,15 +121,27 @@ async fn dispatch_single_system_one(
         crate::unary::collect_unary_response(response, circuit_breaker, target, "SystemOne")
             .await?;
 
+    let parsed_response = serde_json::from_slice(&body_bytes)
+        .map_err(|e| CoreError::Parse(format!("systemone response: {e}")))
+        .and_then(|json| adapter.translate_system_one_response(json))
+        .and_then(|parsed| {
+            parsed.validate_answers(req)?;
+            Ok(parsed)
+        })
+        .inspect_err(|e| {
+            crate::guarded_unary_target!(record_failure: circuit_breaker, target);
+            tracing::warn!(provider = %target.provider, error = %e, "Invalid SystemOne upstream response");
+        })
+        .map_err(|_| {
+            CoreError::upstream_error(
+                502,
+                target.provider.as_str(),
+                &target.upstream_model,
+                "Invalid SystemOne upstream response",
+                false,
+            )
+        })?;
     crate::guarded_unary_target!(record_success: circuit_breaker, target);
-
-    let response_json: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|e| {
-        CoreError::Internal(format!(
-            "Failed to parse SystemOne response from upstream: {e}"
-        ))
-    })?;
-    let parsed_response: SystemOneResponse =
-        adapter.translate_system_one_response(response_json)?;
 
     Ok((parsed_response, status_code))
 }
@@ -190,12 +186,13 @@ pub async fn execute_system_one(
             continue;
         };
 
+        let local_executor = adapter.local_system_one_executor();
         let bound = match credit
             .authorize_dispatch(
                 db_pool,
                 &target,
                 UnaryCharge::SystemOne(&req),
-                HostLocal::confirm(&target, is_native_system_one_target(&target)),
+                HostLocal::confirm(&target, local_executor.is_some()),
             )
             .await
         {
@@ -215,6 +212,7 @@ pub async fn execute_system_one(
             adapter,
             &target,
             &req,
+            local_executor,
         )
         .await
         {

@@ -1,9 +1,9 @@
-use bytes::Bytes;
 use super::{
     AdapterAuthType, AdapterFormat, Arc, CoreError, DiscoveredModel, ModelId, ProviderAdapter,
     ProviderAdapterConfig, ProviderId, Result, TargetFormat, UpstreamClient,
     build_discovered_model_full, fetch_models_with_auth,
 };
+use bytes::Bytes;
 use openproxy_types::systemone::{SystemOneRequest, SystemOneResponse};
 
 pub mod embeddings;
@@ -167,7 +167,7 @@ impl ProviderAdapter for GeminiAdapter {
     /// Google exposes the Decisions API at `POST {base}/decisions`
     /// (not `/systemone` like Jev/Laya backends).
     fn build_system_one_url(&self) -> String {
-        format!("{}/decisions", self.config.base_url)
+        format!("{}/decisions", self.config.base_url.trim_end_matches('/'))
     }
 
     /// Translate a SystemOne request into a Gemini Decisions API payload:
@@ -200,8 +200,8 @@ impl ProviderAdapter for GeminiAdapter {
                 "instructions".into(),
                 serde_json::Value::String(q.instructions.clone()),
             );
-            if let Some(criteria) = &q.criteria {
-                obj.insert("criteria".into(), criteria.clone());
+            if let Some(criteria) = q.effective_criteria() {
+                obj.insert("criteria".into(), criteria.into_owned());
             }
             questions.insert(name.clone(), serde_json::Value::Object(obj));
         }
@@ -276,9 +276,11 @@ impl ProviderAdapter for GeminiAdapter {
             .get("answers")
             .cloned()
             .ok_or_else(|| CoreError::Parse("decisions response: missing 'answers'".into()))?;
-        let answers: std::collections::BTreeMap<String, openproxy_types::systemone::SystemOneAnswer> =
-            serde_json::from_value(answers_val)
-                .map_err(|e| CoreError::Parse(format!("decisions answers: {e}")))?;
+        let answers: std::collections::BTreeMap<
+            String,
+            openproxy_types::systemone::SystemOneAnswer,
+        > = serde_json::from_value(answers_val)
+            .map_err(|e| CoreError::Parse(format!("decisions answers: {e}")))?;
 
         let usage = obj.get("usage").and_then(|u| {
             let total = u.get("total_tokens").and_then(serde_json::Value::as_u64);

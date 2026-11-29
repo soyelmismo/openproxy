@@ -38,7 +38,7 @@ fn test_format_system_one_request_payload() {
             question_type: openproxy_types::systemone::SystemOneQuestionType::Choice,
             instructions: "Pick the highest-priority item".into(),
             criteria: Some(serde_json::json!({"scale": ["low", "high"]})),
-            options: None,
+            options: Some(vec!["ignored".into()]),
         },
     );
     questions.insert(
@@ -48,6 +48,15 @@ fn test_format_system_one_request_payload() {
             instructions: "Rate clarity".into(),
             criteria: None,
             options: None,
+        },
+    );
+    questions.insert(
+        "status".to_string(),
+        openproxy_types::systemone::SystemOneQuestion {
+            question_type: openproxy_types::systemone::SystemOneQuestionType::Choice,
+            instructions: "Classify status".into(),
+            criteria: None,
+            options: Some(vec!["ok".into(), "down".into()]),
         },
     );
     let req = openproxy_types::systemone::SystemOneRequest {
@@ -74,6 +83,11 @@ fn test_format_system_one_request_payload() {
     assert_eq!(priority["type"], "choice");
     assert_eq!(priority["instructions"], "Pick the highest-priority item");
     assert_eq!(priority["criteria"]["scale"][0], "low");
+    assert_eq!(
+        qs["status"]["criteria"],
+        serde_json::json!({"ok": "ok", "down": "down"})
+    );
+    assert!(qs["status"].get("options").is_none());
     let clarity = &qs["clarity"];
     assert_eq!(clarity["type"], "score");
     assert!(clarity.get("criteria").is_none(), "absent criteria omitted");
@@ -154,10 +168,7 @@ fn test_translate_system_one_response_non_object_errors() {
     let err = adapter
         .translate_system_one_response(serde_json::json!([1, 2, 3]))
         .expect_err("array payload must be a parse error");
-    assert!(
-        format!("{err}").contains("expected object"),
-        "got: {err}"
-    );
+    assert!(format!("{err}").contains("expected object"), "got: {err}");
 }
 
 /// Regression (2026-11-28): the enum wrapper
@@ -193,7 +204,10 @@ fn test_enum_dispatch_translate_system_one_response_usage() {
         .translate_system_one_response(upstream)
         .expect("enum dispatch must route to the gemini override");
     let usage = resp.usage.expect("usage present after enum dispatch");
-    assert_eq!(usage.input_tokens, 100, "input_tokens must survive enum dispatch");
+    assert_eq!(
+        usage.input_tokens, 100,
+        "input_tokens must survive enum dispatch"
+    );
     assert_eq!(usage.output_tokens, 0);
     assert_eq!(usage.total_tokens, Some(100));
 }

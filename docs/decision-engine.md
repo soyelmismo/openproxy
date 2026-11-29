@@ -275,6 +275,10 @@ curl -s -X POST http://localhost:8787/v1/systemone \
   }'
 ```
 
+For `choice`, `options` is shorthand for a `criteria` object that maps each option to itself. For `score`, it supplies the criteria array. Explicit `criteria` always takes precedence. OpenProxy applies this normalization to both native SystemOne upstreams and Gemini Decisions.
+
+An upstream response must provide an answer of the requested type, with its corresponding value, for every question. An invalid response is treated as a failed attempt so the public endpoint can try the next eligible target.
+
 Response payload:
 ```json
 {
