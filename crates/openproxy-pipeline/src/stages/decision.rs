@@ -593,7 +593,7 @@ pub(crate) async fn execute_system_one_decision(
         let json = serde_json::from_slice(&body)
             .map_err(|e| CoreError::Parse(format!("systemone response: {e}")))?;
         let mut parsed: SystemOneResponse = adapter.translate_system_one_response(json)?;
-        prepared.choice_ids.restore(&mut parsed)?;
+        prepared.response_context.restore(&mut parsed)?;
         parsed.validate_answers(req)?;
         Ok::<_, CoreError>(parsed)
     })

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use openproxy_adapters::ProviderAdapter;
 use openproxy_adapters::adapters::ProviderAdapterEnum;
-use openproxy_adapters::upstream::{UpstreamClient, UpstreamResponse};
+use openproxy_adapters::upstream::UpstreamClient;
 use openproxy_db::DbPool;
 use openproxy_db::secrets::MasterKey;
 use openproxy_pipeline::circuit_breaker::CircuitBreakerRegistry;
@@ -43,31 +43,6 @@ pub fn resolve_system_one_targets(
     )
 }
 
-async fn dispatch_system_one_request(
-    upstream_client: &Arc<UpstreamClient>,
-    adapter: &ProviderAdapterEnum,
-    upstream_url: &str,
-    api_key: &str,
-    upstream_model_id: &str,
-    req: &SystemOneRequest,
-) -> Result<(
-    UpstreamResponse,
-    openproxy_adapters::adapters::SystemOneChoiceIds,
-)> {
-    let prepared = adapter.prepare_system_one_request(req, upstream_model_id)?;
-    let response = crate::unary::call_unary_upstream(
-        upstream_client,
-        adapter,
-        upstream_url,
-        api_key,
-        upstream_model_id,
-        prepared.body,
-        false,
-    )
-    .await?;
-    Ok((response, prepared.choice_ids))
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_single_system_one(
     db_pool: &DbPool,
@@ -94,6 +69,7 @@ async fn dispatch_single_system_one(
         return Ok((parsed_response, 200));
     }
 
+    let prepared = adapter.prepare_system_one_request(req, &target.upstream_model)?;
     let upstream_url = adapter.build_system_one_url();
     let api_key = crate::unary::resolve_api_key_async(
         db_pool,
@@ -103,13 +79,14 @@ async fn dispatch_single_system_one(
     )
     .await?;
 
-    let (response, choice_ids) = dispatch_system_one_request(
+    let response = crate::unary::call_unary_upstream(
         upstream_client,
         adapter,
         &upstream_url,
         &api_key,
         &target.upstream_model,
-        req,
+        prepared.body,
+        false,
     )
     .await
     .map_err(|e| {
@@ -132,7 +109,7 @@ async fn dispatch_single_system_one(
         .map_err(|e| CoreError::Parse(format!("systemone response: {e}")))
         .and_then(|json| adapter.translate_system_one_response(json))
         .and_then(|mut parsed| {
-            choice_ids.restore(&mut parsed)?;
+            prepared.response_context.restore(&mut parsed)?;
             parsed.validate_answers(req)?;
             Ok(parsed)
         })

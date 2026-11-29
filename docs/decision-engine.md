@@ -275,7 +275,9 @@ curl -s -X POST http://localhost:8787/v1/systemone \
   }'
 ```
 
-For `choice`, `options` is shorthand for a `criteria` object that maps each option to itself. For `score`, it supplies the criteria array. Explicit `criteria` always takes precedence. OpenProxy applies this normalization to both native SystemOne upstreams and Gemini Decisions. Gemini limits choice IDs to 128 characters. OpenProxy replaces oversized IDs on the Gemini wire only, preserves the full descriptions, and restores original IDs in `choice`, `probabilities`, and `legend` before returning the answer.
+For `choice`, `options` is shorthand for a `criteria` object that maps each option to itself. For `score`, it supplies the criteria array. Explicit `criteria` always takes precedence. OpenProxy applies this normalization to both native SystemOne upstreams and Gemini Decisions. For Gemini Decisions, OpenProxy translates `noul` criteria from `true`/`false` to `true_description`/`false_description`. Gemini requires 1–1,000 questions and 2–255 options per `choice` or non-empty ordered descriptions per `score`; the adapter checks these limits before making an upstream call. Its key rules are handled with reversible aliases for incompatible question and option IDs. OpenProxy restores the original question IDs and the option IDs in `choice`, `probabilities`, and `legend` before returning an answer. Other SystemOne providers keep the native wire format.
+
+The adapter sends `state` as text (structured JSON is serialized as text); it does not treat `state` as native Gemini multimedia blocks. It uses Google's `total_input_tokens` when present, including zero, and accepts older responses with per-modality or total-only counts. See the [Gemini Decisions API reference](https://ai.google.dev/gemini-api/docs/decisions-api#request).
 
 Public `POST /v1/systemone` emits Live Logs attempt events and stores a usage row for each dispatched attempt. Rows share the HTTP request ID and have distinct trace IDs. Failures retain the upstream status, use a safe error label without the upstream body, and are not billed; only the response delivered to the caller is eligible for billing.
 

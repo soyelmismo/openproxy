@@ -185,6 +185,8 @@ pub(super) fn public_gemini_payload() -> Value {
 pub(super) fn gemini_decision_response(answers: Value) -> Value {
     json!({"answers": answers, "usage": {
         "total_tokens": 73,
+        "total_input_tokens": 73,
+        "total_output_tokens": 0,
         "input_tokens_by_modality": [
             {"modality": "text", "tokens": 51},
             {"modality": "image", "tokens": 19}

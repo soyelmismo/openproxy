@@ -22,7 +22,7 @@ pub use std::sync::Arc;
 
 pub use discovery::*;
 pub use macros::*;
-pub use systemone::{PreparedSystemOneRequest, SystemOneChoiceIds};
+pub use systemone::{PreparedSystemOneRequest, SystemOneResponseContext};
 pub use traits::*;
 
 pub mod antigravity;

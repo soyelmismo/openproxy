@@ -1,11 +1,11 @@
 use super::{
     AdapterAuthType, AdapterFormat, Arc, CoreError, DiscoveredModel, ModelId,
     PreparedSystemOneRequest, ProviderAdapter, ProviderAdapterConfig, ProviderId, Result,
-    SystemOneChoiceIds, TargetFormat, UpstreamClient, build_discovered_model_full,
-    fetch_models_with_auth,
+    TargetFormat, UpstreamClient, build_discovered_model_full, fetch_models_with_auth,
 };
-use openproxy_types::systemone::{SystemOneQuestionType, SystemOneRequest, SystemOneResponse};
+use openproxy_types::systemone::{SystemOneRequest, SystemOneResponse};
 
+mod decisions;
 pub mod embeddings;
 pub mod media;
 pub mod translate;
@@ -18,9 +18,6 @@ pub use embeddings::*;
 pub use media::*;
 pub use translate::*;
 pub use types::*;
-
-// Gemini Decisions allows at most 128 characters per choice criterion ID.
-const MAX_CHOICE_ID_CHARS: usize = 128;
 
 /// Adapter for Google's Gemini API (`generativelanguage.googleapis.com`).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -173,57 +170,12 @@ impl ProviderAdapter for GeminiAdapter {
         format!("{}/decisions", self.config.base_url.trim_end_matches('/'))
     }
 
-    /// Translate a SystemOne request into a Gemini Decisions API payload:
-    ///
-    /// ```json
-    /// {
-    ///   "model": "<upstream model>",
-    ///   "input": [{ "type": "text", "text": "<state>" }],
-    ///   "questions": { "<name>": { "type": "...", "instructions": "...", "criteria": ... } }
-    /// }
-    /// ```
     fn prepare_system_one_request(
         &self,
         req: &SystemOneRequest,
         upstream_model: &str,
     ) -> Result<PreparedSystemOneRequest> {
-        let state_text = match &req.state {
-            serde_json::Value::String(s) => s.clone(),
-            other => serde_json::to_string(other)
-                .map_err(|e| CoreError::Internal(format!("serialize systemone state: {e}")))?,
-        };
-        let mut questions = serde_json::Map::with_capacity(req.questions.len());
-        let mut choice_ids = SystemOneChoiceIds::default();
-        for (name, q) in &req.questions {
-            let mut obj = serde_json::Map::new();
-            obj.insert(
-                "type".into(),
-                serde_json::Value::String(q.question_type.as_str().into()),
-            );
-            obj.insert(
-                "instructions".into(),
-                serde_json::Value::String(q.instructions.clone()),
-            );
-            if let Some(criteria) = q.effective_criteria() {
-                let mut criteria = criteria.into_owned();
-                if q.question_type == SystemOneQuestionType::Choice
-                    && let Some(options) = criteria.as_object_mut()
-                {
-                    choice_ids.shorten(name, options, MAX_CHOICE_ID_CHARS);
-                }
-                obj.insert("criteria".into(), criteria);
-            }
-            questions.insert(name.clone(), serde_json::Value::Object(obj));
-        }
-        let payload = serde_json::json!({
-            "model": upstream_model,
-            "input": [{ "type": "text", "text": state_text }],
-            "questions": serde_json::Value::Object(questions),
-        });
-        let body = serde_json::to_vec(&payload)
-            .map(bytes::Bytes::from)
-            .map_err(|e| CoreError::Internal(format!("serialize decisions payload: {e}")))?;
-        Ok(PreparedSystemOneRequest { body, choice_ids })
+        decisions::prepare(req, upstream_model)
     }
 
     fn format_request(
@@ -267,55 +219,10 @@ impl ProviderAdapter for GeminiAdapter {
         deserialize_gemini_response(&response_body)
     }
 
-    /// Parse a Gemini Decisions API response into a SystemOneResponse.
-    ///
-    /// Upstream shape:
-    /// `{"answers": {name: {type, noul|choice|score, confidence, ...}},
-    ///   "usage": {"total_tokens": N, "input_tokens_by_modality": [...]}}`.
-    /// Google's usage block is not the SystemOne usage shape, so it is
-    /// normalized here: `input_tokens` = sum of per-modality tokens when
-    /// present, otherwise `total_tokens`. `output_tokens` stays 0 — the
-    /// decisions API returns structured answers, not generated text.
     fn translate_system_one_response(
         &self,
         response_body: serde_json::Value,
     ) -> Result<SystemOneResponse> {
-        let obj = response_body
-            .as_object()
-            .ok_or_else(|| CoreError::Parse("decisions response: expected object".into()))?;
-        let answers_val = obj
-            .get("answers")
-            .cloned()
-            .ok_or_else(|| CoreError::Parse("decisions response: missing 'answers'".into()))?;
-        let answers: std::collections::BTreeMap<
-            String,
-            openproxy_types::systemone::SystemOneAnswer,
-        > = serde_json::from_value(answers_val)
-            .map_err(|e| CoreError::Parse(format!("decisions answers: {e}")))?;
-
-        let usage = obj.get("usage").and_then(|u| {
-            let total = u.get("total_tokens").and_then(serde_json::Value::as_u64);
-            let by_modality: u64 = u
-                .get("input_tokens_by_modality")
-                .and_then(serde_json::Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|e| e.get("tokens").and_then(serde_json::Value::as_u64))
-                        .sum()
-                })
-                .unwrap_or(0);
-            let input = if by_modality > 0 { by_modality } else { total? };
-            Some(openproxy_types::systemone::SystemOneUsage {
-                input_tokens: input,
-                output_tokens: 0,
-                total_tokens: total,
-            })
-        });
-
-        Ok(SystemOneResponse {
-            model: None,
-            answers,
-            usage,
-        })
+        decisions::translate(response_body)
     }
 }

@@ -358,7 +358,7 @@ pub trait ProviderAdapter: Send + Sync {
         }
         Ok(PreparedSystemOneRequest {
             body: inject_model_and_serialize(&normalized, upstream_model)?,
-            choice_ids: Default::default(),
+            response_context: Default::default(),
         })
     }
 

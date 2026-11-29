@@ -564,7 +564,7 @@ fn test_systemone_public_combo_uses_gemini_first_and_records_tokens() {
         assert_eq!(response["answers"], answers);
         assert_eq!(
             response["usage"],
-            json!({"input_tokens": 70, "output_tokens": 0, "total_tokens": 73})
+            json!({"input_tokens": 73, "output_tokens": 0, "total_tokens": 73})
         );
 
         let requests = harness.mock_handle.recorded_requests();
@@ -596,7 +596,7 @@ fn test_systemone_public_combo_uses_gemini_first_and_records_tokens() {
         assert_eq!(row.status_code, 200);
         assert_eq!(
             (row.prompt_tokens, row.completion_tokens),
-            (Some(70), Some(0))
+            (Some(73), Some(0))
         );
     });
 }

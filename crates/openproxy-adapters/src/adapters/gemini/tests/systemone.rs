@@ -3,6 +3,7 @@
 //! response translation.
 
 use super::*;
+use serde_json::{Value, json};
 
 #[test]
 fn test_models_url_uses_page_size_1000() {
@@ -37,7 +38,7 @@ fn test_format_system_one_request_payload() {
         openproxy_types::systemone::SystemOneQuestion {
             question_type: openproxy_types::systemone::SystemOneQuestionType::Choice,
             instructions: "Pick the highest-priority item".into(),
-            criteria: Some(serde_json::json!({"scale": ["low", "high"]})),
+            criteria: Some(serde_json::json!({"low": "Low priority", "high": "High priority"})),
             options: Some(vec!["ignored".into()]),
         },
     );
@@ -46,7 +47,7 @@ fn test_format_system_one_request_payload() {
         openproxy_types::systemone::SystemOneQuestion {
             question_type: openproxy_types::systemone::SystemOneQuestionType::Score,
             instructions: "Rate clarity".into(),
-            criteria: None,
+            criteria: Some(serde_json::json!(["unclear", "clear"])),
             options: None,
         },
     );
@@ -82,7 +83,7 @@ fn test_format_system_one_request_payload() {
     let priority = &qs["priority"];
     assert_eq!(priority["type"], "choice");
     assert_eq!(priority["instructions"], "Pick the highest-priority item");
-    assert_eq!(priority["criteria"]["scale"][0], "low");
+    assert_eq!(priority["criteria"]["low"], "Low priority");
     assert_eq!(
         qs["status"]["criteria"],
         serde_json::json!({"ok": "ok", "down": "down"})
@@ -90,7 +91,7 @@ fn test_format_system_one_request_payload() {
     assert!(qs["status"].get("options").is_none());
     let clarity = &qs["clarity"];
     assert_eq!(clarity["type"], "score");
-    assert!(clarity.get("criteria").is_none(), "absent criteria omitted");
+    assert_eq!(clarity["criteria"], serde_json::json!(["unclear", "clear"]));
 }
 
 #[test]
@@ -235,7 +236,7 @@ fn test_long_choice_ids_round_trip_without_colliding_or_leaking() {
             "routing": {"criteria": explicit, "options": ["ignored"]},
             "secondary": {"options": [other_id, "normal"]},
             "numeric": {"type": "score", "options": [first_id, second_id]},
-            "yes_no": {"type": "noul", "criteria": {"true": first_id}}
+            "yes_no": {"type": "noul", "criteria": {"true": first_id, "false_description": "No"}}
         }
     }))
     .unwrap();
@@ -277,7 +278,7 @@ fn test_long_choice_ids_round_trip_without_colliding_or_leaking() {
     );
     assert_eq!(
         wire["questions"]["yes_no"]["criteria"],
-        json!({"true": first_id})
+        json!({"true_description": first_id, "false_description": "No"})
     );
 
     let upstream = json!({"answers": {
@@ -291,7 +292,7 @@ fn test_long_choice_ids_round_trip_without_colliding_or_leaking() {
         "yes_no": {"type": "noul", "noul": 0.9}
     }});
     let mut response = gemini.translate_system_one_response(upstream).unwrap();
-    prepared.choice_ids.restore(&mut response).unwrap();
+    prepared.response_context.restore(&mut response).unwrap();
     response.validate_answers(&request).unwrap();
     let answers = serde_json::to_value(response).unwrap();
     assert_eq!(
@@ -346,7 +347,147 @@ fn test_unknown_remapped_choice_ids_are_rejected() {
         let mut response = gemini
             .translate_system_one_response(json!({"answers": {"routing": answer}}))
             .unwrap();
-        let error = prepared.choice_ids.restore(&mut response).unwrap_err();
+        let error = prepared
+            .response_context
+            .restore(&mut response)
+            .unwrap_err();
         assert!(error.to_string().contains("unknown choice ID"));
     }
+}
+
+fn prepare_questions(questions: Value) -> Result<PreparedSystemOneRequest> {
+    let req = serde_json::from_value(json!({"state": "test", "questions": questions})).unwrap();
+    GeminiAdapter::new().prepare_system_one_request(&req, "gemini-decision-1")
+}
+
+#[test]
+fn test_validates_documented_criteria_shapes_and_limits() {
+    for question in [
+        json!({"type": "choice"}),
+        json!({"criteria": ["a", "b"]}),
+        json!({"criteria": {"a": "", "b": []}}),
+        json!({"criteria": {"a": ""}}),
+        json!({"type": "score"}),
+        json!({"type": "score", "criteria": {"0": "low", "1": "high"}}),
+        json!({"type": "score", "criteria": ["low", ""]}),
+        json!({"type": "noul", "criteria": {"false": 3}}),
+        json!({"type": "noul", "criteria": {"true": "one", "true_description": "two"}}),
+    ] {
+        assert!(matches!(
+            prepare_questions(json!({"q": question})),
+            Err(CoreError::Validation(_))
+        ));
+    }
+    for count in [1, 2, 255, 256] {
+        let options: Vec<_> = (0..count).map(|i| format!("option_{i}")).collect();
+        for kind in ["score", "choice"] {
+            assert_eq!(
+                prepare_questions(json!({"q": {"type": kind, "options": options}})).is_ok(),
+                (2..=255).contains(&count)
+            );
+        }
+    }
+    for count in [0, 1, 1000, 1001] {
+        let questions = (0..count)
+            .map(|i| (format!("q{i}"), json!({"type": "noul"})))
+            .collect();
+        assert_eq!(
+            prepare_questions(Value::Object(questions)).is_ok(),
+            (1..=1000).contains(&count)
+        );
+    }
+}
+
+#[test]
+fn test_question_and_option_key_rules_round_trip() {
+    let allowed_name = "A".repeat(64);
+    let disallowed_name = "A".repeat(65);
+    let allowed_option = "🟢".repeat(128);
+    let invalid_options = ["", " starts", "ends ", "tab\tbetween", "non\u{a0}ascii"];
+    let mut choices = serde_json::Map::new();
+    for id in invalid_options {
+        choices.insert(id.to_string(), json!(""));
+    }
+    choices.insert(allowed_option.clone(), json!("Allowed"));
+    choices.insert("internal space".into(), json!("Valid space"));
+    let prepared = prepare_questions(json!({
+        (&allowed_name): {"type": "noul"},
+        "op_00000000": {"type": "noul"},
+        (&disallowed_name): {"criteria": choices},
+        "arbitrary / Ω": {"type": "noul"}
+    }))
+    .unwrap();
+    let wire: Value = serde_json::from_slice(&prepared.body).unwrap();
+    assert_eq!(wire["questions"][&allowed_name]["type"], "noul");
+    assert_eq!(wire["questions"]["op_00000000"]["type"], "noul");
+    let (question_alias, question) = wire["questions"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, q)| q["type"] == "choice")
+        .unwrap();
+    assert_ne!(question_alias, &disallowed_name);
+    let criteria = question["criteria"].as_object().unwrap();
+    assert_eq!(criteria[&allowed_option], "Allowed");
+    assert_eq!(criteria["internal space"], "Valid space");
+    for id in invalid_options {
+        let alias = criteria
+            .iter()
+            .find(|(key, value)| key.as_str() != id && value.as_str() == Some(id))
+            .unwrap()
+            .0;
+        assert!(alias.is_ascii());
+        let mut response = GeminiAdapter::new().translate_system_one_response(json!({"answers": {
+            (question_alias): {"type": "choice", "choice": alias, "probabilities": {(alias): 1.0}}
+        }})).unwrap();
+        prepared.response_context.restore(&mut response).unwrap();
+        let answer = &response.answers[&disallowed_name];
+        assert_eq!(answer.choice.as_deref(), Some(id));
+        assert_eq!(answer.probabilities.as_ref().unwrap()[id], 1.0);
+    }
+    let mut unknown = GeminiAdapter::new()
+        .translate_system_one_response(json!({"answers": {
+            "unexpected": {"type": "noul", "noul": 0.5}
+        }}))
+        .unwrap();
+    assert!(prepared.response_context.restore(&mut unknown).is_err());
+    let native = prepare_questions(json!({"q": {"options": ["a", "b"]}})).unwrap();
+    let mut unknown = GeminiAdapter::new()
+        .translate_system_one_response(json!({"answers": {
+            "q": {"type": "choice", "choice": "c"}
+        }}))
+        .unwrap();
+    assert!(native.response_context.restore(&mut unknown).is_err());
+}
+
+#[test]
+fn test_usage_prefers_official_input_total_including_zero() {
+    for (usage, expected) in [
+        (
+            json!({"total_input_tokens": 100, "total_output_tokens": 0, "total_tokens": 100, "input_tokens_by_modality": [{"modality": "text", "tokens": 6}]}),
+            100,
+        ),
+        (
+            json!({"total_input_tokens": 0, "total_tokens": 100, "input_tokens_by_modality": [{"modality": "text", "tokens": 6}]}),
+            0,
+        ),
+        (json!({"total_input_tokens": 23}), 23),
+        (
+            json!({"total_tokens": 23, "input_tokens_by_modality": []}),
+            23,
+        ),
+    ] {
+        let response = GeminiAdapter::new()
+            .translate_system_one_response(json!({
+                "answers": {"q": {"type": "noul", "noul": 0.99, "confidence": 0.99}}, "usage": usage
+            }))
+            .unwrap();
+        let usage = response.usage.unwrap();
+        assert_eq!(usage.input_tokens, expected);
+        assert_eq!(usage.output_tokens, 0);
+    }
+    let overflow = GeminiAdapter::new().translate_system_one_response(
+        json!({"answers": {}, "usage": {"total_input_tokens": 4294967296u64}}),
+    );
+    assert!(matches!(overflow, Err(CoreError::Parse(_))));
 }
