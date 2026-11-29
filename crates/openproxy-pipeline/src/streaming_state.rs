@@ -40,6 +40,7 @@ pub(crate) struct StreamingState {
     pub normalizer: ReasoningNormalizer,
     pub tool_use_acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator>,
     pub tool_call_index_counter: u32,
+    pub gemini_thought_signature: Option<String>,
     pub current_event_type: Option<String>,
     pub done_sent: bool,
     pub acc: Option<ResponseAccumulator>,
@@ -105,6 +106,7 @@ impl StreamingState {
             normalizer: ReasoningNormalizer::new(),
             tool_use_acc: std::collections::HashMap::new(),
             tool_call_index_counter: 0,
+            gemini_thought_signature: None,
             current_event_type: None,
             done_sent: false,
             acc: if needs_accumulator {

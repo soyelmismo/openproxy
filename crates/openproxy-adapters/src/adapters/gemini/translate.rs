@@ -671,15 +671,25 @@ pub fn gemini_to_openai(resp: &GeminiResponse) -> openproxy_types::OpenAIRespons
         })
         .unwrap_or_default();
 
+    static GEMINI_CALL_SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
     let mut tool_calls = Vec::new();
     if let Some(c) = candidate
         && let Some(content_probe) = &c.content
     {
+        let turn_sig = content_probe.parts.iter().find_map(|p| {
+            p.thought_signature
+                .as_deref()
+                .filter(|s| crate::adapters::thought_signature_cache::is_real_thought_signature(s))
+                .map(str::to_string)
+        });
         for (idx, p) in content_probe.parts.iter().enumerate() {
             if let Some(fc) = &p.function_call {
                 let call_id = fc.id.clone().unwrap_or_else(|| {
                     let ts = chrono::Utc::now().timestamp_millis();
-                    format!("call_gemini_{ts}_{idx}")
+                    let seq = GEMINI_CALL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    format!("call_gemini_{ts}_{seq}_{idx}")
                 });
                 let args_str = if fc.args.is_null() {
                     "{}".to_string()
@@ -694,16 +704,24 @@ pub fn gemini_to_openai(resp: &GeminiResponse) -> openproxy_types::OpenAIRespons
                         "arguments": args_str,
                     }
                 });
-                if let Some(sig) = &p.thought_signature
+                let effective_sig = p
+                    .thought_signature
+                    .as_deref()
+                    .filter(|s| {
+                        crate::adapters::thought_signature_cache::is_real_thought_signature(s)
+                    })
+                    .map(str::to_string)
+                    .or_else(|| turn_sig.clone());
+                if let Some(sig) = effective_sig
                     && let Some(obj) = tc_obj.as_object_mut()
                 {
                     crate::adapters::thought_signature_cache::cache_thought_signature(
                         &call_id,
-                        sig,
+                        &sig,
                     );
                     obj.insert(
                         "thought_signature".to_string(),
-                        serde_json::Value::String(sig.clone()),
+                        serde_json::Value::String(sig),
                     );
                 }
                 tool_calls.push(tc_obj);

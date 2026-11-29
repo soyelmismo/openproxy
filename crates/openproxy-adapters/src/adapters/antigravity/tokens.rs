@@ -216,6 +216,33 @@ pub(crate) fn inject_sentinel_thought_signatures(contents: &mut serde_json::Valu
             }
         }
 
+        // Re-inject cached real thoughtSignature onto functionCall parts BEFORE
+        // computing turn_real_sig so synthetic or unsigned thinking parts also
+        // inherit the cached real signature instead of SENTINEL_SIGNATURE.
+        for part in &mut other_parts {
+            let has_fc = part.get("functionCall").is_some() || part.get("function_call").is_some();
+            if has_fc {
+                let has_real_sig = part
+                    .get("thoughtSignature")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(is_real_signature);
+                if !has_real_sig {
+                    let fc_id = part
+                        .get("functionCall")
+                        .or_else(|| part.get("function_call"))
+                        .and_then(|fc| fc.get("id"))
+                        .and_then(|id| id.as_str());
+                    if let Some(cached) = fc_id.and_then(
+                        crate::adapters::thought_signature_cache::get_cached_thought_signature,
+                    ) {
+                        part["thoughtSignature"] = serde_json::json!(cached);
+                    } else if part.get("thoughtSignature").is_none() {
+                        part["thoughtSignature"] = serde_json::json!(SENTINEL_SIGNATURE);
+                    }
+                }
+            }
+        }
+
         let turn_real_sig = other_parts.iter().find_map(|p| {
             if p.get("functionCall").is_some() || p.get("function_call").is_some() {
                 p.get("thoughtSignature")
@@ -253,30 +280,6 @@ pub(crate) fn inject_sentinel_thought_signatures(contents: &mut serde_json::Valu
             for tp in &mut thinking_parts {
                 if tp.get("thoughtSignature").is_none() {
                     tp["thoughtSignature"] = serde_json::json!(SENTINEL_SIGNATURE);
-                }
-            }
-        }
-
-        for part in &mut other_parts {
-            let has_fc = part.get("functionCall").is_some() || part.get("function_call").is_some();
-            if has_fc {
-                let has_real_sig = part
-                    .get("thoughtSignature")
-                    .and_then(|s| s.as_str())
-                    .is_some_and(is_real_signature);
-                if !has_real_sig {
-                    let fc_id = part
-                        .get("functionCall")
-                        .or_else(|| part.get("function_call"))
-                        .and_then(|fc| fc.get("id"))
-                        .and_then(|id| id.as_str());
-                    if let Some(cached) = fc_id.and_then(
-                        crate::adapters::thought_signature_cache::get_cached_thought_signature,
-                    ) {
-                        part["thoughtSignature"] = serde_json::json!(cached);
-                    } else if part.get("thoughtSignature").is_none() {
-                        part["thoughtSignature"] = serde_json::json!(SENTINEL_SIGNATURE);
-                    }
                 }
             }
         }

@@ -476,3 +476,43 @@ fn test_gemini_function_calling_mode_uppercase_thoughts_token_and_signature() {
     assert_eq!(usage.completion_tokens, 10);
     assert_eq!(usage.total_tokens, 20);
 }
+
+#[test]
+fn gemini_to_openai_propagates_thought_signature_from_thought_part_and_avoids_call_id_collision() {
+    let resp_json = r#"{
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [
+                    {
+                        "thought": true,
+                        "text": "Let me check the weather.",
+                        "thoughtSignature": "sig_from_thought_part_abc123"
+                    },
+                    {
+                        "functionCall": {"name": "get_weather", "args": {"city": "Madrid"}}
+                    }
+                ]
+            },
+            "finishReason": "STOP"
+        }]
+    }"#;
+    let resp: GeminiResponse = serde_json::from_str(resp_json).unwrap();
+    let openai_resp_1 = gemini_to_openai(&resp);
+    let openai_resp_2 = gemini_to_openai(&resp);
+
+    let tc1 = &openai_resp_1.choices[0].message.tool_calls.as_ref().unwrap()[0];
+    let tc2 = &openai_resp_2.choices[0].message.tool_calls.as_ref().unwrap()[0];
+
+    assert_eq!(tc1["thought_signature"], "sig_from_thought_part_abc123");
+    assert_eq!(tc2["thought_signature"], "sig_from_thought_part_abc123");
+    assert_ne!(
+        tc1["id"], tc2["id"],
+        "consecutive calls must generate unique call_ids without millisecond collision"
+    );
+    let id1 = tc1["id"].as_str().unwrap();
+    assert_eq!(
+        crate::adapters::thought_signature_cache::get_cached_thought_signature(id1).as_deref(),
+        Some("sig_from_thought_part_abc123")
+    );
+}

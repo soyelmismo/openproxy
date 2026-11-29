@@ -30,12 +30,13 @@ pub fn cache_thought_signature(call_id: &str, signature: &str) {
     if THOUGHT_SIGNATURE_CACHE.len() >= MAX_CACHE_ENTRIES {
         THOUGHT_SIGNATURE_CACHE.retain(|_, v| now.duration_since(v.inserted_at) < CACHE_TTL);
         if THOUGHT_SIGNATURE_CACHE.len() >= MAX_CACHE_ENTRIES {
-            let to_remove: Vec<String> = THOUGHT_SIGNATURE_CACHE
+            let mut entries: Vec<(String, Instant)> = THOUGHT_SIGNATURE_CACHE
                 .iter()
-                .take(MAX_CACHE_ENTRIES / 4)
-                .map(|entry| entry.key().clone())
+                .map(|entry| (entry.key().clone(), entry.value().inserted_at))
                 .collect();
-            for key in to_remove {
+            entries.sort_unstable_by_key(|(_, inserted_at)| *inserted_at);
+            let evict_count = (MAX_CACHE_ENTRIES / 4).min(entries.len());
+            for (key, _) in entries.into_iter().take(evict_count) {
                 THOUGHT_SIGNATURE_CACHE.remove(&key);
             }
         }
@@ -81,5 +82,54 @@ mod tests {
             get_cached_thought_signature(id).as_deref(),
             Some("real_sig_abc123")
         );
+    }
+
+    #[test]
+    fn eviction_removes_oldest_entries_and_preserves_newest() {
+        let now = Instant::now();
+        // Insert an old entry and a brand-new entry directly to test oldest-first eviction
+        let old_key = "call_evict_test_oldest";
+        let new_key = "call_evict_test_newest";
+        THOUGHT_SIGNATURE_CACHE.insert(
+            old_key.to_string(),
+            CachedSignature {
+                signature: "old_sig_value_12345".to_string(),
+                inserted_at: now - Duration::from_secs(1800),
+            },
+        );
+        // Fill up to MAX_CACHE_ENTRIES with intermediate timestamps
+        let mut temp_keys = Vec::new();
+        let current_len = THOUGHT_SIGNATURE_CACHE.len();
+        let needed = MAX_CACHE_ENTRIES.saturating_sub(current_len);
+        for i in 0..needed {
+            let k = format!("call_evict_filler_{i}");
+            THOUGHT_SIGNATURE_CACHE.insert(
+                k.clone(),
+                CachedSignature {
+                    signature: format!("filler_sig_{i}"),
+                    inserted_at: now - Duration::from_secs(600),
+                },
+            );
+            temp_keys.push(k);
+        }
+
+        // Inserting a new signature at capacity triggers oldest-first eviction
+        cache_thought_signature(new_key, "newest_sig_value_99999");
+
+        assert!(
+            get_cached_thought_signature(old_key).is_none(),
+            "oldest entry must be evicted first"
+        );
+        assert_eq!(
+            get_cached_thought_signature(new_key).as_deref(),
+            Some("newest_sig_value_99999"),
+            "newly inserted entry must be preserved"
+        );
+
+        // Cleanup test entries
+        THOUGHT_SIGNATURE_CACHE.remove(new_key);
+        for k in temp_keys {
+            THOUGHT_SIGNATURE_CACHE.remove(&k);
+        }
     }
 }

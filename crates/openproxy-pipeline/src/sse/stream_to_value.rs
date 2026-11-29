@@ -158,17 +158,19 @@ pub fn parse_sse_stream_to_openai_response_with_presence(
         }
         TargetFormat::Gemini => {
             let mut tool_call_index_counter = 0u32;
+            let mut pending_sig: Option<String> = None;
             for line in body_str.lines() {
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some(chunk) = crate::sse::parse_gemini_sse_line(
+                if let Some(chunk) = crate::sse::parse_gemini_sse_line_with_sig(
                     trimmed,
                     chunk_id,
                     created,
                     model_name,
                     &mut tool_call_index_counter,
+                    &mut pending_sig,
                 )? && feed_chunk_to_acc(&mut acc, chunk)
                 {
                     break;

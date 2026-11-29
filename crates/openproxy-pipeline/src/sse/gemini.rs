@@ -177,14 +177,31 @@ fn extract_gemini_parts(
     String,
     Option<String>,
     Vec<(GeminiFunctionCallProbe, Option<String>)>,
+    Option<String>,
 ) {
     let mut content_parts = String::new();
     let mut reasoning_parts = String::new();
     let mut function_calls = Vec::new();
+    let mut turn_sig: Option<String> = None;
     if let Some(candidate) = candidates.first()
         && let Some(content) = &candidate.content
     {
         for part in &content.parts {
+            let part_sig = part
+                .thought_signature
+                .as_deref()
+                .or(part.thought_signature_snake.as_deref())
+                .filter(|sig| {
+                    openproxy_adapters::adapters::thought_signature_cache::is_real_thought_signature(
+                        sig,
+                    )
+                })
+                .map(str::to_string);
+            if let Some(ref s) = part_sig
+                && part.function_call.is_none()
+            {
+                turn_sig = Some(s.clone());
+            }
             if let Some(t) = part.text.as_deref() {
                 if part.thought.unwrap_or(false) {
                     reasoning_parts.push_str(t);
@@ -193,16 +210,12 @@ fn extract_gemini_parts(
                 }
             }
             if let Some(fc) = &part.function_call {
-                let sig = part
-                    .thought_signature
-                    .clone()
-                    .or_else(|| part.thought_signature_snake.clone());
-                function_calls.push((fc.clone(), sig));
+                function_calls.push((fc.clone(), part_sig));
             }
         }
     }
     let dr = (!reasoning_parts.is_empty()).then_some(reasoning_parts);
-    (content_parts, dr, function_calls)
+    (content_parts, dr, function_calls, turn_sig)
 }
 
 fn extract_gemini_usage_presence(
@@ -287,6 +300,25 @@ pub fn parse_gemini_sse_line(
     model: &str,
     tool_call_index_counter: &mut u32,
 ) -> Result<Option<UpstreamSseChunk>> {
+    let mut turn_sig = None;
+    parse_gemini_sse_line_with_sig(
+        line,
+        chunk_id,
+        created,
+        model,
+        tool_call_index_counter,
+        &mut turn_sig,
+    )
+}
+
+pub fn parse_gemini_sse_line_with_sig(
+    line: &str,
+    chunk_id: &str,
+    created: u64,
+    model: &str,
+    tool_call_index_counter: &mut u32,
+    pending_thought_signature: &mut Option<String>,
+) -> Result<Option<UpstreamSseChunk>> {
     let payload = match parse_sse_data_or_done(line) {
         super::SseDataOrDone::Payload(p) => p,
         super::SseDataOrDone::Done => return Ok(Some(UpstreamSseChunk::done())),
@@ -313,7 +345,10 @@ pub fn parse_gemini_sse_line(
 
     let candidates = extract_gemini_candidates(&probe);
     let usage_metadata = extract_gemini_usage_metadata(&probe);
-    let (text, delta_reasoning, function_calls) = extract_gemini_parts(candidates);
+    let (text, delta_reasoning, function_calls, part_turn_sig) = extract_gemini_parts(candidates);
+    if let Some(sig) = part_turn_sig {
+        *pending_thought_signature = Some(sig);
+    }
 
     let mut finish_reason = candidates
         .first()
@@ -340,7 +375,8 @@ pub fn parse_gemini_sse_line(
                 "arguments": args_str,
             }
         });
-        if let Some(sig) = sig
+        let resolved_sig = sig.or_else(|| pending_thought_signature.clone());
+        if let Some(sig) = resolved_sig
             && let Some(obj) = tc_val.as_object_mut()
         {
             openproxy_adapters::adapters::thought_signature_cache::cache_thought_signature(
@@ -1056,6 +1092,45 @@ mod tests {
         assert!(
             msg.contains("Resource has been exhausted"),
             "unexpected error string: {msg}"
+        );
+    }
+
+    #[test]
+    fn gemini_thought_signature_propagates_from_thought_part_cross_chunk_and_caches() {
+        let line1 = r#"data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking","thoughtSignature":"sig_cross_chunk_99"}]}}]}"#;
+        let line2 = r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"id":"call_cross_99","name":"ls","args":{}}}]},"finishReason":"STOP"}]}"#;
+        let mut counter = 0u32;
+        let mut pending_sig = None;
+        let _ = super::parse_gemini_sse_line_with_sig(
+            line1,
+            "c1",
+            0,
+            "gemini-2.5-pro",
+            &mut counter,
+            &mut pending_sig,
+        )
+        .unwrap();
+        assert_eq!(pending_sig.as_deref(), Some("sig_cross_chunk_99"));
+
+        let chunk2 = super::parse_gemini_sse_line_with_sig(
+            line2,
+            "c2",
+            0,
+            "gemini-2.5-pro",
+            &mut counter,
+            &mut pending_sig,
+        )
+        .unwrap()
+        .unwrap();
+        let data = &chunk2.payload;
+        let tc = &data["choices"][0]["delta"]["tool_calls"][0];
+        assert_eq!(tc["thought_signature"], "sig_cross_chunk_99");
+        assert_eq!(
+            openproxy_adapters::adapters::thought_signature_cache::get_cached_thought_signature(
+                "call_cross_99"
+            )
+            .as_deref(),
+            Some("sig_cross_chunk_99")
         );
     }
 }

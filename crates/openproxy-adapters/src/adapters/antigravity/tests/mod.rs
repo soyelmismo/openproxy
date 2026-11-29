@@ -467,4 +467,37 @@ fn test_antigravity_default_headers_contract() {
     assert!(get("x-vscode-sessionid").is_some_and(|s| !s.is_empty()));
 }
 
+#[test]
+fn test_inject_sentinel_thought_signatures_propagates_cached_sig_to_synthetic_thinking() {
+    let call_id = "call_antigravity_cached_sig_repro_1";
+    let real_sig = "sig_real_antigravity_0123456789012345678901234567890123456789";
+    crate::adapters::thought_signature_cache::cache_thought_signature(call_id, real_sig);
+
+    let mut contents = serde_json::json!([
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "functionCall": {
+                        "id": call_id,
+                        "name": "get_weather",
+                        "args": {"city": "Madrid"}
+                    }
+                }
+            ]
+        }
+    ]);
+
+    tokens::inject_sentinel_thought_signatures(&mut contents, "gemini-2.5-pro");
+
+    let parts = contents[0]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["thought"], true);
+    assert_eq!(
+        parts[0]["thoughtSignature"], real_sig,
+        "synthetic thinking block must inherit cached real signature instead of sentinel"
+    );
+    assert_eq!(parts[1]["thoughtSignature"], real_sig);
+}
+
 mod thinking_tests;
