@@ -174,7 +174,13 @@ fn partition_messages_for_gemini(
                             .get("thoughtSignature")
                             .or_else(|| tc.get("thought_signature"))
                             .and_then(|s| s.as_str())
+                            .filter(|s| crate::adapters::thought_signature_cache::is_real_thought_signature(s))
                             .map(String::from)
+                            .or_else(|| {
+                                id.as_deref().and_then(
+                                    crate::adapters::thought_signature_cache::get_cached_thought_signature,
+                                )
+                            })
                             .or_else(|| {
                                 if inject_signatures {
                                     Some(SENTINEL_SIGNATURE.to_string())
@@ -475,12 +481,27 @@ pub fn inject_gemini_thought_signatures(contents: &mut [serde_json::Value]) {
         for part in parts.iter_mut() {
             let has_fc = part.get("functionCall").is_some() || part.get("function_call").is_some();
             if has_fc {
-                let missing_or_empty = part
+                let has_real_sig = part
                     .get("thoughtSignature")
                     .and_then(|s| s.as_str())
-                    .is_none_or(|s| s.trim().is_empty());
-                if missing_or_empty {
-                    part["thoughtSignature"] = serde_json::json!(SENTINEL_SIGNATURE);
+                    .is_some_and(crate::adapters::thought_signature_cache::is_real_thought_signature);
+                if !has_real_sig {
+                    let fc_id = part
+                        .get("functionCall")
+                        .or_else(|| part.get("function_call"))
+                        .and_then(|fc| fc.get("id"))
+                        .and_then(|id| id.as_str());
+                    if let Some(cached) = fc_id.and_then(
+                        crate::adapters::thought_signature_cache::get_cached_thought_signature,
+                    ) {
+                        part["thoughtSignature"] = serde_json::json!(cached);
+                    } else if part
+                        .get("thoughtSignature")
+                        .and_then(|s| s.as_str())
+                        .is_none_or(|s| s.trim().is_empty())
+                    {
+                        part["thoughtSignature"] = serde_json::json!(SENTINEL_SIGNATURE);
+                    }
                 }
             }
         }
@@ -676,6 +697,10 @@ pub fn gemini_to_openai(resp: &GeminiResponse) -> openproxy_types::OpenAIRespons
                 if let Some(sig) = &p.thought_signature
                     && let Some(obj) = tc_obj.as_object_mut()
                 {
+                    crate::adapters::thought_signature_cache::cache_thought_signature(
+                        &call_id,
+                        sig,
+                    );
                     obj.insert(
                         "thought_signature".to_string(),
                         serde_json::Value::String(sig.clone()),
