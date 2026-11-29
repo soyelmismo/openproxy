@@ -45,7 +45,7 @@ fn count(db: &Connection, table: &str) -> i64 {
 }
 #[test]
 fn payment_batch_commits_once_and_replay_cannot_double_credit() {
-    let (db, master, items) = fixture();
+    let (mut db, master, items) = fixture();
     let commits = Arc::new(AtomicUsize::new(0));
     let n = std::sync::Arc::clone(&commits);
     db.commit_hook(Some(move || {
@@ -104,7 +104,7 @@ fn failure_in_later_payment_rolls_back_earlier_payment_and_retry_works() {
 }
 #[test]
 fn aborted_batch_commit_publishes_no_outcomes_or_rows() {
-    let (db, master, items) = fixture();
+    let (mut db, master, items) = fixture();
     db.commit_hook(Some(|| true)).unwrap();
     assert!(apply_payments_batch(&db, &master, &items, 250_000).is_err());
     for table in ["credit_transactions", "matched_payments", "api_keys"] {

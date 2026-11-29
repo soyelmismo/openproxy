@@ -37,7 +37,7 @@ fn rows(conn: &Connection) -> i64 {
 }
 
 /// Counts COMMITs so a test can prove the batch shares one transaction.
-fn commits(conn: &Connection) -> Arc<AtomicUsize> {
+fn commits(conn: &mut Connection) -> Arc<AtomicUsize> {
     let n = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&n);
     conn.commit_hook(Some(move || {
@@ -50,8 +50,8 @@ fn commits(conn: &Connection) -> Arc<AtomicUsize> {
 
 #[test]
 fn batch_creates_every_item_with_a_single_commit() {
-    let conn = db();
-    let commits = commits(&conn);
+    let mut conn = db();
+    let commits = commits(&mut conn);
     let items: Vec<_> = (0..5).map(|i| item(&receipt(i), 5)).collect();
     let out = create_orders_with_receipts_batch(&conn, &items).expect("batch");
     assert_eq!(out.len(), 5, "index-aligned with the request");
@@ -134,7 +134,7 @@ fn batch_rejects_a_bad_window_or_receipt_per_item() {
 
 #[test]
 fn batch_commit_failure_publishes_nothing() {
-    let conn = db();
+    let mut conn = db();
     // Abort the COMMIT the way SQLite signals a rejected commit hook.
     conn.commit_hook(Some(|| true)).unwrap();
     let items: Vec<_> = (0..3).map(|i| item(&receipt(i), 5)).collect();
@@ -150,8 +150,8 @@ fn batch_commit_failure_publishes_nothing() {
 
 #[test]
 fn batch_empty_input_opens_no_transaction() {
-    let conn = db();
-    let commits = commits(&conn);
+    let mut conn = db();
+    let commits = commits(&mut conn);
     let out = create_orders_with_receipts_batch(&conn, &[]).expect("empty batch");
     assert!(out.is_empty());
     assert_eq!(commits.load(Ordering::SeqCst), 0);
