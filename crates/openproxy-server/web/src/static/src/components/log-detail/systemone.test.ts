@@ -35,7 +35,7 @@ describe("SystemOne log detail", () => {
       match: { type: "noul", noul: 0, response: "<img src=x>" },
     }, usage: { input_tokens: 10, output_tokens: 0 } })));
     expect(Array.from(view.querySelectorAll(".decision-log-results dd"), el => el.textContent)).toEqual(["RouteA", "0", "0", "<img src=x>"]);
-    expect(Array.from(view.querySelectorAll("meter"), el => el.value)).toEqual([0, 1, 0]);
+    expect(Array.from(view.querySelectorAll('[role="meter"]'), el => Number(el.getAttribute("aria-valuenow")))).toEqual([0, 1, 0]);
     expect(view.textContent).toContain("Legend");
     expect(view.textContent).toContain("Output tokens");
     expect(view.querySelector("img")).toBeNull();

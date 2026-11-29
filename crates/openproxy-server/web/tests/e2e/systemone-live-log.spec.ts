@@ -41,7 +41,13 @@ for (const width of [390, 1280]) {
     await expect(request.getByText('A route', { exact: true })).toBeVisible();
     await modal.locator('.detail-tab[data-arg1="response"]').click();
     const response = modal.locator('[data-log-tab="response"]');
-    await expect(response.locator('meter')).toHaveCount(33);
+    const meters = response.getByRole('meter');
+    await expect(meters).toHaveCount(33);
+    await expect(meters.first()).toHaveAttribute('aria-valuenow', '0.75');
+    await expect(meters.first()).toHaveCSS('height', '6px');
+    await expect(meters.first()).toHaveCSS('border-radius', '0px');
+    const fill = meters.first().locator('.quota-bar-fill');
+    expect(await fill.evaluate(el => el.getBoundingClientRect().width / (el.parentElement?.clientWidth ?? 1))).toBeCloseTo(0.75, 2);
     const raw = response.getByText('Raw response', { exact: true });
     await raw.click();
     await expect(response.locator('pre.json-viewer')).toBeVisible();

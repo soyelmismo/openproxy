@@ -49,7 +49,7 @@ function extraFields(body: Record<string, unknown>, known: string[]): TemplateRe
 
 function card(title: string, type: string | null, content: TemplateResult): TemplateResult {
   return html`<article class="decision-log-card">
-    <header><h5>${title}</h5>${type != null ? html`<span class="decision-log-type">${type}</span>` : null}</header>
+    <header><h5>${title}</h5>${type != null ? html`<span class="log-type-tag decision-log-type">${type}</span>` : null}</header>
     ${content}
   </article>`;
 }
@@ -113,8 +113,11 @@ const percent = new Intl.NumberFormat(undefined, { style: "percent", maximumFrac
 function fraction(label: string, value: unknown): TemplateResult {
   const valid = typeof value === "number" && value >= 0 && value <= 1;
   return html`<div class="decision-log-fraction">
-    <div><span>${label}</span><strong>${valid ? percent.format(value) : valueView(value)}</strong></div>
-    ${valid ? html`<meter min="0" max="1" .value=${value} aria-label=${label}></meter>` : null}
+    <div class="decision-log-fraction-label"><span>${label}</span><strong>${valid ? percent.format(value) : valueView(value)}</strong></div>
+    ${valid ? html`<div class="quota-bar-track" role="meter" aria-label=${label}
+      aria-valuemin="0" aria-valuemax="1" aria-valuenow=${value} aria-valuetext=${percent.format(value)}>
+      <div class="quota-bar-fill" style="width: ${value * 100}%"></div>
+    </div>` : null}
   </div>`;
 }
 
