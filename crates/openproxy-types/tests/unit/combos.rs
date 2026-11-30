@@ -63,6 +63,7 @@ fn test_combo_target_cooldown_disabled() {
         description: None,
         selected_accounts: None,
         client_profile: None,
+        reserve: false,
         inherited_target_id: None,
     };
 

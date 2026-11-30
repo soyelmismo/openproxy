@@ -193,6 +193,8 @@ pub struct ComboTarget {
     pub selected_accounts: Option<Vec<AccountId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_profile: Option<crate::ClientProfile>,
+    #[serde(default)]
+    pub reserve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_target_id: Option<ComboTargetId>,
 }
@@ -209,6 +211,7 @@ impl Default for ComboTarget {
             priority_order: 0,
             weight: 1,
             active: true,
+            reserve: false,
             rate_limit_scope: crate::providers::RateLimitScope::Account,
             cooldown_mode: None,
             cooldown_base_secs: None,
@@ -329,6 +332,8 @@ pub struct ComboTargetWithModel {
     pub max_output_tokens: Option<i64>,
     #[serde(default = "default_true")]
     pub active: bool,
+    #[serde(default)]
+    pub reserve: bool,
     #[serde(default = "default_true")]
     pub provider_active: bool,
     #[serde(default)]
@@ -371,6 +376,8 @@ pub struct AddTargetInput {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_accounts: Option<Vec<AccountId>>,
+    #[serde(default)]
+    pub reserve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_profile: Option<crate::ClientProfile>,
 }

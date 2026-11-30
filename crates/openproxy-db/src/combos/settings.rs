@@ -14,6 +14,7 @@ define_column_updaters! {
     pub fn update_target_priority(new_order: i32 => new_order as i64) => "priority_order";
     pub(crate) fn raw_update_target_weight(weight: i64) => "weight";
     pub fn update_target_active(active: bool => i64::from(active)) => "active";
+    pub fn update_target_reserve(reserve: bool => i64::from(reserve)) => "reserve";
     pub(crate) fn raw_update_target_cooldown_mode(mode: Option<&str>) => "cooldown_mode";
     pub(crate) fn raw_update_target_thinking_effort(effort: Option<&str>) => "thinking_effort";
     pub fn update_target_cooldown_base(base: Option<u64> => base.map(|v| v as i64)) => "cooldown_base_secs";

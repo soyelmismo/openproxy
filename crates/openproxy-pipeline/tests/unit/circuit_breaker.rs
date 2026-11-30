@@ -73,6 +73,7 @@ fn test_is_target_healthy() {
         description: None,
         selected_accounts: None,
         client_profile: None,
+        reserve: false,
         inherited_target_id: None,
     };
     assert!(cb.is_target_healthy(&target_no_acc));

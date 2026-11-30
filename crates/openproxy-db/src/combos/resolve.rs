@@ -271,6 +271,9 @@ pub fn resolve_combo_to_targets(
                 if st.inherited_target_id.is_none() {
                     st.inherited_target_id = Some(parent_target_id);
                 }
+                if t.reserve {
+                    st.reserve = true;
+                }
             }
             flat.extend(sub);
         } else {

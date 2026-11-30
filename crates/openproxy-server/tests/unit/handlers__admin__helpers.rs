@@ -176,3 +176,22 @@ fn test_parse_combo_target_updates_selected_accounts() {
     let val_err = json!({"selected_accounts": "invalid"});
     assert!(parse_combo_target_updates(&val_err).is_err());
 }
+
+#[test]
+fn test_parse_combo_target_updates_reserve() {
+    let ok_true = serde_json::json!({ "reserve": true });
+    let u1 = parse_combo_target_updates(&ok_true).expect("reserve=true");
+    assert_eq!(u1.reserve, Some(true));
+    assert!(!u1.is_empty());
+
+    let ok_false = serde_json::json!({ "reserve": false });
+    let u2 = parse_combo_target_updates(&ok_false).expect("reserve=false");
+    assert_eq!(u2.reserve, Some(false));
+    assert!(!u2.is_empty());
+
+    let bad_str = serde_json::json!({ "reserve": "true" });
+    assert!(parse_combo_target_updates(&bad_str).is_err());
+
+    let bad_null = serde_json::json!({ "reserve": null });
+    assert!(parse_combo_target_updates(&bad_null).is_err());
+}

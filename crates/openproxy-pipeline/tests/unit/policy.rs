@@ -36,6 +36,7 @@ fn sample_target(effort: Option<&str>) -> openproxy_types::ComboTarget {
         description: None,
         selected_accounts: None,
         client_profile: None,
+        reserve: false,
         inherited_target_id: None,
     }
 }

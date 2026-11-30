@@ -1,6 +1,7 @@
 import { html, type TemplateResult } from "lit-html";
 import { state } from "../../state/index.js";
 import { api } from "../../state/api.js";
+import { showToast } from "../../components/toast.js";
 import { requestUpdate } from "../../state/reactive.js";
 import { showAddTarget } from "../../handlers/combo-target-handlers/index.js";
 import { icons } from "../../lib/icons.js";
@@ -69,6 +70,7 @@ export function renderTargetRow(
   const isDecisionMode = detailCombo?.priority_mode === "decision";
   const cdBadge = target.in_cooldown ? html` <span class="badge badge-cooldown">⏸</span>` : html``;
   const inactBadge = (target.provider_active === false || target.active === false) ? html` <span class="badge badge-inactive">⏸ inactive</span>` : html``;
+  const reserveBadge = target.reserve ? html` <span class="badge" title="Reserve target: excluded from LKGP/dynamic promotion and kept at the tail">🛡 reserve</span>` : html``;
   const missingBadge = target.is_missing ? html` <span class="badge badge-missing" title="Model is currently missing from provider catalog. Automatically skipped during routing and will re-enable when rediscovered.">👻 missing</span>` : html``;
 
   if (isSub) {
@@ -107,7 +109,7 @@ export function renderTargetRow(
           ${isExpanded ? icons.caretDown() : icons.chevronRight()}
         </button>
         <span class="chip chip-subcombo">${icons.navCombos()} Sub-Combo</span>
-        <strong class="subcombo-name">${target.sub_combo_name ?? "#" + target.sub_combo_id}</strong>
+        <strong class="subcombo-name">${target.sub_combo_name ?? "#" + target.sub_combo_id}</strong>${reserveBadge}
         ${subCombo ? html`<span class="chip chip-strategy" title="Strategy: ${subCombo.strategy}">${subCombo.strategy}</span>` : html``}
         ${pm ? html`<span class="chip chip-pm" title="Priority mode: ${pm}">${pm}</span>` : html``}
         ${subTargetsCount != null ? html`<span class="chip chip-targets-count" title="Configured models in sub-combo">${subTargetsCount} models</span>` : html``}
@@ -138,6 +140,29 @@ export function renderTargetRow(
           @click=${() => showAddTarget(target.sub_combo_id!)}>
           ${icons.plus()}
         </button>
+        <button
+          class="small ${target.reserve ? "primary" : ""}"
+          title=${target.reserve ? "Unmark reserve (allow dynamic/LKGP promotion)" : "Mark as reserve (keep at tail, exclude from LKGP)"}
+          @click=${async (e: Event) => {
+            if (detailComboId == null) return;
+            const btn = e.currentTarget as HTMLButtonElement;
+            if (btn.disabled) return;
+            btn.disabled = true;
+            const next = !target.reserve;
+            try {
+              await api(`/combos/${detailComboId}/targets/${target.id}`, {
+                method: "PATCH",
+                body: JSON.stringify({ reserve: next }),
+              });
+              target.reserve = next;
+              await refreshComboDetail();
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err), "error");
+            } finally {
+              btn.disabled = false;
+              requestUpdate();
+            }
+          }}>🛡</button>
         <button
           class="small"
           title=${target.active !== false ? t("combos.target.deactivate_title") : t("combos.target.activate_title")}
@@ -222,7 +247,7 @@ export function renderTargetRow(
                requestUpdate();
              }}>
     </div>` : html``;
-  const modelCell = html`${target.model_display_name || target.model_id || "missing"}${cdBadge}${inactBadge}${missingBadge}${descTag}`;
+  const modelCell = html`${target.model_display_name || target.model_id || "missing"}${cdBadge}${inactBadge}${reserveBadge}${missingBadge}${descTag}`;
   const providerCell = html`<a href="#/providers/${encodeURIComponent(target.provider_id)}">${target.provider_id}</a>`;
 
   // Render accounts selector or display
@@ -424,6 +449,26 @@ export function renderTargetRow(
           ${icons.tag()} ${target.system_prefixes_count ? html`<span class="badge" style="margin-left:2px;font-size:0.7rem;padding:1px 4px;">${target.system_prefixes_count}</span>` : html``}
         </button>
         <button class="small primary" title=${t("combos.target.test_title")} @click=${(e: Event) => onTestTarget(target.id, target.model_row_id, e)}>${icons.flask()}<span class="target-action-label">${t("combos.target.test_btn")}</span></button>
+        <button class="small ${target.reserve ? "primary" : ""}" title=${target.reserve ? "Unmark reserve (allow dynamic/LKGP promotion)" : "Mark as reserve (keep at tail, exclude from LKGP)"} @click=${async (e: Event) => {
+          if (detailComboId == null) return;
+          const btn = e.currentTarget as HTMLButtonElement;
+          if (btn.disabled) return;
+          btn.disabled = true;
+          const next = !target.reserve;
+          try {
+            await api(`/combos/${detailComboId}/targets/${target.id}`, {
+              method: "PATCH",
+              body: JSON.stringify({ reserve: next }),
+            });
+            target.reserve = next;
+            await refreshComboDetail();
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err), "error");
+          } finally {
+            btn.disabled = false;
+            requestUpdate();
+          }
+        }}>🛡</button>
         <button class="small" title=${target.active !== false ? t("combos.target.deactivate_title") : t("combos.target.activate_title")} @click=${() => onToggleTargetActive(target.id, target.active !== false)}>${target.active !== false ? html`${icons.pause()}` : html`${icons.play()}`}</button>
         <button class="small reorder-btn" title=${t("combos.target.move_up_title")} @click=${() => onChangePriority(target.id, -1)}>${icons.caretUp()}</button>
         <button class="small reorder-btn" title=${t("combos.target.move_down_title")} @click=${() => onChangePriority(target.id, 1)}>${icons.caretDown()}</button>

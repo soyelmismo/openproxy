@@ -436,6 +436,7 @@ pub fn build_synthetic_combo(
         description: None,
         selected_accounts: None,
         client_profile: None,
+        reserve: false,
         inherited_target_id: None,
     };
     let combo = Combo {

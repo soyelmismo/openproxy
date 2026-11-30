@@ -142,6 +142,7 @@ pub struct ComboTargetUpdates<'a> {
     pub priority_order: Option<i32>,
     pub weight: Option<i32>,
     pub active: Option<bool>,
+    pub reserve: Option<bool>,
     pub cooldown_mode: UpdateField<&'a str>,
     pub cooldown_base_secs: UpdateField<u64>,
     pub cooldown_max_secs: UpdateField<u64>,
@@ -157,6 +158,7 @@ impl ComboTargetUpdates<'_> {
         self.priority_order.is_none()
             && self.weight.is_none()
             && self.active.is_none()
+            && self.reserve.is_none()
             && self.cooldown_mode.is_ignore()
             && self.cooldown_base_secs.is_ignore()
             && self.cooldown_max_secs.is_ignore()
@@ -172,6 +174,7 @@ pub fn parse_combo_target_updates(body: &Value) -> Result<ComboTargetUpdates<'_>
     let priority_order = parse_target_priority_order(body)?;
     let weight = parse_target_weight(body)?;
     let active = parse_optional_bool(body, "active")?;
+    let reserve = parse_optional_bool(body, "reserve")?;
     let cooldown_mode = parse_nullable_str(body, "cooldown_mode")?;
     let cooldown_base_secs = parse_nullable_u64(body, "cooldown_base_secs")?;
     let cooldown_max_secs = parse_nullable_u64(body, "cooldown_max_secs")?;
@@ -214,6 +217,7 @@ pub fn parse_combo_target_updates(body: &Value) -> Result<ComboTargetUpdates<'_>
         priority_order,
         weight,
         active,
+        reserve,
         cooldown_mode,
         cooldown_base_secs,
         cooldown_max_secs,

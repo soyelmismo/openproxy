@@ -98,8 +98,10 @@ fn extract_execution_plan(
         return Err(CoreError::NoHealthyTargets(combo.id.0));
     }
 
+    let primary_count = to_run.iter().filter(|rt| !rt.target.reserve).count();
+    let effective_pool = if primary_count > 0 { primary_count } else { 1 };
     let race_size = (combo.race_size as usize)
-        .min(to_run.len())
+        .min(effective_pool)
         .min(ctx.pipeline.config.racing.max_race_size as usize);
 
     Ok((combo, to_run, race_size))

@@ -98,6 +98,8 @@ pub struct AddTargetInput {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_accounts: Option<Vec<AccountId>>,
+    #[serde(default)]
+    pub reserve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_profile: Option<openproxy_types::ClientProfile>,
 }
@@ -249,6 +251,7 @@ pub fn add_target_to_combo(
             priority_order: input.priority_order,
             description: input.description,
             selected_accounts: input.selected_accounts,
+            reserve: input.reserve,
             client_profile: input.client_profile,
         },
     )

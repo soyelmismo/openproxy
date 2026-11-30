@@ -25,7 +25,7 @@ crate::def_table_select!(
     "ct.id, ct.combo_id, ct.provider_id, ct.account_id, ct.model_row_id, \
      ct.sub_combo_id, ct.priority_order, ct.weight, p.rate_limit_scope, ct.active, \
      ct.cooldown_mode, ct.cooldown_base_secs, ct.cooldown_max_secs, ct.cooldown_factor, \
-     ct.thinking_effort, ct.description, ct.selected_accounts, ct.client_profile"
+     ct.thinking_effort, ct.description, ct.selected_accounts, ct.client_profile, ct.reserve"
 );
 pub(crate) use combo_target_select;
 
@@ -87,7 +87,8 @@ crate::def_table_select!(
      ct.selected_accounts, \
      (SELECT COUNT(*) FROM combo_target_system_prefixes ctsp WHERE ctsp.target_id = ct.id AND ctsp.active = 1) as system_prefixes_count, \
      ct.client_profile, \
-     m.client_profile as model_client_profile"
+     m.client_profile as model_client_profile, \
+     ct.reserve"
 );
 pub(crate) use combo_target_with_model_select;
 
@@ -199,6 +200,7 @@ pub fn row_to_target(row: &Row<'_>) -> rusqlite::Result<ComboTarget> {
         description: 15,
         selected_accounts: @opt_json(16, Vec<AccountId>),
         client_profile: @opt_enum_parse(17, openproxy_types::ClientProfile),
+        reserve: @opt_default(18, bool, false),
         inherited_target_id: @none(),
     })
 }
@@ -238,6 +240,7 @@ pub(crate) fn row_to_target_with_model(row: &Row<'_>) -> rusqlite::Result<ComboT
         system_prefixes_count: @opt_usize(25),
         client_profile: @opt_enum_parse(26, openproxy_types::ClientProfile),
         model_client_profile: @opt_enum_parse(27, openproxy_types::ClientProfile),
+        reserve: @opt_default(28, bool, false),
     })
 }
 

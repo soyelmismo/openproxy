@@ -9,6 +9,7 @@ fn make_test_target(id: i64, combo_id: i64) -> types_combos::ComboTargetWithMode
         priority_order: 1,
         weight: 1,
         active: true,
+        reserve: false,
         cooldown_mode: None,
         cooldown_base_secs: None,
         cooldown_max_secs: None,

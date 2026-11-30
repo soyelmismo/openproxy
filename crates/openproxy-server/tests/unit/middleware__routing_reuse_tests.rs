@@ -86,6 +86,7 @@ async fn fixture(input: CreateApiKeyInput) -> Fixture {
                         priority_order: 0,
                         description: None,
                         selected_accounts: None,
+                        reserve: false,
                         client_profile: None,
                     },
                 )?;

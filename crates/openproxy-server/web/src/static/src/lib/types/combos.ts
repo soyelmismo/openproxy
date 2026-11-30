@@ -82,6 +82,7 @@ export interface ComboTarget {
   priority_order: number;
   weight?: number;
   active: boolean;
+  reserve?: boolean;
   cooldown_mode?: CooldownMode | null;
   cooldown_base_secs?: number | null;
   thinking_effort?: string | null;

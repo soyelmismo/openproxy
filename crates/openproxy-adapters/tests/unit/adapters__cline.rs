@@ -55,6 +55,7 @@ fn test_wrap_request_body_modifies_model_and_stream() {
             description: None,
             selected_accounts: None,
             client_profile: None,
+            reserve: false,
             inherited_target_id: None,
         },
         model: openproxy_types::Model {

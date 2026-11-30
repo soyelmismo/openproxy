@@ -23,26 +23,32 @@ fn partition_healthy_targets(
     flat_targets: Vec<ComboTarget>,
     combo_id: i64,
 ) -> Vec<ComboTarget> {
-    let (eligible, parked): (Vec<ComboTarget>, Vec<ComboTarget>) = flat_targets
+    // Keep primary and reserve tiers separated: healthy primaries -> parked primaries -> healthy reserves -> parked reserves.
+    let (primaries, reserves): (Vec<ComboTarget>, Vec<ComboTarget>) =
+        flat_targets.into_iter().partition(|t| !t.reserve);
+    let (prim_ok, prim_parked): (Vec<ComboTarget>, Vec<ComboTarget>) = primaries
+        .into_iter()
+        .partition(|t| circuit_breaker.is_target_healthy(t));
+    let (res_ok, res_parked): (Vec<ComboTarget>, Vec<ComboTarget>) = reserves
         .into_iter()
         .partition(|t| circuit_breaker.is_target_healthy(t));
 
-    if eligible.is_empty() && !parked.is_empty() {
+    if prim_ok.is_empty()
+        && res_ok.is_empty()
+        && (!prim_parked.is_empty() || !res_parked.is_empty())
+    {
         tracing::warn!(
             combo_id = combo_id,
-            parked = parked.len(),
+            parked = prim_parked.len() + res_parked.len(),
             "all targets' accounts unhealthy in circuit_breaker; falling through to pre-CB dispatch"
         );
-        parked
-    } else if !parked.is_empty() {
-        // Health-as-priority: try healthy targets first, but append degraded/unhealthy targets
-        // at the end of the candidate list so they act as failovers instead of being dropped.
-        let mut combined = eligible;
-        combined.extend(parked);
-        combined
-    } else {
-        eligible
     }
+
+    let mut combined = prim_ok;
+    combined.extend(prim_parked);
+    combined.extend(res_ok);
+    combined.extend(res_parked);
+    combined
 }
 
 async fn try_repopulate_targets(

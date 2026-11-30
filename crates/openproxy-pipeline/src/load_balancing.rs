@@ -65,15 +65,33 @@ pub fn execute_load_balancing(
         return targets;
     }
 
-    match combo.strategy {
-        Strategy::RoundRobin => execute_round_robin(targets, combo.id, rr_counters),
-        Strategy::Shuffle => {
-            let mut shuffled = targets;
-            shuffled.shuffle(&mut rand::rng());
-            shuffled
-        }
-        Strategy::Priority => execute_priority_strategy(targets, combo, selection_registry),
+    // Partition primary vs reserve targets: reserves always stay at the tail
+    // in their configured priority_order and never participate in dynamic
+    // load balancing or LKGP exploration.
+    let (primary, mut reserves): (Vec<ComboTarget>, Vec<ComboTarget>) =
+        targets.into_iter().partition(|t| !t.reserve);
+    reserves.sort_by_key(|t| (t.priority_order, t.id.0));
+
+    if primary.is_empty() {
+        return reserves;
     }
+
+    let mut ordered = if primary.len() <= 1 {
+        primary
+    } else {
+        match combo.strategy {
+            Strategy::RoundRobin => execute_round_robin(primary, combo.id, rr_counters),
+            Strategy::Shuffle => {
+                let mut shuffled = primary;
+                shuffled.shuffle(&mut rand::rng());
+                shuffled
+            }
+            Strategy::Priority => execute_priority_strategy(primary, combo, selection_registry),
+        }
+    };
+
+    ordered.extend(reserves);
+    ordered
 }
 
 fn sample_lkgp_exploration_target(

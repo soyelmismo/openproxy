@@ -42,6 +42,7 @@ fn flatten_sub_combos(
             let mut sub_flat = repo.resolve_combo_to_targets(sub_id, &mut visited, 0)?;
             let parent_desc = t.description.take();
             let parent_effort = t.thinking_effort.take();
+            let parent_reserve = t.reserve;
             for st in &mut sub_flat {
                 if let Some(ref desc) = parent_desc
                     && st.description.is_none()
@@ -51,13 +52,19 @@ fn flatten_sub_combos(
                 if let Some(ref effort) = parent_effort {
                     st.thinking_effort = Some(effort.clone());
                 }
+                if parent_reserve {
+                    st.reserve = true;
+                }
             }
             out.extend(sub_flat);
         } else {
             out.push(t);
         }
     }
-    repo.expand_account_rotation(out)
+    let (mut primary, reserves): (Vec<ComboTarget>, Vec<ComboTarget>) =
+        out.into_iter().partition(|t| !t.reserve);
+    primary.extend(reserves);
+    repo.expand_account_rotation(primary)
 }
 
 struct TargetIdCollections {

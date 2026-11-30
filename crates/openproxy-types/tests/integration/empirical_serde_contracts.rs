@@ -200,6 +200,7 @@ fn test_add_target_input_flat_and_subcombo_serde() {
         priority_order: 1,
         description: Some("Complex reasoning tasks".to_string()),
         selected_accounts: None,
+        reserve: false,
         client_profile: None,
     };
 
@@ -217,6 +218,7 @@ fn test_add_target_input_flat_and_subcombo_serde() {
         priority_order: -5,
         description: None,
         selected_accounts: None,
+        reserve: false,
         client_profile: None,
     };
 
@@ -238,6 +240,7 @@ fn test_add_target_input_priority_boundaries() {
             priority_order: priority,
             description: None,
             selected_accounts: None,
+            reserve: false,
             client_profile: None,
         };
         let s = serde_json::to_string(&target).unwrap();

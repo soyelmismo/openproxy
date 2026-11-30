@@ -249,6 +249,9 @@ pub fn apply_target_db_updates(
     if let Some(active_val) = updates.active {
         core_combos::update_target_active(w, target_id, active_val)?;
     }
+    if let Some(reserve_val) = updates.reserve {
+        core_combos::update_target_reserve(w, target_id, reserve_val)?;
+    }
     match updates.cooldown_mode {
         UpdateField::Set(v) => core_combos::update_target_cooldown_mode(w, target_id, Some(v))?,
         UpdateField::Reset => core_combos::update_target_cooldown_mode(w, target_id, None)?,
@@ -316,6 +319,7 @@ pub async fn update_combo_target(
             "priority_order": updates.priority_order,
             "weight": body.get("weight").and_then(serde_json::Value::as_i64),
             "active": updates.active,
+        "reserve": updates.reserve,
             "cooldown_mode": body.get("cooldown_mode"),
             "cooldown_base_secs": body.get("cooldown_base_secs"),
             "description": body.get("description"),

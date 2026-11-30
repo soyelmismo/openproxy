@@ -97,6 +97,7 @@ fn test_is_model_wide_failure() {
         description: None,
         selected_accounts: None,
         client_profile: None,
+        reserve: false,
         inherited_target_id: None,
     };
 

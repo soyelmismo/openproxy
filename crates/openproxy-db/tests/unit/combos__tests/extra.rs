@@ -565,3 +565,75 @@ fn compute_effective_max_output_tokens_handles_overrides_cycles_and_depth_limit(
     let depth_err = compute_effective_max_output_tokens(&conn, ComboId(801)).unwrap_err();
     assert!(depth_err.to_string().contains("max sub-combo depth"));
 }
+
+#[test]
+fn test_combo_target_reserve_crud_and_clone() {
+    let (pool, _path) = fresh_pool();
+    let mut conn = pool.writer();
+
+    conn.execute_batch(
+        "INSERT INTO providers (id, name, base_url, auth_type, format, active) VALUES
+            ('p_res', 'P Res', 'https://example.com', 'none', 'openai', 1);
+         INSERT INTO models (id, provider_id, model_id, target_format, active) VALUES
+            (701, 'p_res', 'm-prim', 'openai', 1),
+            (702, 'p_res', 'm-res', 'openai', 1);
+         INSERT INTO combos (id, name, strategy, race_size) VALUES
+            (301, 'res-combo', 'priority', 1);",
+    )
+    .unwrap();
+
+    let prim_id = add_target(
+        &conn,
+        AddTargetInput {
+            combo_id: ComboId(301),
+            provider_id: ProviderId::new("p_res"),
+            account_id: None,
+            model_row_id: Some(ModelRowId(701)),
+            sub_combo_id: None,
+            priority_order: 1,
+            description: None,
+            selected_accounts: None,
+            reserve: false,
+            client_profile: None,
+        },
+    )
+    .unwrap();
+
+    let res_id = add_target(
+        &conn,
+        AddTargetInput {
+            combo_id: ComboId(301),
+            provider_id: ProviderId::new("p_res"),
+            account_id: None,
+            model_row_id: Some(ModelRowId(702)),
+            sub_combo_id: None,
+            priority_order: 2,
+            description: None,
+            selected_accounts: None,
+            reserve: true,
+            client_profile: None,
+        },
+    )
+    .unwrap();
+
+    let targets = list_targets(&conn, ComboId(301)).unwrap();
+    assert!(!targets.iter().find(|t| t.id == prim_id).unwrap().reserve);
+    assert!(targets.iter().find(|t| t.id == res_id).unwrap().reserve);
+
+    update_target_reserve(&conn, prim_id, true).unwrap();
+    update_target_reserve(&conn, res_id, false).unwrap();
+    let with_models = list_targets_with_model(&conn, ComboId(301)).unwrap();
+    assert!(
+        with_models
+            .iter()
+            .find(|t| t.id == prim_id)
+            .unwrap()
+            .reserve
+    );
+    assert!(!with_models.iter().find(|t| t.id == res_id).unwrap().reserve);
+
+    let cloned_id = clone_combo(&mut conn, ComboId(301), Some("res-combo-copy")).unwrap();
+    let cloned_targets = list_targets(&conn, cloned_id).unwrap();
+    assert!(cloned_targets.iter().any(|t| t.reserve));
+    assert!(cloned_targets.iter().any(|t| !t.reserve));
+}

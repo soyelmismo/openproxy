@@ -198,7 +198,7 @@ fn build(pool: &DbPool) -> Result<RoutingSnapshot> {
             "SELECT ct.id, ct.combo_id, ct.provider_id, ct.account_id, ct.model_row_id, \
              ct.sub_combo_id, ct.priority_order, ct.weight, p.rate_limit_scope, ct.active, \
              ct.cooldown_mode, ct.cooldown_base_secs, ct.cooldown_max_secs, ct.cooldown_factor, \
-             ct.thinking_effort, ct.description, ct.selected_accounts, \
+             ct.thinking_effort, ct.description, ct.selected_accounts, ct.client_profile, ct.reserve, \
              tc.cooldown_until, mc.model_cooldown_until, m.active \
              FROM combo_targets ct \
              INNER JOIN providers p ON p.id = ct.provider_id \
@@ -223,9 +223,9 @@ fn build(pool: &DbPool) -> Result<RoutingSnapshot> {
                     target.combo_id.0,
                     TargetRow {
                         target,
-                        cooldown_until: r.get(17)?,
-                        model_cooldown_until: r.get(18)?,
-                        model_active: r.get::<_, Option<i64>>(19)?.unwrap_or(0) != 0,
+                        cooldown_until: r.get(19)?,
+                        model_cooldown_until: r.get(20)?,
+                        model_active: r.get::<_, Option<i64>>(21)?.unwrap_or(0) != 0,
                         provider_active: true, // INNER JOIN p guarantees a row; `active` checked below
                     },
                 ))

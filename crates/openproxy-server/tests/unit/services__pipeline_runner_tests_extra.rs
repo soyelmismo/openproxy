@@ -396,6 +396,7 @@ async fn test_app_router_e2e_pii_user_field_redacted_upstream() {
                             priority_order: 0,
                             description: None,
                             selected_accounts: None,
+                            reserve: false,
                             client_profile: None,
                         },
                     )?;

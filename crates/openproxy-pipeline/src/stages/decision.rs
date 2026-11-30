@@ -75,7 +75,7 @@ pub fn filter_decision_candidates(
 ) -> Vec<(String, String)> {
     let has_any_predictive_healthy = if combo.preventive_rate_limit {
         resolved_targets.iter().any(|rt| {
-            if !rt.target.active || !rt.model.active {
+            if rt.target.reserve || !rt.target.active || !rt.model.active {
                 return false;
             }
             if !rt.target.is_cooldown_disabled(combo) && active_cooldowns.contains(&rt.target.id) {
@@ -96,6 +96,9 @@ pub fn filter_decision_candidates(
     resolved_targets
         .iter()
         .filter_map(|rt| {
+            if rt.target.reserve {
+                return None;
+            }
             if !rt.target.active || !rt.model.active {
                 tracing::debug!(
                     combo_id = combo.id.0,
@@ -180,7 +183,8 @@ pub async fn apply_decision_routing(
     // failure or timeout does not lose it.
     let pinned_is_available = current_pinned.is_some_and(|pid| {
         resolved_targets.iter().any(|rt| {
-            rt.target.id == pid
+            !rt.target.reserve
+                && rt.target.id == pid
                 && rt.target.active
                 && rt.model.active
                 && (rt.target.is_cooldown_disabled(combo) || !active_cooldowns.contains(&pid))
@@ -272,7 +276,7 @@ pub async fn apply_decision_routing(
                 let mut best_target_id = chosen_target_id_str.to_string();
                 let mut best_score = -1.0;
 
-                for rt in resolved_targets.iter() {
+                for rt in resolved_targets.iter().filter(|rt| !rt.target.reserve) {
                     let tid_str = rt.target.id.0.to_string();
                     if let Some(&p_sem) = probs.get(&tid_str) {
                         let rep = ctx
@@ -312,7 +316,8 @@ pub async fn apply_decision_routing(
                     let healthy_alt = resolved_targets
                         .iter()
                         .find(|rt| {
-                            rt.target.id != chosen_tid
+                            !rt.target.reserve
+                                && rt.target.id != chosen_tid
                                 && ctx
                                     .pipeline
                                     .selection_registry

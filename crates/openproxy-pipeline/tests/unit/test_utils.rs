@@ -360,6 +360,7 @@ pub fn seed_solo_combo_at_url(
             sub_combo_id: None,
             description: None,
             selected_accounts: None,
+            reserve: false,
             client_profile: None,
         },
     )
@@ -446,6 +447,7 @@ pub fn seed_target_with_account(
             sub_combo_id: None,
             description: None,
             selected_accounts: None,
+            reserve: false,
             client_profile: None,
         },
     )

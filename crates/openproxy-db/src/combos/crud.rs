@@ -254,9 +254,9 @@ pub fn clone_combo(
         tx.execute(
             "INSERT INTO combo_targets(
                 combo_id, provider_id, account_id, model_row_id, sub_combo_id,
-                priority_order, weight, active, cooldown_mode, cooldown_base_secs,
+                priority_order, weight, active, reserve, cooldown_mode, cooldown_base_secs,
                 cooldown_max_secs, cooldown_factor, thinking_effort, description, selected_accounts
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 new_combo_id.0,
                 t.provider_id.as_str(),
@@ -266,6 +266,7 @@ pub fn clone_combo(
                 t.priority_order,
                 t.weight,
                 i64::from(t.active),
+                i64::from(t.reserve),
                 t.cooldown_mode.map(|c| c.as_str().to_string()),
                 t.cooldown_base_secs.map(|v| v as i64),
                 t.cooldown_max_secs.map(|v| v as i64),

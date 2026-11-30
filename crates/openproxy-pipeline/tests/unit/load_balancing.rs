@@ -230,3 +230,90 @@ fn test_lkgp_and_least_used_do_not_panic_under_concurrent_registry_updates() {
     stop.store(true, Ordering::Relaxed);
     writer.join().expect("writer thread joined");
 }
+
+#[test]
+fn test_reserve_targets_stay_at_tail_in_lkgp_and_exploration() {
+    let registry = SelectionRegistry::new();
+    let mut combo = make_combo(PriorityMode::Lkgp);
+    combo.lkgp_exploration_rate = Some(1.0); // 100% exploration
+
+    let p1 = make_target(1, 1);
+    let p2 = make_target(2, 2);
+    let mut r1 = make_target(3, 3);
+    r1.reserve = true;
+    let mut r2 = make_target(4, 0); // even with lower priority_order, reserve stays at tail
+    r2.reserve = true;
+
+    // Even if reserve targets succeeded most recently, they must never be promoted.
+    registry.record_success(ComboTargetId(3));
+    registry.record_success(ComboTargetId(4));
+    registry.record_request(ComboTargetId(1));
+    registry.record_request(ComboTargetId(2));
+
+    let targets = vec![p1, p2, r1, r2];
+    let rr_counters = std::sync::Arc::new(dashmap::DashMap::new());
+
+    for _ in 0..50 {
+        let res = execute_load_balancing(targets.clone(), &combo, &rr_counters, &registry);
+        assert_eq!(res.len(), 4);
+        assert!(
+            !res[0].reserve && !res[1].reserve,
+            "primaries must stay ahead of reserves"
+        );
+        assert_eq!(
+            res[2].id.0, 4,
+            "reserve r2 (priority 0) precedes r1 (priority 3)"
+        );
+        assert_eq!(res[3].id.0, 3);
+    }
+
+    // With exploration disabled, primary with latest success wins, reserves stay at tail.
+    combo.lkgp_exploration_rate = Some(0.0);
+    registry.record_success(ComboTargetId(2));
+    let res = execute_load_balancing(targets, &combo, &rr_counters, &registry);
+    assert_eq!(
+        res.iter().map(|t| t.id.0).collect::<Vec<_>>(),
+        vec![2, 1, 4, 3]
+    );
+}
+
+#[test]
+fn test_reserve_targets_stay_at_tail_across_all_strategies_and_all_reserve() {
+    let registry = SelectionRegistry::new();
+    let rr_counters = std::sync::Arc::new(dashmap::DashMap::new());
+
+    let p1 = make_target(1, 10);
+    let p2 = make_target(2, 20);
+    let mut r1 = make_target(3, 2);
+    r1.reserve = true;
+    let mut r2 = make_target(4, 1);
+    r2.reserve = true;
+    let targets = vec![p1, p2, r1.clone(), r2.clone()];
+
+    // RoundRobin, Shuffle, Weighted, LeastUsed, P2c must all keep r2(id=4), r1(id=3) at the tail
+    for (strategy, mode) in [
+        (Strategy::RoundRobin, PriorityMode::Strict),
+        (Strategy::Shuffle, PriorityMode::Strict),
+        (Strategy::Priority, PriorityMode::Weighted),
+        (Strategy::Priority, PriorityMode::LeastUsed),
+        (Strategy::Priority, PriorityMode::P2c),
+    ] {
+        let mut combo = make_combo(mode);
+        combo.strategy = strategy;
+        for _ in 0..10 {
+            let res = execute_load_balancing(targets.clone(), &combo, &rr_counters, &registry);
+            assert_eq!(res.len(), 4);
+            assert!(!res[0].reserve && !res[1].reserve);
+            assert_eq!(res[2].id.0, 4);
+            assert_eq!(res[3].id.0, 3);
+        }
+    }
+
+    // When all targets are reserve, they stay sorted by (priority_order, id)
+    let combo = make_combo(PriorityMode::Lkgp);
+    let res_only = execute_load_balancing(vec![r1, r2], &combo, &rr_counters, &registry);
+    assert_eq!(
+        res_only.iter().map(|t| t.id.0).collect::<Vec<_>>(),
+        vec![4, 3]
+    );
+}
