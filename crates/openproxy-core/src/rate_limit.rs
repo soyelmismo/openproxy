@@ -556,4 +556,70 @@ mod tests {
         assert!(!rl.check(new1), "newest entry 1 must remain throttled");
         assert!(!rl.check(new2), "newest entry 2 must remain throttled");
     }
+
+    #[test]
+    fn concurrent_burst_sliding_window_and_inflight_enforce_exact_caps() {
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 16;
+        const WINDOW_CAP: u32 = 5;
+        const INFLIGHT_CAP: usize = 4;
+
+        let rl = Arc::new(SlidingWindowRateLimiter::new(RateLimitConfig {
+            max_requests: WINDOW_CAP,
+            window: Duration::from_secs(60),
+            max_capacity: 64,
+        }));
+        let key = RateLimitKey::Key(ApiKeyId(42));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let rl = Arc::clone(&rl);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                usize::from(rl.check(key))
+            }));
+        }
+        let admitted: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(
+            admitted, WINDOW_CAP as usize,
+            "SlidingWindowRateLimiter must never oversubscribe under concurrent burst"
+        );
+
+        let inflight = Arc::new(InFlightLimiter::with_global_limit(
+            INFLIGHT_CAP,
+            INFLIGHT_CAP,
+        ));
+        let b2 = Arc::new(Barrier::new(THREADS));
+        let mut inflight_handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let lim = Arc::clone(&inflight);
+            let b2 = Arc::clone(&b2);
+            inflight_handles.push(std::thread::spawn(move || {
+                b2.wait();
+                lim.try_acquire(key)
+            }));
+        }
+        // Hold every acquired guard until all threads complete so no permit is
+        // recycled mid-burst.
+        let guards: Vec<_> = inflight_handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(
+            guards.len(),
+            INFLIGHT_CAP,
+            "InFlightLimiter must never oversubscribe under concurrent burst"
+        );
+        assert!(
+            inflight.try_acquire(key).is_none(),
+            "InFlightLimiter must reject additional acquires while at cap"
+        );
+        drop(guards);
+        assert!(
+            inflight.try_acquire(key).is_some(),
+            "InFlightLimiter must release permits once guards are dropped"
+        );
+    }
 }

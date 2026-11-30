@@ -488,4 +488,44 @@ mod tests {
             QWEN3_CODER_NEXT_TEMPLATE.len()
         );
     }
+
+    #[test]
+    fn prompt_template_rejects_excessive_tools_and_json_nodes() {
+        let user_msg = OpenAIMessage {
+            role: "user".to_string(),
+            content: Some(Value::String("hi".to_string())),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            extra: serde_json::Map::new(),
+        };
+
+        // > 256 tools must fail fast with Oversized.
+        let many_tools: Vec<Value> = (0..=MAX_RENDER_TOOLS)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "function": { "name": format!("t{i}"), "parameters": { "type": "object" } }
+                })
+            })
+            .collect();
+        assert_eq!(
+            render_qwen3_coder_next_prompt(std::slice::from_ref(&user_msg), Some(&many_tools)),
+            Err(PromptRenderError::Oversized)
+        );
+
+        // Excess JSON nodes (> MAX_RENDER_JSON_NODES) inside tool schema must fail fast with Oversized.
+        let huge_enum: Vec<Value> = (0..=MAX_RENDER_JSON_NODES).map(|i| json!(i)).collect();
+        let bloated_tool = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "bloated",
+                "parameters": { "type": "object", "enum": huge_enum }
+            }
+        })];
+        assert_eq!(
+            render_qwen3_coder_next_prompt(&[user_msg], Some(&bloated_tool)),
+            Err(PromptRenderError::Oversized)
+        );
+    }
 }

@@ -627,4 +627,16 @@ mod tests {
         };
         assert!(is_model_wide_failure(&target, &not_found_err));
     }
+
+    #[test]
+    fn test_parse_retry_after_ms_caps_overflow_values() {
+        for huge in ["1e16", "999999999999999"] {
+            let parsed = parse_retry_after_ms(huge).expect("huge numeric Retry-After should cap");
+            assert!(
+                parsed <= MAX_RETRY_AFTER_MS,
+                "expected {huge} to cap at <= {MAX_RETRY_AFTER_MS}, got {parsed}"
+            );
+            assert_eq!(parsed, MAX_RETRY_AFTER_MS);
+        }
+    }
 }

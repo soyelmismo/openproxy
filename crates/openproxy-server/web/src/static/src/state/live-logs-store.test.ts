@@ -573,4 +573,30 @@ describe("liveLogsStore session grouping", () => {
     const g = liveLogsStore.selectSessionGroups().find((x) => x.key === "44");
     expect(g && sessionGroupState(g)).toBe("error");
   });
+
+  it("evicts oldest non-terminal inflight attempts when exceeding MAX_STORED_ROWS", () => {
+    resetStore();
+    const total = MAX_STORED_ROWS + 25;
+    for (let i = 1; i <= total; i++) {
+      dispatchAttemptEvent(
+        i,
+        makeEvent({
+          attempt_key: `inflight-${i}`,
+          request_id: `req-inflight-${i}`,
+          trace_id: `inflight-${i}`,
+          stage: "streaming",
+          event_time: 1_000 + i,
+          started_at: 1_000 + i,
+          stage_seq: 1,
+          stage_rank: 2,
+          terminal: false,
+        }),
+      );
+    }
+
+    expect(liveLogsStore.attemptsByKey.size).toBeLessThanOrEqual(MAX_STORED_ROWS);
+    expect(liveLogsStore.selectInflightRows().length).toBeLessThanOrEqual(MAX_STORED_ROWS);
+    expect(liveLogsStore.attemptsByKey.has("inflight-1")).toBe(false);
+    expect(liveLogsStore.attemptsByKey.has(`inflight-${total}`)).toBe(true);
+  });
 });

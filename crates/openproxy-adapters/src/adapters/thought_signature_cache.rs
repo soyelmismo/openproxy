@@ -209,4 +209,32 @@ mod tests {
             THOUGHT_SIGNATURE_CACHE.remove(&k);
         }
     }
+
+    #[test]
+    fn thought_signature_scope_isolation_and_empty_scope_rejected() {
+        let call_id = "call_wave4_scope_isolation";
+        let sig_a = "a".repeat(64);
+        let sig_b = "b".repeat(64);
+
+        // Empty scope must be rejected on both write and read.
+        cache_thought_signature_scoped("", call_id, &sig_a);
+        assert!(get_cached_thought_signature_scoped("", call_id).is_none());
+        cache_thought_signature_scoped("   ", call_id, &sig_a);
+        assert!(get_cached_thought_signature_scoped("   ", call_id).is_none());
+
+        // Distinct scopes with the same call_id must stay isolated.
+        cache_thought_signature_scoped("gemini:1", call_id, &sig_a);
+        cache_thought_signature_scoped("gemini:2", call_id, &sig_b);
+        assert_eq!(
+            get_cached_thought_signature_scoped("gemini:1", call_id).as_deref(),
+            Some(sig_a.as_str())
+        );
+        assert_eq!(
+            get_cached_thought_signature_scoped("gemini:2", call_id).as_deref(),
+            Some(sig_b.as_str())
+        );
+
+        THOUGHT_SIGNATURE_CACHE.remove(&("gemini:1".to_string(), call_id.to_string()));
+        THOUGHT_SIGNATURE_CACHE.remove(&("gemini:2".to_string(), call_id.to_string()));
+    }
 }

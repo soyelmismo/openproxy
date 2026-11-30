@@ -451,4 +451,13 @@ mod tests {
             r#"{"choices":[],"usage" :  {"prompt_tokens":10}}"#
         ));
     }
+
+    #[test]
+    fn test_sse_payload_needs_parse_multi_occurrence_fields() {
+        let multi_finish = r#"{"choices":[{"index":0,"delta":{},"finish_reason":null},{"index":1,"delta":{},"finish_reason":"stop"}]}"#;
+        assert!(sse_payload_needs_parse(multi_finish));
+
+        let multi_usage = r#"{"choices":[],"usage":null,"extra":{"usage":{"prompt_tokens":5}}}"#;
+        assert!(sse_payload_needs_parse(multi_usage));
+    }
 }
