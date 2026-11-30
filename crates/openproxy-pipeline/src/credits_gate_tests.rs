@@ -686,3 +686,5 @@ async fn settle_keeps_reservation_open_when_delivered_usage_row_is_missing() {
 mod recovery_tests;
 #[path = "credits_gate_tests/serialization_tests.rs"]
 mod serialization_tests;
+#[path = "credits_gate_tests/settlement_tests.rs"]
+mod settlement_tests;

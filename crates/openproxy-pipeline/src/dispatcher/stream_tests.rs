@@ -467,12 +467,12 @@ async fn discard_stream_applies_prefix_discount_to_final_response_only() {
         "completion_tokens": 10,
         "total_tokens": 1010
     }));
-    let (result, conn_arc) = run_discard_sse_fixture(
+    let (result, conn_arc) = Box::pin(run_discard_sse_fixture(
         "discard-prefix",
         "t-discard-prefix",
         &response,
         Some(&prefix),
-    )
+    ))
     .await;
 
     assert!(
@@ -517,12 +517,12 @@ async fn discard_stream_does_not_discount_an_estimated_prompt() {
         "completion_tokens": 10,
         "total_tokens": 10
     }));
-    let (result, conn_arc) = run_discard_sse_fixture(
+    let (result, conn_arc) = Box::pin(run_discard_sse_fixture(
         "discard-estimated-prompt",
         "t-discard-estimated-prompt",
         &response,
         Some(&prefix),
-    )
+    ))
     .await;
 
     assert!(

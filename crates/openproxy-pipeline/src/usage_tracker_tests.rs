@@ -455,5 +455,36 @@ async fn client_result_error_does_not_block_tokio_worker_on_writer_lock() {
     ));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn non_zai_quota_exhausted_error_is_still_masked_by_sanitize_errors() {
+    let conn = openproxy_db::test_db::open_in_memory();
+    conn.execute(
+        "INSERT OR REPLACE INTO providers(id, name, base_url, format, auth_type, sanitize_errors) \
+         VALUES ('openai', 'OpenAI', 'https://api.openai.com', 'openai', 'bearer', 1)",
+        [],
+    )
+    .unwrap();
+    let shared = Arc::new(parking_lot::Mutex::new(conn));
+    let err = CoreError::upstream_error_classified(
+        429,
+        "openai",
+        "gpt-4o",
+        r#"{"error":{"code":"quota_exhausted","message":"internal billing detail"}}"#,
+        false,
+        openproxy_types::UpstreamErrorClass::Generic,
+    );
+    let masked = client_result_error(
+        shared,
+        openproxy_types::ids::ComboId(1),
+        &openproxy_types::ids::ProviderId::new("openai"),
+        &err,
+    )
+    .await;
+    assert!(
+        matches!(masked, CoreError::MaskedUpstream { status: 429, .. }),
+        "non-zai quota_exhausted must still be masked, got: {masked:?}"
+    );
+}
+
 #[path = "usage_tracker_tests_extra.rs"]
 mod extra;

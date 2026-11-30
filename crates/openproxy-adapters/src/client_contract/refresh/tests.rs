@@ -614,3 +614,90 @@ fn json_detection_rejects_html_and_truncated_json() {
     assert!(!is_json_body(b"{\"a\":"));
     assert!(!is_json_body(b""));
 }
+
+#[tokio::test]
+async fn fetch_conditional_refetches_and_repairs_cache_on_304_digest_mismatch() {
+    let cache = Arc::new(TransportCache::new());
+    let descriptor = DemoDriver { revision: None }.source();
+    let limits = ContractLimits::default();
+    let key = TransportCacheKey::new(&descriptor.url, &descriptor.accept, &descriptor.auth_scope);
+
+    // Seed cache with corrupted body whose SHA-256 does not match stored digest.
+    let corrupted_body = body("0.0.0-corrupt");
+    cache.insert(CacheEntry {
+        key: key.clone(),
+        etag: Some("etag-bad".to_string()),
+        last_modified: None,
+        checked_at: Utc::now(),
+        digest: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+        bytes: corrupted_body.len(),
+        body: Some(corrupted_body),
+    });
+
+    let fresh = body("2.0.0");
+    let transport = ScriptedTransport::new(vec![
+        not_modified("etag-bad"),
+        ok(&fresh, Some("etag-good")),
+    ]);
+    let outcome = fetch_conditional(&transport, &cache, &limits, &descriptor)
+        .await
+        .expect("corrupted 304 must trigger unconditional refetch");
+    match outcome {
+        ConditionalFetch::Fresh {
+            body: fetched,
+            digest,
+        } => {
+            assert_eq!(fetched, fresh);
+            assert_eq!(digest, hex_digest(&fresh));
+        }
+        ConditionalFetch::Unchanged { .. } => {
+            panic!("corrupted cache entry must not replay as Unchanged")
+        }
+    }
+    let seen = transport.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        !seen[1]
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match")),
+        "unconditional retry must not carry If-None-Match"
+    );
+    let repaired = cache.get(&key).expect("repaired cache entry");
+    assert!(repaired.body_matches_digest());
+    assert_eq!(repaired.body.as_deref(), Some(fresh.as_slice()));
+}
+
+#[tokio::test]
+async fn fetch_conditional_304_retry_rejects_oversized_body_and_503() {
+    let descriptor = DemoDriver { revision: None }.source();
+    let limits = ContractLimits {
+        source_bytes: 16,
+        ..ContractLimits::default()
+    };
+
+    // Case 1: 304 without cached bytes -> retry returns oversized 200 body.
+    let cache_oversize = TransportCache::new();
+    let transport_oversize = ScriptedTransport::new(vec![
+        not_modified("etag-1"),
+        ok(&[b'x'; 32], Some("etag-2")),
+    ]);
+    let err = fetch_conditional(&transport_oversize, &cache_oversize, &limits, &descriptor)
+        .await
+        .expect_err("oversized retry body must be rejected");
+    assert!(
+        matches!(err, ContractError::SourceTooLarge { .. }),
+        "got {err:?}"
+    );
+
+    // Case 2: 304 without cached bytes -> retry returns 503.
+    let cache_503 = TransportCache::new();
+    let transport_503 = ScriptedTransport::new(vec![not_modified("etag-1"), status(503)]);
+    let err = fetch_conditional(&transport_503, &cache_503, &limits, &descriptor)
+        .await
+        .expect_err("503 retry must surface SourceUnavailable");
+    assert!(
+        matches!(err, ContractError::SourceUnavailable { status: 503, .. }),
+        "got {err:?}"
+    );
+}

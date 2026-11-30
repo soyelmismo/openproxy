@@ -470,3 +470,155 @@ async fn chat_scope_customer_reads_its_own_plan() {
         );
     }
 }
+
+async fn send_raw_ws_upgrade(
+    addr: std::net::SocketAddr,
+    path: &str,
+    host: &str,
+    origin: Option<&str>,
+    bearer: Option<&str>,
+) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {host}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    );
+    if let Some(o) = origin {
+        let _ = std::fmt::Write::write_fmt(&mut req, format_args!("Origin: {o}\r\n"));
+    }
+    if let Some(b) = bearer {
+        let _ = std::fmt::Write::write_fmt(&mut req, format_args!("Authorization: Bearer {b}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write");
+
+    let mut buf = [0u8; 1024];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+        .await
+        .expect("read timeout")
+        .expect("read");
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("valid HTTP status line")
+}
+
+#[tokio::test]
+async fn ws_upgrade_rejects_cswsh_external_and_loopback_on_public_host() {
+    let tmp = tempdir();
+    let (state, admin_key) = make_state_with_key(tmp.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let router = crate::router::build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    // External origin against loopback host must be rejected with 403.
+    let status_ext = send_raw_ws_upgrade(
+        addr,
+        "/admin/ws",
+        &format!("127.0.0.1:{}", addr.port()),
+        Some("https://evil.com"),
+        Some(&admin_key),
+    )
+    .await;
+    assert_eq!(status_ext, 403, "external Origin must be rejected");
+
+    // Loopback origin against a public Host header must be rejected with 403.
+    let status_pub = send_raw_ws_upgrade(
+        addr,
+        "/admin/ws",
+        "proxy.example.com",
+        Some("http://localhost:3000"),
+        Some(&admin_key),
+    )
+    .await;
+    assert_eq!(
+        status_pub, 403,
+        "loopback Origin against public Host must be rejected"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_upgrade_enforces_admin_throttle_and_allows_cached_manage_key() {
+    let tmp = tempdir();
+    let (state, admin_key) = make_state_with_key(tmp.path()).await;
+    let app = app_for(&state);
+
+    // Mint a ticket (also warms admin_key in the in-memory API key cache).
+    let ticket = mint_ticket(&app, &admin_key).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let router = crate::router::build_router(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Block 127.0.0.1 in the shared admin auth failure limiter.
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    for _ in 0..20 {
+        state.admin_limiter().record_failure(ip);
+    }
+    assert!(state.admin_limiter().is_blocked(ip));
+
+    let host = format!("127.0.0.1:{}", addr.port());
+    let origin = format!("http://{host}");
+
+    // Blocked IP with a ticket (no cached Bearer header) gets 429.
+    let status_ticket = send_raw_ws_upgrade(
+        addr,
+        &format!("/admin/ws?ticket={ticket}"),
+        &host,
+        Some(&origin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status_ticket, 429,
+        "blocked IP without cached Bearer gets 429"
+    );
+
+    // Blocked IP with an unknown Bearer gets 429.
+    let status_bad = send_raw_ws_upgrade(
+        addr,
+        "/admin/ws",
+        &host,
+        Some(&origin),
+        Some("op_live_unknown_key"),
+    )
+    .await;
+    assert_eq!(status_bad, 429, "blocked IP with unknown Bearer gets 429");
+
+    // Escape hatch: cached valid manage Bearer upgrades cleanly (101).
+    let status_good =
+        send_raw_ws_upgrade(addr, "/admin/ws", &host, Some(&origin), Some(&admin_key)).await;
+    assert_eq!(
+        status_good, 101,
+        "cached valid manage Bearer must pass admin_throttle_allows and upgrade"
+    );
+
+    server.abort();
+}

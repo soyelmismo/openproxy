@@ -286,3 +286,261 @@ fn test_dispatch_horde_img2img_selects_image_array_before_mask() {
     assert_eq!(selected.name, "image[]");
     assert_eq!(&selected.bytes[..], b"source-bytes");
 }
+
+#[test]
+fn test_effective_horde_model_merges_same_account_and_skips_others() {
+    use crate::images::shared::effective_horde_model;
+    use openproxy_types::ids::AccountId;
+
+    let targets = vec![
+        ImageTargets {
+            provider: ProviderId::new("horde"),
+            account_id: Some(AccountId(1)),
+            model_row_id: None,
+            combo_target_id: None,
+            upstream_model: "SDXL".into(),
+            combo_id: None,
+        },
+        ImageTargets {
+            provider: ProviderId::new("horde"),
+            account_id: Some(AccountId(1)),
+            model_row_id: None,
+            combo_target_id: None,
+            upstream_model: "Flux".into(),
+            combo_id: None,
+        },
+        ImageTargets {
+            provider: ProviderId::new("horde"),
+            account_id: Some(AccountId(2)),
+            model_row_id: None,
+            combo_target_id: None,
+            upstream_model: "OtherAcc".into(),
+            combo_id: None,
+        },
+        ImageTargets {
+            provider: ProviderId::new("openai"),
+            account_id: Some(AccountId(1)),
+            model_row_id: None,
+            combo_target_id: None,
+            upstream_model: "dall-e-3".into(),
+            combo_id: None,
+        },
+    ];
+
+    assert_eq!(effective_horde_model(&targets, &targets[0]), "SDXL,Flux");
+    assert_eq!(effective_horde_model(&targets, &targets[2]), "OtherAcc");
+    assert_eq!(effective_horde_model(&targets, &targets[3]), "dall-e-3");
+}
+
+#[tokio::test]
+async fn test_collect_and_parse_image_response_handles_200_4xx_and_invalid_json() {
+    use crate::images::shared::{
+        HordePollArgs, ImageAttemptContext, collect_and_parse_image_response,
+    };
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use openproxy_adapters::adapters::ProviderAdapterEnum;
+    use openproxy_adapters::upstream::{
+        CancellationToken, TimeoutProfile, UpstreamClient, UpstreamRequest,
+    };
+    use openproxy_pipeline::circuit_breaker::{CircuitBreakerKey, CircuitBreakerRegistry, Health};
+    use openproxy_types::ids::{AccountId, RequestId};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let app = Router::new()
+        .route(
+            "/ok",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    r#"{"created":1700000000,"data":[{"url":"https://img.test/1.png"}]}"#,
+                )
+            }),
+        )
+        .route(
+            "/err400",
+            get(|| async { (StatusCode::BAD_REQUEST, "bad prompt") }),
+        )
+        .route("/badjson", get(|| async { (StatusCode::OK, "{not-json") }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = UpstreamClient::new();
+    let adapter = ProviderAdapterEnum::from_provider_id("openrouter").expect("openrouter adapter");
+    let target = ImageTargets {
+        provider: ProviderId::new("openai"),
+        account_id: Some(AccountId(42)),
+        model_row_id: None,
+        combo_target_id: None,
+        upstream_model: "dall-e-3".into(),
+        combo_id: None,
+    };
+
+    let fetch = |path: &str| {
+        let client = Arc::clone(&client);
+        let url = format!("http://{addr}{path}");
+        async move {
+            let mut req = UpstreamRequest::get(url);
+            req.allow_loopback = true;
+            client
+                .call(req, TimeoutProfile::Chat, CancellationToken::new())
+                .await
+                .expect("http call")
+        }
+    };
+
+    // 1. 400 error records circuit-breaker failure and maps to Validation
+    let cb_cfg = openproxy_types::config::CircuitBreakerConfig {
+        failure_threshold: 1,
+        unhealthy_duration_ms: 60_000,
+    };
+    let cb = CircuitBreakerRegistry::new(&cb_cfg);
+    let ctx = ImageAttemptContext {
+        request_id: RequestId::new(),
+        trace_id: "trace-400",
+        started: Instant::now(),
+        target: &target,
+        circuit_breaker: &cb,
+        log_prefix: "Image target",
+        horde_err_prefix: "horde generation",
+    };
+    let horde = HordePollArgs {
+        upstream_client: &client,
+        adapter: &adapter,
+        api_key: "sk-test",
+        response_format: None,
+        has_alternatives: false,
+    };
+    let err = collect_and_parse_image_response(fetch("/err400").await, &ctx, horde)
+        .await
+        .expect_err("400 must fail");
+    assert!(matches!(err, CoreError::Validation(_)), "got {err:?}");
+    assert_eq!(
+        cb.is_healthy(CircuitBreakerKey::Account(AccountId(42))),
+        Health::Unhealthy
+    );
+
+    // 2. Invalid JSON maps to CoreError::Parse
+    let cb2 = CircuitBreakerRegistry::new(&cb_cfg);
+    let ctx2 = ImageAttemptContext {
+        circuit_breaker: &cb2,
+        ..ctx
+    };
+    let horde2 = HordePollArgs {
+        upstream_client: &client,
+        adapter: &adapter,
+        api_key: "sk-test",
+        response_format: None,
+        has_alternatives: false,
+    };
+    let parse_err = collect_and_parse_image_response(fetch("/badjson").await, &ctx2, horde2)
+        .await
+        .expect_err("invalid json must fail");
+    assert!(
+        matches!(parse_err, CoreError::Parse(_)),
+        "got {parse_err:?}"
+    );
+
+    // 3. 200 OK parses cleanly and records circuit-breaker success
+    let horde3 = HordePollArgs {
+        upstream_client: &client,
+        adapter: &adapter,
+        api_key: "sk-test",
+        response_format: None,
+        has_alternatives: false,
+    };
+    let (parsed, status) = collect_and_parse_image_response(fetch("/ok").await, &ctx2, horde3)
+        .await
+        .expect("200 must succeed");
+    assert_eq!(status, 200);
+    assert_eq!(parsed.data.len(), 1);
+    assert_eq!(
+        cb2.is_healthy(CircuitBreakerKey::Account(AccountId(42))),
+        Health::Healthy
+    );
+}
+
+#[tokio::test]
+async fn test_settle_image_usage_records_max_delivered_images_when_usage_absent() {
+    use crate::images::shared::{SettleImageUsageArgs, settle_image_usage};
+    use crate::unary::UnaryCreditLease;
+    use openproxy_types::ids::RequestId;
+    use openproxy_types::{ImageData, ImageGenerationResponse};
+
+    let (pool, _dir) = fresh_pool();
+    let target = ImageTargets {
+        provider: ProviderId::new("openai"),
+        account_id: None,
+        model_row_id: None,
+        combo_target_id: None,
+        upstream_model: "dall-e-3".into(),
+        combo_id: None,
+    };
+    let resp = ImageGenerationResponse {
+        created: 1_700_000_000,
+        data: vec![
+            ImageData {
+                url: Some("https://img.test/1.png".into()),
+                b64_json: None,
+                revised_prompt: None,
+            },
+            ImageData {
+                url: Some("https://img.test/2.png".into()),
+                b64_json: None,
+                revised_prompt: None,
+            },
+            ImageData {
+                url: Some("https://img.test/3.png".into()),
+                b64_json: None,
+                revised_prompt: None,
+            },
+        ]
+        .into_boxed_slice(),
+        usage: None,
+        background: None,
+        output_format: None,
+        quality: None,
+        size: None,
+    };
+
+    let mut credit = UnaryCreditLease::admit(&pool, None)
+        .await
+        .expect("free key admit");
+    settle_image_usage(
+        &mut credit,
+        &pool,
+        &resp,
+        SettleImageUsageArgs {
+            request_id: RequestId::new(),
+            api_key_id: None,
+            target: &target,
+            status_code: 200,
+            total_ms: 55,
+            requested_images: Some(2),
+            request_body_json: None,
+            response_body_json: None,
+            bound: None,
+        },
+    )
+    .await
+    .expect("settle");
+
+    let r = pool.reader();
+    let prompt_tokens: i64 = r
+        .query_row(
+            "SELECT prompt_tokens FROM usage WHERE endpoint_kind = 'image' ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("usage row");
+    assert_eq!(
+        prompt_tokens, 3,
+        "max(requested=2, actual=3) must be recorded"
+    );
+}

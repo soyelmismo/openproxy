@@ -412,3 +412,79 @@ fn race_stats_sql_aggregation_handles_empty_and_null_targets() {
     assert_eq!(s.avg_winner_position, None);
     assert!(s.wins_by_target.is_empty());
 }
+
+#[test]
+fn unified_built_where_executes_key_kind_and_scope_public_in_latency_and_race_stats() {
+    use crate::analytics::latency_percentiles;
+    use crate::usage::analytics::filter::{KeyKind, PublicScope};
+    use openproxy_types::ids::{AccountId, ProviderId};
+
+    let (conn, _p) = fresh_conn();
+
+    // Seed two API keys: personal (id=101) and customer (id=102)
+    conn.execute_batch(
+        "INSERT INTO api_keys (id, label, key_hash, key_prefix, kind, created_at) VALUES
+            (101, 'op-key', 'hash-101', 'opk', 'personal', '2026-01-01T00:00:00Z'),
+            (102, 'cust-key', 'hash-102', 'ck', 'customer', '2026-01-01T00:00:00Z');
+         INSERT INTO providers (id, name, base_url, format, auth_type, active) VALUES
+            ('prov-a', 'Prov A', 'https://a.example.com', 'openai', 'bearer', 1),
+            ('prov-b', 'Prov B', 'https://b.example.com', 'openai', 'bearer', 1);
+         INSERT INTO models (id, provider_id, model_id, target_format) VALUES
+            (501, 'prov-a', 'pub/allowed', 'openai'),
+            (502, 'prov-b', 'pub/blocked', 'openai');
+         INSERT INTO combos (id, name, strategy) VALUES
+            (601, 'pub-combo', 'priority'),
+            (602, 'excluded-combo', 'priority');
+         INSERT INTO usage (
+            request_id, trace_id, attempt, provider_id, account_id,
+            upstream_model_id, combo_id, model_row_id, api_key_id,
+            total_ms, status_code, race_total, race_lost, created_at
+         ) VALUES
+            ('rk-pers', 't-p1', 1, 'prov-a', 11, 'pub/allowed', NULL, 501, 101, 100, 200, 2, 0, '2026-06-15 10:00:00'),
+            ('rk-cust-dir', 't-c1', 1, 'prov-a', 22, 'pub/allowed', NULL, 501, 102, 200, 200, 2, 0, '2026-06-15 10:01:00'),
+            ('rk-cust-blk', 't-c2', 1, 'prov-b', 22, 'pub/blocked', NULL, 502, 102, 300, 200, 2, 0, '2026-06-15 10:02:00'),
+            ('rk-cust-cmb', 't-c3', 1, 'prov-b', 33, 'internal-hidden', 601, 502, 102, 400, 200, 2, 0, '2026-06-15 10:03:00'),
+            ('rk-cust-exc', 't-c4', 1, 'prov-b', 33, 'internal-hidden', 602, 502, 102, 500, 200, 2, 0, '2026-06-15 10:04:00');",
+    )
+    .expect("seed key_kind + scope_public fixture");
+
+    // 1) key_kind = Personal must only match the 1 personal row in both latency_percentiles and race_stats
+    let f_personal = UsageFilter {
+        key_kind: Some(KeyKind::Personal),
+        ..Default::default()
+    };
+    let lat_p = latency_percentiles(&conn, &f_personal).expect("latency personal");
+    assert_eq!(lat_p.samples, 1);
+    let race_p = race_stats(&conn, &f_personal).expect("race personal");
+    assert_eq!(race_p.total_races, 1);
+    assert_eq!(race_p.winners, 1);
+
+    // 2) key_kind = Customer must match the 4 customer rows
+    let f_customer = UsageFilter {
+        key_kind: Some(KeyKind::Customer),
+        ..Default::default()
+    };
+    let lat_c = latency_percentiles(&conn, &f_customer).expect("latency customer");
+    assert_eq!(lat_c.samples, 4);
+    let race_c = race_stats(&conn, &f_customer).expect("race customer");
+    assert_eq!(race_c.total_races, 4);
+
+    // 3) scope_public with allowed_providers=['prov-a'], allowed_models=['pub/allowed'],
+    //    excluded_public=['excluded-combo'], plus bogus internal account_id/provider_id that MUST be ignored.
+    //    Visible rows: rk-pers (direct allowed), rk-cust-dir (direct allowed), rk-cust-cmb (combo not excluded) => 3 rows.
+    let f_pub = UsageFilter {
+        provider_id: Some(ProviderId::new("nonexistent-provider")),
+        account_id: Some(AccountId(9999)),
+        scope_public: Some(PublicScope {
+            excluded_public: vec!["excluded-combo".to_string()],
+            allowed_providers: Some(vec!["prov-a".to_string()]),
+            allowed_models: Some(vec!["pub/allowed".to_string()]),
+        }),
+        ..Default::default()
+    };
+    let lat_pub = latency_percentiles(&conn, &f_pub).expect("latency scope_public");
+    assert_eq!(lat_pub.samples, 3);
+    let race_pub = race_stats(&conn, &f_pub).expect("race scope_public");
+    assert_eq!(race_pub.total_races, 3);
+    assert_eq!(race_pub.winners, 3);
+}

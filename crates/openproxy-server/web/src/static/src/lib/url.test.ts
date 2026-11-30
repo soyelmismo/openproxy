@@ -10,6 +10,8 @@ describe("safeHttpUrl", () => {
   it("rejects javascript, data, vbscript, file, and relative URLs", () => {
     expect(safeHttpUrl("javascript:alert(1)")).toBeNull();
     expect(safeHttpUrl("  JaVaScRiPt:alert(1)")).toBeNull();
+    expect(safeHttpUrl("java\tscript:alert(1)")).toBeNull();
+    expect(safeHttpUrl("\u0001javascript:alert(1)")).toBeNull();
     expect(safeHttpUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
     expect(safeHttpUrl("vbscript:msgbox(1)")).toBeNull();
     expect(safeHttpUrl("file:///etc/passwd")).toBeNull();
@@ -34,7 +36,10 @@ describe("safeOAuthUrl", () => {
 
   it("rejects non-loopback http URLs and dangerous schemes", () => {
     expect(safeOAuthUrl("http://auth.example.com/oauth")).toBeNull();
+    expect(safeOAuthUrl("http://localhost.evil.com/oauth")).toBeNull();
+    expect(safeOAuthUrl("http://127.0.0.1@evil.com/oauth")).toBeNull();
     expect(safeOAuthUrl("javascript:alert(1)")).toBeNull();
+    expect(safeOAuthUrl("java\tscript:alert(1)")).toBeNull();
     expect(safeOAuthUrl("data:text/html,hi")).toBeNull();
     expect(safeOAuthUrl("")).toBeNull();
     expect(safeOAuthUrl(undefined)).toBeNull();

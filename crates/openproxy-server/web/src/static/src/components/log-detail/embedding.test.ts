@@ -63,6 +63,29 @@ describe("embedding input in the Request tab", () => {
     expect(html).toContain("input");
     expect(html).toContain("42");
   });
+
+  it("renders dangerous media URL schemes as plain text without <a> or <img>", () => {
+    const cases = [
+      "javascript:alert(1)",
+      "vbscript:msgbox(1)",
+      "javascript:alert(1)//.png",
+    ];
+    for (const badUrl of cases) {
+      const body = { model: "gemini-embedding-2", input: [{ type: "document", url: badUrl }] };
+      const html = renderToText(renderRequestTab(body));
+      expect(html).not.toContain("<a ");
+      expect(html).not.toContain("<img");
+      expect(html).toContain(badUrl);
+    }
+  });
+
+  it("renders valid https media URLs as external links with rel=noopener noreferrer", () => {
+    const safeUrl = "https://example.com/docs/spec.pdf";
+    const body = { model: "gemini-embedding-2", input: [{ type: "document", url: safeUrl }] };
+    const html = renderToText(renderRequestTab(body));
+    expect(html).toContain(`href="${safeUrl}"`);
+    expect(html).toContain('rel="noopener noreferrer"');
+  });
 });
 
 describe("embedding output in the Response tab", () => {

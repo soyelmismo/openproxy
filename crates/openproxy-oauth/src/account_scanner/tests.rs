@@ -583,3 +583,64 @@ fn scan_claude_swap_backups_ignores_symlinks_and_oversized_files() {
     assert_eq!(found.len(), 1, "only the small regular file should be read");
     assert_eq!(found[0].access_token, "tok-valid");
 }
+
+#[test]
+fn claude_scanner_parses_expires_at_edge_cases() {
+    let tmp = tempdir();
+    let _guard = lock();
+    let _home = HomeGuard::set(tmp.path());
+
+    let cswap_dir = tmp.path().join(".claude-swap-backup");
+    std::fs::create_dir_all(&cswap_dir).expect("mkdir");
+
+    // 1. Numeric milliseconds (camelCase expiresAt) -> 2026-01-01T00:00:00Z
+    std::fs::write(
+        cswap_dir.join("case-num-ms.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-1","expiresAt":1767225600000}}"#,
+    )
+    .expect("write 1");
+
+    // 2. Stringified milliseconds (snake_case expires_at) -> 2026-01-01T00:00:00Z
+    std::fs::write(
+        cswap_dir.join("case-str-ms.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-2","expires_at":"1767225600000"}}"#,
+    )
+    .expect("write 2");
+
+    // 3. Literal RFC3339 string
+    std::fs::write(
+        cswap_dir.join("case-rfc3339.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-3","expiresAt":"2030-05-01T12:30:00Z"}}"#,
+    )
+    .expect("write 3");
+
+    // 4. Invalid/non-string/non-int type (bool) -> None
+    std::fs::write(
+        cswap_dir.join("case-invalid.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-4","expiresAt":true}}"#,
+    )
+    .expect("write 4");
+
+    // 5. Missing expiresAt -> None
+    std::fs::write(
+        cswap_dir.join("case-missing.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-5"}}"#,
+    )
+    .expect("write 5");
+
+    let found = scan_claude_swap_backups();
+    let by_token = |tok: &str| {
+        found
+            .iter()
+            .find(|a| a.access_token == tok)
+            .expect("account present")
+            .expires_at
+            .clone()
+    };
+
+    assert_eq!(by_token("tok-1").as_deref(), Some("2026-01-01T00:00:00Z"));
+    assert_eq!(by_token("tok-2").as_deref(), Some("2026-01-01T00:00:00Z"));
+    assert_eq!(by_token("tok-3").as_deref(), Some("2030-05-01T12:30:00Z"));
+    assert_eq!(by_token("tok-4"), None);
+    assert_eq!(by_token("tok-5"), None);
+}

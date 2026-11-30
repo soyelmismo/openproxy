@@ -668,4 +668,59 @@ mod tests {
             r#"{"client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","grant_type":"refresh_token","refresh_token":"refresh-tok-789","scope":"user:inference user:profile"}"#
         );
     }
+
+    #[test]
+    fn parse_claude_token_response_enforces_access_token_and_preserves_fallback_refresh() {
+        // Missing access_token must return CoreError::Parse
+        let missing = serde_json::json!({ "refresh_token": "rt-only" });
+        let err =
+            parse_claude_token_response(missing, None, "missing access_token in token response")
+                .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Parse(ref msg) if msg.contains("missing access_token")),
+            "expected CoreError::Parse, got {err:?}"
+        );
+
+        // Omitted refresh_token preserves fallback; email_address + org uuid + default scopes populate id_token
+        let resp = serde_json::json!({
+            "access_token": "sk-ant-new",
+            "expires_in": 3600,
+            "account": { "email_address": "addr@example.com", "uuid": "acc-42" },
+            "organization": { "uuid": "org-99" }
+        });
+        let tok = parse_claude_token_response(
+            resp,
+            Some("rt-preserved"),
+            "missing access_token in refresh response",
+        )
+        .expect("parse should succeed");
+        assert_eq!(tok.access_token, "sk-ant-new");
+        assert_eq!(tok.refresh_token.as_deref(), Some("rt-preserved"));
+        assert_eq!(tok.token_type, "Bearer");
+        assert_eq!(tok.expires_in, Some(3600));
+
+        let id_val: serde_json::Value =
+            serde_json::from_str(tok.id_token.as_deref().expect("id_token")).expect("json");
+        assert_eq!(id_val["email"], "addr@example.com");
+        assert_eq!(id_val["account_uuid"], "acc-42");
+        assert_eq!(id_val["organization_uuid"], "org-99");
+        let scopes: Vec<String> = serde_json::from_value(id_val["scopes"].clone()).expect("scopes");
+        assert_eq!(
+            scopes,
+            CLAUDE_CODE_SCOPES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
+        );
+
+        // Fallback to account.email when email_address is absent
+        let resp_email = serde_json::json!({
+            "access_token": "sk-ant-2",
+            "account": { "email": "fallback@example.com" }
+        });
+        let tok2 = parse_claude_token_response(resp_email, None, "missing").expect("parse");
+        let id_val2: serde_json::Value =
+            serde_json::from_str(tok2.id_token.as_deref().expect("id_token")).expect("json");
+        assert_eq!(id_val2["email"], "fallback@example.com");
+    }
 }

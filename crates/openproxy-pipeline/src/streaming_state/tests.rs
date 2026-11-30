@@ -592,3 +592,135 @@ fn test_normalizer_finalize_residual_passes_through_pii_and_sanitizer() {
     let mut stage = crate::pii::PiiRestorationStage::from_mapping(map);
     assert_eq!(stage.process_chunk(r#"{"incomplete":"#), StreamAction::Skip);
 }
+
+#[tokio::test]
+async fn test_fail_stream_with_partial_marks_accumulator_partial() {
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let sink = crate::race_sink::StreamSink::direct(tx);
+    let harness = TestStreamHarness::new(&sink);
+    let ctx = harness.context(&sink);
+    let mut state = super::StreamingState::new(true);
+    if let Some(acc) = state.acc.as_mut() {
+        acc.append_openai_raw(r#"{"choices":[{"delta":{"content":"partial output"}}]}"#);
+    }
+
+    let mut processor = super::processor::ChunkProcessor {
+        state: &mut state,
+        dispatcher: &harness.pipeline.dispatcher,
+    };
+
+    let err = openproxy_types::error::CoreError::UpstreamConnection("midstream reset".into());
+    let event = processor.fail_stream_with_partial(&ctx, &err, 502).await;
+    let crate::streaming::ChunkEvent::Return(boxed) = event else {
+        panic!("expected ChunkEvent::Return from fail_stream_with_partial");
+    };
+    assert_eq!(boxed.status_code, 502);
+    assert!(matches!(
+        boxed.error,
+        Some(openproxy_types::error::CoreError::MaskedUpstream { status: 502, .. })
+    ));
+    assert!(
+        processor
+            .state
+            .acc
+            .as_ref()
+            .expect("accumulator present")
+            .is_partial(),
+        "fail_stream_with_partial must mark accumulator partial"
+    );
+}
+
+#[tokio::test]
+async fn test_handle_done_sentinel_prioritizes_race_lost_when_race_cancelled() {
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let sink = crate::race_sink::StreamSink::direct(tx);
+    let mut harness = TestStreamHarness::new(&sink);
+    let race_token = openproxy_adapters::upstream::CancellationToken::new();
+    race_token.cancel();
+    harness.req.race_cancel = Some(race_token);
+
+    let ctx = harness.context(&sink);
+    let mut state = super::StreamingState::new(true);
+    let mut processor = super::processor::ChunkProcessor {
+        state: &mut state,
+        dispatcher: &harness.pipeline.dispatcher,
+    };
+
+    let event = processor
+        .handle_done_sentinel(&ctx)
+        .await
+        .expect("handle_done_sentinel ok");
+    let crate::streaming::ChunkEvent::Return(boxed) = event else {
+        panic!("expected ChunkEvent::Return(RaceLost) when race_cancel is active");
+    };
+    assert_eq!(boxed.status_code, 499);
+    assert!(matches!(
+        boxed.error,
+        Some(openproxy_types::error::CoreError::Cancelled(
+            openproxy_types::CancelReason::ClientDisconnected
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn test_flush_normalizer_residual_passes_unclosed_think_through_pii_and_sanitizer() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let sink = crate::race_sink::StreamSink::direct(tx);
+    let mut harness = TestStreamHarness::new(&sink);
+    harness.combo.sanitize_response = Some(true);
+    harness.combo.real_model_id = Some("public-model".into());
+
+    let ctx = harness.context(&sink);
+    let mut state = super::StreamingState::new(true);
+
+    // Enter <think> mode and leave a partial closing tag in the normalizer buffer
+    // so `normalizer.finalize()` emits a residual reasoning chunk on [DONE].
+    let _ = state.normalizer.process_chunk(
+        r#"{"id":"c1","object":"chat.completion.chunk","created":1,"model":"secret-upstream","choices":[{"index":0,"delta":{"content":"<think>thinking"}}]}"#,
+    );
+    let _ = state.normalizer.process_chunk(
+        r#"{"id":"c1","object":"chat.completion.chunk","created":1,"model":"secret-upstream","choices":[{"index":0,"delta":{"content":"</thin"}}]}"#,
+    );
+
+    let mut mapping = std::collections::HashMap::new();
+    mapping.insert("</thin".to_string(), "RESTORED_RESIDUAL".to_string());
+    state.pii_stage = Some(crate::pii::PiiRestorationStage::from_mapping(mapping));
+
+    let mut processor = super::processor::ChunkProcessor {
+        state: &mut state,
+        dispatcher: &harness.pipeline.dispatcher,
+    };
+
+    let res = processor
+        .handle_done_sentinel(&ctx)
+        .await
+        .expect("handle_done_sentinel ok");
+    assert!(matches!(res, crate::streaming::ChunkEvent::Done));
+
+    let mut frames = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        frames.push(String::from_utf8_lossy(&frame).to_string());
+    }
+    assert!(
+        frames.len() >= 2,
+        "expected flushed residual frame(s) + [DONE], got {frames:?}"
+    );
+    assert_eq!(
+        frames.last().map(String::as_str),
+        Some(
+            "data: [DONE]
+
+"
+        ),
+        "terminal [DONE] must come after flushed residual"
+    );
+    let body_frames = frames[..frames.len() - 1].join("");
+    assert!(
+        body_frames.contains("RESTORED_RESIDUAL"),
+        "flushed residual must pass through PiiRestorationStage: {body_frames}"
+    );
+    assert!(
+        body_frames.contains("\"public-model\"") && !body_frames.contains("secret-upstream"),
+        "flushed residual must pass through ResponseSanitizer: {body_frames}"
+    );
+}

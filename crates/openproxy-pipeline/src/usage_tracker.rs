@@ -333,6 +333,30 @@ async fn client_result_error(
     if matches!(err, CoreError::UpstreamTimeout { .. }) {
         return err.clone_for_result();
     }
+    // ZCode starter entitlement exhaustion must survive masking ONLY for Z.ai
+    // so DispatchStage can recognize it and fall back to the paid Coding Plan
+    // pool. DispatchStage re-applies `mask_provider_error_if_enabled` if the
+    // fallback does not recover, so raw payloads never escape to the client.
+    if provider_id.as_str() == "zai"
+        && openproxy_adapters::adapters::zai::is_zcode_entitlement_exhaustion(err)
+    {
+        return err.clone_for_result();
+    }
+    mask_provider_error_if_enabled(conn, combo_id, provider_id, err).await
+}
+
+/// Mask an upstream error into `CoreError::MaskedUpstream` when the provider
+/// has `sanitize_errors` enabled in SQLite (offloaded via `spawn_blocking`).
+pub(crate) async fn mask_provider_error_if_enabled(
+    conn: Arc<Mutex<Connection>>,
+    combo_id: ComboId,
+    provider_id: &ProviderId,
+    err: &CoreError,
+) -> CoreError {
+    let status = err.http_status();
+    if !crate::execution::should_mask_target_error(err, status) {
+        return err.clone_for_result();
+    }
     let provider_for_query = provider_id.clone();
     let sanitize_enabled = match tokio::task::spawn_blocking(move || {
         openproxy_db::providers::sanitize_errors_enabled(&conn.lock(), &provider_for_query)

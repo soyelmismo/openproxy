@@ -153,3 +153,52 @@ fn record_spend_saturates_large_lot_sum_without_overflow() {
         .unwrap();
     assert_eq!(first_remaining, i64::MAX - 35);
 }
+
+#[test]
+fn expired_lots_are_excluded_and_insufficient_credits_rolls_back_savepoint() {
+    let conn = db();
+    // Seed one expired lot (500 units in the past) and two active lots (30 + 40 = 70 units).
+    conn.execute_batch(
+        "INSERT INTO credit_transactions(api_key_id, kind, amount_units, remaining_units, expires_at) VALUES
+            (1, 'grant', 500, 500, '2020-01-01 00:00:00'),
+            (1, 'grant', 30, 30, '2099-01-01 00:00:00'),
+            (1, 'grant', 40, 40, NULL);",
+    )
+    .unwrap();
+
+    // Balance must ignore the expired 500-unit lot.
+    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 70);
+
+    // Attempting to spend 80 (> 70 live, even though 570 raw) must fail with
+    // InsufficientCredits and roll back the savepoint without mutating any lot.
+    let err = crate::credits_ledger::record_spend(&conn, 1, 80).unwrap_err();
+    assert!(matches!(
+        err,
+        openproxy_types::CoreError::InsufficientCredits { .. }
+    ));
+
+    let lots: Vec<(i64, String)> = conn
+        .prepare("SELECT remaining_units, status FROM credit_transactions WHERE kind = 'grant' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        lots,
+        vec![
+            (500, "active".to_string()),
+            (30, "active".to_string()),
+            (40, "active".to_string()),
+        ],
+        "failed spend must roll back savepoint leaving all lots untouched"
+    );
+
+    // A valid spend of 50 drains the finite live lot (30) + 20 from the non-expiring lot,
+    // never touching the expired 500-unit lot.
+    assert_eq!(
+        crate::credits_ledger::record_spend(&conn, 1, 50).unwrap(),
+        50
+    );
+    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 20);
+}

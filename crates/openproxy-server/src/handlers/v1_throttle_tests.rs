@@ -117,3 +117,72 @@ async fn failed_v1_auth_attempts_are_throttled_per_ip() {
         "budget was cleared by the success, so one new failure is a plain 401"
     );
 }
+
+#[tokio::test]
+async fn apply_key_auth_and_rate_limit_enforces_auth_and_concurrency_cap_across_non_chat_v1_routes()
+{
+    let state = make_app().await;
+    let app = Router::new()
+        .merge(crate::handlers::public_api_routes(&state))
+        .with_state(state.clone());
+
+    let routes = [
+        "/v1/embeddings",
+        "/v1/images/generations",
+        "/v1/audio/speech",
+        "/v1/systemone",
+    ];
+
+    // 1. Unauthenticated requests must be rejected with 401 BEFORE body parsing.
+    for uri in routes {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(Body::empty())
+            .expect("request");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{uri} must reject unauthenticated requests with 401"
+        );
+    }
+
+    // 2. Authenticated requests must enforce the per-key concurrency cap (429).
+    let plaintext = format!("op_live_non_chat_cap_{}", std::process::id());
+    let key_hash = openproxy_core::api_keys::hash_key(&plaintext);
+    let key_id = {
+        let w = state.db_pool().writer();
+        w.execute(
+            r#"INSERT OR REPLACE INTO api_keys (key_hash, key_prefix, label, scopes_json, created_by) VALUES (?1, ?2, 'non-chat-cap', '["chat"]', 'throttle-test')"#,
+            rusqlite::params![key_hash, &plaintext[..plaintext.len().min(12)]],
+        )
+        .expect("insert key");
+        openproxy_core::api_keys::get_by_hash(&w, &key_hash)
+            .expect("query key")
+            .expect("key exists")
+            .id
+    };
+
+    state.set_max_concurrent_per_key(1);
+    let _guard = state
+        .inflight_limiter()
+        .try_acquire(openproxy_core::rate_limit::RateLimitKey::Key(key_id))
+        .expect("first slot available");
+
+    for uri in routes {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {plaintext}"))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .expect("request");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        assert_eq!(
+            resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "{uri} must enforce rate_limit_middleware concurrency cap (429)"
+        );
+    }
+}

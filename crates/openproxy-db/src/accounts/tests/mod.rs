@@ -476,4 +476,71 @@ fn test_account_select_canonical_projection() {
     );
 }
 
+#[test]
+fn update_oauth_provider_specific_json_is_fail_closed_and_preserves_ciphertext() {
+    let conn = open_in_memory();
+    conn.execute(
+        "INSERT INTO providers(id, name, base_url, format, auth_type) VALUES ('antigravity', 'AG', 'http://x', 'openai', 'oauth')",
+        [],
+    )
+    .unwrap();
+    let master = MasterKey::generate().unwrap();
+    let wrong_master = MasterKey::generate().unwrap();
+    let original_plain = r#"{"project_id":"orig-proj","session_secret":"keep-me"}"#;
+    let sealed = encrypt_oauth_provider_specific(original_plain, &master).unwrap();
+    conn.execute(
+        "INSERT INTO accounts(id, provider_id, label, oauth_provider_specific) VALUES (1, 'antigravity', 'a1', ?1)",
+        [&sealed],
+    )
+    .unwrap();
+
+    // 1. Wrong master key -> Err and original ciphertext preserved verbatim.
+    let err = update_antigravity_project_id(&conn, &wrong_master, 1, "attacker-proj").unwrap_err();
+    assert!(err.to_string().contains("decrypt failed"));
+    let stored: String = conn
+        .query_row(
+            "SELECT oauth_provider_specific FROM accounts WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, sealed);
+
+    // 2. Corrupted ciphertext -> Err and corrupted value left untouched (never wiped).
+    let corrupt = "enc:v1:not-valid-base64!!!";
+    conn.execute(
+        "UPDATE accounts SET oauth_provider_specific = ?1 WHERE id = 1",
+        [corrupt],
+    )
+    .unwrap();
+    assert!(update_codex_reset_credits(&conn, &master, 1, 9).is_err());
+    let stored_corrupt: String = conn
+        .query_row(
+            "SELECT oauth_provider_specific FROM accounts WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_corrupt, corrupt);
+
+    // 3. Sealed non-object JSON -> Err (parse failed) and ciphertext preserved.
+    let non_object_sealed =
+        encrypt_oauth_provider_specific(r#"["not","an","object"]"#, &master).unwrap();
+    conn.execute(
+        "UPDATE accounts SET oauth_provider_specific = ?1 WHERE id = 1",
+        [&non_object_sealed],
+    )
+    .unwrap();
+    let parse_err = update_antigravity_project_id(&conn, &master, 1, "proj").unwrap_err();
+    assert!(parse_err.to_string().contains("parse failed"));
+    let stored_non_obj: String = conn
+        .query_row(
+            "SELECT oauth_provider_specific FROM accounts WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_non_obj, non_object_sealed);
+}
+
 mod extra;

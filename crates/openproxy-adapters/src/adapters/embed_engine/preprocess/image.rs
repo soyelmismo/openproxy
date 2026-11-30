@@ -481,4 +481,22 @@ mod tests {
             .expect_err("oversized side must be rejected");
         assert!(matches!(err, openproxy_types::CoreError::Validation(_)));
     }
+
+    #[test]
+    fn validate_image_buffer_enforces_exact_boundaries() {
+        assert!(validate_image_buffer(0, 10, 0).is_err());
+        assert!(validate_image_buffer(10, 0, 0).is_err());
+        assert_eq!(
+            validate_image_buffer(MAX_IMAGE_SIDE, 1, (MAX_IMAGE_SIDE as usize) * 3).unwrap(),
+            (MAX_IMAGE_SIDE as usize) * 3
+        );
+        assert!(validate_image_buffer(MAX_IMAGE_SIDE + 1, 1, 0).is_err());
+        assert!(validate_image_buffer(1, MAX_IMAGE_SIDE + 1, 0).is_err());
+        // Both sides <= MAX_IMAGE_SIDE (16_384), but 16_384 * 4_097 > 64 MP.
+        assert!(validate_image_buffer(16_384, 4_097, 16_384 * 4_097 * 3).is_err());
+        // Exact valid 10x10 RGB vs off-by-one byte lengths.
+        assert_eq!(validate_image_buffer(10, 10, 300).unwrap(), 300);
+        assert!(validate_image_buffer(10, 10, 299).is_err());
+        assert!(validate_image_buffer(10, 10, 301).is_err());
+    }
 }

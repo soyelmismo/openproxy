@@ -392,3 +392,121 @@ fn test_combo_entry_reasoning_and_supported_parameters() {
         Some(&serde_json::Value::Bool(true))
     );
 }
+
+#[tokio::test]
+async fn test_build_enriched_combo_entry_and_catalog_parity() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let dir = openproxy_db::testing::TempDir::new("models-combo-parity").expect("mkdir");
+    let pool =
+        std::sync::Arc::new(openproxy_db::DbPool::open(&dir.join("parity.db")).expect("open"));
+    {
+        let mut w = pool.writer();
+        openproxy_db::migrations::run(&mut w).expect("migrations");
+    }
+    let mk = openproxy_db::MasterKey::generate().unwrap();
+    let adapters = std::sync::Arc::new(parking_lot::RwLock::new(std::sync::Arc::new(
+        openproxy_adapters::adapters::builtin_adapters(),
+    )));
+    let state = AppState::for_test(
+        openproxy_core::AppConfig::default(),
+        std::sync::Arc::clone(&pool),
+        std::sync::Arc::new(mk),
+        adapters,
+    );
+
+    let token = format!("op_live_parity_{}", std::process::id());
+    let key_hash = openproxy_core::api_keys::hash_key(&token);
+    {
+        let w = pool.writer();
+        w.execute(
+            r#"INSERT INTO api_keys (key_hash, key_prefix, label, scopes_json, created_by) VALUES (?1, ?2, 'parity', '["manage","chat"]', 'parity-test')"#,
+            rusqlite::params![key_hash, &token[..token.len().min(12)]],
+        )
+        .expect("insert key");
+        w.execute(
+            "INSERT INTO combos (name, strategy, race_size, context_window, max_output_tokens)              VALUES ('parity-combo', 'priority', 1, 200000, 16384)",
+            [],
+        )
+        .expect("insert combo");
+    }
+
+    let combos = state.services().combos.list_combos().expect("list combos");
+    let combo = combos
+        .iter()
+        .find(|c| c.name == "parity-combo")
+        .expect("combo exists");
+
+    let direct = build_enriched_combo_entry(&state, combo);
+    assert_eq!(direct["id"], "parity-combo");
+    assert_eq!(direct["context_length"], 200_000);
+    assert_eq!(direct["max_input_tokens"], 200_000);
+    assert_eq!(direct["max_output_tokens"], 16_384);
+
+    let app = crate::router::build_router(state.clone()).layer(axum::Extension(
+        axum::extract::connect_info::ConnectInfo(
+            "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+        ),
+    ));
+
+    let v1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/models")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v1_resp.status(), StatusCode::OK);
+    let v1_body = to_bytes(v1_resp.into_body(), usize::MAX).await.unwrap();
+    let v1_json: serde_json::Value = serde_json::from_slice(&v1_body).unwrap();
+    let v1_entry = v1_json["data"]
+        .as_array()
+        .expect("v1 data array")
+        .iter()
+        .find(|e| e["id"] == "parity-combo")
+        .expect("parity-combo in /v1/models");
+
+    let admin_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/admin/api/models/catalog")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_resp.status(), StatusCode::OK);
+    let admin_body = to_bytes(admin_resp.into_body(), usize::MAX).await.unwrap();
+    let admin_json: serde_json::Value = serde_json::from_slice(&admin_body).unwrap();
+    let admin_entry = admin_json["data"]
+        .as_array()
+        .expect("admin catalog data array")
+        .iter()
+        .find(|e| e["id"] == "parity-combo")
+        .expect("parity-combo in /admin/api/models/catalog");
+
+    for field in [
+        "id",
+        "owned_by",
+        "context_length",
+        "max_input_tokens",
+        "max_output_tokens",
+        "type",
+        "capabilities",
+    ] {
+        assert_eq!(
+            v1_entry[field], admin_entry[field],
+            "parity mismatch on field '{field}'"
+        );
+    }
+}

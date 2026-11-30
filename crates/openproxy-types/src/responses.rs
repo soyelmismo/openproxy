@@ -424,4 +424,103 @@ mod tests {
             _ => panic!("expected Reasoning item"),
         }
     }
+
+    #[test]
+    fn test_responses_input_item_deserialize_all_variants_heuristics_and_unknown() {
+        // 1) Plain string item -> Message { role: "user", content: Plain(_) }
+        let s_item: ResponsesInputItem =
+            serde_json::from_str(r#""hello plain""#).expect("plain string item");
+        assert!(matches!(
+            s_item,
+            ResponsesInputItem::Message { ref role, content: ResponsesContent::Plain(ref t) }
+                if role == "user" && t == "hello plain"
+        ));
+
+        // 2) Case-insensitive explicit `type` tags
+        let msg_ci: ResponsesInputItem =
+            serde_json::from_str(r#"{"type":"MESSAGE","role":"assistant","content":"hi"}"#)
+                .expect("case-insensitive message");
+        assert!(matches!(
+            msg_ci,
+            ResponsesInputItem::Message { ref role, content: ResponsesContent::Plain(ref t) }
+                if role == "assistant" && t == "hi"
+        ));
+
+        let fc_ci: ResponsesInputItem = serde_json::from_str(
+            r#"{"type":"FUNCTION_CALL","call_id":"c1","name":"search","arguments":"{\"q\":1}"}"#,
+        )
+        .expect("case-insensitive function_call");
+        assert!(matches!(
+            fc_ci,
+            ResponsesInputItem::FunctionCall { ref call_id, ref name, ref arguments }
+                if call_id == "c1" && name == "search" && arguments == r#"{"q":1}"#
+        ));
+
+        let fco_ci: ResponsesInputItem =
+            serde_json::from_str(r#"{"type":"Function_Call_Output","call_id":"c1","output":"ok"}"#)
+                .expect("case-insensitive function_call_output");
+        assert!(matches!(
+            fco_ci,
+            ResponsesInputItem::FunctionCallOutput { ref call_id, ref output }
+                if call_id == "c1" && output == "ok"
+        ));
+
+        // 3) Typeless heuristic branches (no `type` key)
+        let role_only: ResponsesInputItem =
+            serde_json::from_str(r#"{"role":"developer","content":"be brief"}"#)
+                .expect("typeless role");
+        assert!(matches!(
+            role_only,
+            ResponsesInputItem::Message { ref role, content: ResponsesContent::Plain(ref t) }
+                if role == "developer" && t == "be brief"
+        ));
+
+        let typeless_fco: ResponsesInputItem =
+            serde_json::from_str(r#"{"call_id":"c2","output":"done"}"#)
+                .expect("typeless function_call_output");
+        assert!(matches!(
+            typeless_fco,
+            ResponsesInputItem::FunctionCallOutput { ref call_id, ref output }
+                if call_id == "c2" && output == "done"
+        ));
+
+        let typeless_fc: ResponsesInputItem =
+            serde_json::from_str(r#"{"id":"c3","name":"calc","arguments":"{}"}"#)
+                .expect("typeless function_call");
+        assert!(matches!(
+            typeless_fc,
+            ResponsesInputItem::FunctionCall { ref call_id, ref name, .. }
+                if call_id == "c3" && name == "calc"
+        ));
+
+        let typeless_enc: ResponsesInputItem =
+            serde_json::from_str(r#"{"encrypted_content":"abc123"}"#)
+                .expect("typeless encrypted_content reasoning");
+        assert!(matches!(typeless_enc, ResponsesInputItem::Reasoning { .. }));
+
+        let typeless_summary: ResponsesInputItem =
+            serde_json::from_str(r#"{"id":"r1","summary":[{"text":"thought"}]}"#)
+                .expect("typeless summary+id reasoning");
+        assert!(matches!(
+            typeless_summary,
+            ResponsesInputItem::Reasoning { id: Some(ref id), .. } if id == "r1"
+        ));
+
+        // 4) Fallbacks to Unknown: unknown `type`, unrecognised object, JSON primitives
+        let unk_type: ResponsesInputItem =
+            serde_json::from_str(r#"{"type":"future_item","x":1}"#).expect("unknown type");
+        assert!(matches!(unk_type, ResponsesInputItem::Unknown));
+
+        let unk_obj: ResponsesInputItem =
+            serde_json::from_str(r#"{"foo":"bar"}"#).expect("unknown object");
+        assert!(matches!(unk_obj, ResponsesInputItem::Unknown));
+
+        for prim in ["123", "true", "null", "[1,2]"] {
+            let item: ResponsesInputItem = serde_json::from_str(prim).expect("primitive");
+            assert!(
+                matches!(item, ResponsesInputItem::Unknown),
+                "expected Unknown for primitive {prim}"
+            );
+        }
+    }
 }

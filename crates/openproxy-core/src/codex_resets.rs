@@ -126,21 +126,41 @@ async fn call_codex_with_refresh<F>(
 where
     F: Fn(&str, Option<&str>) -> UpstreamRequest,
 {
+    call_codex_with_refresh_using(
+        deps.upstream_client,
+        ctx,
+        cancel,
+        build_req,
+        |rt| async move { try_refresh_codex_token(deps, &rt).await },
+    )
+    .await
+}
+
+async fn call_codex_with_refresh_using<F, R, Fut>(
+    upstream_client: &Arc<UpstreamClient>,
+    ctx: &mut AccountCodexContext,
+    cancel: &CancellationToken,
+    build_req: F,
+    refresh: R,
+) -> Result<UpstreamResponse>
+where
+    F: Fn(&str, Option<&str>) -> UpstreamRequest,
+    R: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
     let req = build_req(&ctx.access_token, ctx.provider_specific.as_deref());
-    let mut resp = deps
-        .upstream_client
+    let mut resp = upstream_client
         .call(req, TimeoutProfile::Chat, cancel.clone())
         .await
         .map_err(|e| CoreError::UpstreamConnection(e.to_string()))?;
 
     if (resp.status.as_u16() == 401 || resp.status.as_u16() == 403)
         && let Some(ref rt) = ctx.refresh_token
-        && let Ok(new_token) = try_refresh_codex_token(deps, rt).await
+        && let Ok(new_token) = refresh(rt.clone()).await
     {
         ctx.access_token = new_token;
         let retry_req = build_req(&ctx.access_token, ctx.provider_specific.as_deref());
-        if let Ok(retry_resp) = deps
-            .upstream_client
+        if let Ok(retry_resp) = upstream_client
             .call(retry_req, TimeoutProfile::Chat, cancel.clone())
             .await
         {
@@ -151,14 +171,9 @@ where
     Ok(resp)
 }
 
-async fn fetch_codex_reset_credits(
-    deps: &CodexCallDeps<'_>,
-    ctx: &mut AccountCodexContext,
-    cancel: &CancellationToken,
+async fn parse_reset_credits_response(
+    resp: UpstreamResponse,
 ) -> Result<(Vec<CodexResetCredit>, u32)> {
-    let resp =
-        call_codex_with_refresh(deps, ctx, cancel, build_codex_reset_credits_request).await?;
-
     let status = resp.status.as_u16();
     let body = resp
         .collect()
@@ -178,6 +193,16 @@ async fn fetch_codex_reset_credits(
     }
 
     parse_codex_reset_credits(&json)
+}
+
+async fn fetch_codex_reset_credits(
+    deps: &CodexCallDeps<'_>,
+    ctx: &mut AccountCodexContext,
+    cancel: &CancellationToken,
+) -> Result<(Vec<CodexResetCredit>, u32)> {
+    let resp =
+        call_codex_with_refresh(deps, ctx, cancel, build_codex_reset_credits_request).await?;
+    parse_reset_credits_response(resp).await
 }
 
 pub async fn list_codex_account_resets(
@@ -308,4 +333,126 @@ pub async fn redeem_codex_account_reset(
         outcome: outcome.as_str().to_string(),
         message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn call_codex_with_refresh_retries_once_on_401_and_403_and_parses_200() {
+        for reject_status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_handler = Arc::clone(&calls);
+            let app = Router::new().route(
+                "/resets",
+                get(move |headers: HeaderMap| {
+                    let calls = Arc::clone(&calls_handler);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth == "Bearer fresh-token" {
+                            (
+                                StatusCode::OK,
+                                r#"{"credits":[{"id":"c-1","status":"available"}],"available_count":1}"#,
+                            )
+                        } else {
+                            (reject_status, r#"{"error":"expired"}"#)
+                        }
+                    }
+                }),
+            );
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let client = UpstreamClient::new();
+            let cancel = CancellationToken::new();
+            let mut ctx = AccountCodexContext {
+                access_token: "stale-token".into(),
+                refresh_token: Some("rt-123".into()),
+                provider_specific: None,
+            };
+            let refresh_calls = Arc::new(AtomicUsize::new(0));
+            let rc = Arc::clone(&refresh_calls);
+
+            let resp = call_codex_with_refresh_using(
+                &client,
+                &mut ctx,
+                &cancel,
+                |token, _| {
+                    let mut req =
+                        UpstreamRequest::get(format!("http://{addr}/resets")).with_bearer(token);
+                    req.allow_loopback = true;
+                    req
+                },
+                |rt| {
+                    assert_eq!(rt, "rt-123");
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    async { Ok("fresh-token".to_string()) }
+                },
+            )
+            .await
+            .expect("call_codex_with_refresh_using");
+
+            let (credits, available) = parse_reset_credits_response(resp)
+                .await
+                .expect("parsed 200 after retry");
+            assert_eq!(available, 1);
+            assert_eq!(credits[0].id, "c-1");
+            assert_eq!(ctx.access_token, "fresh-token");
+            assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_reset_credits_response_propagates_non_2xx_upstream_error() {
+        let app = Router::new().route(
+            "/err",
+            get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"boom"}"#) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = UpstreamClient::new();
+        let cancel = CancellationToken::new();
+        let mut ctx = AccountCodexContext {
+            access_token: "tok".into(),
+            refresh_token: None,
+            provider_specific: None,
+        };
+        let resp = call_codex_with_refresh_using(
+            &client,
+            &mut ctx,
+            &cancel,
+            |token, _| {
+                let mut req = UpstreamRequest::get(format!("http://{addr}/err")).with_bearer(token);
+                req.allow_loopback = true;
+                req
+            },
+            |_| async { panic!("must not refresh on 500") },
+        )
+        .await
+        .expect("http response");
+
+        let err = parse_reset_credits_response(resp)
+            .await
+            .expect_err("500 must map to error");
+        assert_eq!(err.http_status(), 500);
+    }
 }

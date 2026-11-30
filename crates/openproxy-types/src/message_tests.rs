@@ -258,3 +258,54 @@ mod stop_tests {
         assert_eq!(req_null.stop, None);
     }
 }
+
+#[test]
+fn test_is_media_content_part_all_variants_and_text_extraction_contract() {
+    let media_types = [
+        "image_url",
+        "input_image",
+        "image",
+        "input_audio",
+        "audio",
+        "input_video",
+        "video_url",
+        "video",
+        "file",
+        "input_file",
+        "document",
+    ];
+    for ty in media_types {
+        let part = json!({ "type": ty, "data": "base64payload..." });
+        assert!(
+            is_media_content_part(&part),
+            "expected type '{ty}' to be recognized as media"
+        );
+        assert_eq!(
+            extract_content_part_text(&part),
+            "",
+            "media part '{ty}' must extract as empty string so base64 does not inflate tokens"
+        );
+    }
+
+    // Typeless key-presence fallback
+    for key in ["image_url", "video_url", "input_audio", "file"] {
+        let part = json!({ key: { "url": "data:application/octet-stream;base64,AAAA" } });
+        assert!(
+            is_media_content_part(&part),
+            "expected typeless object with key '{key}' to be recognized as media"
+        );
+        assert_eq!(extract_content_part_text(&part), "");
+    }
+
+    // Negative cases: plain text, unknown object, JSON primitives
+    let text_part = json!({ "type": "text", "text": "hello world" });
+    assert!(!is_media_content_part(&text_part));
+    assert_eq!(extract_content_part_text(&text_part), "hello world");
+
+    let unknown_obj = json!({ "type": "custom_widget", "foo": "bar" });
+    assert!(!is_media_content_part(&unknown_obj));
+    assert!(!is_media_content_part(&json!("raw string")));
+    assert!(!is_media_content_part(&json!(42)));
+    assert!(!is_media_content_part(&json!(null)));
+    assert!(!is_media_content_part(&json!([])));
+}

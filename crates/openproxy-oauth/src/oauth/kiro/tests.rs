@@ -147,8 +147,13 @@ fn region_validation_blocks_url_authority_and_path_injection() {
     );
 }
 
+static PENDING_CLIENTS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn concurrent_device_codes_keep_isolated_oidc_clients() {
+    let _guard = PENDING_CLIENTS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dev_a = "kiro-device-code-concurrent-A";
     let dev_b = "kiro-device-code-concurrent-B";
 
@@ -174,4 +179,58 @@ fn concurrent_device_codes_keep_isolated_oidc_clients() {
         take_client_for_device(dev_b),
         Some(("cid-B".to_string(), "csec-B".to_string()))
     );
+}
+
+#[test]
+fn read_profile_meta_sanitizes_malicious_stored_region_in_sqlite() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute(
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, oauth_provider_specific TEXT)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO accounts (id, oauth_provider_specific) VALUES (1, '{"client_id":"cid","client_secret":"cs","region":"us-east-1.attacker.tld#"}')"#,
+        [],
+    )
+    .unwrap();
+
+    let meta = read_profile_meta(&conn, AccountId(1)).unwrap().unwrap();
+    assert_eq!(
+        meta.region, DEFAULT_REGION,
+        "malicious stored region must be sanitized to DEFAULT_REGION"
+    );
+    assert_eq!(
+        kiro_oidc_base_url(Some(&meta.region)),
+        "https://oidc.us-east-1.amazonaws.com"
+    );
+}
+
+#[test]
+fn pending_kiro_clients_respects_max_capacity_bound() {
+    let _guard = PENDING_CLIENTS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    PENDING_KIRO_CLIENTS.clear();
+
+    let total = MAX_PENDING_KIRO_CLIENTS + 16;
+    for i in 0..total {
+        store_client_for_device(
+            &format!("cap-dev-{i}"),
+            format!("cid-{i}"),
+            format!("csec-{i}"),
+        );
+    }
+
+    assert!(
+        PENDING_KIRO_CLIENTS.len() <= MAX_PENDING_KIRO_CLIENTS,
+        "map size {} exceeded MAX_PENDING_KIRO_CLIENTS ({MAX_PENDING_KIRO_CLIENTS})",
+        PENDING_KIRO_CLIENTS.len()
+    );
+    let newest = format!("cap-dev-{}", total - 1);
+    assert_eq!(
+        peek_client_for_device(&newest),
+        Some((format!("cid-{}", total - 1), format!("csec-{}", total - 1)))
+    );
+    PENDING_KIRO_CLIENTS.clear();
 }

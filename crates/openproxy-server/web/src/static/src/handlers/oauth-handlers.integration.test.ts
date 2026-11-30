@@ -83,4 +83,23 @@ describe("OAuthLogin.pkcePopup integration", () => {
 
     await rejectionExpectation;
   });
+
+  it("rejects javascript: and non-loopback http: authorization URLs without calling window.open", async () => {
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(window);
+    const badUrls = [
+      "javascript:alert(1)",
+      "http://evil.example.com/oauth/authorize",
+      "http://localhost.evil.com/oauth/authorize",
+    ];
+    for (const badUrl of badUrls) {
+      await expect(
+        OAuthLogin.pkcePopup("github", {
+          authorization_url: badUrl,
+          redirect_uri: "http://localhost:8080/callback",
+          code_verifier: "verifier",
+        }),
+      ).rejects.toThrow("Invalid OAuth authorization URL");
+    }
+    expect(openSpy).not.toHaveBeenCalled();
+  });
 });

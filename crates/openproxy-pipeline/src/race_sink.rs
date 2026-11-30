@@ -519,4 +519,82 @@ mod tests {
         assert!(h0.claim_result());
         assert!(!h1.claim_result());
     }
+
+    #[cfg(feature = "payments")]
+    async fn make_failing_credit_guard() -> Arc<crate::credit_budget::CreditStreamGuard> {
+        let (_pool, conn_arc, _path) = crate::test_utils::fresh_pool();
+        let key_id = {
+            let conn = conn_arc.lock();
+            let kid = crate::test_utils::seed_test_api_key(&conn);
+            conn.execute(
+                "INSERT INTO credit_transactions (api_key_id, kind, amount_units, remaining_units) \
+                 VALUES (?1, 'grant', 1000000, 1000000)",
+                rusqlite::params![kid.0],
+            )
+            .expect("seed credit grant");
+            kid
+        };
+        let (mut req, _rx) = crate::test_utils::make_request(openproxy_types::ids::ComboId(1));
+        req.api_key_id = Some(key_id);
+        let combo = openproxy_types::combos::Combo {
+            id: openproxy_types::ids::ComboId(1),
+            name: "prepaid-test".into(),
+            ..Default::default()
+        };
+        let target = openproxy_types::combos::ComboTarget {
+            id: openproxy_types::ids::ComboTargetId(1),
+            combo_id: openproxy_types::ids::ComboId(1),
+            provider_id: openproxy_types::ids::ProviderId::new("openai"),
+            ..Default::default()
+        };
+        let model = openproxy_types::models::Model {
+            row_id: openproxy_types::ids::ModelRowId(1),
+            provider_id: openproxy_types::ids::ProviderId::new("openai"),
+            model_id: openproxy_types::ids::ModelId::new("gpt-4o"),
+            ..Default::default()
+        };
+        // No open reservation intent exists in SQLite for req.request_id, so
+        // every checkpoint attempt fails with "intent is no longer open".
+        crate::credit_budget::stream_guard(conn_arc, &req, &combo, &target, &model, 128)
+            .await
+            .expect("stream_guard query succeeds")
+            .expect("credit-based key must produce CreditStreamGuard")
+    }
+
+    #[cfg(feature = "payments")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn checkpoint_delivered_frame_and_flush_fail_closed_when_checkpoint_errors() {
+        let sse_delta = bytes::Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"billable text\"}}]}\n\n",
+        );
+
+        // 1. DirectSink: first frame fails closed with DeliveryNotRecorded (reserved_units == 0).
+        let (tx, _rx) = mpsc::channel(4);
+        let direct = StreamSink::direct(tx);
+        let guard_direct = make_failing_credit_guard().await;
+        direct.attach_delivery_guard(Arc::clone(&guard_direct));
+        assert_eq!(
+            direct.send(sse_delta.clone()).await,
+            Err(StreamSinkError::DeliveryNotRecorded)
+        );
+        assert_eq!(
+            direct.flush_delivery().await,
+            Err(StreamSinkError::DeliveryNotRecorded)
+        );
+
+        // 2. RaceSinkHandle: winning lane also fails closed with DeliveryNotRecorded.
+        let (tx_race, _rx_race) = mpsc::channel(4);
+        let (race_sink, _tokens) = RaceSink::new(tx_race, 2);
+        let lane0 = StreamSink::Race(race_sink.handle(0));
+        let guard_race = make_failing_credit_guard().await;
+        lane0.attach_delivery_guard(guard_race);
+        assert_eq!(
+            lane0.send(sse_delta).await,
+            Err(StreamSinkError::DeliveryNotRecorded)
+        );
+        assert_eq!(
+            lane0.flush_delivery().await,
+            Err(StreamSinkError::DeliveryNotRecorded)
+        );
+    }
 }

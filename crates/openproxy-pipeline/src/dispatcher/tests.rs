@@ -423,3 +423,214 @@ fn test_translate_openai_body_invalid_field_outside_usage_still_fails() {
         "the failure must keep the strict-parse context, got: {err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unary_race_cancelled_records_client_response_zero() {
+    let (_pool, conn_arc, _path) = fresh_pool();
+    let provider_id = "unary-race-cr";
+    seed_stream_provider(&conn_arc, provider_id, "https://example.com");
+    let (_pid, model, target, combo) = make_stream_test_entities(provider_id, "g-2.5");
+    let mut dispatcher = build_dispatcher_for_stream_test(std::sync::Arc::clone(&conn_arc));
+    let (job_tx, mut job_rx) = tokio::sync::mpsc::channel(16);
+    dispatcher.tracker.background_tx = job_tx;
+
+    let mut req = make_stream_pipeline_request("g-2.5", false, None);
+    req.race_cancelled = true;
+    let request_id = req.request_id.to_string();
+
+    let started = std::time::Instant::now();
+    let dctx = DispatchContext {
+        attempt: 1,
+        race_size: 2,
+        started,
+        model: &model,
+        proxy_url: None,
+        proxy_status: None,
+    };
+    let timeouts =
+        crate::timeouts::Timeouts::from_config(&openproxy_types::config::TimeoutsConfig::default());
+    let params = super::types::DispatchParams {
+        target: &target,
+        combo: &combo,
+        req,
+        model: &model,
+        target_format: openproxy_types::TargetFormat::Openai,
+        url: "https://example.com/v1/chat/completions",
+        headers: &[],
+        body_bytes: bytes::Bytes::from_static(b"{}"),
+        resolved_timeouts: &timeouts,
+        started,
+        attempt: 1,
+        race_size: 2,
+        trace_id: "trace-unary-race-cr".into(),
+        is_streaming: false,
+        allow_loopback: false,
+    };
+    let openai_response = openproxy_types::OpenAIResponse {
+        id: "chatcmpl-race-loser".into(),
+        object: "chat.completion".into(),
+        created: 1_700_000_000,
+        model: "g-2.5".into(),
+        choices: vec![openproxy_types::OpenAIChoice {
+            index: 0,
+            message: openproxy_types::OpenAIMessage {
+                role: "assistant".into(),
+                content: Some(serde_json::Value::String("hello".into())),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+                extra: Default::default(),
+            },
+            finish_reason: Some("stop".into()),
+        }],
+        usage: Some(openproxy_types::OpenAIUsage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+            prompt_tokens_details: None,
+        }),
+    };
+    let args = super::types::NonStreamingSuccessArgs {
+        status_code: 200,
+        connect_and_send_ms: 5,
+        ttft_ms: 8,
+        response_headers: None,
+        response_body_raw: serde_json::to_value(&openai_response).unwrap(),
+        recorded_usage: openai_response.usage.clone(),
+        openai_response,
+        usage_fill: super::translation::UsageFill::default(),
+    };
+
+    let res = dispatcher
+        .record_non_streaming_success(params, &dctx, args)
+        .await;
+    assert!(res.error.is_none());
+
+    while let Ok(job) = job_rx.try_recv() {
+        crate::worker::process_job(&conn_arc, job).expect("usage job must persist");
+    }
+    let client_response: i64 = conn_arc
+        .lock()
+        .query_row(
+            "SELECT client_response FROM usage WHERE request_id = ?1",
+            rusqlite::params![request_id],
+            |r| r.get(0),
+        )
+        .expect("usage row inserted");
+    assert_eq!(
+        client_response, 0,
+        "racing unary lane must not set client_response=1 at insert time"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unary_dispatch_returns_race_lost_when_race_sink_already_claimed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"id":"c1","object":"chat.completion","created":1,"model":"g-2.5","choices":[{"index":0,"message":{"role":"assistant","content":"late loser"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (_pool, conn_arc, _path) = fresh_pool();
+    let provider_id = "unary-race-lost";
+    let url = format!("http://{addr}/v1/chat/completions");
+    seed_stream_provider(&conn_arc, provider_id, &url);
+    let (_pid, model, target, combo) = make_stream_test_entities(provider_id, "g-2.5");
+    let mut dispatcher = build_dispatcher_for_stream_test(std::sync::Arc::clone(&conn_arc));
+    let (job_tx, mut job_rx) = tokio::sync::mpsc::channel(16);
+    dispatcher.tracker.background_tx = job_tx;
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let (race_sink, _tokens) = crate::race_sink::RaceSink::new(tx, 2);
+    // Lane 0 wins first.
+    race_sink
+        .handle(0)
+        .send(bytes::Bytes::from_static(b"winner-frame"))
+        .await
+        .expect("winner claim");
+
+    let mut req = make_stream_pipeline_request(
+        "g-2.5",
+        false,
+        Some(crate::race_sink::StreamSink::Race(race_sink.handle(1))),
+    );
+    req.race_cancelled = true;
+    let request_id = req.request_id.to_string();
+
+    let started = std::time::Instant::now();
+    let dctx = DispatchContext {
+        attempt: 1,
+        race_size: 2,
+        started,
+        model: &model,
+        proxy_url: None,
+        proxy_status: None,
+    };
+    let timeouts =
+        crate::timeouts::Timeouts::from_config(&openproxy_types::config::TimeoutsConfig::default());
+    let mut upstream_request = openproxy_adapters::upstream::UpstreamRequest::post_json(
+        url.clone(),
+        bytes::Bytes::from_static(b"{}"),
+    );
+    upstream_request.allow_loopback = true;
+
+    let params = super::types::DispatchParams {
+        target: &target,
+        combo: &combo,
+        req,
+        model: &model,
+        target_format: openproxy_types::TargetFormat::Openai,
+        url: &url,
+        headers: &[],
+        body_bytes: bytes::Bytes::from_static(b"{}"),
+        resolved_timeouts: &timeouts,
+        started,
+        attempt: 1,
+        race_size: 2,
+        trace_id: "trace-unary-race-lost".into(),
+        is_streaming: false,
+        allow_loopback: true,
+    };
+
+    let res = dispatcher
+        .dispatch_upstream_non_streaming(params, dctx, upstream_request)
+        .await;
+    let _ = server.await;
+
+    assert!(
+        matches!(res.error, Some(openproxy_types::error::CoreError::RaceLost)),
+        "losing unary lane must return RaceLost when RaceSink rejects emit, got {:?}",
+        res.error
+    );
+    while let Ok(job) = job_rx.try_recv() {
+        crate::worker::process_job(&conn_arc, job).expect("usage job must persist");
+    }
+    let client_response: i64 = conn_arc
+        .lock()
+        .query_row(
+            "SELECT client_response FROM usage WHERE request_id = ?1",
+            rusqlite::params![request_id],
+            |r| r.get(0),
+        )
+        .expect("usage row inserted");
+    assert_eq!(client_response, 0);
+}

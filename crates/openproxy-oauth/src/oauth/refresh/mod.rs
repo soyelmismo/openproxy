@@ -535,4 +535,68 @@ mod tests {
             "distinct AccountIds must get independent refresh mutexes"
         );
     }
+
+    #[tokio::test]
+    async fn persist_discovered_cli_token_encrypts_in_sqlite_and_maps_token_response() {
+        let conn = openproxy_db::testing::open_in_memory();
+        conn.execute(
+            "INSERT OR IGNORE INTO providers (id, name, base_url, auth_type, format)              VALUES ('claude-code', 'Claude Code', 'https://api.anthropic.com', 'oauth', 'anthropic')",
+            [],
+        )
+        .unwrap();
+
+        let master_key = openproxy_db::secrets::MasterKey::generate().unwrap();
+        let account_id = openproxy_db::accounts::create(
+            &conn,
+            &openproxy_types::ids::ProviderId::new("claude-code"),
+            None,
+            &master_key,
+            Some("cli-sync-test"),
+            0,
+            None,
+        )
+        .unwrap();
+        let shared = Arc::new(parking_lot::Mutex::new(conn));
+
+        let discovered = crate::account_scanner::DiscoveredAccount {
+            provider_id: "claude-code".to_string(),
+            label: "claude-code@alice@example.com".to_string(),
+            access_token: "sk-ant-fresh-from-disk".to_string(),
+            refresh_token: Some("rt-fresh-from-disk".to_string()),
+            email: Some("alice@example.com".to_string()),
+            source_path: std::path::PathBuf::from("/tmp/.credentials.json"),
+            oauth_provider_specific: Some(r#"{"account_uuid":"acc-7"}"#.to_string()),
+            expires_at: Some("2099-01-01T00:00:00Z".to_string()),
+        };
+
+        persist_discovered_cli_token(DbRef::Shared(&shared), account_id, &master_key, &discovered)
+            .await
+            .expect("persist discovered token");
+
+        {
+            let guard = shared.lock();
+            let stored_at =
+                openproxy_db::accounts::decrypt_access_token(&guard, account_id, &master_key)
+                    .expect("decrypt access_token");
+            let stored_rt =
+                openproxy_db::accounts::decrypt_refresh_token(&guard, account_id, &master_key)
+                    .expect("decrypt refresh_token");
+            let acc = openproxy_db::accounts::get(&guard, account_id, &master_key)
+                .expect("get account")
+                .expect("account exists");
+
+            assert_eq!(stored_at, "sk-ant-fresh-from-disk");
+            assert_eq!(stored_rt.as_deref(), Some("rt-fresh-from-disk"));
+            assert_eq!(acc.email.as_deref(), Some("alice@example.com"));
+            assert_eq!(acc.expires_at.as_deref(), Some("2099-01-01T00:00:00Z"));
+        }
+
+        let resp = discovered_to_token_response(discovered);
+        assert_eq!(resp.access_token, "sk-ant-fresh-from-disk");
+        assert_eq!(resp.refresh_token.as_deref(), Some("rt-fresh-from-disk"));
+        assert_eq!(resp.token_type, "Bearer");
+        assert_eq!(resp.expires_in, None);
+        assert_eq!(resp.scope, None);
+        assert_eq!(resp.id_token, None);
+    }
 }

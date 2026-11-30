@@ -268,3 +268,188 @@ async fn streaming_dispatch_sends_paid_key_and_reads_sse_frames() {
     );
     assert!(!captured.contains(JWT_SENTINEL));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dispatch_stage_zai_starter_depletion_falls_back_to_paid_with_cloaking() {
+    let depleted_body = r#"{"error":{"code":"quota_exhausted","message":"starter depleted"}}"#;
+    let depleted_resp: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{depleted_body}",
+            depleted_body.len()
+        )
+        .into_boxed_str(),
+    );
+    let ok_body = serde_json::json!({
+        "id": "msg_paid_fb", "type": "message", "role": "assistant", "model": STARTER_MODEL,
+        "content": [{"type": "text", "text": "paid fallback ok"}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 4}
+    })
+    .to_string();
+    let ok_resp: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ok_body}",
+            ok_body.len()
+        )
+        .into_boxed_str(),
+    );
+    let (starter_base, starter_handle) = spawn_mock(depleted_resp).await;
+    let (paid_base, paid_handle) = spawn_mock(ok_resp).await;
+
+    let pools = vec![
+        starter_pool(QuotaPoolStatus::Active, &[STARTER_MODEL]),
+        paid_pool(QuotaPoolStatus::Active),
+    ];
+    let (mut pipeline, account_id) = pipeline_with_zai_account("dispatch-fb-cloak", pools);
+    pipeline.config.adapters = Arc::new(vec![
+        openproxy_adapters::adapters::ProviderAdapterEnum::Zai(Box::new(
+            openproxy_adapters::adapters::zai::ZaiAdapter::with_base_url(&paid_base),
+        )),
+    ]);
+
+    let mut target = resolved_target(account_id, STARTER_MODEL);
+    target.target.client_profile = Some(openproxy_types::ClientProfile::ClaudeCode);
+
+    let mut prepared: ZaiPreparedRoute = prepare_zai_route(&pipeline, &target, &paid_base, None)
+        .await
+        .expect("starter route prepared");
+    assert_eq!(prepared.route.source, QuotaSource::ZcodeStarter);
+    prepared.route.url = format!("{starter_base}/v1/messages");
+
+    let (mut req, _disconnect) = crate::test_utils::make_request(ComboId(1));
+    req.api_key_id = Some(crate::test_utils::seed_test_api_key(&pipeline.conn.lock()));
+    req.stream_sink = None;
+
+    let combo = openproxy_types::combos::Combo {
+        id: ComboId(1),
+        name: "zai-fb".into(),
+        strategy: openproxy_types::combos::Strategy::Priority,
+        race_size: 1,
+        ..Default::default()
+    };
+    let mut ctx = crate::context::PipelineContext::new(req, pipeline);
+    ctx.combo = Some(combo);
+    ctx.current_target = Some(target);
+    ctx.target_format = Some(openproxy_types::TargetFormat::Anthropic);
+    ctx.is_streaming = Some(false);
+    ctx.resolved_timeouts = Some(ctx.pipeline.config.defaults);
+    ctx.body_bytes = Some(bytes::Bytes::from(
+        serde_json::json!({
+            "model": STARTER_MODEL,
+            "max_tokens": 64,
+            "system": [{
+                "type": "text",
+                "text": "x-anthropic-billing-header: cc_version=2.1.100; cc_entrypoint=cli; cch=00000;"
+            }],
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string(),
+    ));
+    ctx.zai_route = Some(prepared);
+
+    let chain = crate::pipeline_chain![crate::stages::target::DispatchStage];
+    let res = chain.execute(ctx).await.expect("dispatch stage result");
+    assert_eq!(res.status_code, 200, "fallback failed: {:?}", res.error);
+    assert!(res.error.is_none());
+
+    let starter_wire = tokio::time::timeout(std::time::Duration::from_secs(5), starter_handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        starter_wire.contains(JWT_SENTINEL),
+        "starter attempt must use starter JWT"
+    );
+
+    let paid_wire = tokio::time::timeout(std::time::Duration::from_secs(5), paid_handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        paid_wire.contains(&format!("Bearer {API_KEY_SENTINEL}")),
+        "paid fallback must authenticate with paid API key, got: {paid_wire}"
+    );
+    assert!(!paid_wire.contains(JWT_SENTINEL));
+    assert!(
+        paid_wire.to_ascii_lowercase().contains("x-app: cli"),
+        "paid fallback must apply ClaudeCode profile cloaking headers, got: {paid_wire}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dispatch_stage_masks_unrecovered_zai_depletion_when_sanitize_errors_enabled() {
+    let depleted_body = r#"{"error":{"code":"quota_exhausted","message":"secret zai quota msg"}}"#;
+    let depleted_resp: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{depleted_body}",
+            depleted_body.len()
+        )
+        .into_boxed_str(),
+    );
+    let (starter_base, starter_handle) = spawn_mock(depleted_resp).await;
+
+    // Only starter pool active (no paid pool), so fallback cannot recover.
+    let pools = vec![
+        starter_pool(QuotaPoolStatus::Active, &[STARTER_MODEL]),
+        paid_pool(QuotaPoolStatus::Absent),
+    ];
+    let (mut pipeline, account_id) = pipeline_with_zai_account("dispatch-mask-unrec", pools);
+    pipeline
+        .conn
+        .lock()
+        .execute(
+            "UPDATE providers SET sanitize_errors = 1 WHERE id = 'zai'",
+            [],
+        )
+        .unwrap();
+    pipeline.config.adapters = Arc::new(vec![
+        openproxy_adapters::adapters::ProviderAdapterEnum::Zai(Box::new(
+            openproxy_adapters::adapters::zai::ZaiAdapter::with_base_url(&starter_base),
+        )),
+    ]);
+
+    let target = resolved_target(account_id, STARTER_MODEL);
+    let mut prepared: ZaiPreparedRoute = prepare_zai_route(&pipeline, &target, &starter_base, None)
+        .await
+        .expect("starter route prepared");
+    prepared.route.url = format!("{starter_base}/v1/messages");
+
+    let (mut req, _disconnect) = crate::test_utils::make_request(ComboId(-1));
+    req.api_key_id = Some(crate::test_utils::seed_test_api_key(&pipeline.conn.lock()));
+    req.stream_sink = None;
+
+    let combo = openproxy_types::combos::Combo {
+        id: ComboId(-1),
+        name: "zai-direct".into(),
+        strategy: openproxy_types::combos::Strategy::Priority,
+        race_size: 1,
+        ..Default::default()
+    };
+    let mut ctx = crate::context::PipelineContext::new(req, pipeline);
+    ctx.combo = Some(combo);
+    ctx.current_target = Some(target);
+    ctx.target_format = Some(openproxy_types::TargetFormat::Anthropic);
+    ctx.is_streaming = Some(false);
+    ctx.resolved_timeouts = Some(ctx.pipeline.config.defaults);
+    ctx.body_bytes = Some(bytes::Bytes::from(
+        serde_json::json!({
+            "model": STARTER_MODEL,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string(),
+    ));
+    ctx.zai_route = Some(prepared);
+
+    let chain = crate::pipeline_chain![crate::stages::target::DispatchStage];
+    let res = chain.execute(ctx).await.expect("dispatch stage result");
+    assert_eq!(res.status_code, 403);
+    assert!(
+        matches!(
+            res.error,
+            Some(CoreError::MaskedUpstream { status: 502, .. })
+        ),
+        "unrecovered zai exhaustion must be masked by sanitize_errors, got: {:?}",
+        res.error
+    );
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), starter_handle).await;
+}

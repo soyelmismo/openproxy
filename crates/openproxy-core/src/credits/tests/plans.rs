@@ -244,3 +244,68 @@ fn leveraged_plan_charges_less_than_it_credits() {
         .expect("caps row");
     assert_eq!(caps.weekly_usd_cap, Some(25.0));
 }
+
+#[test]
+fn propagate_tier_to_unrestricted_clears_allowlists_and_skips_inactive_keys() {
+    let conn = test_conn();
+    let active_key = seed_key(&conn, "active-linked");
+    let inactive_key = seed_key(&conn, "inactive-linked");
+
+    let t = crate::credits::tiers::create(
+        &conn,
+        "restricted-then-open",
+        &crate::credits::TierConfig {
+            weekly_usd_cap: Some(50.0),
+            five_hour_usd_cap: Some(10.0),
+            allowed_models: Some(vec!["gpt-4o".into()]),
+            allowed_providers: Some(vec!["openai".into()]),
+            allowed_combos: None,
+            only_whitelisted: Some(true),
+        },
+        &plan(10.0, 10.0, 30),
+    )
+    .expect("create tier");
+
+    // Link both keys and apply the restricted tier.
+    let cfg = crate::credits::tiers::tier_own_config(&t);
+    crate::credits::tiers::apply_to_key_forced(&conn, active_key, &cfg).expect("apply active");
+    crate::credits::tiers::set_key_tier(&conn, active_key, Some(t.id)).expect("link active");
+    crate::credits::tiers::apply_to_key_forced(&conn, inactive_key, &cfg).expect("apply inactive");
+    crate::credits::tiers::set_key_tier(&conn, inactive_key, Some(t.id)).expect("link inactive");
+    crate::api_keys::crud::revoke(&conn, inactive_key).expect("revoke inactive");
+
+    // Edit the tier to become completely unrestricted (no caps, no allowlists).
+    let unrestricted = crate::credits::TierConfig::default();
+    crate::credits::tiers::update(&conn, t.id, None, Some(&unrestricted), None, None)
+        .expect("update tier to unrestricted");
+
+    // Active key must have allowlists, strict gate, and caps cleared.
+    let (am, ap, ac, ow): (Option<String>, Option<String>, Option<String>, i64) = conn
+        .query_row(
+            "SELECT allowed_models_json, allowed_providers_json, allowed_combos_json, only_whitelisted
+             FROM api_keys WHERE id = ?1",
+            [active_key.0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("active key row");
+    assert_eq!(am, None);
+    assert_eq!(ap, None);
+    assert_eq!(ac, None);
+    assert_eq!(ow, 0);
+    let active_caps = crate::api_key_quotas::get_caps(&conn, active_key)
+        .expect("caps")
+        .expect("caps row");
+    assert_eq!(active_caps.weekly_usd_cap, None);
+    assert_eq!(active_caps.five_hour_usd_cap, None);
+
+    // Inactive/revoked key must remain untouched.
+    let (in_am, in_ow): (Option<String>, i64) = conn
+        .query_row(
+            "SELECT allowed_models_json, only_whitelisted FROM api_keys WHERE id = ?1",
+            [inactive_key.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("inactive key row");
+    assert_eq!(in_am.as_deref(), Some(r#"["gpt-4o"]"#));
+    assert_eq!(in_ow, 1);
+}

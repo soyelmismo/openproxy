@@ -525,6 +525,7 @@ pub(crate) fn source_step(
 }
 
 /// Outcome of a single conditional HTTP acquisition step.
+#[derive(Debug)]
 pub(crate) enum ConditionalFetch {
     /// The server returned `304` (with intact cached bytes) or `2xx` with bytes
     /// identical to the cached entry.

@@ -190,6 +190,25 @@ impl PipelineStage for DispatchStage {
         update_predictive_limiter_on_result(&ctx.pipeline, target, &result);
         update_account_rate_limited_until_on_result(&ctx.pipeline, target, &result);
 
+        // If Z.ai starter/entitlement exhaustion survived `client_result_error`
+        // for fallback inspection and was not recovered, enforce per-provider
+        // `sanitize_errors` before leaving DispatchStage so raw upstream
+        // payloads never leak when combo-level masking is off or direct-routed.
+        if zai_route.is_some()
+            && let Some(ref error) = result.error
+            && openproxy_adapters::adapters::zai::is_zcode_entitlement_exhaustion(error)
+        {
+            result.error = Some(
+                crate::usage_tracker::mask_provider_error_if_enabled(
+                    std::sync::Arc::clone(&ctx.pipeline.conn),
+                    combo.id,
+                    &target.provider_id,
+                    error,
+                )
+                .await,
+            );
+        }
+
         Ok(result)
     }
 }

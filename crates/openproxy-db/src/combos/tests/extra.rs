@@ -493,3 +493,75 @@ fn combo_pricing_schedule_persists_clones_and_clears() {
     assert_eq!(cleared.pricing_input_per_1m, Some(1.0));
     assert_eq!(cleared.pricing_output_per_1m, Some(2.0));
 }
+
+#[test]
+fn compute_effective_max_output_tokens_handles_overrides_cycles_and_depth_limit() {
+    let (pool, _path) = fresh_pool();
+    let conn = pool.writer();
+
+    conn.execute_batch(
+        "INSERT INTO providers (id, name, base_url, auth_type, format, active) VALUES
+            ('p_out', 'Out Provider', 'https://example.com', 'none', 'openai', 1);
+         INSERT INTO models (id, provider_id, model_id, target_format, max_output_tokens, active, custom) VALUES
+            (601, 'p_out', 'model-out-16k', 'openai', 16384, 1, 0),
+            (602, 'p_out', 'model-out-64k', 'openai', 65536, 1, 0);
+         INSERT INTO combos (id, name, strategy, max_output_tokens) VALUES
+            (701, 'root', 'priority', NULL),
+            (702, 'mid', 'priority', 8192),
+            (703, 'leaf', 'priority', NULL);
+         INSERT INTO combo_targets (id, combo_id, provider_id, sub_combo_id, priority_order, active) VALUES
+            (710, 701, 'p_out', 702, 1, 1),
+            (711, 702, 'p_out', 703, 1, 1);
+         INSERT INTO combo_targets (id, combo_id, provider_id, model_row_id, priority_order, active) VALUES
+            (712, 703, 'p_out', 601, 1, 1),
+            (713, 703, 'p_out', 602, 2, 1);",
+    )
+    .unwrap();
+
+    // Leaf natural minimum is min(16384, 65536) = 16384; mid override clamps to 8192.
+    assert_eq!(
+        compute_effective_max_output_tokens(&conn, ComboId(703)).unwrap(),
+        Some(16_384)
+    );
+    assert_eq!(
+        compute_effective_max_output_tokens(&conn, ComboId(701)).unwrap(),
+        Some(8_192)
+    );
+
+    // Clearing mid override exposes natural leaf minimum through root.
+    conn.execute(
+        "UPDATE combos SET max_output_tokens = NULL WHERE id = 702",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        compute_effective_max_output_tokens(&conn, ComboId(701)).unwrap(),
+        Some(16_384)
+    );
+
+    // Cycle detection: 703 -> 701 must return Err instead of infinite recursion.
+    conn.execute(
+        "INSERT INTO combo_targets (id, combo_id, provider_id, sub_combo_id, priority_order, active) VALUES (714, 703, 'p_out', 701, 3, 1)",
+        [],
+    )
+    .unwrap();
+    let cycle_err = compute_effective_max_output_tokens(&conn, ComboId(701)).unwrap_err();
+    assert!(cycle_err.to_string().contains("cyclic combo detected"));
+
+    // Depth limit: 801 -> 802 -> 803 -> 804 -> 805 -> 806 -> 807 exceeds MAX_SUB_COMBO_DEPTH (5).
+    conn.execute_batch(
+        "INSERT INTO combos (id, name, strategy) VALUES
+            (801, 'd1', 'priority'), (802, 'd2', 'priority'), (803, 'd3', 'priority'),
+            (804, 'd4', 'priority'), (805, 'd5', 'priority'), (806, 'd6', 'priority'),
+            (807, 'd7', 'priority');
+         INSERT INTO combo_targets (id, combo_id, provider_id, sub_combo_id, priority_order, active) VALUES
+            (811, 801, 'p_out', 802, 1, 1), (812, 802, 'p_out', 803, 1, 1),
+            (813, 803, 'p_out', 804, 1, 1), (814, 804, 'p_out', 805, 1, 1),
+            (815, 805, 'p_out', 806, 1, 1), (816, 806, 'p_out', 807, 1, 1);
+         INSERT INTO combo_targets (id, combo_id, provider_id, model_row_id, priority_order, active) VALUES
+            (817, 807, 'p_out', 601, 1, 1);",
+    )
+    .unwrap();
+    let depth_err = compute_effective_max_output_tokens(&conn, ComboId(801)).unwrap_err();
+    assert!(depth_err.to_string().contains("max sub-combo depth"));
+}
