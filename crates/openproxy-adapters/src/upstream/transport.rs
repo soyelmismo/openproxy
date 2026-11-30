@@ -1,0 +1,260 @@
+//! Production and test HTTP transports for `UpstreamClient`.
+
+use std::sync::Arc;
+
+use super::client::{format_hyper_error, hyper_source_connector_error, hyper_source_phase};
+use super::connector::{
+    CALL_ALLOW_LOOPBACK, CALL_PROXY, CALL_TIMEOUTS, PhasedConnector, PhasedTimeouts,
+};
+use super::error::UpstreamError;
+use super::phases::UpstreamPhase;
+use super::request_body::RequestBody;
+use super::response::TransportBody;
+use super::upload::ObservedConnector;
+use dashmap::DashMap;
+use http::{Request, Uri};
+use hyper_util::client::legacy::Client as HyperClient;
+use hyper_util::client::legacy::connect::Connection as HyperConnection;
+
+pub(crate) trait UpstreamTransport: Send + Sync + std::fmt::Debug {
+    fn send_request(
+        &self,
+        req: Request<RequestBody>,
+        connector_timeouts: PhasedTimeouts,
+        proxy_url: Option<String>,
+        allow_loopback: bool,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<http::Response<TransportBody>, UpstreamError>>
+                + Send
+                + '_,
+        >,
+    >;
+
+    fn phase_hint(&self) -> Option<UpstreamPhase>;
+
+    fn uses_cooperative_connection(
+        &self,
+        _req: &Request<RequestBody>,
+        _proxy: Option<&str>,
+    ) -> bool {
+        false
+    }
+}
+
+/// A hyper-based HTTP client with per-phase timeouts and a per-host
+/// connection pool.
+///
+type PhasedHyperClient = HyperClient<ObservedConnector<PhasedConnector>, RequestBody>;
+
+#[derive(Debug)]
+pub(crate) struct ProductionTransport {
+    pub(crate) direct_client: PhasedHyperClient,
+    pub(crate) direct_client_loopback: PhasedHyperClient,
+    pub(crate) proxy_clients: Arc<DashMap<(String, bool), PhasedHyperClient>>,
+}
+
+impl ProductionTransport {
+    pub(crate) fn new() -> Self {
+        let build_client = || {
+            let connector = PhasedConnector::with_defaults();
+            HyperClient::builder(TaskLocalExecutor)
+                .pool_max_idle_per_host(8)
+                .pool_idle_timeout(std::time::Duration::from_secs(20))
+                .build(ObservedConnector(connector))
+        };
+        Self {
+            direct_client: build_client(),
+            direct_client_loopback: build_client(),
+            proxy_clients: Arc::new(DashMap::new()),
+        }
+    }
+
+    pub(crate) fn client_for_proxy(
+        &self,
+        proxy_url: Option<&str>,
+        allow_loopback: bool,
+    ) -> HyperClient<ObservedConnector<PhasedConnector>, RequestBody> {
+        match proxy_url {
+            None => {
+                if allow_loopback {
+                    self.direct_client_loopback.clone()
+                } else {
+                    self.direct_client.clone()
+                }
+            }
+            Some(proxy) => {
+                let key = (proxy.to_string(), allow_loopback);
+                if let Some(client) = self.proxy_clients.get(&key) {
+                    client.clone()
+                } else {
+                    let connector = PhasedConnector::with_defaults();
+                    let client = HyperClient::builder(TaskLocalExecutor)
+                        .pool_max_idle_per_host(8)
+                        .pool_idle_timeout(std::time::Duration::from_secs(20))
+                        .build(ObservedConnector(connector));
+                    if self.proxy_clients.len() >= 128 {
+                        self.proxy_clients.clear();
+                    }
+                    self.proxy_clients.insert(key, client.clone());
+                    client
+                }
+            }
+        }
+    }
+}
+
+impl UpstreamTransport for ProductionTransport {
+    fn send_request(
+        &self,
+        req: Request<RequestBody>,
+        connector_timeouts: PhasedTimeouts,
+        proxy_url: Option<String>,
+        allow_loopback: bool,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<http::Response<TransportBody>, UpstreamError>>
+                + Send
+                + '_,
+        >,
+    > {
+        let client = self.client_for_proxy(proxy_url.as_deref(), allow_loopback);
+        Box::pin(async move {
+            let fut = async move {
+                client
+                    .request(req)
+                    .await
+                    .map(|r| r.map(TransportBody::Legacy))
+                    .map_err(|e| {
+                        if let Some(up_err) = hyper_source_connector_error(&e) {
+                            return up_err;
+                        }
+                        let phase = hyper_source_phase(&e);
+                        let msg = format_hyper_error(&e);
+                        match phase {
+                            Some(p) => UpstreamError::Timeout(p),
+                            None => UpstreamError::Http(msg),
+                        }
+                    })
+            };
+            let fut = CALL_PROXY.scope(proxy_url, fut);
+            let fut = CALL_ALLOW_LOOPBACK.scope(allow_loopback, fut);
+            let fut = CALL_TIMEOUTS.scope(connector_timeouts, fut);
+            fut.await
+        })
+    }
+
+    fn phase_hint(&self) -> Option<UpstreamPhase> {
+        None
+    }
+}
+
+#[cfg(feature = "upstream-hyper")]
+pub(super) struct TestTransport<C> {
+    pub(super) hyper: HyperClient<ObservedConnector<C>, RequestBody>,
+    pub(super) phase_hint: Option<UpstreamPhase>,
+}
+
+impl<C, T> std::fmt::Debug for TestTransport<C>
+where
+    C: tower_service::Service<
+            Uri,
+            Response = T,
+            Error = Box<dyn std::error::Error + Send + Sync>,
+            Future: Send + Unpin + 'static,
+        > + Send
+        + Sync
+        + 'static,
+    T: hyper::rt::Read + hyper::rt::Write + HyperConnection + Unpin + Send + 'static,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestTransport")
+            .field("phase_hint", &self.phase_hint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C, T> UpstreamTransport for TestTransport<C>
+where
+    C: tower_service::Service<
+            Uri,
+            Response = T,
+            Error = Box<dyn std::error::Error + Send + Sync>,
+            Future: Send + Unpin + 'static,
+        > + Send
+        + Sync
+        + Clone
+        + 'static,
+    T: hyper::rt::Read + hyper::rt::Write + HyperConnection + Unpin + Send + 'static,
+{
+    fn send_request(
+        &self,
+        req: Request<RequestBody>,
+        connector_timeouts: PhasedTimeouts,
+        proxy_url: Option<String>,
+        allow_loopback: bool,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<http::Response<TransportBody>, UpstreamError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let fut = async move {
+                self.hyper
+                    .request(req)
+                    .await
+                    .map(|r| r.map(TransportBody::Legacy))
+                    .map_err(|e| {
+                        if let Some(phase) = hyper_source_phase(&e) {
+                            return UpstreamError::Timeout(phase);
+                        }
+                        if e.is_connect() {
+                            UpstreamError::Connection(e.to_string())
+                        } else {
+                            UpstreamError::Http(format_hyper_error(&e))
+                        }
+                    })
+            };
+            let fut = CALL_PROXY.scope(proxy_url, fut);
+            let fut = CALL_ALLOW_LOOPBACK.scope(allow_loopback, fut);
+            let fut = CALL_TIMEOUTS.scope(connector_timeouts, fut);
+            fut.await
+        })
+    }
+
+    fn phase_hint(&self) -> Option<UpstreamPhase> {
+        self.phase_hint
+    }
+}
+
+#[cfg(feature = "upstream-hyper")]
+#[derive(Clone)]
+struct TaskLocalExecutor;
+
+#[cfg(feature = "upstream-hyper")]
+impl<F> hyper::rt::Executor<F> for TaskLocalExecutor
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, future: F) {
+        let timeouts = CALL_TIMEOUTS.try_with(|t| *t).ok();
+        let proxy = CALL_PROXY.try_with(std::clone::Clone::clone).ok().flatten();
+
+        let fut = async move {
+            match (timeouts, proxy) {
+                (Some(t), Some(p)) => {
+                    CALL_TIMEOUTS
+                        .scope(t, CALL_PROXY.scope(Some(p), future))
+                        .await
+                }
+                (Some(t), None) => CALL_TIMEOUTS.scope(t, future).await,
+                (None, Some(p)) => CALL_PROXY.scope(Some(p), future).await,
+                (None, None) => future.await,
+            }
+        };
+        tokio::spawn(fut);
+    }
+}

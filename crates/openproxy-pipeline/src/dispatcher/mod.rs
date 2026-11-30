@@ -13,6 +13,7 @@ pub(super) mod horde;
 pub(super) mod proxy;
 pub(super) mod rotation;
 pub(super) mod stream;
+mod stream_outcomes;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]

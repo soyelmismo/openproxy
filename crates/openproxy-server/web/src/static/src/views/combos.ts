@@ -5,15 +5,12 @@ import { api } from "../state/api.js";
 import { requestUpdate } from "../state/reactive.js";
 import { createView } from "../lib/view-utils.js";
 import { showToast } from "../components/toast.js";
-import { flashButton } from "../lib/ui-utils.js";
-import { showConfirm, showPrompt } from "../lib/show-confirm.js";
 import { testAllTargets } from "../handlers/combo-handlers.js";
 import { showAddTarget } from "../handlers/combo-target-handlers/index.js";
-import { hasDraggedModel, parseDraggedModelFromEvent, setDraggedModel, type DraggedModelPayload } from "../lib/drag-model.js";
 import { icons } from "../lib/icons.js";
 import { t } from "../i18n/index.js";
-import { statusPillClass, PRIORITY_MODE_LABELS, PRIORITY_MODE_TOOLTIPS, COOLDOWN_MODE_TOOLTIPS } from "../lib/constants.js";
-import type { Combo, ComboTargetWithModel, PriorityMode, CooldownMode } from "../lib/types/api.js";
+import { statusPillClass, PRIORITY_MODE_LABELS } from "../lib/constants.js";
+import type { Combo, ComboTargetWithModel, CooldownMode } from "../lib/types/api.js";
 import {
   isSubComboExpanded,
   toggleSubCombo,
@@ -26,37 +23,92 @@ import {
 } from "./combos/subcombo-group.js";
 import { renderCombosList, loadComboHealth } from "./combos/combos-list.js";
 import { showTargetPrefixesModal } from "./combos/target-prefixes-modal.js";
-import { showPricingScheduleEditor } from "./combos/pricing-schedule-editor.js";
 import {
   loadComboTimeoutOverrides,
   renderTimeoutOverridesPanel,
 } from "./combos/timeout-overrides-panel.js";
-import { parsePricingSchedule, resolvePricing } from "../lib/pricing-schedule.js";
 import { renderClientProfileSelect } from "../components/client-profile-select.js";
 import type { ClientProfile } from "../lib/types/client-profile.js";
 
-const PARAM_TOOLTIPS = {
-  exploration_rate: "Probability (0.0–1.0) of trying a different target instead of the best-known one. 0.1 = 10% exploration. The exploration is priority-weighted: targets positioned first in the combo are more likely to be explored. Higher exploration rates discover alternatives faster but may pick suboptimal targets.",
-  base_secs: "Initial cooldown duration in seconds. For exponential mode, this is multiplied by factor^(failures-1).",
-  factor: "Multiplier applied to the cooldown after each failure. 2 = doubling.",
-  max_secs: "Maximum cooldown duration in seconds. The exponential growth is capped at this value.",
-  window_secs: "How far back to look at usage data for the selection algorithm. 3600 = 1 hour.",
-  weight: "Relative weight for weighted random selection. Higher = more likely to be selected. Default 1.",
-};
-
-const priorityModeOf = (c: Combo): PriorityMode => (c.priority_mode ?? "strict") as PriorityMode;
-const cooldownModeOf = (c: Combo): CooldownMode => (c.cooldown_mode ?? "flat") as CooldownMode;
-
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M";
-  return n >= 1_000 ? (n / 1_000).toFixed(0) + "k" : String(n);
-}
-
+import {
+  PARAM_TOOLTIPS,
+  priorityModeOf,
+  cooldownModeOf,
+  formatTokens,
+  renderPricingBar,
+  renderPricingSchedulePanel,
+  renderPriorityModeBar,
+  renderPriorityModeParams,
+  renderCooldownBar,
+  renderCooldownParams,
+  renderModalityGateBar,
+  renderSanitizeResponseBar,
+  type ComboSettingsBarDeps,
+} from "./combos/combo-settings-bars.js";
+import { createComboDnd } from "./combos/combo-dnd.js";
+import { createComboActions } from "./combos/combo-actions.js";
 let detailComboId: number | null = null;
 let detailCombo: Combo | null = null;
 let detailTargets: ComboTargetWithModel[] = [];
 let openAccountMenuTargetId: number | null = null;
 let openAccountMenuPos: { top: number; left: number } | null = null;
+
+const settingsBarDeps: ComboSettingsBarDeps = {
+  getDetailComboId: () => detailComboId,
+  patchCombo,
+  onNumInput,
+  onFloatInput,
+  patchComboPricingFromBar,
+  refreshComboDetail,
+};
+
+const {
+  orderedTargets,
+  clearTargetGesture,
+  executeTargetReorder,
+  onTouchStartHandle,
+  onTouchMoveHandle,
+  onTouchEndHandle,
+  onTargetDragStart,
+  onTargetDragOver,
+  onTargetDragLeave,
+  onTargetDrop,
+  onEmptyTargetsDragOver,
+  onEmptyTargetsDragLeave,
+  onEmptyTargetsDrop,
+} = createComboDnd({
+  getDetailComboId: () => detailComboId,
+  getDetailTargets: () => detailTargets,
+  setDetailTargets: (targets) => { detailTargets = targets; },
+  refreshComboDetail,
+});
+
+const {
+  onRenameCombo,
+  onDeleteCombo,
+  onCloneCombo,
+  onToggleTargetActive,
+  onDeleteTarget,
+  onChangePriority,
+  onResetCooldown,
+  onTestTarget,
+} = createComboActions({
+  getDetailComboId: () => detailComboId,
+  getDetailCombo: () => detailCombo,
+  getDetailTargets: () => detailTargets,
+  clearDetailSelection: () => {
+    detailComboId = null;
+    detailCombo = null;
+    detailTargets = [];
+  },
+  setDetailComboId: (id: number) => {
+    detailComboId = id;
+  },
+  setDetailTargets: (targets) => { detailTargets = targets; },
+  orderedTargets,
+  executeTargetReorder,
+  refreshComboDetail,
+});
 
 async function patchCombo(id: number, body: Record<string, unknown>): Promise<void> {
   try {
@@ -142,567 +194,6 @@ async function patchComboPricingFromBar(bar: HTMLElement | null): Promise<void> 
   });
 }
 
-/** Combo list price. When both rates are set, every request routed through the
- *  combo bills at them — member model prices (often missing entirely) never
- *  enter the bill. The cached-input rate is optional and priced in dollars;
- *  blank bills cache reads at the input rate. Blank both base fields to inherit
- *  again. */
-function renderPricingBar(combo: Combo): TemplateResult {
-  const hasPrice = combo.pricing_input_per_1m != null && combo.pricing_output_per_1m != null;
-  const rate = (v: number | null | undefined): string => (v != null ? String(v) : "");
-  return html`<div class="combo-settings-bar combo-settings-field combo-pricing-bar">
-    <span class="combo-field-label"><abbr title=${t("combos.detail.pricing_hint")}>${t("combos.detail.pricing")}</abbr></span>
-    <label class="combo-field-subfield">
-      <abbr title="USD per 1M input tokens">${t("combos.detail.pricing_in")}</abbr>
-      <input type="number" min="0" step="0.0001" data-rate="input" class="cw-input"
-        .value=${rate(combo.pricing_input_per_1m)}
-        placeholder=${t("combos.detail.pricing_inherit")}
-        @change=${(e: Event) => void patchComboPricingFromBar((e.target as HTMLElement).closest(".combo-pricing-bar"))}>
-    </label>
-    <label class="combo-field-subfield">
-      <abbr title="USD per 1M output tokens">${t("combos.detail.pricing_out")}</abbr>
-      <input type="number" min="0" step="0.0001" data-rate="output" class="cw-input"
-        .value=${rate(combo.pricing_output_per_1m)}
-        placeholder=${t("combos.detail.pricing_inherit")}
-        @change=${(e: Event) => void patchComboPricingFromBar((e.target as HTMLElement).closest(".combo-pricing-bar"))}>
-    </label>
-    <label class="combo-field-subfield">
-      <abbr title=${t("combos.detail.pricing_cached_hint")}>${t("combos.detail.pricing_cached")}</abbr>
-      <input type="number" min="0" step="0.0001" data-rate="cached" class="cw-input"
-        .value=${rate(combo.pricing_cached_per_1m)}
-        placeholder=${t("combos.detail.pricing_cached_default")}
-        @change=${(e: Event) => void patchComboPricingFromBar((e.target as HTMLElement).closest(".combo-pricing-bar"))}>
-    </label>
-    ${hasPrice ? html`<span class="muted">${t("combos.detail.pricing_own")}</span>` : html`<span class="muted">${t("combos.detail.pricing_inherit")}</span>`}
-  </div>`;
-}
-
-function fmtRate(n: number): string {
-  if (n === 0) return "$0";
-  if (n < 0.01) return `$${n.toFixed(4)}`;
-  if (n < 1) return `$${n.toFixed(3)}`;
-  return `$${n.toFixed(2)}`;
-}
-
-function fmtRemaining(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  const days = Math.floor(total / 86_400);
-  const hours = Math.floor((total % 86_400) / 3_600);
-  const minutes = Math.floor((total % 3_600) / 60);
-  const seconds = total % 60;
-  const pad = (n: number): string => String(n).padStart(2, "0");
-  if (days > 0) return `${days}d ${pad(hours)}:${pad(minutes)}`;
-  return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
-}
-
-/** Status + entry point for the peak/off-peak schedule. Invalid stored
- *  schedules are surfaced as unavailable — never silently rendered as the
- *  flat price, which would hide a billing misconfiguration. */
-function renderPricingSchedulePanel(combo: Combo): TemplateResult {
-  const open = (): void =>
-    showPricingScheduleEditor({ combo, onSaved: () => void refreshComboDetail() });
-  const parsed = parsePricingSchedule(combo.pricing_schedule);
-
-  if (parsed.status === "invalid") {
-    return html`<div class="combo-schedule-panel is-invalid">
-      <span class="combo-schedule-label">${t("combos.detail.pricing_schedule")}</span>
-      <span class="combo-schedule-warn">Schedule unavailable: ${parsed.reason ?? "invalid value"}</span>
-      <button type="button" class="small" @click=${open}>Fix schedule</button>
-    </div>`;
-  }
-
-  if (!parsed.schedule) {
-    return html`<div class="combo-schedule-panel">
-      <span class="combo-schedule-label">${t("combos.detail.pricing_schedule")}</span>
-      <span class="muted">No peak/off-peak schedule — flat price.</span>
-      <button type="button" class="small" @click=${open}>Add schedule</button>
-    </div>`;
-  }
-
-  const now = Date.now();
-  const resolved = resolvePricing(parsed.schedule, now);
-  const remaining = resolved.nextTransitionMs != null
-    ? fmtRemaining(resolved.nextTransitionMs - now)
-    : null;
-  return html`<div class="combo-schedule-panel">
-    <span class="combo-schedule-label">${t("combos.detail.pricing_schedule")}</span>
-    <span class="combo-band-pill ${resolved.band === "peak" ? "is-peak" : "is-offpeak"}">
-      ${resolved.band === "peak" ? "peak now" : "off-peak now"}
-    </span>
-    <span class="muted">
-      ${fmtRate(resolved.rates.input_per_1m)} in / ${fmtRate(resolved.rates.output_per_1m)} out per 1M UTC
-    </span>
-    ${remaining && resolved.nextBand
-      ? html`<span class="muted">→ ${resolved.nextBand === "peak" ? "peak" : "off-peak"} in ${remaining}</span>`
-      : html`<span class="muted">no transition</span>`}
-    <button type="button" class="small" @click=${open}>Edit schedule</button>
-  </div>`;
-}
-
-async function onRenameCombo(): Promise<void> {
-  if (!detailCombo || !detailComboId) return;
-  const currentName = detailCombo.name;
-  const newName = await showPrompt(
-    t("combos.detail.rename_title", { defaultValue: "Rename combo" }),
-    t("combos.detail.rename_prompt", { defaultValue: "New combo name:" }),
-    currentName
-  );
-  if (!newName || newName === currentName) return;
-  try {
-    await api("/combos/" + detailComboId, {
-      method: "PATCH",
-      body: JSON.stringify({ name: newName }),
-    });
-    detailCombo.name = newName;
-    const item = (state.combos || []).find((c) => c.id === detailComboId);
-    if (item) item.name = newName;
-    showToast(t("combos.detail.renamed_toast", { name: newName, defaultValue: `Combo renamed to "${newName}"` }), "success");
-    requestUpdate();
-  } catch (err: unknown) {
-    showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error");
-  }
-}
-
-async function onDeleteCombo(): Promise<void> {
-  if (!detailComboId || !(await showConfirm({ title: t("combos.confirm.delete_title"), message: t("combos.confirm.delete_message", { name: detailCombo?.name ?? String(detailComboId) }), danger: true, confirmLabel: t("combos.confirm.delete_btn") }))) return;
-  try { await api(`/combos/${detailComboId}`, { method: "DELETE" }); location.hash = "#/combos"; }
-  catch (err: unknown) { showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error"); }
-}
-
-async function onCloneCombo(): Promise<void> {
-  if (!detailComboId) return;
-  try {
-    const res = await api(`/combos/${detailComboId}/clone`, {
-      method: "POST",
-      body: JSON.stringify({}),
-    }) as { id: number };
-    showToast(`Cloned combo "${detailCombo?.name || detailComboId}"`, "success");
-    location.hash = `#/combos/${res.id}`;
-  } catch (err: unknown) {
-    showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error");
-  }
-}
-
-async function onToggleTargetActive(targetId: number, currentActive: boolean): Promise<void> {
-  try {
-    await api(`/combos/${detailComboId}/targets/${targetId}`, { method: "PATCH", body: JSON.stringify({ active: !currentActive }) });
-    const tgt = detailTargets.find((t) => t.id === targetId);
-    if (tgt) tgt.active = !currentActive;
-    requestUpdate();
-  } catch (err: unknown) { showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error"); }
-}
-
-async function onDeleteTarget(targetId: number): Promise<void> {
-  if (!(await showConfirm({ title: t("combos.confirm.remove_title"), message: t("combos.confirm.remove_message"), danger: true, confirmLabel: t("combos.confirm.remove_btn") }))) return;
-  try {
-    await api(`/combos/${detailComboId}/targets/${targetId}`, { method: "DELETE" });
-    detailTargets = detailTargets.filter((t) => t.id !== targetId);
-    requestUpdate();
-  } catch (err: unknown) { showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error"); }
-}
-
-function onChangePriority(targetId: number, delta: number): void {
-  const ordered = orderedTargets();
-  const from = ordered.findIndex(target => target.id === targetId);
-  const destination = from < 0 ? undefined : ordered[from + delta];
-  if (destination) void executeTargetReorder(targetId, destination.id);
-}
-
-async function onResetCooldown(targetId: number): Promise<void> {
-  try {
-    await api(`/combos/${detailComboId}/targets/${targetId}/clear-cooldown`, { method: "POST" });
-    const t = detailTargets.find((x) => x.id === targetId);
-    if (t) { t.in_cooldown = false; t.cooldown_until = null; t.cooldown_reason = null; }
-    requestUpdate();
-  } catch (err: unknown) { showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error"); }
-}
-
-async function onTestTarget(targetId: number, modelRowId: number | null, e: Event): Promise<void> {
-  const btn = (e && e.target instanceof HTMLButtonElement ? e.target : null) as HTMLButtonElement | null;
-  if (!modelRowId) { showToast(t("combos.target.no_model_to_test"), "warning"); return; }
-  const oldText = btn?.textContent ?? null;
-  if (btn) { btn.disabled = true; btn.textContent = t("combos.target.testing"); }
-  try {
-    const res = await api(`/models/${modelRowId}/test`, { method: "POST" }) as { status: number; elapsed_ms?: number };
-    if (btn) flashButton(btn, res.status >= 200 && res.status < 300 ? "✓" : `✗ ${res.status || "net"}`, res.status >= 200 && res.status < 300 ? "#a6e3a1" : "#f38ba8");
-    if (detailComboId) {
-      const prev = (state.comboTestResults[detailComboId] || []).filter((r) => r.target_id !== targetId);
-      prev.push({ target_id: targetId, provider_id: "", model_row_id: modelRowId, status: res.status, elapsed_ms: res.elapsed_ms ?? null, error_msg: null, skipped: false });
-      state.comboTestResults[detailComboId] = prev;
-    }
-    requestUpdate();
-  } catch (err: unknown) {
-    if (btn) flashButton(btn, "✗", "#f38ba8");
-    showToast(t("combos.target.test_failed", { message: err instanceof Error ? err.message : String(err) }), "error");
-  } finally {
-    if (btn) setTimeout(() => { btn.disabled = false; btn.textContent = oldText || t("combos.target.test_btn"); }, 1500);
-  }
-}
-
-function priorityModeOptions(selected: PriorityMode): TemplateResult {
-  const modes: PriorityMode[] = ["strict", "lkgp", "weighted", "least_used", "p2c", "decision"];
-  return html`${modes.map((m) => html`<option value=${m} ?selected=${m === selected}>${PRIORITY_MODE_LABELS[m]}</option>`)}`;
-}
-
-function cooldownModeOptions(selected: CooldownMode): TemplateResult {
-  const modes: CooldownMode[] = ["flat", "exponential", "none"];
-  return html`${modes.map((m) => html`<option value=${m} ?selected=${m === selected}>${m === "flat" ? t("combos.detail.mode.flat") : m === "exponential" ? t("combos.detail.mode.exponential") : t("combos.detail.mode.disabled")}</option>`)}`;
-}
-
-function renderPriorityModeBar(combo: Combo): TemplateResult {
-  const pm = priorityModeOf(combo);
-  return html`<div class="combo-settings-bar combo-settings-field">
-    <span class="combo-field-label"><abbr title=${PRIORITY_MODE_TOOLTIPS[pm]}>${t("combos.detail.priority_mode")}</abbr></span>
-    <select aria-label=${t("combos.detail.priority_mode")} @change=${(e: Event) => patchCombo(detailComboId!, { priority_mode: (e.target as HTMLSelectElement).value })}>${priorityModeOptions(pm)}</select>
-  </div>`;
-}
-
-function renderPriorityModeParams(combo: Combo): TemplateResult {
-  const pm = priorityModeOf(combo);
-  let body: TemplateResult | null = null;
-  if (pm === "lkgp") {
-    body = html`<label><abbr title=${PARAM_TOOLTIPS.exploration_rate}>Exploration Rate</abbr><input type="number" min="0" max="1" step="0.05" .value=${combo.lkgp_exploration_rate != null ? String(combo.lkgp_exploration_rate) : ""} placeholder="0.1" @change=${(e: Event) => onFloatInput("lkgp_exploration_rate", e)} class="cw-input"></label>`;
-  } else if (pm === "least_used" || pm === "p2c") {
-    body = html`<label><abbr title=${PARAM_TOOLTIPS.window_secs}>Window (s)</abbr><input type="number" min="1" .value=${combo.selection_window_secs != null ? String(combo.selection_window_secs) : ""} placeholder="3600" @change=${(e: Event) => onNumInput("selection_window_secs", e)} class="cw-input"></label>`;
-  } else if (pm === "weighted") {
-    body = html`<span class="muted">${t("combos.detail.weighted_hint")}</span>`;
-  } else if (pm === "decision") {
-    body = html`
-      <label><abbr title="System One model used for real-time prompt classification and routing (e.g., jev-latest, laya)">Decision Model</abbr><input type="text" .value=${combo.decision_model || ""} placeholder="jev-latest" @change=${(e: Event) => patchCombo(detailComboId!, { decision_model: (e.target as HTMLInputElement).value.trim() || null })} class="cw-input"></label>
-      <label><abbr title="Timeout in milliseconds for the System One routing call before falling back to default priority">Timeout (ms)</abbr><input type="number" min="10" .value=${combo.decision_timeout_ms != null ? String(combo.decision_timeout_ms) : ""} placeholder="150" @change=${(e: Event) => onNumInput("decision_timeout_ms", e)} class="cw-input"></label>`;
-  }
-  if (!body) return html``;
-  return html`<details class="combo-mode-params" open><summary>${t("combos.detail.parameters")}</summary><div class="combo-mode-params-body">${body}</div></details>`;
-}
-
-function renderCooldownBar(combo: Combo): TemplateResult {
-  const cm = cooldownModeOf(combo);
-  return html`<div class="combo-settings-bar combo-settings-field">
-    <span class="combo-field-label"><abbr title=${COOLDOWN_MODE_TOOLTIPS[cm]}>${t("combos.detail.cooldown_mode")}</abbr></span>
-    <select aria-label=${t("combos.detail.cooldown_mode")} @change=${(e: Event) => patchCombo(detailComboId!, { cooldown_mode: (e.target as HTMLSelectElement).value })}>${cooldownModeOptions(cm)}</select>
-  </div>`;
-}
-
-function renderCooldownParams(combo: Combo): TemplateResult {
-  if (cooldownModeOf(combo) !== "exponential") return html``;
-  return html`<details class="combo-mode-params" open><summary>${t("combos.detail.parameters")}</summary><div class="combo-mode-params-body">
-    <label><abbr title=${PARAM_TOOLTIPS.base_secs}>Base (s)</abbr><input type="number" min="1" .value=${combo.cooldown_base_secs != null ? String(combo.cooldown_base_secs) : ""} placeholder="60" @change=${(e: Event) => onNumInput("cooldown_base_secs", e)} class="cw-input"></label>
-    <label><abbr title=${PARAM_TOOLTIPS.factor}>Factor</abbr><input type="number" min="2" .value=${combo.cooldown_factor != null ? String(combo.cooldown_factor) : ""} placeholder="2" @change=${(e: Event) => onNumInput("cooldown_factor", e)} class="cw-input"></label>
-    <label><abbr title=${PARAM_TOOLTIPS.max_secs}>Max (s)</abbr><input type="number" min="1" .value=${combo.cooldown_max_secs != null ? String(combo.cooldown_max_secs) : ""} placeholder="3600" @change=${(e: Event) => onNumInput("cooldown_max_secs", e)} class="cw-input"></label>
-  </div></details>`;
-}
-
-function renderModalityGateBar(combo: Combo): TemplateResult {
-  const value = combo.modality_gate === true ? "on" : combo.modality_gate === false ? "off" : "";
-  const onSelect = (e: Event): void => {
-    const raw = (e.target as HTMLSelectElement).value;
-    const next = raw === "on" ? true : raw === "off" ? false : null;
-    void patchCombo(detailComboId!, { modality_gate: next });
-  };
-  return html`<div class="combo-settings-bar combo-settings-field">
-    <span class="combo-field-label"><abbr title=${t("combos.detail.modality_gate_hint")}>${t("combos.detail.modality_gate")}</abbr></span>
-    <select aria-label=${t("combos.detail.modality_gate")} @change=${onSelect}>
-      <option value="" ?selected=${value === ""}>${t("combos.detail.modality_gate_inherit")}</option>
-      <option value="on" ?selected=${value === "on"}>${t("combos.detail.modality_gate_on")}</option>
-      <option value="off" ?selected=${value === "off"}>${t("combos.detail.modality_gate_off")}</option>
-    </select>
-  </div>`;
-}
-
-function renderSanitizeResponseBar(combo: Combo): TemplateResult {
-  const isSanitizeOn = combo.sanitize_response === true;
-  const value = isSanitizeOn ? "on" : combo.sanitize_response === false ? "off" : "";
-  const onSelect = (e: Event): void => {
-    const raw = (e.target as HTMLSelectElement).value;
-    const next = raw === "on" ? true : raw === "off" ? false : null;
-    void patchCombo(detailComboId!, { sanitize_response: next });
-  };
-  const onRealModelBlur = (e: Event): void => {
-    const val = (e.target as HTMLInputElement).value.trim();
-    void patchCombo(detailComboId!, { real_model_id: val.length > 0 ? val : null });
-  };
-  const onRealModelKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === "Enter") {
-      (e.target as HTMLInputElement).blur();
-    }
-  };
-  return html`<div class="combo-settings-bar combo-settings-field">
-    <span class="combo-field-label"><abbr title=${t("combos.detail.sanitize_response_hint")}>${t("combos.detail.sanitize_response")}</abbr></span>
-    <select aria-label=${t("combos.detail.sanitize_response")} @change=${onSelect}>
-      <option value="" ?selected=${value === "" || value === "off"}>${t("combos.detail.sanitize_response_off")}</option>
-      <option value="on" ?selected=${value === "on"}>${t("combos.detail.sanitize_response_on")}</option>
-    </select>
-    ${isSanitizeOn ? html`
-      <label class="combo-field-subfield">
-        <abbr title=${t("combos.detail.purge_reasoning_hint")}>${t("combos.detail.purge_reasoning")}</abbr>
-        <input
-          type="checkbox"
-          ?checked=${combo.purge_reasoning === true}
-          @change=${(e: Event) => {
-            const checked = (e.target as HTMLInputElement).checked;
-            void patchCombo(detailComboId!, { purge_reasoning: checked });
-          }}
-        />
-      </label>
-      <label class="combo-field-subfield">
-        <abbr title=${t("combos.detail.real_model_id_hint")}>${t("combos.detail.real_model_id")}</abbr>
-        <input
-          type="text"
-          class="input real-model-input"
-          placeholder=${t("combos.detail.real_model_id_placeholder")}
-          .value=${combo.real_model_id ?? ""}
-          @blur=${onRealModelBlur}
-          @keydown=${onRealModelKeyDown}
-        />
-      </label>
-    ` : ""}
-  </div>`;
-}
-
-const pendingReorders = new Set<number>();
-type TargetGesture = { id: number; row: HTMLElement; over: HTMLElement | null; touch: boolean };
-let targetGesture: TargetGesture | null = null;
-let externalDropRow: HTMLElement | null = null;
-let externalDropPos: "before" | "after" | null = null;
-let externalDropEmpty = false;
-
-function orderedTargets(): ComboTargetWithModel[] {
-  return [...detailTargets].sort((a, b) => a.priority_order - b.priority_order);
-}
-
-function clearExternalDropVisuals(): void {
-  if (externalDropRow) {
-    externalDropRow.removeAttribute("data-model-drop-pos");
-    externalDropRow = null;
-  }
-  externalDropPos = null;
-  if (externalDropEmpty) {
-    document.querySelectorAll<HTMLElement>("[data-model-drop-empty]").forEach((el) => el.removeAttribute("data-model-drop-empty"));
-    externalDropEmpty = false;
-  }
-}
-
-function clearTargetGesture(): void {
-  targetGesture?.row.removeAttribute("data-target-dragging");
-  targetGesture?.over?.removeAttribute("data-target-drop");
-  targetGesture = null;
-  clearExternalDropVisuals();
-}
-
-function startTargetGesture(row: HTMLElement, touch: boolean): boolean {
-  if (detailComboId == null || pendingReorders.has(detailComboId)) return false;
-  const id = Number(row.dataset['dragId']);
-  if (!id) return false;
-  clearTargetGesture();
-  targetGesture = { id, row, over: null, touch };
-  row.setAttribute("data-target-dragging", "");
-  return true;
-}
-
-function setTargetDrop(row: HTMLElement | null): void {
-  const gesture = targetGesture;
-  if (!gesture) return;
-  const next = row && row !== gesture.row && row.parentElement === gesture.row.parentElement ? row : null;
-  if (gesture.over === next) return;
-  gesture.over?.removeAttribute("data-target-drop");
-  gesture.over = next;
-  next?.setAttribute("data-target-drop", "");
-}
-
-function finishTargetGesture(row: HTMLElement | null): void {
-  const gesture = targetGesture;
-  clearTargetGesture();
-  if (!gesture?.row.isConnected || Number(gesture.row.dataset['dragId']) !== gesture.id ||
-      !row?.isConnected || row.parentElement !== gesture.row.parentElement) return;
-  void executeTargetReorder(gesture.id, Number(row.dataset['dragId']));
-}
-
-function onTouchStartHandle(e: TouchEvent): void {
-  const row = (e.currentTarget as HTMLElement).closest<HTMLElement>(".combo-target-card-row");
-  if (row && e.touches.length === 1) startTargetGesture(row, true);
-}
-
-function onTouchMoveHandle(e: TouchEvent): void {
-  if (!targetGesture?.touch) return;
-  const touch = e.touches[0];
-  if (!touch) return;
-  if (e.cancelable) e.preventDefault();
-  setTargetDrop(document.elementFromPoint(touch.clientX, touch.clientY)?.closest<HTMLElement>(".combo-target-card-row") ?? null);
-}
-
-async function executeTargetReorder(draggedId: number, dropTargetId: number): Promise<void> {
-  const comboId = detailComboId;
-  if (comboId == null || pendingReorders.has(comboId) || draggedId === dropTargetId) return;
-  const previous = detailTargets;
-  const ordered = orderedTargets();
-  const from = ordered.findIndex(target => target.id === draggedId);
-  const to = ordered.findIndex(target => target.id === dropTargetId);
-  if (from < 0 || to < 0 || new Set(ordered.map(target => target.id)).size !== ordered.length) return;
-  ordered.splice(to, 0, ordered.splice(from, 1)[0]!);
-  // The server assigns 1-based positions in the submitted complete order.
-  const optimistic = ordered.map((target, i) => ({ ...target, priority_order: i + 1 }));
-  pendingReorders.add(comboId);
-  detailTargets = optimistic;
-  requestUpdate();
-  try {
-    await api(`/combos/${comboId}/targets/reorder`, { method: "POST", body: JSON.stringify({ target_ids: optimistic.map(target => target.id) }) });
-    if (detailComboId === comboId) showToast(t("combos.toast.target_priority_updated"), "success");
-  } catch (err: unknown) {
-    if (detailComboId !== comboId) return;
-    if (detailTargets === optimistic) {
-      // Keep edits to the target objects that completed while the POST was pending.
-      const oldPriority = new Map(previous.map(target => [target.id, target.priority_order]));
-      detailTargets = optimistic.map(target => ({ ...target, priority_order: oldPriority.get(target.id)! }));
-      requestUpdate();
-    }
-    showToast(t("combos.toast.reorder_failed", { message: err instanceof Error ? err.message : String(err) }), "error");
-    // Resync after a stale order or an ambiguous network failure, without
-    // overwriting a newer mount or target-list mutation.
-    const snapshot = detailTargets;
-    try {
-      const fresh = await api(`/combos/${comboId}/targets`) as ComboTargetWithModel[];
-      if (detailComboId === comboId && detailTargets === snapshot) { detailTargets = fresh; requestUpdate(); }
-    } catch { /* The rollback is already visible. */ }
-  } finally {
-    pendingReorders.delete(comboId);
-  }
-}
-
-async function addDroppedModelAtPosition(
-  payload: DraggedModelPayload,
-  insertIndex: number | null,
-): Promise<void> {
-  const comboId = detailComboId;
-  if (comboId == null || pendingReorders.has(comboId)) return;
-  pendingReorders.add(comboId);
-  try {
-    const ordered = orderedTargets();
-    const res = await api(`/combos/${comboId}/targets`, {
-      method: "POST",
-      body: JSON.stringify({
-        provider_id: payload.provider_id,
-        account_id: null,
-        model_row_id: payload.model_row_id,
-        sub_combo_id: null,
-        priority_order: ordered.length + 1,
-        description: null,
-      }),
-    }) as { id?: number } | null;
-
-    const newId = typeof res?.id === "number" ? res.id : null;
-    if (newId != null && insertIndex != null && ordered.length > 0) {
-      const targetIds = ordered.map(target => target.id);
-      const boundedIdx = Math.max(0, Math.min(insertIndex, targetIds.length));
-      targetIds.splice(boundedIdx, 0, newId);
-      await api(`/combos/${comboId}/targets/reorder`, {
-        method: "POST",
-        body: JSON.stringify({ target_ids: targetIds }),
-      });
-    }
-
-    await refreshComboDetail();
-    showToast(`Added ${payload.display_name || payload.model_id} to combo.`, "success");
-  } catch (err: unknown) {
-    showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error");
-  } finally {
-    pendingReorders.delete(comboId);
-  }
-}
-
-function onTargetDragStart(e: DragEvent): void {
-  if ((e.target as Element | null)?.closest("input, select, textarea, button, a, .target-desc-row") ||
-      !startTargetGesture(e.currentTarget as HTMLElement, false)) {
-    e.preventDefault();
-    return;
-  }
-  e.dataTransfer?.setData("text/plain", String(targetGesture?.id));
-  if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-}
-
-function onTargetDragOver(e: DragEvent): void {
-  const row = e.currentTarget as HTMLElement;
-  if (hasDraggedModel(e) && !targetGesture) {
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-    const rect = row.getBoundingClientRect();
-    const pos: "before" | "after" = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-    if (externalDropRow && externalDropRow !== row) {
-      externalDropRow.removeAttribute("data-model-drop-pos");
-    }
-    externalDropRow = row;
-    externalDropPos = pos;
-    row.setAttribute("data-model-drop-pos", pos);
-    return;
-  }
-  if (!targetGesture || targetGesture.touch || row.parentElement !== targetGesture.row.parentElement) return;
-  e.preventDefault();
-  if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-  setTargetDrop(row);
-}
-
-function onTargetDragLeave(e: DragEvent): void {
-  const row = e.currentTarget as HTMLElement;
-  if (externalDropRow === row && !(e.relatedTarget instanceof Node && row.contains(e.relatedTarget))) {
-    row.removeAttribute("data-model-drop-pos");
-    externalDropRow = null;
-    externalDropPos = null;
-  }
-  if (targetGesture?.over === row && !(e.relatedTarget instanceof Node && row.contains(e.relatedTarget))) setTargetDrop(null);
-}
-
-function onTargetDrop(e: DragEvent): void {
-  if (hasDraggedModel(e) && !targetGesture) {
-    e.preventDefault();
-    e.stopPropagation();
-    const row = e.currentTarget as HTMLElement;
-    const dropPos = externalDropPos ?? (e.clientY < row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2 ? "before" : "after");
-    const targetId = Number(row.dataset['dragId']);
-    const payload = parseDraggedModelFromEvent(e);
-    clearExternalDropVisuals();
-    setDraggedModel(null);
-    if (!payload) return;
-    const ordered = orderedTargets();
-    const idx = ordered.findIndex(t => t.id === targetId);
-    const insertIndex = idx >= 0 ? (dropPos === "after" ? idx + 1 : idx) : ordered.length;
-    void addDroppedModelAtPosition(payload, insertIndex);
-    return;
-  }
-  if (!targetGesture || targetGesture.touch) return;
-  e.preventDefault();
-  finishTargetGesture(e.currentTarget as HTMLElement);
-}
-
-function onEmptyTargetsDragOver(e: DragEvent): void {
-  if (!hasDraggedModel(e) || targetGesture) return;
-  e.preventDefault();
-  if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-  const el = e.currentTarget as HTMLElement;
-  el.setAttribute("data-model-drop-empty", "");
-  externalDropEmpty = true;
-}
-
-function onEmptyTargetsDragLeave(e: DragEvent): void {
-  const el = e.currentTarget as HTMLElement;
-  if (!(e.relatedTarget instanceof Node && el.contains(e.relatedTarget))) {
-    el.removeAttribute("data-model-drop-empty");
-    externalDropEmpty = false;
-  }
-}
-
-function onEmptyTargetsDrop(e: DragEvent): void {
-  if (!hasDraggedModel(e) || targetGesture) return;
-  e.preventDefault();
-  e.stopPropagation();
-  const payload = parseDraggedModelFromEvent(e);
-  clearExternalDropVisuals();
-  setDraggedModel(null);
-  if (!payload) return;
-  void addDroppedModelAtPosition(payload, null);
-}
-
-function onTouchEndHandle(): void {
-  if (targetGesture?.touch) finishTargetGesture(targetGesture.over);
-}
 
 function renderTargetRow(target: ComboTargetWithModel, showWeight: boolean): TemplateResult {
   const isSub = target.sub_combo_id != null;
@@ -1172,17 +663,17 @@ function renderComboDetail(): TemplateResult {
         <input type="number" min="1" placeholder="auto (${autoMotLabel})" .value=${overrideMot != null ? String(overrideMot) : ""} @change=${(e: Event) => onNumInput("max_output_tokens", e)} class="cw-input" aria-label=${t("combos.detail.max_output_tokens")} title=${t("combos.detail.override_hint")}>
         <span class="cw-hint">${t("combos.detail.auto", { value: autoMotLabel })} · ${t("combos.detail.effective", { value: effectiveMotLabel })}</span>
       </div>
-      ${renderPriorityModeBar(combo)}
-      ${renderCooldownBar(combo)}
-      ${renderModalityGateBar(combo)}
-      ${renderSanitizeResponseBar(combo)}
-      ${renderPricingBar(combo)}
+      ${renderPriorityModeBar(combo, settingsBarDeps)}
+      ${renderCooldownBar(combo, settingsBarDeps)}
+      ${renderModalityGateBar(combo, settingsBarDeps)}
+      ${renderSanitizeResponseBar(combo, settingsBarDeps)}
+      ${renderPricingBar(combo, settingsBarDeps)}
     </div>
-    ${renderPricingSchedulePanel(combo)}
+    ${renderPricingSchedulePanel(combo, settingsBarDeps)}
      ${renderTimeoutOverridesPanel(combo.id)}
     ${(pmHasParams || cdHasParams) ? html`<div class="combo-settings-params">
-      ${pmHasParams ? renderPriorityModeParams(combo) : html``}
-      ${cdHasParams ? renderCooldownParams(combo) : html``}
+      ${pmHasParams ? renderPriorityModeParams(combo, settingsBarDeps) : html``}
+      ${cdHasParams ? renderCooldownParams(combo, settingsBarDeps) : html``}
     </div>` : html``}
     ${cds.length > 0 ? html`<div class="cooldown-banner">${icons.pause()} ${t("combos.detail.cooldown_banner", { count: cds.length, total: targets.length })}</div>` : html``}
     <section class="detail-section"><div class="section-header"><h3>${t("combos.detail.targets_heading", { count: targets.length })}</h3>

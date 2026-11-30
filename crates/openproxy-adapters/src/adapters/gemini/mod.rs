@@ -9,6 +9,7 @@ mod decisions;
 pub mod embeddings;
 pub mod media;
 pub mod translate;
+mod translate_response;
 pub mod types;
 
 #[cfg(test)]

@@ -56,6 +56,7 @@ mod request_body;
 pub mod request_builder;
 #[cfg(feature = "upstream-hyper")]
 mod response;
+mod transport;
 #[cfg(feature = "upstream-hyper")]
 mod upload;
 
