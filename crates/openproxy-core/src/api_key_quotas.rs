@@ -382,4 +382,5 @@ pub fn anchor_five_hour_window(conn: &Connection, key_id: ApiKeyId) -> Result<bo
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/api_key_quotas__tests.rs"]
 mod tests;

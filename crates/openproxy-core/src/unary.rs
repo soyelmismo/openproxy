@@ -760,4 +760,5 @@ impl<'a> UnaryTargetRunner<'a> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/unary__tests.rs"]
 mod tests;

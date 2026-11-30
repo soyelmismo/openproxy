@@ -631,5 +631,5 @@ fn output_ceiling(
 // Prepaid-budget tests build credit-backed fixtures, which only exist with
 // the payments feature.
 #[cfg(all(test, feature = "payments"))]
-#[path = "budget_tests.rs"]
+#[path = "../../tests/unit/unary__budget_tests.rs"]
 mod tests;

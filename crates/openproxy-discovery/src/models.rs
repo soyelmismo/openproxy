@@ -39,6 +39,7 @@ pub mod discovery;
 pub mod sync;
 
 #[cfg(test)]
+#[path = "../tests/unit/models__tests/mod.rs"]
 mod tests;
 
 pub use openproxy_db::models::{

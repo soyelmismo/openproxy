@@ -478,5 +478,5 @@ async fn record_model_not_found_usage_row(
 }
 
 #[cfg(test)]
-#[path = "routing_reuse_tests.rs"]
+#[path = "../../tests/unit/middleware__routing_reuse_tests.rs"]
 mod routing_reuse_tests;

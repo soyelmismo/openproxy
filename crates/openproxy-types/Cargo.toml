@@ -20,3 +20,6 @@ chrono.workspace = true
 tokio = { workspace = true }
 
 regex = { workspace = true }
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

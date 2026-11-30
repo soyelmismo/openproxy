@@ -14,9 +14,11 @@ mod builder;
 mod init;
 mod last_used;
 #[cfg(test)]
+#[path = "../../tests/unit/state__last_used_tests.rs"]
 mod last_used_tests;
 mod read_flights;
 #[cfg(test)]
+#[path = "../../tests/unit/state__tests.rs"]
 mod tests;
 mod ws_tickets;
 

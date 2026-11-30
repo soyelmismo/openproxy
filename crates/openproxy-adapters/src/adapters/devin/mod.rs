@@ -250,4 +250,5 @@ impl ProviderAdapter for DevinAdapter {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__devin__tests/mod.rs"]
 pub mod tests;

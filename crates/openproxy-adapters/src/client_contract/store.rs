@@ -539,4 +539,5 @@ fn fsync_dir(dir: &Path) -> Result<(), ContractError> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/client_contract__store__tests.rs"]
 mod tests;

@@ -177,4 +177,5 @@ fn ffi_error(buffer: &[u8]) -> String {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/adapters__embed_engine__tests.rs"]
 mod tests;

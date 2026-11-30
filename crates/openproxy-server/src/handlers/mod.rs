@@ -56,6 +56,7 @@ pub mod systemone;
 pub mod tokenize;
 
 #[cfg(test)]
+#[path = "../../tests/unit/handlers__v1_throttle_tests.rs"]
 mod v1_throttle_tests;
 
 use crate::state::AppState;

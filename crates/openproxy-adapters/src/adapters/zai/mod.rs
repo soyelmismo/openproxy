@@ -155,4 +155,5 @@ impl ProviderAdapter for ZaiAdapter {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__zai__tests.rs"]
 mod tests;

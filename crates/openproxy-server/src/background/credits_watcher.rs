@@ -574,4 +574,5 @@ impl crate::background::BackgroundService for CreditsWatcherService {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/background__credits_watcher__tests.rs"]
 mod tests;

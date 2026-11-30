@@ -226,4 +226,5 @@ pub fn filter_targets_for_modalities(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/stages__modality__tests.rs"]
 mod tests;

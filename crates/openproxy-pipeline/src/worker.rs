@@ -419,4 +419,5 @@ fn apply_entry(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/worker__tests.rs"]
 mod tests;

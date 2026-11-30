@@ -175,4 +175,5 @@ pub use opencode::*;
 pub use profile_dispatch::*;
 
 #[cfg(test)]
+#[path = "../../tests/unit/spoofer__tests/mod.rs"]
 mod tests;

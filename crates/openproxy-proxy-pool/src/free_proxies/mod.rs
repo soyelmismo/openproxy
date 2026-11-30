@@ -7,6 +7,7 @@ pub mod sync;
 pub mod tester;
 
 #[cfg(test)]
+#[path = "../../tests/unit/free_proxies__tests/mod.rs"]
 mod tests;
 
 pub use builtin::*;

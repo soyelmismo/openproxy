@@ -429,5 +429,5 @@ impl Drop for CooperativeIncoming {
 }
 
 #[cfg(test)]
-#[path = "cooperative_h1_tests.rs"]
+#[path = "../../tests/unit/upstream__cooperative_h1_tests.rs"]
 mod tests;

@@ -606,4 +606,5 @@ pub fn build_spoofer_headers_from(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/adapters__traits__tests.rs"]
 mod tests;

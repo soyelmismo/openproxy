@@ -13,6 +13,7 @@ pub mod models;
 pub mod quota;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__codex__tests/mod.rs"]
 mod tests;
 
 pub use models::{

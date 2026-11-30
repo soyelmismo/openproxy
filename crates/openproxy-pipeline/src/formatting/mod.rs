@@ -520,16 +520,21 @@ pub(crate) use responses::*;
 pub(crate) use serde_json::json;
 
 #[cfg(test)]
+#[path = "../../tests/unit/formatting__test_helpers.rs"]
 mod test_helpers;
 
 #[cfg(test)]
+#[path = "../../tests/unit/formatting__general_tests.rs"]
 mod general_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/formatting__responses_tests.rs"]
 mod responses_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/formatting__tool_calls_tests.rs"]
 mod tool_calls_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/formatting__strip_params_tests.rs"]
 mod strip_params_tests;

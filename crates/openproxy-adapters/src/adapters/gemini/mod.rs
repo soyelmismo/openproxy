@@ -13,6 +13,7 @@ mod translate_response;
 pub mod types;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__gemini__tests/mod.rs"]
 mod tests;
 
 pub use embeddings::*;

@@ -200,5 +200,5 @@ fn installed_exactly(json: &serde_json::Value, table: &str, ports: &[u16]) -> bo
 }
 
 #[cfg(test)]
-#[path = "loopback_notrack_tests.rs"]
+#[path = "../tests/unit/loopback_notrack_tests.rs"]
 mod tests;

@@ -618,5 +618,5 @@ impl PredictiveRateLimiter {
 }
 
 #[cfg(test)]
-#[path = "predictive_rate_limit_tests.rs"]
+#[path = "../tests/unit/predictive_rate_limit_tests.rs"]
 mod tests;

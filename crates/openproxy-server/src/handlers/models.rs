@@ -413,4 +413,5 @@ fn unix_now_secs() -> i64 {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/handlers__models__tests.rs"]
 mod tests;

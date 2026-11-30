@@ -83,4 +83,5 @@ pub fn record_in_transaction(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/usage_writer__tests.rs"]
 mod tests;

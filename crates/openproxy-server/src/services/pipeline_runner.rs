@@ -240,5 +240,5 @@ impl PipelineRunner {
 }
 
 #[cfg(test)]
-#[path = "pipeline_runner_tests.rs"]
+#[path = "../../tests/unit/services__pipeline_runner_tests.rs"]
 mod tests;

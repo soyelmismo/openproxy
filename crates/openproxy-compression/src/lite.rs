@@ -512,5 +512,5 @@ pub fn apply_lite(msgs: &mut Messages) -> Vec<&'static str> {
 }
 
 #[cfg(test)]
-#[path = "lite_tests.rs"]
+#[path = "../tests/unit/lite_tests.rs"]
 mod tests;

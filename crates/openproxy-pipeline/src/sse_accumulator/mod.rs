@@ -14,6 +14,7 @@ pub mod parser;
 pub mod types;
 
 #[cfg(test)]
+#[path = "../../tests/unit/sse_accumulator__tests/mod.rs"]
 mod tests;
 
 pub use accumulator::ResponseAccumulator;

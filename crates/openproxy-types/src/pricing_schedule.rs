@@ -410,4 +410,5 @@ const fn iso_weekday(weekday: Weekday) -> u8 {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/pricing_schedule__tests.rs"]
 mod tests;

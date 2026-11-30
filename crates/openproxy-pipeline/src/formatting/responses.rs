@@ -383,4 +383,5 @@ pub(crate) fn normalize_effort(value: &str) -> &'static str {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/formatting__responses__tests.rs"]
 mod tests;

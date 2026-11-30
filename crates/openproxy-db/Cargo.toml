@@ -32,3 +32,6 @@ zeroize = { workspace = true }
 regex = { workspace = true }
 thiserror.workspace = true
 getrandom = { workspace = true }
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

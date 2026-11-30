@@ -12,6 +12,7 @@ pub mod models;
 pub mod quota;
 pub mod sanitizer;
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__codebuddy__tests/mod.rs"]
 mod tests;
 
 pub use errors::{CodeBuddyErrorCode, parse_codebuddy_error_code};

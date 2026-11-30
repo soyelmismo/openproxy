@@ -11,9 +11,9 @@ pub use payload::{
 };
 
 #[cfg(test)]
-#[path = "embeddings_tests.rs"]
+#[path = "../../tests/unit/embeddings__embeddings_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "embeddings_multimodal_tests.rs"]
+#[path = "../../tests/unit/embeddings__embeddings_multimodal_tests.rs"]
 mod multimodal_tests;

@@ -744,6 +744,8 @@ impl Pipeline {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/execution__mock_repo.rs"]
 mod mock_repo;
 #[cfg(test)]
+#[path = "../tests/unit/execution__tests.rs"]
 mod tests;

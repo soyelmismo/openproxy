@@ -396,5 +396,5 @@ pub(crate) mod record;
 pub use record::UsageRecordBuilder;
 
 #[cfg(test)]
-#[path = "usage_tracker_tests.rs"]
+#[path = "../tests/unit/usage_tracker_tests.rs"]
 mod tests;

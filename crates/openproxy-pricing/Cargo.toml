@@ -19,3 +19,6 @@ tracing = { workspace = true }
 regex = { workspace = true }
 chrono = { workspace = true }
 parking_lot = { workspace = true }
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

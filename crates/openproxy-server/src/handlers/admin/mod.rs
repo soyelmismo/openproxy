@@ -23,6 +23,7 @@ pub mod usage;
 pub mod usage_ws;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/handlers__admin__tests/mod.rs"]
 pub mod tests;
 
 pub(crate) use auth::{admin_auth_middleware, authenticate_admin_ws};

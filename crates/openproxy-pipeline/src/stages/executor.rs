@@ -3,6 +3,7 @@ mod race;
 mod retry;
 mod rotation_budget;
 #[cfg(test)]
+#[path = "../../tests/unit/stages__executor__tests/mod.rs"]
 mod tests;
 
 use helpers::{check_client_cancellation, finalize_exhausted_combo, should_skip_preventive_target};

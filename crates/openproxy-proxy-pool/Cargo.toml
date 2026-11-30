@@ -27,3 +27,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 openproxy-adapters = { path = "../openproxy-adapters", features = ["ssrf-bypass"] }
 httpmock = { workspace = true }
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

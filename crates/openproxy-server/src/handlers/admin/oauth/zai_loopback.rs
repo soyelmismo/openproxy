@@ -160,5 +160,5 @@ async fn respond_success_html(stream: &mut tokio::net::TcpStream) {
 }
 
 #[cfg(test)]
-#[path = "zai_loopback_tests.rs"]
+#[path = "../../../../tests/unit/handlers__admin__oauth__zai_loopback_tests.rs"]
 mod zai_loopback_tests;

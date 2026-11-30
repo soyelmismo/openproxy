@@ -6,6 +6,7 @@ pub mod filter;
 pub mod recent;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/usage__analytics__tests.rs"]
 mod tests;
 
 pub use aggregates::{

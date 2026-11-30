@@ -36,5 +36,5 @@ pub(crate) use super::apply_codebuddy_spoofing_headers;
 pub(crate) use super::{is_codebuddy_model_free, parse_codebuddy_credits_multiplier};
 
 #[cfg(test)]
-#[path = "quota_tests.rs"]
+#[path = "../../../tests/unit/adapters__codebuddy__quota_tests.rs"]
 mod tests;

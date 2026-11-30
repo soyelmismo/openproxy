@@ -444,5 +444,5 @@ pub(crate) fn build_probe_request(test_url: &str, proxy_url: String) -> Upstream
 }
 
 #[cfg(test)]
-#[path = "tester_tests.rs"]
+#[path = "../../tests/unit/free_proxies__tester_tests.rs"]
 mod tests;

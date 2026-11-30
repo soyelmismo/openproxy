@@ -1,0 +1,20 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod antigravity_upstream_contract_test;
+mod async_db_boundaries_test;
+mod claude_code_upstream_contract_test;
+mod cline_codex_upstream_contract_test;
+mod codebuddy_upstream_contract_test;
+mod codex_resets_test;
+mod commandcode_upstream_contract_test;
+mod discovery_adversarial_test;
+mod kiro_upstream_contract_test;
+mod minimax_upstream_contract_test;
+mod oauth_codebuddy_test;
+mod oauth_contracts_test;
+mod opencode_upstream_contract_test;
+mod secrets_test;
+mod sse_probe_role_repro;
+mod sse_streaming_test;
+mod wave1_hardening_contracts;
+mod wave3_core_contracts;

@@ -15,6 +15,7 @@ mod types;
 pub use types::*;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/translation__responses_sse__tests.rs"]
 mod tests;
 
 use crate::sse::{MAX_SSE_LINE_BYTES, SseParser, append_sse_event, parse_sse_data_line};

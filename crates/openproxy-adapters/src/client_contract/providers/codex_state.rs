@@ -358,4 +358,5 @@ shared::define_global_provider_runtime!(
 );
 
 #[cfg(test)]
+#[path = "../../../tests/unit/client_contract__providers__codex_state__tests.rs"]
 mod tests;

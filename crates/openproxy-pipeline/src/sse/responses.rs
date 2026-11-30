@@ -380,5 +380,5 @@ pub fn parse_responses_sse_stream_line(
 }
 
 #[cfg(test)]
-#[path = "responses_tests.rs"]
+#[path = "../../tests/unit/sse__responses_tests.rs"]
 mod tests;

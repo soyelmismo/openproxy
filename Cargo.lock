@@ -1820,6 +1820,7 @@ dependencies = [
  "io-uring",
  "libc",
  "miniz_oxide",
+ "openproxy-build-guards",
  "openproxy-types",
  "parking_lot",
  "rand 0.10.2",
@@ -1848,6 +1849,7 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "dashmap",
+ "openproxy-build-guards",
  "openproxy-db",
  "openproxy-types",
  "rusqlite",
@@ -1865,6 +1867,7 @@ dependencies = [
  "http",
  "httpmock",
  "openproxy-adapters",
+ "openproxy-build-guards",
  "openproxy-core",
  "openproxy-types",
  "serde",
@@ -1872,6 +1875,10 @@ dependencies = [
  "thiserror",
  "tokio",
 ]
+
+[[package]]
+name = "openproxy-build-guards"
+version = "1.0.0"
 
 [[package]]
 name = "openproxy-compression"
@@ -1882,6 +1889,7 @@ dependencies = [
  "fancy-regex 0.14.0",
  "memchr",
  "minijinja",
+ "openproxy-build-guards",
  "openproxy-types",
  "regex",
  "serde",
@@ -1915,6 +1923,7 @@ dependencies = [
  "miniz_oxide",
  "openproxy-adapters",
  "openproxy-analytics",
+ "openproxy-build-guards",
  "openproxy-compression",
  "openproxy-db",
  "openproxy-discovery",
@@ -1952,6 +1961,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "getrandom 0.3.4",
+ "openproxy-build-guards",
  "openproxy-types",
  "parking_lot",
  "regex",
@@ -1971,6 +1981,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "openproxy-adapters",
+ "openproxy-build-guards",
  "openproxy-db",
  "openproxy-notifications",
  "openproxy-pricing",
@@ -1991,6 +2002,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "openproxy-build-guards",
  "openproxy-db",
  "openproxy-types",
  "rusqlite",
@@ -2011,6 +2023,7 @@ dependencies = [
  "governor",
  "http",
  "openproxy-adapters",
+ "openproxy-build-guards",
  "openproxy-db",
  "openproxy-notifications",
  "openproxy-pipeline",
@@ -2041,6 +2054,7 @@ dependencies = [
  "http",
  "memchr",
  "openproxy-adapters",
+ "openproxy-build-guards",
  "openproxy-compression",
  "openproxy-db",
  "openproxy-types",
@@ -2062,6 +2076,7 @@ name = "openproxy-pricing"
 version = "1.0.0"
 dependencies = [
  "chrono",
+ "openproxy-build-guards",
  "openproxy-db",
  "openproxy-types",
  "parking_lot",
@@ -2081,6 +2096,7 @@ dependencies = [
  "http",
  "httpmock",
  "openproxy-adapters",
+ "openproxy-build-guards",
  "openproxy-db",
  "openproxy-notifications",
  "openproxy-types",
@@ -2111,6 +2127,7 @@ dependencies = [
  "mimalloc",
  "mime_guess",
  "openproxy-adapters",
+ "openproxy-build-guards",
  "openproxy-compression",
  "openproxy-core",
  "openproxy-db",
@@ -2143,6 +2160,7 @@ version = "1.0.0"
 dependencies = [
  "bytes",
  "chrono",
+ "openproxy-build-guards",
  "percent-encoding",
  "regex",
  "serde",

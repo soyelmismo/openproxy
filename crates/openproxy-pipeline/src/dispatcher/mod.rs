@@ -15,8 +15,10 @@ pub(super) mod rotation;
 pub(super) mod stream;
 mod stream_outcomes;
 #[cfg(test)]
+#[path = "../../tests/unit/dispatcher__stream_tests/mod.rs"]
 mod stream_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/dispatcher__tests.rs"]
 mod tests;
 pub(super) mod translation;
 pub mod types;

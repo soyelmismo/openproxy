@@ -12,6 +12,7 @@ pub use async_repository::{
 };
 
 #[cfg(test)]
+#[path = "../tests/unit/repository__tests.rs"]
 mod tests;
 
 pub use openproxy_db::accounts::{AccountsMetaMaps, KiroMeta, RawAccount};

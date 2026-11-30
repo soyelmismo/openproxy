@@ -29,3 +29,6 @@ bytes = { workspace = true }
 [dev-dependencies]
 openproxy-adapters = { path = "../openproxy-adapters", features = ["test-utils"] }
 tokio = { workspace = true, features = ["test-util"] }
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

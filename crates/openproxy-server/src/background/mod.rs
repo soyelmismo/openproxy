@@ -701,4 +701,5 @@ pub mod scheduler_services;
 pub use scheduler_services::*;
 
 #[cfg(test)]
+#[path = "../../tests/unit/background__tests.rs"]
 mod tests;

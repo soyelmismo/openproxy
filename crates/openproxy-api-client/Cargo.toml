@@ -26,3 +26,6 @@ openproxy-core = { path = "../openproxy-core", features = ["ssrf-bypass"] }
 # crate); see the note in openproxy-server/Cargo.toml.
 openproxy-adapters = { path = "../openproxy-adapters", features = ["ssrf-bypass"] }
 httpmock = { workspace = true }
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

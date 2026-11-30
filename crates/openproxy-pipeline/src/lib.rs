@@ -55,6 +55,7 @@ pub mod stages;
 pub mod streaming;
 pub mod streaming_state;
 #[cfg(test)]
+#[path = "../tests/unit/test_utils.rs"]
 pub mod test_utils;
 pub mod think_extractor;
 pub mod timeouts;
@@ -63,7 +64,7 @@ pub mod usage_tracker;
 pub mod worker;
 
 #[cfg(test)]
-#[path = "error_masking_tests.rs"]
+#[path = "../tests/unit/error_masking_tests.rs"]
 mod error_masking_tests;
 
 pub use response_ext::ResponseExt;
@@ -72,8 +73,11 @@ pub use response_ext::ResponseExt;
 pub use worker::profile;
 
 #[cfg(test)]
+#[path = "../tests/unit/real_capture_tests.rs"]
 mod real_capture_tests;
 #[cfg(test)]
+#[path = "../tests/unit/recorded_body_tests.rs"]
 mod recorded_body_tests;
 #[cfg(test)]
+#[path = "../tests/unit/repository_tests.rs"]
 mod repository_tests;

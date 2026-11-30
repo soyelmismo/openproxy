@@ -5,6 +5,7 @@ pub mod stream;
 pub mod types;
 
 #[cfg(test)]
+#[path = "../../tests/unit/inline_tools__tests.rs"]
 mod tests;
 
 pub use hermes_json::HermesJsonParser;

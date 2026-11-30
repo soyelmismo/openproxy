@@ -549,4 +549,5 @@ pub fn record_no_healthy_targets_row(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/cost__tests/mod.rs"]
 mod tests;

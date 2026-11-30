@@ -181,5 +181,5 @@ pub(crate) async fn prepare_zai_paid_fallback(
 }
 
 #[cfg(test)]
-#[path = "zai_tests.rs"]
+#[path = "../../tests/unit/stages__zai_tests.rs"]
 mod zai_tests;

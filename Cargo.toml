@@ -4,6 +4,7 @@ members = [
     "crates/openproxy-core",
     "crates/openproxy-server",
     "crates/openproxy-api-client",
+    "crates/openproxy-build-guards",
     "crates/openproxy-types",
     "crates/openproxy-db",
     "crates/openproxy-compression",
@@ -25,9 +26,10 @@ license = "GPL-3.0-only"
 authors = ["openproxy contributors"]
 
 [workspace.dependencies]
+openproxy-build-guards = { path = "crates/openproxy-build-guards" }
 tokio = { version = "1.53", features = ["full"] }
 axum = "0.8"
-rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"

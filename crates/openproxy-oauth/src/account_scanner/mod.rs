@@ -13,6 +13,7 @@ pub(crate) mod claude_code;
 pub(crate) mod local_sync;
 
 #[cfg(test)]
+#[path = "../../tests/unit/account_scanner__tests.rs"]
 mod tests;
 
 pub use antigravity::{

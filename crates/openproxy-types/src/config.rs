@@ -538,4 +538,5 @@ impl Default for PiiConfig {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/config__tests.rs"]
 mod tests;

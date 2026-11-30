@@ -13,6 +13,8 @@ pub use sse::*;
 pub use types::*;
 
 #[cfg(test)]
+#[path = "../../tests/unit/translation__tests.rs"]
 mod tests;
 #[cfg(test)]
+#[path = "../../tests/unit/translation__tests_minimax_and_stream.rs"]
 mod tests_minimax_and_stream;

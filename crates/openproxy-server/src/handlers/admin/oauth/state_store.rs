@@ -104,5 +104,5 @@ impl OAuthStateStore {
 }
 
 #[cfg(test)]
-#[path = "state_store_tests.rs"]
+#[path = "../../../../tests/unit/handlers__admin__oauth__state_store_tests.rs"]
 mod state_store_tests;

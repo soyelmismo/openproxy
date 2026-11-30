@@ -495,9 +495,9 @@ pub fn parse_gemini_sse_line_with_sig(
 }
 
 #[cfg(test)]
-#[path = "gemini_cache_tests.rs"]
+#[path = "../../tests/unit/sse__gemini_cache_tests.rs"]
 mod cache_tests;
 
 #[cfg(test)]
-#[path = "gemini_tests.rs"]
+#[path = "../../tests/unit/sse__gemini_tests.rs"]
 mod tests;

@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    openproxy_build_guards::verify_src_guards();
     let Some(out_dir) = env::var_os("OUT_DIR") else {
         return Err("OUT_DIR not set".into());
     };
@@ -55,7 +56,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     entries.sort_by_key(|(ver, _, _)| *ver);
 
-    let mut generated = String::new();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(
+        &mut hash,
+        if payments {
+            b"payments=1"
+        } else {
+            b"payments=0"
+        },
+    );
+    for (version, name, filename) in &entries {
+        mix(&mut hash, &version.to_le_bytes());
+        mix(&mut hash, b"\0");
+        mix(&mut hash, name.as_bytes());
+        mix(&mut hash, b"\0");
+        let sql_bytes = fs::read(migrations_dir.join(filename))?;
+        mix(&mut hash, &sql_bytes);
+        mix(&mut hash, b"\0");
+    }
+    let mut generated =
+        format!("pub(crate) const MIGRATIONS_FINGERPRINT: &str = \"{hash:016x}\";\n");
     generated.push_str("const MIGRATIONS: &[Migration] = &[\n");
 
     for (version, name, filename) in &entries {

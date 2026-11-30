@@ -124,3 +124,6 @@ harness = false
 [[bench]]
 name = "free_proxies"
 harness = false
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

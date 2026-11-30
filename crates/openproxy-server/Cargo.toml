@@ -151,3 +151,6 @@ hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] 
 rustls = { workspace = true, features = ["logging", "std", "tls12", "ring"] }
 tokio-rustls = { workspace = true, features = ["logging", "ring", "tls12"] }
 rustls-pki-types = { workspace = true }
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

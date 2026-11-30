@@ -479,5 +479,5 @@ pub(crate) fn apply_quota_routing(
 }
 
 #[cfg(test)]
-#[path = "quotas_tests.rs"]
+#[path = "../tests/unit/quotas_tests.rs"]
 mod tests;

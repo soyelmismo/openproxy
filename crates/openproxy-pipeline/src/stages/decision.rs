@@ -643,4 +643,5 @@ pub(crate) async fn execute_system_one_decision(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/stages__decision__tests.rs"]
 mod tests;

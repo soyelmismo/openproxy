@@ -323,4 +323,5 @@ pub fn parse_usage_timestamp(raw: &str) -> Option<DateTime<Utc>> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/pricing__schedule__tests.rs"]
 mod tests;

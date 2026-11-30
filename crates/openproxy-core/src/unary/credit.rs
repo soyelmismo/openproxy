@@ -179,5 +179,5 @@ impl UnaryCreditLease {
 }
 
 #[cfg(all(test, feature = "payments"))]
-#[path = "credit_tests.rs"]
+#[path = "../../tests/unit/unary__credit_tests.rs"]
 mod tests;

@@ -2,12 +2,15 @@ mod diagnostics;
 mod identity;
 mod request;
 #[cfg(test)]
+#[path = "../../tests/unit/translation__anthropic__request_media_tests.rs"]
 mod request_media_tests;
 mod response;
 mod reverse;
 #[cfg(test)]
+#[path = "../../tests/unit/translation__anthropic__reverse_tests.rs"]
 mod reverse_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/translation__anthropic__tests.rs"]
 mod tests;
 
 pub use identity::{

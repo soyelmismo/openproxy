@@ -694,4 +694,5 @@ pub fn is_json_body(body: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/client_contract__refresh__tests.rs"]
 mod tests;

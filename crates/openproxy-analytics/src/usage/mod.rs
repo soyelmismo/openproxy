@@ -26,4 +26,5 @@ pub mod broadcast;
 pub use broadcast::*;
 
 #[cfg(test)]
+#[path = "../../tests/unit/usage__tests/mod.rs"]
 mod tests;

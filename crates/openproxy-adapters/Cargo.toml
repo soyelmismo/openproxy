@@ -68,4 +68,5 @@ libc = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["server", "http2"] }
 
 [build-dependencies]
+openproxy-build-guards.workspace = true
 cc = { workspace = true }

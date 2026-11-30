@@ -550,6 +550,7 @@ pub mod refresh;
 pub mod registry;
 
 #[cfg(test)]
+#[path = "../../tests/unit/oauth__tests.rs"]
 mod tests;
 
 pub use refresh::*;

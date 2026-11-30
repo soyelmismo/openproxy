@@ -632,4 +632,5 @@ pub fn expire_stale_orders(conn: &Connection) -> Result<usize> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/credits__orders__batch_tests.rs"]
 mod batch_tests;

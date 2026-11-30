@@ -7,6 +7,7 @@
 //! average winner position and per-target wins in Rust.
 
 #[cfg(test)]
+#[path = "../../tests/unit/analytics__tests/mod.rs"]
 mod tests;
 
 use crate::error::{CoreError, Result};

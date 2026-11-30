@@ -688,4 +688,5 @@ pub fn inject_opencode_agent_quartet_tools(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/adapters__opencode_common__tests.rs"]
 mod tests;

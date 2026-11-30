@@ -100,19 +100,19 @@ mod loaders;
 mod stats;
 
 #[cfg(test)]
-#[path = "latency_budget/testutil.rs"]
+#[path = "../tests/unit/latency_budget__testutil.rs"]
 mod testutil;
 
 #[cfg(test)]
-#[path = "latency_budget/stats_tests.rs"]
+#[path = "../tests/unit/latency_budget__stats_tests.rs"]
 mod stats_tests;
 
 #[cfg(test)]
-#[path = "latency_budget/tests.rs"]
+#[path = "../tests/unit/latency_budget__tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "latency_budget/chunk_tests.rs"]
+#[path = "../tests/unit/latency_budget__chunk_tests.rs"]
 mod chunk_tests;
 
 use loaders::{load_censored_max, load_success_rows};

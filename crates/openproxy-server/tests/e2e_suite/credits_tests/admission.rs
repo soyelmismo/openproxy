@@ -202,11 +202,8 @@ async fn checkout_admission_control_blocks_the_order_flood() {
 
     // Strict admission config: 5 order creations / 10 min, 20 polls/min.
     let temp = openproxy_db::testing::TempDir::new("admission-e2e").expect("temp");
-    let db_pool = Arc::new(openproxy_db::DbPool::open(&temp.path().join("a.db")).expect("db"));
-    {
-        let mut w = db_pool.writer();
-        openproxy_db::migrations::run(&mut w).expect("migrate");
-    }
+    let _ = &temp;
+    let db_pool = Arc::new(openproxy_db::DbPool::test_pool().expect("db"));
     let master_key = Arc::new(MasterKey::generate().expect("mk"));
     let cfg = openproxy_core::AppConfig {
         credits: Some(openproxy_types::config::CreditsConfig {

@@ -5,6 +5,7 @@ mod openai;
 mod processor;
 mod reasoning_progress;
 #[cfg(test)]
+#[path = "../tests/unit/streaming_state__tests/mod.rs"]
 mod tests;
 mod translated;
 

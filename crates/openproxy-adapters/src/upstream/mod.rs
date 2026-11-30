@@ -61,29 +61,36 @@ mod transport;
 mod upload;
 
 #[cfg(feature = "upstream-hyper")]
+#[path = "../../tests/unit/upstream__tests.rs"]
 mod tests;
 
 #[cfg(feature = "upstream-hyper")]
 #[cfg(test)]
+#[path = "../../tests/unit/upstream__compression_tests.rs"]
 mod compression_tests;
 
 #[cfg(feature = "upstream-hyper")]
 #[cfg(test)]
+#[path = "../../tests/unit/upstream__compression_http_tests.rs"]
 mod compression_http_tests;
 
 #[cfg(feature = "upstream-hyper")]
 #[cfg(test)]
+#[path = "../../tests/unit/upstream__compression_internal_tests.rs"]
 mod compression_internal_tests;
 
 #[cfg(feature = "upstream-hyper")]
 #[cfg(test)]
+#[path = "../../tests/unit/upstream__compression_bomb_tests.rs"]
 mod compression_bomb_tests;
 
 #[cfg(all(feature = "upstream-hyper", test))]
+#[path = "../../tests/unit/upstream__upload_tests.rs"]
 mod upload_tests;
 
 #[cfg(feature = "upstream-hyper")]
 #[cfg(test)]
+#[path = "../../tests/unit/upstream__tests_helper.rs"]
 pub mod tests_helper;
 
 #[cfg(feature = "upstream-hyper")]
@@ -209,51 +216,5 @@ pub async fn load_upstream_source(http_url: &str, local_rel_path: &str) -> Optio
 }
 
 #[cfg(test)]
-mod jump_map_tests {
-    define_jump_map! {
-        /// Lookup provider endpoint path by name
-        pub fn provider_path(name: &str) -> Option<&'static str> {
-            "openai" => "/v1/chat/completions",
-            "anthropic" => "/v1/messages",
-            "gemini" => "/v1beta/models",
-        }
-    }
-
-    define_jump_map! {
-        /// Categorize HTTP status code with default fallback
-        pub const fn status_group(code: u16) -> &'static str {
-            200..=299 => "2xx",
-            400..=499 => "4xx",
-            500..=599 => "5xx",
-            _ => "other",
-        }
-    }
-
-    define_jump_map! {
-        /// Check for known success codes in const fn
-        pub const fn is_known_success(code: u16) -> Option<&'static str> {
-            200 => "OK",
-            201 => "Created",
-            204 => "No Content",
-        }
-    }
-
-    #[test]
-    fn test_define_jump_map_lookup() {
-        assert_eq!(provider_path("openai"), Some("/v1/chat/completions"));
-        assert_eq!(provider_path("anthropic"), Some("/v1/messages"));
-        assert_eq!(provider_path("gemini"), Some("/v1beta/models"));
-        assert_eq!(provider_path("unknown"), None);
-
-        const STATUS_OK: &str = status_group(200);
-        assert_eq!(STATUS_OK, "2xx");
-        assert_eq!(status_group(404), "4xx");
-        assert_eq!(status_group(503), "5xx");
-        assert_eq!(status_group(101), "other");
-
-        const OK_MSG: Option<&str> = is_known_success(200);
-        assert_eq!(OK_MSG, Some("OK"));
-        assert_eq!(is_known_success(201), Some("Created"));
-        assert_eq!(is_known_success(500), None);
-    }
-}
+#[path = "../../tests/unit/upstream__jump_map_tests.rs"]
+mod jump_map_tests;

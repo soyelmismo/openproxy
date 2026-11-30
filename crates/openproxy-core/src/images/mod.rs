@@ -8,6 +8,7 @@ pub mod png_mask;
 pub(crate) mod shared;
 
 #[cfg(test)]
+#[path = "../../tests/unit/images__tests.rs"]
 mod tests;
 
 use std::time::Instant;

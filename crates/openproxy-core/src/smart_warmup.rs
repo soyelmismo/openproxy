@@ -11,6 +11,7 @@ pub mod common;
 pub mod traits;
 
 #[cfg(test)]
+#[path = "../tests/unit/smart_warmup__tests.rs"]
 mod tests;
 
 pub use antigravity::{AntigravityWarmupStrategy, build_warmup_request, resolve_antigravity_model};

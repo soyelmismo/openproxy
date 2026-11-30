@@ -157,5 +157,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "sse_coalesce_tests.rs"]
+#[path = "../../tests/unit/services__sse_coalesce_tests.rs"]
 mod tests;

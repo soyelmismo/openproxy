@@ -326,20 +326,21 @@ pub use dispatch::{CustomAdapterStage, DispatchStage};
 pub use formatting::FormattingStage;
 
 #[cfg(test)]
-#[path = "stream_policy_tests.rs"]
+#[path = "../../tests/unit/stages__stream_policy_tests.rs"]
 mod stream_policy_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/stages__target__prefix_tests.rs"]
 mod prefix_tests;
 
 #[cfg(test)]
-#[path = "pin_tests.rs"]
+#[path = "../../tests/unit/stages__pin_tests.rs"]
 mod pin_tests;
 
 #[cfg(test)]
-#[path = "target_tests.rs"]
+#[path = "../../tests/unit/stages__target_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "latency_budget_stage_tests.rs"]
+#[path = "../../tests/unit/stages__latency_budget_stage_tests.rs"]
 mod latency_budget_tests;

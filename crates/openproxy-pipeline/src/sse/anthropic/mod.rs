@@ -16,4 +16,5 @@ pub(crate) use usage::{merge_usage, merge_usage_with_presence};
 pub(crate) use payload::{build_anthropic_message_start_chunk, translate_anthropic_message_delta};
 
 #[cfg(test)]
+#[path = "../../../tests/unit/sse__anthropic__tests/mod.rs"]
 mod tests;

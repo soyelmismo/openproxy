@@ -677,4 +677,5 @@ fn hex_digit(n: u8) -> char {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

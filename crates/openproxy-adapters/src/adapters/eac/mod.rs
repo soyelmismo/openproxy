@@ -9,6 +9,7 @@ pub mod models;
 pub mod signing;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__eac__tests.rs"]
 mod tests;
 
 pub use models::eac_builtin_models;

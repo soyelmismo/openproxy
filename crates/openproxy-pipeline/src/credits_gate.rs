@@ -96,6 +96,7 @@ use unary_persist::persist_unary_usage;
 
 // Seeds credit_reservations rows directly, which only exist with payments.
 #[cfg(all(test, feature = "payments"))]
+#[path = "../tests/unit/credits_gate__interprocess_tests.rs"]
 mod interprocess_tests;
 
 /// Lanes kept before idle ones are pruned. One lane per (database, prepaid key);
@@ -743,5 +744,5 @@ pub use unary::{admit_unary_credit, admit_unary_credit_with_request, settle_unar
 
 // These tests seed credit tables directly: they only exist with payments.
 #[cfg(all(test, feature = "payments"))]
-#[path = "credits_gate_tests.rs"]
+#[path = "../tests/unit/credits_gate_tests/mod.rs"]
 pub(crate) mod tests;

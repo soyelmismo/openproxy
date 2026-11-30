@@ -445,5 +445,5 @@ fn render_reduced_context(lines: &[DiffLine<'_>], out: &mut String) {
 }
 
 #[cfg(test)]
-#[path = "diff_compressor_tests.rs"]
+#[path = "../tests/unit/diff_compressor_tests.rs"]
 mod tests;

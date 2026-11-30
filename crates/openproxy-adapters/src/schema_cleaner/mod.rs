@@ -2,6 +2,7 @@ mod defs;
 mod objects;
 pub(crate) mod sanitize;
 #[cfg(test)]
+#[path = "../../tests/unit/schema_cleaner__tests/mod.rs"]
 mod tests;
 
 pub use defs::MAX_RECURSION_DEPTH;

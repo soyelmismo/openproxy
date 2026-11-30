@@ -592,4 +592,5 @@ impl<T> OptionExt<T> for Option<T> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/error__tests.rs"]
 mod tests;

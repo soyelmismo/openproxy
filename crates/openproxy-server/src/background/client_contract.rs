@@ -676,6 +676,8 @@ pub fn codex_runtime_refresh_service(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/background__client_contract__tests_basic.rs"]
 mod tests_basic;
 #[cfg(test)]
+#[path = "../../tests/unit/background__client_contract__tests_codex.rs"]
 mod tests_codex;

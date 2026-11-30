@@ -472,6 +472,7 @@ pub fn build_synthetic_combo(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/routing__tests.rs"]
 mod tests;
 
 pub mod snapshot;

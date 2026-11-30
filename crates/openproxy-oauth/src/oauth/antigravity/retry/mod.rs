@@ -121,7 +121,9 @@ where
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/oauth__antigravity__retry__tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/oauth__antigravity__retry__adversarial.rs"]
 mod adversarial;

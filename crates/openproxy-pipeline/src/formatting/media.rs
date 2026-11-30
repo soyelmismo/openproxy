@@ -189,5 +189,5 @@ pub fn canonical_media_parts(parts: &[Value]) -> Vec<Value> {
 }
 
 #[cfg(test)]
-#[path = "media_tests.rs"]
+#[path = "../../tests/unit/formatting__media_tests.rs"]
 mod tests;

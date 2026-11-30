@@ -90,14 +90,20 @@ pub fn units_to_usd_str(units: i64) -> String {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/credits__order_replay_tests.rs"]
 mod order_replay_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/credits__payment_batch_tests.rs"]
 mod payment_batch_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/credits__receipt_tests.rs"]
 mod receipt_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/credits__resilience_tests.rs"]
 mod resilience_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/credits__temporal_tests.rs"]
 mod temporal_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/credits__tests/mod.rs"]
 mod tests;

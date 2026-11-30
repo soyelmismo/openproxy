@@ -649,5 +649,5 @@ pub(crate) fn jwt_expires_in_secs(jwt: &str) -> Option<u64> {
 pub(crate) mod exchange;
 
 #[cfg(test)]
-#[path = "zai/tests.rs"]
+#[path = "../../tests/unit/oauth__zai__tests.rs"]
 mod tests;

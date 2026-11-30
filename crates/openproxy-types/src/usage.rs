@@ -597,5 +597,5 @@ pub fn redact_for_broadcast(mut row: RecentUsageRow) -> RecentUsageRow {
 }
 
 #[cfg(test)]
-#[path = "usage_tests.rs"]
+#[path = "../tests/unit/usage_tests.rs"]
 mod tests;

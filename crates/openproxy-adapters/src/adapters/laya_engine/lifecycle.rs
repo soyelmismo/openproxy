@@ -30,13 +30,5 @@ pub fn execute_decision(req: &SystemOneRequest) -> Result<SystemOneResponse, Cor
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    crate::adapters::native_engine_common::define_supervisor_tests!(
-        SystemOneRequest,
-        SystemOneResponse,
-        Settings,
-        "requires local Laya weights, server binary and Linux Landlock ABI 3"
-    );
-}
+#[path = "../../../tests/unit/adapters__laya_engine__lifecycle.rs"]
+mod tests;

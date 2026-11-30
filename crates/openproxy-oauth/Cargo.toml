@@ -37,3 +37,6 @@ openproxy-pipeline = { path = "../openproxy-pipeline" }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 openproxy-adapters = { path = "../openproxy-adapters", features = ["ssrf-bypass"] }
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

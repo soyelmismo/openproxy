@@ -478,6 +478,8 @@ pub fn propagate_claude_headers(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/stages__target_headers__propagation_tests.rs"]
 mod propagation_tests;
 #[cfg(test)]
+#[path = "../../../tests/unit/stages__target_headers__tests.rs"]
 mod tests;

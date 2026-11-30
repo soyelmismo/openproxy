@@ -9,4 +9,5 @@ pub use replacer::{PiiRestorationStage, StreamingWindowReplacer};
 pub use session::PiiSession;
 
 #[cfg(test)]
+#[path = "../../tests/unit/pii__tests/mod.rs"]
 mod tests;

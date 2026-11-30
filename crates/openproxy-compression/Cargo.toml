@@ -31,3 +31,6 @@ criterion = { workspace = true }
 [[bench]]
 name = "compression"
 harness = false
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

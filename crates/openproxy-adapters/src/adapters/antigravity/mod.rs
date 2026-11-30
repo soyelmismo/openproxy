@@ -9,6 +9,7 @@ use openproxy_types::ResultExt;
 pub mod quota;
 pub mod sanitizer;
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__antigravity__tests/mod.rs"]
 mod tests;
 pub mod tokens;
 pub(crate) mod wire;

@@ -8,8 +8,10 @@ pub mod settings;
 pub mod targets;
 
 #[cfg(test)]
+#[path = "../../tests/unit/combos__tests/mod.rs"]
 mod tests;
 #[cfg(test)]
+#[path = "../../tests/unit/combos__timeout_overrides_tests.rs"]
 mod timeout_overrides_tests;
 
 pub use crud::*;

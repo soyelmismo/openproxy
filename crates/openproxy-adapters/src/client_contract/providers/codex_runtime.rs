@@ -645,4 +645,5 @@ fn workspace_package_version(cargo: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/client_contract__providers__codex_runtime__tests/mod.rs"]
 mod tests;

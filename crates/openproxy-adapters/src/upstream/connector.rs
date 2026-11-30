@@ -632,5 +632,5 @@ const _: () = {
 };
 
 #[cfg(test)]
-#[path = "connector_tests.rs"]
+#[path = "../../tests/unit/upstream__connector_tests.rs"]
 mod tests;

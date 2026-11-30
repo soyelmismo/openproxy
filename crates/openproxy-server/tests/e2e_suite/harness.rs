@@ -16,9 +16,9 @@ use openproxy_core::{
     admin::{self, CreateCustomModelInput},
     api_keys::CreateApiKeyInput,
 };
+use openproxy_db::DbPool;
 use openproxy_db::secrets::MasterKey;
 use openproxy_db::testing::TempDir;
-use openproxy_db::{DbPool, migrations};
 use openproxy_server::{router::build_router, state::AppState};
 use openproxy_types::ids::{ApiKeyId, ProviderId};
 use parking_lot::Mutex;
@@ -421,12 +421,7 @@ impl TestHarness {
         override_adapters: impl FnOnce(SocketAddr, &mut Vec<ProviderAdapterEnum>),
     ) -> Self {
         let temp_dir = TempDir::new("openproxy-e2e").expect("temp dir");
-        let db_pool =
-            Arc::new(DbPool::open(&temp_dir.path().join("e2e.db")).expect("open db pool"));
-        {
-            let mut w = db_pool.writer();
-            migrations::run(&mut w).expect("run migrations");
-        }
+        let db_pool = Arc::new(DbPool::test_pool().expect("open test db pool"));
         let master_key = Arc::new(MasterKey::generate().expect("generate master key"));
         let (mock_addr, mock_handle) = spawn_mock_server(vec![
             "mock-gpt-4".into(),

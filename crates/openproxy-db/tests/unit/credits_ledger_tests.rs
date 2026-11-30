@@ -1,0 +1,202 @@
+//! Upgrade and FIFO regressions against isolated in-memory SQLite only.
+use rusqlite::Connection;
+
+fn db() -> Connection {
+    crate::testing::open_in_memory()
+}
+
+#[test]
+fn finite_lots_are_spent_before_nonexpiring_lots() {
+    let conn = db();
+    conn.execute_batch("INSERT INTO credit_transactions(api_key_id,kind,amount_units,remaining_units,expires_at) VALUES
+        (1,'grant',100,100,NULL), (1,'grant',100,100,datetime('now','+1 day'));").unwrap();
+    crate::credits_ledger::record_spend(&conn, 1, 75).unwrap();
+    let left: Vec<i64> = conn
+        .prepare("SELECT remaining_units FROM credit_transactions ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(left, vec![100, 25]);
+}
+
+#[test]
+fn nonfunding_rows_cannot_fabricate_spendable_balance() {
+    let conn = db();
+    conn.execute_batch("INSERT INTO credit_transactions(api_key_id,kind,amount_units,remaining_units) VALUES(1,'spend',100,100)").unwrap();
+    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 0);
+}
+
+#[test]
+fn checkout_migration_links_historical_mints_and_prevents_usage_recharge() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.extension().is_some_and(|x| x == "sql")
+                && p.file_name().unwrap().to_string_lossy().starts_with("000")
+                && p.file_name().unwrap().to_string_lossy().as_ref() < "000121"
+        })
+        .collect();
+    paths.sort();
+    conn.execute_batch("PRAGMA foreign_keys=OFF; CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,applied_at TEXT NOT NULL DEFAULT(datetime('now')))").unwrap();
+    for path in paths {
+        conn.execute_batch(&std::fs::read_to_string(&path).unwrap())
+            .unwrap();
+        let version: i64 = path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations(version) VALUES(?1)",
+            [version],
+        )
+        .unwrap();
+    }
+    conn.execute_batch("INSERT INTO credit_orders(order_code,amount_units,base_units,ttl_days,status,expires_at) VALUES('OP-UPGRADE',5000000,5000000,7,'minted',datetime('now'));
+        INSERT INTO credit_transactions(api_key_id,order_id,kind,amount_units,remaining_units) VALUES(42,1,'topup',5000000,5000000);
+        INSERT INTO usage(request_id,trace_id,provider_id,upstream_model_id,attempt,race_total,race_lost,total_ms,status_code,client_response) VALUES('migration-usage','fixture','fixture','fixture',1,1,0,1,200,1)").unwrap();
+    crate::migrations::run(&mut conn).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT api_key_id FROM credit_orders", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+    assert_eq!(
+        conn.query_row("SELECT credits_debited FROM usage", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    crate::migrations::run(&mut conn).unwrap();
+    assert!(
+        crate::credits_ledger::reconcile(&conn)
+            .unwrap()
+            .is_consistent()
+    );
+}
+
+#[test]
+fn nested_transaction_rolls_back_partial_lot_updates_via_savepoint() {
+    let mut conn = db();
+    conn.execute_batch(
+        "INSERT INTO credit_transactions(id, api_key_id, kind, amount_units, remaining_units, expires_at) VALUES
+            (1, 1, 'grant', 50, 50, datetime('now', '+1 day')),
+            (2, 1, 'grant', 50, 50, datetime('now', '+2 days'));
+         CREATE TRIGGER fail_second_lot BEFORE UPDATE ON credit_transactions
+         WHEN NEW.id = 2
+         BEGIN
+             SELECT RAISE(ABORT, 'injected second-lot failure');
+         END;",
+    )
+    .unwrap();
+
+    // Caller owns an outer transaction and commits even if `record_spend` fails
+    // (mirroring recovery paths that catch spend errors).
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    crate::credits_ledger::set_last_scanned_block(&tx, 777).unwrap();
+
+    // Attempting to spend 75 updates lot 1 (50 -> 0) and fails on lot 2.
+    assert!(crate::credits_ledger::record_spend(&tx, 1, 75).is_err());
+    tx.commit().unwrap();
+
+    // The savepoint rolled back lot 1's partial decrement while preserving the
+    // outer transaction's own write.
+    let lots: Vec<(i64, String)> = conn
+        .prepare("SELECT remaining_units, status FROM credit_transactions ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        lots,
+        vec![(50, "active".to_string()), (50, "active".to_string())]
+    );
+    assert_eq!(
+        crate::credits_ledger::last_scanned_block(&conn).unwrap(),
+        777
+    );
+}
+
+#[test]
+fn record_spend_saturates_large_lot_sum_without_overflow() {
+    let conn = db();
+    let half = i64::MAX - 10;
+    conn.execute_batch(&format!(
+        "INSERT INTO credit_transactions(api_key_id, kind, amount_units, remaining_units) VALUES
+            (1, 'grant', {half}, {half}),
+            (1, 'grant', {half}, {half});"
+    ))
+    .unwrap();
+    let spent = crate::credits_ledger::record_spend(&conn, 1, 25).unwrap();
+    assert_eq!(spent, 25);
+    let first_remaining: i64 = conn
+        .query_row(
+            "SELECT remaining_units FROM credit_transactions ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(first_remaining, i64::MAX - 35);
+}
+
+#[test]
+fn expired_lots_are_excluded_and_last_draw_caps_at_live_balance() {
+    let conn = db();
+    // Seed one expired lot (500 units in the past) and two active lots (30 + 40 = 70 units).
+    conn.execute_batch(
+        "INSERT INTO credit_transactions(api_key_id, kind, amount_units, remaining_units, expires_at) VALUES
+            (1, 'grant', 500, 500, '2020-01-01 00:00:00'),
+            (1, 'grant', 30, 30, '2099-01-01 00:00:00'),
+            (1, 'grant', 40, 40, NULL);",
+    )
+    .unwrap();
+
+    // Balance must ignore the expired 500-unit lot.
+    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 70);
+
+    // A spend of 50 drains the finite live lot (30) + 20 from the non-expiring lot,
+    // never touching the expired 500-unit lot.
+    assert_eq!(
+        crate::credits_ledger::record_spend(&conn, 1, 50).unwrap(),
+        50
+    );
+    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 20);
+
+    // Under LAST-DRAW semantics, spending 80 (> 20 remaining live, even though 520 raw)
+    // charges only the live remainder (20) and leaves the expired 500-unit lot untouched.
+    assert_eq!(
+        crate::credits_ledger::record_spend(&conn, 1, 80).unwrap(),
+        20
+    );
+    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 0);
+
+    let lots: Vec<(i64, String)> = conn
+        .prepare("SELECT remaining_units, status FROM credit_transactions WHERE kind = 'grant' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        lots,
+        vec![
+            (500, "active".to_string()),
+            (0, "exhausted".to_string()),
+            (0, "exhausted".to_string()),
+        ],
+        "expired lot must remain untouched while active lots exhaust to zero"
+    );
+}

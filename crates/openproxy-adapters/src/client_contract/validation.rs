@@ -424,4 +424,5 @@ pub fn candidate_contract<T>(candidate: &Candidate<T>) -> ContractId {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/client_contract__validation__tests.rs"]
 mod tests;

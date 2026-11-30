@@ -639,5 +639,5 @@ pub fn parse_reset_time(s: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-#[path = "quota_tests.rs"]
+#[path = "../tests/unit/quota_tests.rs"]
 mod tests;

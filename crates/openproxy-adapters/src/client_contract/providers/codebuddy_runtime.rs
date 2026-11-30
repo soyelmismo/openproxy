@@ -459,4 +459,5 @@ impl CodeBuddyReleaseDriver {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/client_contract__providers__codebuddy_runtime__tests.rs"]
 mod tests;

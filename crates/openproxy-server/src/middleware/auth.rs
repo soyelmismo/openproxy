@@ -615,4 +615,5 @@ pub async fn key_auth_middleware(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/middleware__auth__tests.rs"]
 mod tests;

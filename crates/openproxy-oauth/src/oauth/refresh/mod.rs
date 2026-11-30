@@ -419,4 +419,5 @@ async fn refresh_and_store_locked(params: OAuthRefreshParams<'_>) -> Result<Toke
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/oauth__refresh__tests.rs"]
 mod tests;

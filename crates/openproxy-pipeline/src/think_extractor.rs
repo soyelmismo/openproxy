@@ -603,5 +603,5 @@ fn find_safe_split_point_close(input: &str, close_tag: &str) -> usize {
 }
 
 #[cfg(test)]
-#[path = "think_extractor_tests.rs"]
+#[path = "../tests/unit/think_extractor_tests.rs"]
 mod tests;

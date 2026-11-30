@@ -5,6 +5,7 @@ pub mod provider_map;
 pub mod upsert;
 
 #[cfg(test)]
+#[path = "../../tests/unit/models_dev_sync__tests/mod.rs"]
 mod tests;
 
 pub use backfill::*;

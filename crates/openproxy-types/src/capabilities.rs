@@ -10,9 +10,11 @@ mod model_type;
 mod util;
 
 #[cfg(test)]
+#[path = "../tests/unit/capabilities__tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../tests/unit/capabilities__vl_inference_tests.rs"]
 mod vl_inference_tests;
 
 pub use infer::{DECISION_KEYWORDS, infer_capabilities, is_decision_model};

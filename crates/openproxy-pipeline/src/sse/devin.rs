@@ -389,5 +389,5 @@ pub(crate) fn fold_devin_body_to_openai_response(
 }
 
 #[cfg(test)]
-#[path = "devin_tests.rs"]
+#[path = "../../tests/unit/sse__devin_tests.rs"]
 mod tests;

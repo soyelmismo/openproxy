@@ -13,6 +13,7 @@
 pub(crate) mod driver;
 pub(crate) mod stream;
 #[cfg(test)]
+#[path = "../../tests/unit/uring__tests.rs"]
 mod tests;
 
 use std::sync::{Arc, LazyLock};

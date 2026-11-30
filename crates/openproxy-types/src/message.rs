@@ -517,5 +517,5 @@ pub const fn map_stop_reason_to_finish_reason(reason: &str) -> &'static str {
 }
 
 #[cfg(test)]
-#[path = "message_tests.rs"]
+#[path = "../tests/unit/message_tests.rs"]
 mod tests;

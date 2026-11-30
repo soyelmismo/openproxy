@@ -18,4 +18,5 @@ pub use openproxy_discovery::providers::{
 use crate::ids::ProviderId;
 
 #[cfg(test)]
+#[path = "../../tests/unit/providers__tests.rs"]
 mod tests;

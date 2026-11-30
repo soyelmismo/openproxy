@@ -580,4 +580,5 @@ fn existing_proxy_id<'a>(conn: &Connection, proxy_id: Option<&'a str>) -> Option
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/backup__restore__proxy_tests.rs"]
 mod proxy_tests;

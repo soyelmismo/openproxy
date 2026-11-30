@@ -10,6 +10,7 @@ pub mod thought_signature_cache;
 pub mod traits;
 
 #[cfg(test)]
+#[path = "../../tests/unit/adapters__tests/mod.rs"]
 mod tests;
 
 pub use crate::upstream::{CancellationToken, TimeoutProfile, UpstreamClient, UpstreamRequest};

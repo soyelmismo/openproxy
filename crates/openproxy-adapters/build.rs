@@ -1,4 +1,5 @@
 fn main() {
+    openproxy_build_guards::verify_src_guards();
     println!("cargo:rerun-if-changed=c_src/onnx_bridge.c");
     println!("cargo:rerun-if-changed=c_src/onnx_bridge.h");
     println!("cargo:rerun-if-changed=c_src/worker_sandbox.c");

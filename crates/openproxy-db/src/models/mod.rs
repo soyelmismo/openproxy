@@ -6,6 +6,7 @@ pub mod repository;
 pub mod upsert;
 
 #[cfg(test)]
+#[path = "../../tests/unit/models__tests/mod.rs"]
 mod tests;
 
 pub use activation::*;

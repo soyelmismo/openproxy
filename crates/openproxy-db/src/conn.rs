@@ -256,11 +256,9 @@ impl DbPool {
                 .map_err(|e| openproxy_types::error::CoreError::Internal(e.to_string()))?,
         );
         let db_path = temp_dir.path().join("test.db");
-        let pool = Self::open(&db_path)?;
-        {
-            let mut w = pool.writer();
-            crate::migrations::run(&mut w)?;
-        }
+        std::fs::copy(crate::testing::migrated_template_path(), &db_path)
+            .map_err(|e| openproxy_types::error::CoreError::Internal(e.to_string()))?;
+        let pool = Self::open_with_options(&db_path, 2, SqliteSynchronous::Normal)?;
         Ok(Self {
             writer: pool.writer,
             readers: pool.readers,
@@ -730,4 +728,5 @@ where
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/conn__tests.rs"]
 mod tests;

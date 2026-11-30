@@ -504,5 +504,5 @@ fn normalize_trailing(s: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "log_compressor_tests.rs"]
+#[path = "../tests/unit/log_compressor_tests.rs"]
 mod tests;

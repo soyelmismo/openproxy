@@ -683,5 +683,5 @@ fn truncate_unicode_safe(s: &str, max_chars: usize) -> Cow<'_, str> {
 }
 
 #[cfg(test)]
-#[path = "line_filter_tests.rs"]
+#[path = "../../tests/unit/rtk__line_filter_tests.rs"]
 mod tests;

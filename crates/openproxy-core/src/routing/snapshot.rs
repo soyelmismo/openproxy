@@ -550,5 +550,5 @@ fn pin_account(snap: &RoutingSnapshot, targets: &mut Vec<ComboTarget>, aid: Acco
 }
 
 #[cfg(test)]
-#[path = "snapshot_tests.rs"]
+#[path = "../../tests/unit/routing__snapshot_tests.rs"]
 mod tests;

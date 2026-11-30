@@ -659,5 +659,5 @@ impl KiroAdapter {
 }
 
 #[cfg(test)]
-#[path = "kiro_ai_tests.rs"]
+#[path = "../../tests/unit/adapters__kiro_ai_tests.rs"]
 mod tests;

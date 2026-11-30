@@ -398,7 +398,9 @@ where
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/antigravity_headers__tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/antigravity_headers__adversarial_tests.rs"]
 mod adversarial_tests;

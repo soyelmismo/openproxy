@@ -4,6 +4,7 @@ pub mod profiles;
 pub mod registration;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/oauth__kiro__tests.rs"]
 mod tests;
 
 pub use profiles::*;

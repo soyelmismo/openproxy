@@ -71,3 +71,6 @@ aho-corasick = { workspace = true }
 [[bench]]
 name = "sse_openai_parse"
 harness = false
+
+[build-dependencies]
+openproxy-build-guards.workspace = true

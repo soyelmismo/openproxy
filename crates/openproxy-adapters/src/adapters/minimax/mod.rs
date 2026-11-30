@@ -512,4 +512,5 @@ fn parse_minimax_meta(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__minimax__tests.rs"]
 mod tests;

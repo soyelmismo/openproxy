@@ -10,6 +10,7 @@ pub mod billing;
 pub mod payload;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__commandcode__tests.rs"]
 mod tests;
 
 pub(crate) use billing::*;

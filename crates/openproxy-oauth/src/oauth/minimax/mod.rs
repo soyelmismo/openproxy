@@ -14,6 +14,7 @@ pub mod md5;
 pub use identity::{resolve_membership_info, resolve_user_identity};
 
 #[cfg(test)]
+#[path = "../../../tests/unit/oauth__minimax__tests.rs"]
 mod tests;
 
 use dashmap::DashMap;

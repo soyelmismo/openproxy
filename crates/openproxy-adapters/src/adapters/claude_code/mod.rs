@@ -148,4 +148,5 @@ pub mod models;
 pub use models::{claude_code_builtin_models, merge_claude_models, parse_claude_models_response};
 
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__claude_code__tests/mod.rs"]
 mod tests;

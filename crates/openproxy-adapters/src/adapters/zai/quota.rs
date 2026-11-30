@@ -9,6 +9,7 @@ pub use autoclaw::{AutoclawCheckinResult, perform_autoclaw_checkin};
 mod coding_plan;
 mod dual;
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__zai__quota__dual_tests.rs"]
 mod dual_tests;
 mod envelope;
 mod zcode;

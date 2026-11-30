@@ -14,6 +14,7 @@ pub mod models;
 pub mod prompt;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/adapters__horde__tests/mod.rs"]
 mod tests;
 
 pub use generation::*;

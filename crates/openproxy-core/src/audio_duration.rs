@@ -522,5 +522,5 @@ fn parse_mpeg_header(h: u32) -> Option<(u32, u32, u32)> {
 }
 
 #[cfg(test)]
-#[path = "audio_duration_tests.rs"]
+#[path = "../tests/unit/audio_duration_tests.rs"]
 mod tests;

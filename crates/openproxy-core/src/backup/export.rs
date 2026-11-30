@@ -6,8 +6,10 @@ mod routing;
 mod settings;
 
 #[cfg(test)]
+#[path = "../../tests/unit/backup__export__enum_contract_tests.rs"]
 mod enum_contract_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/backup__export__tests.rs"]
 mod tests;
 
 use accounts::export_accounts;

@@ -572,4 +572,5 @@ macro_rules! map_row_tuple {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/crud__tests.rs"]
 mod tests;

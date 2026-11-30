@@ -241,7 +241,7 @@ pub(crate) use checkin::persist_autoclaw_checkin;
 pub(crate) use refresh::{clear_live_limited_after_refresh, quota_pool_health};
 
 #[cfg(test)]
-#[path = "quota_sync_pool_tests.rs"]
+#[path = "../tests/unit/quota_sync_pool_tests.rs"]
 mod pool_tests;
 
 pub fn compute_low_quota_signal(q: &AccountQuota) -> Option<(&'static str, i64, i64)> {
@@ -272,4 +272,5 @@ pub fn is_low(remaining: i64, limit: i64) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/quota_sync__tests.rs"]
 mod tests;

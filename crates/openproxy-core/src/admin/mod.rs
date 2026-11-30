@@ -17,4 +17,5 @@ pub use models::*;
 pub use providers::*;
 
 #[cfg(test)]
+#[path = "../../tests/unit/admin__tests/mod.rs"]
 mod tests;

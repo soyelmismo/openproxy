@@ -230,4 +230,5 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/router__tests.rs"]
 mod tests;

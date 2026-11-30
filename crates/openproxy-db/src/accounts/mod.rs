@@ -38,6 +38,7 @@ pub mod oauth;
 pub mod quota;
 
 #[cfg(test)]
+#[path = "../../tests/unit/accounts__tests/mod.rs"]
 mod tests;
 
 pub use crud::*;

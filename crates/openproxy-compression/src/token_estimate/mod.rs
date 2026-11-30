@@ -453,6 +453,7 @@ pub fn message_content_to_text(msg: &OpenAIMessage) -> String {
 
 mod family;
 #[cfg(test)]
+#[path = "../../tests/unit/token_estimate__tests.rs"]
 mod tests;
 mod tokenizer;
 

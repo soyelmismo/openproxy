@@ -169,4 +169,5 @@ pub fn row_for_broadcast_by_id(conn: &Connection, id: i64) -> Result<Option<Rece
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/usage__analytics__recent__projection_tests.rs"]
 mod projection_tests;

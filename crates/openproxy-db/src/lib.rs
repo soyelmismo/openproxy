@@ -19,6 +19,7 @@ mod credits_billing;
 #[cfg(feature = "payments")]
 pub mod credits_ledger;
 #[cfg(all(test, feature = "payments"))]
+#[path = "../tests/unit/credits_ledger_tests.rs"]
 mod credits_ledger_tests;
 #[cfg(not(feature = "payments"))]
 pub mod credits_ledger {
