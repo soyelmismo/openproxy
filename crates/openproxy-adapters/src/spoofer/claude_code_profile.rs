@@ -37,9 +37,8 @@ use serde_json::Value;
 
 use crate::client_contract::{
     Candidate, ClientIdentity, ContractError, ContractId, ContractLimits, ContractStore,
-    ContractValidator, EvidenceKind, IDENTITY_ORIGIN_OFFICIAL, Snapshot, SourceRef, StoreConfig,
-    VersionChannel, canonical_bytes, contains_secret_material, hex_digest, parse_version,
-    validate_candidate_shape,
+    ContractValidator, EvidenceKind, IDENTITY_ORIGIN_OFFICIAL, Snapshot, SourceRef, VersionChannel,
+    canonical_bytes, contains_secret_material, hex_digest, parse_version, validate_candidate_shape,
 };
 
 /// Identificador del juego de reglas compilado para este contrato.
@@ -336,10 +335,10 @@ impl ContractValidator<ClaudeCodeProfile> for ClaudeContractValidator {
     }
 }
 
-/// Runtime del contrato Claude Code: store tipado con la semilla medida como
-/// generación de arranque.
+/// Runtime del contrato Claude Code: delega en [`crate::client_contract::StoreOnlyContractRuntime`]
+/// con la semilla medida como generación de arranque.
 pub struct ClaudeContractRuntime {
-    store: Arc<ContractStore<ClaudeCodeProfile>>,
+    inner: crate::client_contract::StoreOnlyContractRuntime<ClaudeCodeProfile>,
 }
 
 impl ClaudeContractRuntime {
@@ -347,19 +346,20 @@ impl ClaudeContractRuntime {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
-            store: Arc::new(ContractStore::new(
+            inner: crate::client_contract::StoreOnlyContractRuntime::new(
                 ContractId::ClaudeCode,
-                StoreConfig::new(root).with_limits(ContractLimits::default()),
-                Some((*SEED).clone()),
+                root,
+                ContractLimits::default(),
+                (*SEED).clone(),
                 Arc::new(ClaudeContractValidator),
-            )),
+            ),
         }
     }
 
     /// El store tipado, para commits directos de un candidato verificado.
     #[must_use]
     pub fn store(&self) -> &ContractStore<ClaudeCodeProfile> {
-        self.store.as_ref()
+        self.inner.store()
     }
 
     /// El store tipado como handle compartido: **el mismo** store que este
@@ -367,7 +367,7 @@ impl ClaudeContractRuntime {
     /// visible de inmediato para el hot path sin un segundo store.
     #[must_use]
     pub fn store_handle(&self) -> Arc<ContractStore<ClaudeCodeProfile>> {
-        Arc::clone(&self.store)
+        self.inner.store_handle()
     }
 
     /// Snapshot activo: el LKG en disco si existe, si no la semilla medida.
@@ -375,13 +375,13 @@ impl ClaudeContractRuntime {
     /// # Errors
     /// Errores del store (LKG corrupto o semilla inválida).
     pub fn load(&self) -> Result<Arc<Snapshot<ClaudeCodeProfile>>, ContractError> {
-        self.store.load()
+        self.inner.load()
     }
 
     /// El snapshot ya cargado, si el runtime ya sirvió uno.
     #[must_use]
     pub fn snapshot(&self) -> Option<Arc<Snapshot<ClaudeCodeProfile>>> {
-        self.store.snapshot()
+        self.inner.snapshot()
     }
 
     /// Activa un candidato verificado (anti-downgrade + persistencia).
@@ -392,7 +392,7 @@ impl ClaudeContractRuntime {
         &self,
         candidate: &Candidate<ClaudeCodeProfile>,
     ) -> Result<Option<Arc<Snapshot<ClaudeCodeProfile>>>, ContractError> {
-        self.store.commit(candidate)
+        self.inner.commit(candidate)
     }
 }
 

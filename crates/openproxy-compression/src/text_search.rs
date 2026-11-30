@@ -84,6 +84,30 @@ pub(crate) fn contains_case_insensitive_ascii(haystack: &str, needle: &str) -> b
     false
 }
 
+pub(crate) fn is_valid_json_document(text: &str) -> bool {
+    let trimmed = text.trim();
+    let has_delims = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    has_delims && serde_json::from_str::<&serde_json::value::RawValue>(trimmed).is_ok()
+}
+
+pub(crate) fn opening_fence(line: &str) -> Option<char> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    if trimmed.starts_with("```") {
+        Some('`')
+    } else if trimmed.starts_with("~~~") {
+        Some('~')
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_closing_fence(line: &str, fence: char) -> bool {
+    let trimmed = line.trim();
+    let count = trimmed.chars().take_while(|&c| c == fence).count();
+    count >= 3 && count == trimmed.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

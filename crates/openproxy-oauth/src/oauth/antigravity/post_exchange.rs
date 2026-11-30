@@ -124,41 +124,36 @@ pub(crate) async fn persist_post_exchange_meta(
     project_id: String,
     email: Option<String>,
 ) -> Result<()> {
-    /// Bound the wait on the shared writer connection.
-    const WRITER_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
     let meta = AntigravityProviderMeta {
         project_id: Some(project_id),
     };
     let meta_json = serde_json::to_string(&meta)
         .map_err(|e| CoreError::Internal(format!("antigravity meta serialize: {e}")))?;
-    let pool = Arc::clone(db_pool);
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.try_writer_for(WRITER_LOCK_TIMEOUT).ok_or_else(|| {
-            CoreError::Internal(format!(
-                "antigravity post_exchange: writer lock not acquired within {WRITER_LOCK_TIMEOUT:?}"
-            ))
-        })?;
-        if let Some(ref email) = email {
-            conn.execute(
-                "UPDATE accounts SET oauth_provider_specific = ?1, email = ?2, \
-                 label = COALESCE(NULLIF(label, ''), ?2) WHERE id = ?3",
-                rusqlite::params![meta_json, email, account_id.0],
-            )
-            .map_err(openproxy_db::error::map_db_error_ctx(
-                "antigravity post_exchange update meta + email for account",
-            ))?;
-        } else {
-            conn.execute(
-                "UPDATE accounts SET oauth_provider_specific = ?1 WHERE id = ?2",
-                rusqlite::params![meta_json, account_id.0],
-            )
-            .map_err(openproxy_db::error::map_db_error_ctx(
-                "antigravity post_exchange update meta for account",
-            ))?;
-        }
-        Ok(())
-    })
+    crate::oauth::util::with_writer_timeout(
+        db_pool,
+        crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
+        "antigravity post_exchange",
+        move |conn| {
+            if let Some(ref email) = email {
+                conn.execute(
+                    "UPDATE accounts SET oauth_provider_specific = ?1, email = ?2, \
+                     label = COALESCE(NULLIF(label, ''), ?2) WHERE id = ?3",
+                    rusqlite::params![meta_json, email, account_id.0],
+                )
+                .map_err(openproxy_db::error::map_db_error_ctx(
+                    "antigravity post_exchange update meta + email for account",
+                ))?;
+            } else {
+                conn.execute(
+                    "UPDATE accounts SET oauth_provider_specific = ?1 WHERE id = ?2",
+                    rusqlite::params![meta_json, account_id.0],
+                )
+                .map_err(openproxy_db::error::map_db_error_ctx(
+                    "antigravity post_exchange update meta for account",
+                ))?;
+            }
+            Ok(())
+        },
+    )
     .await
-    .map_err(|e| CoreError::Internal(format!("spawn_blocking join: {e}")))?
 }

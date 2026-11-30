@@ -13,57 +13,11 @@ pub async fn fetch_custom_proxy_source(
     url: &str,
     priority: i32,
 ) -> crate::error::Result<Vec<ScrapedProxy>> {
-    use openproxy_adapters::upstream::is_private_or_reserved;
-
-    // Mitigación SSRF
-    let uri: http::Uri = url.parse().map_err(|e| {
-        crate::error::CoreError::Internal(format!("Invalid URL for custom proxy source: {e}"))
+    super::validate_public_http_url(url).await.map_err(|e| {
+        crate::error::CoreError::Internal(format!(
+            "SSRF Block: Custom proxy source URL rejected: {e}"
+        ))
     })?;
-
-    match uri.scheme_str() {
-        Some("http" | "https") => {}
-        _ => {
-            return Err(crate::error::CoreError::Internal(
-                "Custom proxy source URL scheme must be http or https".to_string(),
-            ));
-        }
-    }
-
-    let host = uri.host().ok_or_else(|| {
-        crate::error::CoreError::Internal("Custom proxy source URL missing host".to_string())
-    })?;
-
-    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
-        let canonical = ip.to_canonical();
-        if is_private_or_reserved(&canonical) || canonical.is_multicast() {
-            return Err(crate::error::CoreError::Internal(
-                "SSRF Block: Custom proxy source host resolves to a private or reserved IP"
-                    .to_string(),
-            ));
-        }
-    } else if let Ok(addrs) = tokio::net::lookup_host((unbracketed, 0)).await {
-        let mut saw_any = false;
-        for addr in addrs {
-            saw_any = true;
-            let canonical = addr.ip().to_canonical();
-            if is_private_or_reserved(&canonical) || canonical.is_multicast() {
-                return Err(crate::error::CoreError::Internal(
-                    "SSRF Block: Custom proxy source host resolves to a private or reserved IP"
-                        .to_string(),
-                ));
-            }
-        }
-        if !saw_any {
-            return Err(crate::error::CoreError::Internal(
-                "Failed to resolve host for custom proxy source (empty DNS response)".to_string(),
-            ));
-        }
-    } else {
-        return Err(crate::error::CoreError::Internal(
-            "Failed to resolve host for custom proxy source".to_string(),
-        ));
-    }
 
     let body_bytes = super::scrapers::fetch_bounded_bytes(url, "Custom proxy source", &[]).await?;
     let text = String::from_utf8_lossy(&body_bytes);

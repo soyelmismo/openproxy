@@ -85,78 +85,23 @@ export async function executeImageRequest(
       headers,
       body: JSON.stringify(payload),
     };
-  } else if (st.imageMode === 'edit') {
+  } else {
+    const isEdit = st.imageMode === 'edit';
     if (!st.imageSourceFile) {
-      throw new Error('Please select a source image file to edit.');
+      throw new Error(
+        isEdit
+          ? 'Please select a source image file to edit.'
+          : 'Please select a source image file to create variations.',
+      );
     }
-    if (!st.imagePrompt.trim()) {
+    if (isEdit && !st.imagePrompt.trim()) {
       throw new Error('Please enter a prompt describing the edits.');
     }
-    endpoint = '/v1/images/edits';
-    const formData = new FormData();
-    formData.append('image', st.imageSourceFile, st.imageSourceFile.name);
-    if (st.imageMaskFile) {
-      formData.append('mask', st.imageMaskFile, st.imageMaskFile.name);
-    }
-    formData.append('prompt', st.imagePrompt.trim());
-    formData.append('model', model || 'dall-e-2');
-    formData.append('n', String(st.imageN));
-    formData.append('size', st.imageSize);
-    formData.append('quality', st.imageQuality);
-    formData.append('response_format', st.imageResponseFormat);
-    formData.append('denoising_strength', String(st.imageDenoisingStrength));
-    if (st.imageSourceProcessing) {
-      formData.append('source_processing', st.imageSourceProcessing);
-    }
-    for (const pp of st.imagePostProcessing) {
-      formData.append('post_processing', pp);
-    }
-    if (st.imageNegativePrompt.trim()) {
-      formData.append('negative_prompt', st.imageNegativePrompt.trim());
-    }
-    if (st.imageSeed !== null && !isNaN(st.imageSeed)) {
-      formData.append('seed', String(st.imageSeed));
-    }
+    endpoint = isEdit ? '/v1/images/edits' : '/v1/images/variations';
     reqInit = {
       method: 'POST',
       headers,
-      body: formData,
-    };
-  } else {
-    if (!st.imageSourceFile) {
-      throw new Error('Please select a source image file to create variations.');
-    }
-    endpoint = '/v1/images/variations';
-    const formData = new FormData();
-    formData.append('image', st.imageSourceFile, st.imageSourceFile.name);
-    if (st.imageMaskFile) {
-      formData.append('mask', st.imageMaskFile, st.imageMaskFile.name);
-    }
-    if (st.imagePrompt.trim()) {
-      formData.append('prompt', st.imagePrompt.trim());
-    }
-    formData.append('model', model || 'dall-e-2');
-    formData.append('n', String(st.imageN));
-    formData.append('size', st.imageSize);
-    formData.append('quality', st.imageQuality);
-    formData.append('response_format', st.imageResponseFormat);
-    formData.append('denoising_strength', String(st.imageDenoisingStrength));
-    if (st.imageSourceProcessing) {
-      formData.append('source_processing', st.imageSourceProcessing);
-    }
-    for (const pp of st.imagePostProcessing) {
-      formData.append('post_processing', pp);
-    }
-    if (st.imageNegativePrompt.trim()) {
-      formData.append('negative_prompt', st.imageNegativePrompt.trim());
-    }
-    if (st.imageSeed !== null && !isNaN(st.imageSeed)) {
-      formData.append('seed', String(st.imageSeed));
-    }
-    reqInit = {
-      method: 'POST',
-      headers,
-      body: formData,
+      body: buildImageMultipartFormData(st, st.imageSourceFile, model, isEdit),
     };
   }
 
@@ -326,4 +271,40 @@ export async function executeDecisionRequest(
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}: ${text}`);
   }
+}
+
+function buildImageMultipartFormData(
+  st: PlaygroundState,
+  sourceFile: File,
+  model: string,
+  alwaysIncludePrompt: boolean,
+): FormData {
+  const formData = new FormData();
+  formData.append('image', sourceFile, sourceFile.name);
+  if (st.imageMaskFile) {
+    formData.append('mask', st.imageMaskFile, st.imageMaskFile.name);
+  }
+  const trimmedPrompt = st.imagePrompt.trim();
+  if (alwaysIncludePrompt || trimmedPrompt) {
+    formData.append('prompt', trimmedPrompt);
+  }
+  formData.append('model', model || 'dall-e-2');
+  formData.append('n', String(st.imageN));
+  formData.append('size', st.imageSize);
+  formData.append('quality', st.imageQuality);
+  formData.append('response_format', st.imageResponseFormat);
+  formData.append('denoising_strength', String(st.imageDenoisingStrength));
+  if (st.imageSourceProcessing) {
+    formData.append('source_processing', st.imageSourceProcessing);
+  }
+  for (const pp of st.imagePostProcessing) {
+    formData.append('post_processing', pp);
+  }
+  if (st.imageNegativePrompt.trim()) {
+    formData.append('negative_prompt', st.imageNegativePrompt.trim());
+  }
+  if (st.imageSeed !== null && !isNaN(st.imageSeed)) {
+    formData.append('seed', String(st.imageSeed));
+  }
+  return formData;
 }

@@ -100,39 +100,27 @@ pub async fn run_quota_sync_scheduler(
     );
 
     // initial delay: do not hit DB/network during the boot stampede
-    tokio::select! {
-        () = cancel.cancelled() => {
-            tracing::info!("[QuotaSync] Scheduler cancelled during initial delay");
-            return;
+    crate::scheduler::run_periodic_scheduler("QuotaSync", 30, interval, cancel, move |c| {
+        let db_pool = Arc::clone(&db_pool);
+        let config = config.clone();
+        let upstream_client = Arc::clone(&upstream_client);
+        let master_key = Arc::clone(&master_key);
+        let adapters = Arc::clone(&adapters);
+        let oauth_provider_registry = Arc::clone(&oauth_provider_registry);
+        async move {
+            Box::pin(run_quota_sync_cycle(
+                &db_pool,
+                &config,
+                &upstream_client,
+                &master_key,
+                &adapters,
+                &oauth_provider_registry,
+                Some(&c),
+            ))
+            .await;
         }
-        () = sleep(Duration::from_secs(30)) => {}
-    }
-
-    loop {
-        if cancel.is_cancelled() {
-            tracing::info!("[QuotaSync] Scheduler shutting down");
-            break;
-        }
-
-        Box::pin(run_quota_sync_cycle(
-            &db_pool,
-            &config,
-            &upstream_client,
-            &master_key,
-            &adapters,
-            &oauth_provider_registry,
-            Some(&cancel),
-        ))
-        .await;
-
-        tokio::select! {
-            () = cancel.cancelled() => {
-                tracing::info!("[QuotaSync] Scheduler shutting down");
-                break;
-            }
-            () = sleep(Duration::from_secs(interval)) => {}
-        }
-    }
+    })
+    .await;
 }
 
 fn get_supported_providers(adapters: &Arc<RwLock<Arc<Vec<ProviderAdapterEnum>>>>) -> Vec<String> {

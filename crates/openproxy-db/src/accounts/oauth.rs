@@ -180,27 +180,39 @@ pub fn store_oauth_tokens(
     )
 }
 
+fn decrypt_optional_account_blob(
+    conn: &Connection,
+    sql: &str,
+    id: AccountId,
+    field: &str,
+    master_key: &MasterKey,
+) -> Result<Option<String>> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(sql, params![id.0], |r| r.get(0))
+        .optional()
+        .map_err(|e| {
+            crate::error::map_db_error_ctx(format!("select {field} for account {}", id.0))(e)
+        })?
+        .ok_or(CoreError::AccountNotFound(id.0))?;
+
+    blob.map(|b| master_key.decrypt(&b)).transpose()
+}
+
 pub fn decrypt_access_token(
     conn: &Connection,
     id: AccountId,
     master_key: &MasterKey,
 ) -> Result<String> {
-    let blob: Option<Vec<u8>> = conn
-        .query_row(
-            account_access_token_select!("WHERE id = ?1"),
-            params![id.0],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| {
-            crate::error::map_db_error_ctx(format!("select access_token for account {}", id.0))(e)
-        })?
-        .ok_or(CoreError::AccountNotFound(id.0))?;
-
-    let blob = blob.ok_or_else(|| {
+    decrypt_optional_account_blob(
+        conn,
+        account_access_token_select!("WHERE id = ?1"),
+        id,
+        "access_token",
+        master_key,
+    )?
+    .ok_or_else(|| {
         CoreError::Validation("account has no access token (not an OAuth account?)".into())
-    })?;
-    master_key.decrypt(&blob)
+    })
 }
 
 pub fn decrypt_refresh_token(
@@ -208,19 +220,13 @@ pub fn decrypt_refresh_token(
     id: AccountId,
     master_key: &MasterKey,
 ) -> Result<Option<String>> {
-    let blob: Option<Vec<u8>> = conn
-        .query_row(
-            account_refresh_token_select!("WHERE id = ?1"),
-            params![id.0],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| {
-            crate::error::map_db_error_ctx(format!("select refresh_token for account {}", id.0))(e)
-        })?
-        .ok_or(CoreError::AccountNotFound(id.0))?;
-
-    blob.map(|b| master_key.decrypt(&b)).transpose()
+    decrypt_optional_account_blob(
+        conn,
+        account_refresh_token_select!("WHERE id = ?1"),
+        id,
+        "refresh_token",
+        master_key,
+    )
 }
 
 pub fn decrypt_refresh_tokens(

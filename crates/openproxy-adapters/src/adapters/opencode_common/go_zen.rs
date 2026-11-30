@@ -173,23 +173,6 @@ impl crate::adapters::ProviderAdapter for OpenCodeAdapter {
         }
     }
 
-    async fn fetch_quota(
-        &self,
-        upstream_client: &Arc<UpstreamClient>,
-        api_key: &str,
-        access_token: Option<&str>,
-        _provider_specific: Option<&str>,
-    ) -> Option<Result<AccountQuota>> {
-        self.fetch_quota_with_proxy(
-            upstream_client,
-            api_key,
-            access_token,
-            _provider_specific,
-            None,
-        )
-        .await
-    }
-
     async fn fetch_quota_with_proxy(
         &self,
         upstream_client: &Arc<UpstreamClient>,

@@ -1,3 +1,4 @@
+import { copyWithToast } from "../lib/clipboard.js";
 // views/proxies.ts — Free proxies management view.
 
 import { html, type TemplateResult } from 'lit-html';
@@ -370,8 +371,7 @@ function renderProxiesList(proxies: FreeProxyRow[], error: string | null, page: 
         switch (action) {
           case "test": return void testProxy(p.id);
           case "copy_endpoint": {
-            void navigator.clipboard?.writeText(`${p.host}:${p.port}`);
-            showToast(t("grid.toast.copied"));
+            copyWithToast(`${p.host}:${p.port}`, t("grid.toast.copied"));
             return;
           }
           case "delete": return void deleteProxy(p.id);

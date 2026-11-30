@@ -244,6 +244,19 @@ pub async fn create_custom_model(
     .map_err(|e| ApiError(CoreError::Internal(format!("spawn failed: {e}"))))?
 }
 
+/// Normalize `model.model_type` to its resolved effective type in-place.
+pub(crate) fn normalize_effective_model_type(model: &mut core_models::Model) {
+    let inferred_type = openproxy_types::capabilities::infer_model_type(model.model_id.as_str());
+    let effective_type = openproxy_types::capabilities::resolve_effective_model_type(
+        &model.model_type,
+        model.custom,
+        inferred_type,
+    );
+    if model.model_type.as_ref() != effective_type {
+        model.model_type = effective_type.to_string().into_boxed_str();
+    }
+}
+
 pub async fn list_models_admin(
     State(s): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<ListModelsQuery>,
@@ -254,15 +267,7 @@ pub async fn list_models_admin(
         list.retain(|m| m.provider_id.as_str() == p);
     }
     for m in &mut list {
-        let inferred_type = openproxy_types::capabilities::infer_model_type(m.model_id.as_str());
-        let effective_type = openproxy_types::capabilities::resolve_effective_model_type(
-            &m.model_type,
-            m.custom,
-            inferred_type,
-        );
-        if m.model_type.as_ref() != effective_type {
-            m.model_type = effective_type.to_string().into_boxed_str();
-        }
+        normalize_effective_model_type(m);
     }
     Ok(Json(list))
 }

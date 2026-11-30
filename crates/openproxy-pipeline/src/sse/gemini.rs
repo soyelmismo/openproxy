@@ -126,26 +126,6 @@ impl GeminiUsageProbe {
     }
 }
 
-/// Map a Gemini finishReason to an OpenAI finish_reason string.
-fn map_gemini_finish_reason(reason: &str) -> String {
-    match reason {
-        "STOP" => "stop".to_string(),
-        "MAX_TOKENS" => "length".to_string(),
-        "SAFETY"
-        | "RECITATION"
-        | "BLOCKLIST"
-        | "PROHIBITED_CONTENT"
-        | "SPII"
-        | "IMAGE_SAFETY"
-        | "IMAGE_PROHIBITED_CONTENT"
-        | "LANGUAGE" => "content_filter".to_string(),
-        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "TOO_MANY_TOOL_CALLS" => {
-            "tool_calls".to_string()
-        }
-        _ => "stop".to_string(),
-    }
-}
-
 /// Candidates from the top-level array or the `response` wrapper.
 fn extract_gemini_candidates(probe: &GeminiSseProbe) -> &[GeminiCandidateProbe] {
     if !probe.candidates.is_empty() {
@@ -358,7 +338,8 @@ pub fn parse_gemini_sse_line_with_sig(
     let mut finish_reason = candidates
         .first()
         .and_then(|c| c.finish_reason.as_deref())
-        .map(map_gemini_finish_reason);
+        .map(openproxy_adapters::adapters::gemini::map_gemini_finish_reason)
+        .map(String::from);
 
     let mut delta_tool_calls = Vec::new();
     for (fc, sig) in function_calls {

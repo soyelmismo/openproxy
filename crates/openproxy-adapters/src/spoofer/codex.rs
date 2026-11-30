@@ -17,9 +17,7 @@ pub const CODEX_LATEST_RELEASE_URL: &str =
 
 static CODEX_OVERRIDES: DynamicHeaderOverrides = DynamicHeaderOverrides::new();
 
-fn safe_env_value(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
-}
+use super::safe_env_value;
 
 /// Canonical release URL for Codex CLI on GitHub, configurable via `OPENPROXY_CODEX_LATEST_RELEASE_URL`.
 ///

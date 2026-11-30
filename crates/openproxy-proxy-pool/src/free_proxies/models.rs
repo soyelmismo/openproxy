@@ -35,6 +35,28 @@ pub struct ScrapedProxy {
     pub priority: i32,
 }
 
+impl ScrapedProxy {
+    pub fn public(
+        source: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+        r#type: impl Into<String>,
+        country_code: Option<String>,
+        priority: i32,
+    ) -> Self {
+        Self {
+            source: source.into(),
+            host: host.into(),
+            port,
+            r#type: r#type.into(),
+            country_code: country_code.filter(|c| !c.is_empty()),
+            username: None,
+            password: None,
+            priority,
+        }
+    }
+}
+
 pub const PROXIFLY_URL: &str = "https://api.proxifly.dev/proxy?format=json&quantity=100";
 pub const PROXMINT_URL: &str =
     "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.json";

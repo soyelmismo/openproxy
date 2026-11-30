@@ -30,6 +30,27 @@ impl LayaAdapter {
 
 crate::adapters::derive_default_from_new!(LayaAdapter);
 
+pub(crate) fn system_one_decision_model(
+    id: &str,
+    name: &str,
+    family: &str,
+    ctx: i64,
+    out: i64,
+) -> DiscoveredModel {
+    DiscoveredModel {
+        model_id: ModelId::new(id),
+        display_name: Some(name.into()),
+        target_format: TargetFormat::SystemOne,
+        context_length: Some(ctx),
+        max_output_tokens: Some(out),
+        input_modalities: Some(vec!["text".into()].into()),
+        output_modalities: Some(vec!["text".into()].into()),
+        model_type: Some("decision".into()),
+        family: Some(family.into()),
+        capabilities: None,
+    }
+}
+
 impl ProviderAdapter for LayaAdapter {
     crate::adapters::impl_adapter_config!();
 
@@ -47,30 +68,19 @@ impl ProviderAdapter for LayaAdapter {
         _upstream_client: &Arc<UpstreamClient>,
         _api_key: &str,
     ) -> impl std::future::Future<Output = Result<Vec<DiscoveredModel>>> + Send {
-        let base = |id: &str, name: &str, ctx: i64, out: i64| DiscoveredModel {
-            model_id: ModelId::new(id),
-            display_name: Some(name.into()),
-            target_format: TargetFormat::SystemOne,
-            context_length: Some(ctx),
-            max_output_tokens: Some(out),
-            input_modalities: Some(vec!["text".into()].into()),
-            output_modalities: Some(vec!["text".into()].into()),
-            model_type: Some("decision".into()),
-            family: Some("laya".into()),
-            capabilities: None,
-        };
-
         std::future::ready(Ok(vec![
-            base("laya", "Convai Laya (ModernBERT)", 8_192, 1_024),
-            base(
+            system_one_decision_model("laya", "Convai Laya (ModernBERT)", "laya", 8_192, 1_024),
+            system_one_decision_model(
                 "laya-multilingual",
                 "Convai Laya Multilingual (mmBERT)",
+                "laya",
                 8_192,
                 1_024,
             ),
-            base(
+            system_one_decision_model(
                 "laya-typed-decisions",
                 "Convai Laya Typed Decisions",
+                "laya",
                 8_192,
                 1_024,
             ),

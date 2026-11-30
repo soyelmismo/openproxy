@@ -1,11 +1,11 @@
 // handlers/proxy-source-handlers.ts — proxy sources CRUD & test handlers.
 
-import { html, render } from 'lit-html';
+import { html } from 'lit-html';
 import { state } from "../state/index.js";
 import { api } from "../state/api.js";
 import { requestUpdate } from "../state/reactive.js";
 import { showToast } from "../components/toast.js";
-import { ensureModalRoot, showApiError } from "../lib/ui-utils.js";
+import { openFormModal, showApiError } from "../lib/ui-utils.js";
 import { showConfirm } from "../lib/show-confirm.js";
 import type { ProxySource } from "../lib/types/api.js";
 import { beginButtonBusy, resolveBusyButton } from "../lib/button-busy.js";
@@ -20,85 +20,64 @@ export async function reloadProxySources(): Promise<void> {
   }
 }
 
-export function showAddProxySource(): void {
-  const wrapper = document.createElement("div");
-  ensureModalRoot().appendChild(wrapper);
-  render(
-    html`
-      <div
-        class="modal-bg"
-        id="add-proxy-source-modal"
-        @click=${(e: Event) => {
-          if (e.target === e.currentTarget) wrapper.remove();
-        }}
-      >
-        <div class="modal">
-          <div class="modal-header">
-            <h2>Add Proxy Source</h2>
-            <button
-              type="button"
-              class="close-btn"
-              @click=${() => wrapper.remove()}
-              aria-label="Close"
-            >
-              &times;
-            </button>
-          </div>
-          <form
-            @submit=${(e: Event) => {
-              e.preventDefault();
-              void createProxySource(e, wrapper);
-            }}
-          >
-            <div class="modal-body">
-              <div class="field">
-                <label for="source-name">Source Name</label>
-                <input
-                  id="source-name"
-                  name="name"
-                  type="text"
-                  placeholder="My Proxy List"
-                  required
-                />
-              </div>
-              <div class="field">
-                <label for="source-url">URL</label>
-                <input
-                  id="source-url"
-                  name="url"
-                  type="url"
-                  placeholder="https://example.com/proxies.txt"
-                  required
-                />
-              </div>
-              <div class="field">
-                <label for="source-priority">Priority</label>
-                <input
-                  id="source-priority"
-                  name="priority"
-                  type="number"
-                  value="0"
-                />
-              </div>
-              <div class="field checkbox-field">
-                <label>
-                  <input type="checkbox" name="active" checked />
-                  Active
-                </label>
-              </div>
-            </div>
-            <div class="modal-footer">
-              <button type="button" @click=${() => wrapper.remove()}>
-                Cancel
-              </button>
-              <button type="submit" class="primary">Add Source</button>
-            </div>
-          </form>
-        </div>
+export function showProxySourceModal(existing?: ProxySource): void {
+  const isEdit = existing !== undefined;
+  const prefix = isEdit ? "edit-source" : "source";
+  openFormModal({
+    id: isEdit ? "edit-proxy-source-modal" : "add-proxy-source-modal",
+    title: isEdit ? "Edit Proxy Source" : "Add Proxy Source",
+    submitLabel: isEdit ? "Save Changes" : "Add Source",
+    onSubmit: (e, wrapper) => {
+      if (existing) {
+        void updateProxySource(existing.id, e, wrapper);
+      } else {
+        void createProxySource(e, wrapper);
+      }
+    },
+    body: html`
+      <div class="field">
+        <label for="${prefix}-name">Source Name</label>
+        <input
+          id="${prefix}-name"
+          name="name"
+          type="text"
+          placeholder=${isEdit ? "" : "My Proxy List"}
+          .value=${existing?.name ?? ""}
+          required
+        />
+      </div>
+      <div class="field">
+        <label for="${prefix}-url">URL</label>
+        <input
+          id="${prefix}-url"
+          name="url"
+          type="url"
+          placeholder=${isEdit ? "" : "https://example.com/proxies.txt"}
+          .value=${existing?.url ?? ""}
+          required
+        />
+      </div>
+      <div class="field">
+        <label for="${prefix}-priority">Priority</label>
+        <input
+          id="${prefix}-priority"
+          name="priority"
+          type="number"
+          .value=${String(existing?.priority ?? 0)}
+        />
+      </div>
+      <div class="field checkbox-field">
+        <label>
+          <input type="checkbox" name="active" .checked=${existing ? existing.active : true} />
+          Active
+        </label>
       </div>
     `,
-    wrapper
-  );
+  });
+}
+
+export function showAddProxySource(): void {
+  showProxySourceModal();
 }
 
 /** Read the proxy-source form into the JSON body for `POST /admin/proxy-sources` (create) and
@@ -144,85 +123,7 @@ export async function createProxySource(e: Event, wrapper: HTMLElement): Promise
 export function showEditProxySource(id: string): void {
   const src = state.proxySources.find((s) => s.id === id);
   if (!src) return;
-
-  const wrapper = document.createElement("div");
-  ensureModalRoot().appendChild(wrapper);
-  render(
-    html`
-      <div
-        class="modal-bg"
-        id="edit-proxy-source-modal"
-        @click=${(e: Event) => {
-          if (e.target === e.currentTarget) wrapper.remove();
-        }}
-      >
-        <div class="modal">
-          <div class="modal-header">
-            <h2>Edit Proxy Source</h2>
-            <button
-              type="button"
-              class="close-btn"
-              @click=${() => wrapper.remove()}
-              aria-label="Close"
-            >
-              &times;
-            </button>
-          </div>
-          <form
-            @submit=${(e: Event) => {
-              e.preventDefault();
-              void updateProxySource(id, e, wrapper);
-            }}
-          >
-            <div class="modal-body">
-              <div class="field">
-                <label for="edit-source-name">Source Name</label>
-                <input
-                  id="edit-source-name"
-                  name="name"
-                  type="text"
-                  .value=${src.name}
-                  required
-                />
-              </div>
-              <div class="field">
-                <label for="edit-source-url">URL</label>
-                <input
-                  id="edit-source-url"
-                  name="url"
-                  type="url"
-                  .value=${src.url}
-                  required
-                />
-              </div>
-              <div class="field">
-                <label for="edit-source-priority">Priority</label>
-                <input
-                  id="edit-source-priority"
-                  name="priority"
-                  type="number"
-                  .value=${String(src.priority)}
-                />
-              </div>
-              <div class="field checkbox-field">
-                <label>
-                  <input type="checkbox" name="active" .checked=${src.active} />
-                  Active
-                </label>
-              </div>
-            </div>
-            <div class="modal-footer">
-              <button type="button" @click=${() => wrapper.remove()}>
-                Cancel
-              </button>
-              <button type="submit" class="primary">Save Changes</button>
-            </div>
-          </form>
-        </div>
-      </div>
-    `,
-    wrapper
-  );
+  showProxySourceModal(src);
 }
 
 export async function updateProxySource(

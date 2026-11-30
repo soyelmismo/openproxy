@@ -49,37 +49,24 @@ where
     }
 }
 
-/// Runtime genérico que encapsula [`ContractStore`], [`TransportCache`], límites y semilla embebida.
-///
-/// Parámetros de tipo:
-/// - `P`: El tipo de payload/perfil del contrato (e.g. `CodexProfile`, `CodeBuddyProfile`).
-/// - `D`: El tipo concreto del driver de refresh (e.g. `CodexReleaseDriver`, `CodeBuddyReleaseDriver`).
-pub struct GenericContractRuntime<P, D> {
+/// Runtime ligero de contrato respaldado solo por [`ContractStore`] (sin driver de refresh).
+pub struct StoreOnlyContractRuntime<P> {
     store: Arc<ContractStore<P>>,
-    cache: Arc<TransportCache>,
-    limits: ContractLimits,
-    seed_generation: String,
-    driver_builder: Arc<dyn ReleaseDriverFactory<P, Driver = D>>,
 }
 
-impl<P, D> GenericContractRuntime<P, D>
+impl<P> StoreOnlyContractRuntime<P>
 where
     P: serde::Serialize + serde::de::DeserializeOwned + Clone + Send + Sync + 'static,
-    D: Send + Sync + 'static,
 {
-    /// Construye el runtime genérico especificando la semilla embebida, el validador y la fábrica de drivers.
-    pub fn new<F>(
+    /// Construye el runtime con la semilla embebida, límites y validador del contrato.
+    #[must_use]
+    pub fn new(
         contract_id: ContractId,
         root: impl Into<PathBuf>,
         limits: ContractLimits,
         seed: Snapshot<P>,
         validator: Arc<dyn ContractValidator<P>>,
-        driver_builder: F,
-    ) -> Self
-    where
-        F: ReleaseDriverFactory<P, Driver = D>,
-    {
-        let seed_generation = seed.generation.clone();
+    ) -> Self {
         Self {
             store: Arc::new(ContractStore::new(
                 contract_id,
@@ -87,10 +74,6 @@ where
                 Some(seed),
                 validator,
             )),
-            cache: Arc::new(TransportCache::new()),
-            limits,
-            seed_generation,
-            driver_builder: Arc::new(driver_builder),
         }
     }
 
@@ -104,25 +87,6 @@ where
     #[must_use]
     pub fn store_handle(&self) -> Arc<ContractStore<P>> {
         Arc::clone(&self.store)
-    }
-
-    /// Driver de una ronda de refresh sobre `transport`, con la cache y los límites de este runtime.
-    #[must_use]
-    pub fn release_driver(&self, transport: Arc<dyn ContractTransport>) -> Arc<D> {
-        self.driver_builder
-            .make_driver(transport, Arc::clone(&self.cache), self.limits)
-    }
-
-    /// La cache de transporte compartida con el driver.
-    #[must_use]
-    pub fn cache(&self) -> &Arc<TransportCache> {
-        &self.cache
-    }
-
-    /// Límites configurados en el runtime.
-    #[must_use]
-    pub fn limits(&self) -> ContractLimits {
-        self.limits
     }
 
     /// Snapshot activo: el LKG en disco si existe, si no la semilla embebida.
@@ -149,11 +113,114 @@ where
     ) -> Result<Option<Arc<Snapshot<P>>>, ContractError> {
         self.store.commit(candidate)
     }
+}
+
+/// Runtime genérico que encapsula [`StoreOnlyContractRuntime`], [`TransportCache`], límites y semilla embebida.
+///
+/// Parámetros de tipo:
+/// - `P`: El tipo de payload/perfil del contrato (e.g. `CodexProfile`, `CodeBuddyProfile`).
+/// - `D`: El tipo concreto del driver de refresh (e.g. `CodexReleaseDriver`, `CodeBuddyReleaseDriver`).
+pub struct GenericContractRuntime<P, D> {
+    store_runtime: StoreOnlyContractRuntime<P>,
+    cache: Arc<TransportCache>,
+    limits: ContractLimits,
+    seed_generation: String,
+    driver_builder: Arc<dyn ReleaseDriverFactory<P, Driver = D>>,
+}
+
+impl<P, D> GenericContractRuntime<P, D>
+where
+    P: serde::Serialize + serde::de::DeserializeOwned + Clone + Send + Sync + 'static,
+    D: Send + Sync + 'static,
+{
+    /// Construye el runtime genérico especificando la semilla embebida, el validador y la fábrica de drivers.
+    pub fn new<F>(
+        contract_id: ContractId,
+        root: impl Into<PathBuf>,
+        limits: ContractLimits,
+        seed: Snapshot<P>,
+        validator: Arc<dyn ContractValidator<P>>,
+        driver_builder: F,
+    ) -> Self
+    where
+        F: ReleaseDriverFactory<P, Driver = D>,
+    {
+        let seed_generation = seed.generation.clone();
+        Self {
+            store_runtime: StoreOnlyContractRuntime::new(
+                contract_id,
+                root,
+                limits,
+                seed,
+                validator,
+            ),
+            cache: Arc::new(TransportCache::new()),
+            limits,
+            seed_generation,
+            driver_builder: Arc::new(driver_builder),
+        }
+    }
+
+    /// El store tipado, para commits directos de un candidato verificado.
+    #[must_use]
+    pub fn store(&self) -> &ContractStore<P> {
+        self.store_runtime.store()
+    }
+
+    /// El store tipado como handle compartido: **el mismo** store que este runtime lee.
+    #[must_use]
+    pub fn store_handle(&self) -> Arc<ContractStore<P>> {
+        self.store_runtime.store_handle()
+    }
+
+    /// Driver de una ronda de refresh sobre `transport`, con la cache y los límites de este runtime.
+    #[must_use]
+    pub fn release_driver(&self, transport: Arc<dyn ContractTransport>) -> Arc<D> {
+        self.driver_builder
+            .make_driver(transport, Arc::clone(&self.cache), self.limits)
+    }
+
+    /// La cache de transporte compartida con el driver.
+    #[must_use]
+    pub fn cache(&self) -> &Arc<TransportCache> {
+        &self.cache
+    }
+
+    /// Límites configurados en el runtime.
+    #[must_use]
+    pub fn limits(&self) -> ContractLimits {
+        self.limits
+    }
+
+    /// Snapshot activo: el LKG en disco si existe, si no la semilla embebida.
+    ///
+    /// # Errors
+    /// Errores del store (LKG corrupto o semilla inválida).
+    pub fn load(&self) -> Result<Arc<Snapshot<P>>, ContractError> {
+        self.store_runtime.load()
+    }
+
+    /// El snapshot ya cargado, si el runtime ya sirvió uno.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Arc<Snapshot<P>>> {
+        self.store_runtime.snapshot()
+    }
+
+    /// Activa un candidato verificado (anti-downgrade + persistencia).
+    ///
+    /// # Errors
+    /// Errores del store o del validador.
+    pub fn commit(
+        &self,
+        candidate: &Candidate<P>,
+    ) -> Result<Option<Arc<Snapshot<P>>>, ContractError> {
+        self.store_runtime.commit(candidate)
+    }
 
     /// La generación activa (la semilla si aún no se cargó nada).
     #[must_use]
     pub fn active_generation(&self) -> String {
-        self.store.snapshot().map_or_else(
+        self.store_runtime.snapshot().map_or_else(
             || self.seed_generation.clone(),
             |snapshot| snapshot.generation.clone(),
         )
@@ -174,7 +241,7 @@ where
     {
         let driver = self.release_driver(transport);
         match refresh_action(driver).await? {
-            Some(candidate) => match self.store.commit(&candidate)? {
+            Some(candidate) => match self.store_runtime.commit(&candidate)? {
                 Some(snapshot) => Ok(RefreshReport::Activated {
                     generation: snapshot.generation.clone(),
                     snapshot,

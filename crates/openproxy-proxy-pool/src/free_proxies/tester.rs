@@ -2,9 +2,10 @@
 
 use super::crud::get_proxy;
 use super::models::{FreeProxy, SHARED_PROXY_CLIENT};
+use super::{validate_public_http_url, with_reader_timeout, with_writer_timeout};
 use futures::StreamExt;
 use openproxy_adapters::upstream::{
-    ResolvedTimeouts, TimeoutProfile, UpstreamError, UpstreamRequest, is_private_or_reserved,
+    ResolvedTimeouts, TimeoutProfile, UpstreamError, UpstreamRequest,
 };
 use openproxy_db::DbPool;
 use openproxy_types::proxy_endpoint::{canonical_host, canonical_scheme, valid_auth};
@@ -23,57 +24,7 @@ use std::sync::Arc;
 /// Checks: non-empty, http(s) scheme, host present, and the host is (or
 /// resolves ONLY to) a public address.
 pub async fn validate_probe_url(url: &str) -> std::result::Result<(), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("url cannot be empty".into());
-    }
-    let parsed: http::Uri = trimmed
-        .parse()
-        .map_err(|_| "invalid URL format".to_string())?;
-    match parsed.scheme_str() {
-        Some("http" | "https") => {}
-        _ => return Err("URL scheme must be http or https".into()),
-    }
-    let host = parsed
-        .host()
-        .ok_or_else(|| "URL must contain a host".to_string())?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-
-    let port = parsed.port_u16().unwrap_or(match parsed.scheme_str() {
-        Some("https") => 443,
-        _ => 80,
-    });
-
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if is_private_or_reserved(&ip) {
-            return Err(format!(
-                "url host '{host}' is a private/reserved IP and is not allowed"
-            ));
-        }
-        return Ok(());
-    }
-    let mut addrs = tokio::time::timeout(
-        std::time::Duration::from_millis(1500),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .map_err(|_| format!("DNS timeout for url host '{host}'"))?
-    .map_err(|e| format!("failed to resolve url host '{host}': {e}"))?
-    .peekable();
-    if addrs.peek().is_none() {
-        return Err(format!("no addresses for url host '{host}'"));
-    }
-    for addr in addrs {
-        if is_private_or_reserved(&addr.ip()) {
-            return Err(format!(
-                "url host '{host}' resolves to a private/reserved IP and is not allowed"
-            ));
-        }
-    }
-    Ok(())
+    validate_public_http_url(url).await
 }
 
 /// Validate a loaded probe target, mapping rejection to `None`.
@@ -267,23 +218,15 @@ pub async fn test_single_proxy(db_pool: Arc<DbPool>, id: &str) -> crate::error::
     const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     let id_owned = id.to_string();
 
-    let (raw_test_url, type_host_port_user_pass) = {
-        let pool = Arc::clone(&db_pool);
-        let id = id_owned.clone();
-        tokio::task::spawn_blocking(move || -> crate::error::Result<_> {
-            let r = pool.try_reader_for(LOCK_TIMEOUT).ok_or_else(|| {
-                crate::error::CoreError::Internal(format!(
-                    "test_single_proxy: reader lock not acquired within {LOCK_TIMEOUT:?}"
-                ))
-            })?;
-            let test_url = openproxy_db::app_config::load_proxy_test_url(&r)
+    let id_for_read = id_owned.clone();
+    let (raw_test_url, type_host_port_user_pass) =
+        with_reader_timeout(&db_pool, LOCK_TIMEOUT, "test_single_proxy", move |r| {
+            let test_url = openproxy_db::app_config::load_proxy_test_url(r)
                 .unwrap_or_else(|_| openproxy_db::app_config::PROXY_TEST_URL_DEFAULT.to_string());
-            let type_host_port_user_pass = fetch_proxy_test_target(&r, &id)?;
+            let type_host_port_user_pass = fetch_proxy_test_target(r, &id_for_read)?;
             Ok((test_url, type_host_port_user_pass))
         })
-        .await
-        .map_err(|e| crate::error::CoreError::Internal(format!("spawn_blocking join: {e}")))??
-    };
+        .await?;
 
     // Security (audit H-2): revalidate the stored probe target at every use
     // — a value planted via a restored backup or written straight to the DB
@@ -300,14 +243,8 @@ pub async fn test_single_proxy(db_pool: Arc<DbPool>, id: &str) -> crate::error::
         tracing::info!(proxy_id = %id, category = reason.label(), "Manual proxy probe failed");
     }
 
-    let pool = Arc::clone(&db_pool);
     let id = id_owned;
-    let p = tokio::task::spawn_blocking(move || -> crate::error::Result<FreeProxy> {
-        let w = pool.try_writer_for(LOCK_TIMEOUT).ok_or_else(|| {
-            crate::error::CoreError::Internal(format!(
-                "test_single_proxy: writer lock not acquired within {LOCK_TIMEOUT:?}"
-            ))
-        })?;
+    let p = with_writer_timeout(&db_pool, LOCK_TIMEOUT, "test_single_proxy", move |w| {
         let mut stmt = w
             .prepare_cached(UPDATE_PROBE)
             .map_err(openproxy_db::error::map_db_error)?;
@@ -317,13 +254,12 @@ pub async fn test_single_proxy(db_pool: Arc<DbPool>, id: &str) -> crate::error::
             &test_res,
             &chrono::Utc::now().to_rfc3339(),
         )?;
-        get_proxy(&w, &id)?.ok_or_else(|| crate::error::CoreError::NotFound {
+        get_proxy(w, &id)?.ok_or_else(|| crate::error::CoreError::NotFound {
             what: "proxy".to_string(),
             id,
         })
     })
-    .await
-    .map_err(|e| crate::error::CoreError::Internal(format!("spawn_blocking join: {e}")))??;
+    .await?;
 
     Ok(p)
 }
@@ -430,59 +366,37 @@ pub async fn test_all_proxies(db_pool: Arc<DbPool>) {
     const CONCURRENT_PROBES: usize = 60;
     const MAX_BATCHES: usize = 30;
 
-    let raw_test_url = {
-        let pool = Arc::clone(&db_pool);
-        match tokio::task::spawn_blocking(move || -> crate::error::Result<String> {
-            let r = pool.try_reader_for(READER_LOCK_TIMEOUT).ok_or_else(|| {
-                crate::error::CoreError::Internal(format!(
-                    "test_all_proxies: reader lock not acquired within {READER_LOCK_TIMEOUT:?}"
-                ))
-            })?;
-            Ok(openproxy_db::app_config::load_proxy_test_url(&r)
+    let raw_test_url =
+        match with_reader_timeout(&db_pool, READER_LOCK_TIMEOUT, "test_all_proxies", |r| {
+            Ok(openproxy_db::app_config::load_proxy_test_url(r)
                 .unwrap_or_else(|_| openproxy_db::app_config::PROXY_TEST_URL_DEFAULT.to_string()))
         })
         .await
         {
-            Ok(Ok(url)) => url,
-            Ok(Err(e)) => {
+            Ok(url) => url,
+            Err(e) => {
                 tracing::error!("test_all_proxies: load test_url failed: {e}");
                 return;
             }
-            Err(e) => {
-                tracing::error!("test_all_proxies: spawn_blocking join: {e}");
-                return;
-            }
-        }
-    };
+        };
 
     let mut targets = None;
     let mut checked = 0;
     let mut failures = std::collections::BTreeMap::new();
     let started = std::time::Instant::now();
     for _ in 0..MAX_BATCHES {
-        let pool_reader = Arc::clone(&db_pool);
-        let proxies = match tokio::task::spawn_blocking(
-            move || -> crate::error::Result<Vec<ProxyTestCandidate>> {
-                let r = pool_reader.try_reader_for(READER_LOCK_TIMEOUT).ok_or_else(|| {
-                crate::error::CoreError::Internal(format!(
-                    "test_all_proxies: reader lock not acquired within {READER_LOCK_TIMEOUT:?}"
-                ))
-            })?;
-                Ok(fetch_background_test_proxies(&r))
-            },
-        )
-        .await
-        {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => {
-                tracing::error!("test_all_proxies: candidate fetch failed: {e}");
-                break;
-            }
-            Err(e) => {
-                tracing::error!("test_all_proxies: spawn_blocking join: {e}");
-                break;
-            }
-        };
+        let proxies =
+            match with_reader_timeout(&db_pool, READER_LOCK_TIMEOUT, "test_all_proxies", |r| {
+                Ok(fetch_background_test_proxies(r))
+            })
+            .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!("test_all_proxies: candidate fetch failed: {e}");
+                    break;
+                }
+            };
 
         if proxies.is_empty() {
             break;
@@ -510,24 +424,16 @@ pub async fn test_all_proxies(db_pool: Arc<DbPool>) {
                 *failures.entry(reason.label()).or_insert(0u32) += 1;
             }
         }
-        let pool = Arc::clone(&db_pool);
-        match tokio::task::spawn_blocking(move || {
-            let mut w = pool.try_writer_for(READER_LOCK_TIMEOUT).ok_or_else(|| {
-                crate::error::CoreError::Internal("Proxy validation writer lock timed out".into())
-            })?;
-            execute_proxy_batch_update(&mut w, &batch)
-        })
+        if let Err(e) = with_writer_timeout(
+            &db_pool,
+            READER_LOCK_TIMEOUT,
+            "test_all_proxies",
+            move |w| execute_proxy_batch_update(w, &batch),
+        )
         .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::error!(error = %e, "Proxy validation batch write failed");
-                break;
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "Proxy validation writer task failed");
-                break;
-            }
+            tracing::error!(error = %e, "Proxy validation batch write failed");
+            break;
         }
         checked += batch_count;
 

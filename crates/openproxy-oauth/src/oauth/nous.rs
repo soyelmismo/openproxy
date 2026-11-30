@@ -18,9 +18,7 @@
 //! operator-overridable base URL, so a self-hosted or staging Portal can be
 //! pointed at without recompiling.
 
-use crate::oauth::generic::{
-    GenericOAuthProvider, OAuthRequestEncoding, OAuthSpec, urlencoded_string,
-};
+use crate::oauth::generic::{GenericOAuthProvider, OAuthRequestEncoding, OAuthSpec};
 use crate::oauth::{DbRef, DeviceAuthorizationResponse, OAuthFlow, OAuthProvider, TokenResponse};
 use crate::{error::Result, ids::AccountId};
 use openproxy_adapters::adapters::nous_research::jwt_email;
@@ -116,19 +114,6 @@ impl OAuthProvider for NousOAuthProvider {
         OAuthFlow::DeviceCode
     }
 
-    /// Nous uses device code, not the PKCE authorization-code flow.
-    fn exchange_code(
-        &self,
-        _code: &str,
-        _code_verifier: &str,
-        _upstream_client: &Arc<UpstreamClient>,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<TokenResponse>> + Send {
-        std::future::ready(Err(crate::error::CoreError::Validation(
-            "nous uses device code flow, not authorization code".into(),
-        )))
-    }
-
     /// The Portal expects the absolute device-code URL. The generic provider
     /// posts to `resolved_device_auth_url()`, which is the bare path from the
     /// spec, so we resolve the full URL here before delegating.
@@ -217,24 +202,7 @@ fn classify_nous_poll_response(
     status: http::StatusCode,
     body: &[u8],
 ) -> Option<Result<Option<TokenResponse>>> {
-    if status.as_u16() != 400 && status.as_u16() != 428 {
-        return None;
-    }
-    if let Ok(err_json) = serde_json::from_slice::<serde_json::Value>(body) {
-        let error = err_json.get("error").and_then(serde_json::Value::as_str);
-        if matches!(error, Some("authorization_pending" | "slow_down")) {
-            return Some(Ok(None));
-        }
-        if let Some(code @ ("access_denied" | "expired_token")) = error {
-            return Some(Err(crate::error::CoreError::Validation(format!(
-                "Nous device authorization {code}"
-            ))));
-        }
-    }
-    if status.as_u16() == 428 {
-        return Some(Ok(None));
-    }
-    None
+    crate::oauth::util::classify_rfc8628_poll_response(status, body, "Nous")
 }
 
 /// RFC 8628 device-code grant type, as the Portal expects it.
@@ -256,16 +224,7 @@ fn nous_form_request(
     url: &str,
     params: &[(&str, &str)],
 ) -> openproxy_adapters::upstream::UpstreamRequest {
-    let encoded = urlencoded_string(params);
-    let mut req = openproxy_adapters::upstream::UpstreamRequest::post_json(
-        url.to_string(),
-        bytes::Bytes::from(encoded),
-    );
-    req.headers.insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
-    req
+    crate::oauth::util::post_form_request(url, params)
 }
 
 /// Header the Portal reads the refresh token from.

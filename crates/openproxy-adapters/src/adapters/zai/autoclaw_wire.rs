@@ -10,18 +10,16 @@ use openproxy_types::{Result, TargetFormat};
 use crate::upstream::UpstreamRequest;
 
 const VERSION: &str = "4.0.0";
-const APP_ID: &str = "100003";
-const APP_KEY: &str = "38d2391985e2369a5fb8227d8e6cd5e5";
 const REQUIRED_SYSTEM_PREFIX: &str = "You are AutoClaw. Answer the user directly and concisely.";
 
 fn identity_headers(platform: &str) -> [(&'static str, String); 8] {
     let now = openproxy_types::now_unix_secs_str();
-    let sign = super::md5::md5_hex(format!("{APP_ID}&{now}&{APP_KEY}"));
+    let sign = super::autoclaw_auth_sign_with_key(&now, super::AUTOCLAW_APP_KEY);
     [
         ("X-Version", VERSION.into()),
         ("X-Tm", platform.into()),
         ("X-Product", "autoclaw".into()),
-        ("X-Auth-Appid", APP_ID.into()),
+        ("X-Auth-Appid", super::AUTOCLAW_APP_ID.into()),
         ("X-Auth-TimeStamp", now),
         ("X-Auth-Sign", sign),
         ("X-Lang", "en".into()),

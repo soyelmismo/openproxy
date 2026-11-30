@@ -242,25 +242,40 @@ pub trait OAuthProvider: Send + Sync {
     /// used there.
     fn exchange_code(
         &self,
-        code: &str,
-        code_verifier: &str,
-        upstream_client: &Arc<UpstreamClient>,
-        redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<TokenResponse>> + Send;
+        _code: &str,
+        _code_verifier: &str,
+        _upstream_client: &Arc<UpstreamClient>,
+        _redirect_uri: &str,
+    ) -> impl std::future::Future<Output = Result<TokenResponse>> + Send {
+        std::future::ready(Err(CoreError::Validation(format!(
+            "provider '{}' does not support authorization code exchange",
+            self.name()
+        ))))
+    }
 
     /// Request a device code and user code (Device Code flow).
     fn request_device_code(
         &self,
-        upstream_client: &Arc<UpstreamClient>,
-    ) -> impl std::future::Future<Output = Result<DeviceAuthorizationResponse>> + Send;
+        _upstream_client: &Arc<UpstreamClient>,
+    ) -> impl std::future::Future<Output = Result<DeviceAuthorizationResponse>> + Send {
+        std::future::ready(Err(CoreError::Validation(format!(
+            "provider '{}' does not support device code flow",
+            self.name()
+        ))))
+    }
 
     /// Poll the token endpoint. `Ok(None)` means the authorization is still
     /// pending: retry after `interval` seconds.
     fn poll_device_token(
         &self,
-        device_code: &str,
-        upstream_client: &Arc<UpstreamClient>,
-    ) -> impl std::future::Future<Output = Result<Option<TokenResponse>>> + Send;
+        _device_code: &str,
+        _upstream_client: &Arc<UpstreamClient>,
+    ) -> impl std::future::Future<Output = Result<Option<TokenResponse>>> + Send {
+        std::future::ready(Err(CoreError::Validation(format!(
+            "provider '{}' does not support device token polling",
+            self.name()
+        ))))
+    }
 
     /// Refresh an access token using a refresh token.
     fn refresh_token(

@@ -1,8 +1,6 @@
 //! Background daemon and runner for MiniMax daily check-in (signin rewards).
 
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::accounts;
@@ -35,39 +33,7 @@ pub fn start_checkin_scheduler(
     Some(cancel)
 }
 
-/// Shared periodic check-in loop used by both MiniMax and AutoClaw check-in daemons.
-pub(crate) async fn run_periodic_checkin_scheduler<F, Fut>(
-    tag: &'static str,
-    initial_delay_secs: u64,
-    interval_secs: u64,
-    cancel: CancellationToken,
-    mut cycle_fn: F,
-) where
-    F: FnMut(CancellationToken) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    tokio::select! {
-        () = cancel.cancelled() => return,
-        () = sleep(Duration::from_secs(initial_delay_secs)) => {}
-    }
-
-    loop {
-        if cancel.is_cancelled() {
-            tracing::info!("[{tag}] Scheduler shutting down");
-            break;
-        }
-
-        cycle_fn(cancel.clone()).await;
-
-        tokio::select! {
-            () = cancel.cancelled() => {
-                tracing::info!("[{tag}] Scheduler shutting down");
-                break;
-            }
-            () = sleep(Duration::from_secs(interval_secs)) => {}
-        }
-    }
-}
+pub(crate) use crate::scheduler::run_periodic_scheduler as run_periodic_checkin_scheduler;
 
 /// Asynchronous runner for the MiniMax daily check-in scheduler.
 pub async fn run_checkin_scheduler(

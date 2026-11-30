@@ -4,48 +4,50 @@ use super::backfill::backfill_model_id_normalized;
 use crate::error::Result;
 use rusqlite::Connection;
 
-fn enrich_context_length(conn: &Connection) -> Result<usize> {
-    conn.execute(
-        "UPDATE models SET context_length = COALESCE(
-        (SELECT s.context_length FROM model_capabilities_sync s
+#[derive(Clone, Copy)]
+enum ScalarColumn {
+    ContextLength,
+    MaxOutputTokens,
+}
+
+impl ScalarColumn {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContextLength => "context_length",
+            Self::MaxOutputTokens => "max_output_tokens",
+        }
+    }
+}
+
+fn enrich_scalar_column(conn: &Connection, column: ScalarColumn) -> Result<usize> {
+    let col = column.as_str();
+    let sql = format!(
+        "UPDATE models SET {col} = COALESCE(
+        (SELECT s.{col} FROM model_capabilities_sync s
          WHERE s.model_id_normalized = models.model_id_normalized
-           AND s.context_length IS NOT NULL
+           AND s.{col} IS NOT NULL
          ORDER BY CASE WHEN s.provider_id = models.provider_id THEN 0 ELSE 1 END
          LIMIT 1),
-        models.context_length
+        models.{col}
      )
      WHERE models.custom = 0
        AND models.model_id_normalized IS NOT NULL
        AND EXISTS (
          SELECT 1 FROM model_capabilities_sync s
          WHERE s.model_id_normalized = models.model_id_normalized
-           AND s.context_length IS NOT NULL
-       )",
-        [],
-    )
-    .map_err(openproxy_db::error::map_db_error)
+           AND s.{col} IS NOT NULL
+       )"
+    );
+    conn.execute(&sql, [])
+        .map_err(openproxy_db::error::map_db_error)
+}
+
+fn enrich_context_length(conn: &Connection) -> Result<usize> {
+    enrich_scalar_column(conn, ScalarColumn::ContextLength)
 }
 
 fn enrich_max_output_tokens(conn: &Connection) -> Result<usize> {
-    conn.execute(
-        "UPDATE models SET max_output_tokens = COALESCE(
-        (SELECT s.max_output_tokens FROM model_capabilities_sync s
-         WHERE s.model_id_normalized = models.model_id_normalized
-           AND s.max_output_tokens IS NOT NULL
-         ORDER BY CASE WHEN s.provider_id = models.provider_id THEN 0 ELSE 1 END
-         LIMIT 1),
-        models.max_output_tokens
-     )
-     WHERE models.custom = 0
-       AND models.model_id_normalized IS NOT NULL
-       AND EXISTS (
-         SELECT 1 FROM model_capabilities_sync s
-         WHERE s.model_id_normalized = models.model_id_normalized
-           AND s.max_output_tokens IS NOT NULL
-       )",
-        [],
-    )
-    .map_err(openproxy_db::error::map_db_error)
+    enrich_scalar_column(conn, ScalarColumn::MaxOutputTokens)
 }
 
 fn enrich_capabilities(conn: &Connection) -> Result<usize> {

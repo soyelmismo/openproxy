@@ -104,17 +104,9 @@ impl StreamingDigest {
 
 pub fn latency_percentiles(conn: &Connection, f: &UsageFilter) -> Result<LatencyPercentiles> {
     let w = BuiltWhere::from_filter(f);
-
-    let mut clauses: Vec<String> = Vec::new();
-    if !w.sql.is_empty() {
-        let bare = w.sql.trim_start_matches("WHERE ");
-        clauses.push(format!("({bare})"));
-    }
-    clauses.push("race_lost = 0".to_string());
-    clauses.push("status_code >= 200 AND status_code < 400".to_string());
-    clauses.push("(error_msg IS NULL OR error_msg != 'predict_skipped')".to_string());
-
-    let where_clause = format!("WHERE {}", clauses.join(" AND "));
+    let where_clause = w.and_clause(
+        "race_lost = 0 AND status_code >= 200 AND status_code < 400          AND (error_msg IS NULL OR error_msg != 'predict_skipped')",
+    );
 
     let sql = format!(
         "SELECT connect_ms, ttft_ms, total_ms, tokens_per_sec \

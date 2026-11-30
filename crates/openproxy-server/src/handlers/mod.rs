@@ -21,6 +21,21 @@ macro_rules! call_unary_executor {
     };
 }
 
+macro_rules! with_unary_deps {
+    ($state:expr, |$deps:ident| $call:expr) => {{
+        let adapters_arc = $state.adapters();
+        let circuit_breaker = $state.circuit_breaker();
+        let $deps = openproxy_core::unary::UnaryDeps {
+            db_pool: $state.db_pool().as_ref(),
+            adapters: adapters_arc.as_slice(),
+            upstream_client: $state.upstream_client(),
+            circuit_breaker: &circuit_breaker,
+            master_key: $state.master_key().as_ref(),
+        };
+        $call.await.map_err(crate::error::ApiError)?
+    }};
+}
+
 pub mod admin;
 pub mod audio;
 pub mod chat;
@@ -108,12 +123,6 @@ pub fn public_api_routes(state: &AppState) -> axum::Router<AppState> {
     #[cfg(feature = "payments")]
     let v1_routes = v1_routes.nest("/credits", credits_gateway::router(state));
 
-    // Security (audit H-3): failed `/v1` authentications previously ran
-    // through `authenticate` (SHA-256 + SQLite lookup per attempt) with no
-    // throttle: the auth layer is the outermost route layer, so the per-IP
-    // branch of `rate_limit_middleware` was unreachable pre-auth, and
-    // `GET /v1/models` (in-handler auth) had no middleware at all. This
-    // outermost layer counts 401s per client IP and blocks brute force.
     // Security (audit H-3): failed `/v1` authentications previously ran
     // through `authenticate` (SHA-256 + SQLite lookup per attempt) with no
     // throttle: the auth layer is the outermost route layer, so the per-IP

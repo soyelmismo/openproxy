@@ -478,35 +478,9 @@ pub fn inject_gemini_thought_signatures(contents: &mut [serde_json::Value]) {
             continue;
         }
 
-        for part in parts.iter_mut() {
-            let has_fc = part.get("functionCall").is_some() || part.get("function_call").is_some();
-            if has_fc {
-                let has_real_sig = part
-                    .get("thoughtSignature")
-                    .and_then(|s| s.as_str())
-                    .is_some_and(
-                        crate::adapters::thought_signature_cache::is_real_thought_signature,
-                    );
-                if !has_real_sig {
-                    let fc_id = part
-                        .get("functionCall")
-                        .or_else(|| part.get("function_call"))
-                        .and_then(|fc| fc.get("id"))
-                        .and_then(|id| id.as_str());
-                    if let Some(cached) = fc_id.and_then(
-                        crate::adapters::thought_signature_cache::get_cached_thought_signature,
-                    ) {
-                        part["thoughtSignature"] = serde_json::json!(cached);
-                    } else if part
-                        .get("thoughtSignature")
-                        .and_then(|s| s.as_str())
-                        .is_none_or(|s| s.trim().is_empty())
-                    {
-                        part["thoughtSignature"] = serde_json::json!(SENTINEL_SIGNATURE);
-                    }
-                }
-            }
-        }
+        crate::adapters::thought_signature_cache::backfill_function_call_thought_signatures(
+            parts, false,
+        );
     }
 }
 

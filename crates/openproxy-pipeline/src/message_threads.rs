@@ -198,20 +198,11 @@ impl MessageThreadRegistry {
 
     /// Evicts the least-recently-active entries so the map stays strictly within `max_entries`.
     fn evict_oldest_to_fit(&self) {
-        let excess = self.entries.len().saturating_sub(self.max_entries) + 1;
-        let evict_count = excess.max((self.max_entries / 10).max(1));
-        let mut candidates: Vec<(MessageThreadKey, Instant)> = self
-            .entries
-            .iter()
-            .map(|entry| (entry.key().clone(), entry.value().last_activity))
-            .collect();
-        if candidates.len() > evict_count {
-            candidates.select_nth_unstable_by_key(evict_count, |(_, ts)| *ts);
-            candidates.truncate(evict_count);
-        }
-        for (key, _) in candidates {
-            self.entries.remove(&key);
-        }
+        crate::session_affinity::evict_oldest_dashmap_entries(
+            &self.entries,
+            self.max_entries,
+            |entry| entry.last_activity,
+        );
     }
 
     pub fn should_opt_in_synthetic_threads(&self, key: &MessageThreadKey) -> bool {

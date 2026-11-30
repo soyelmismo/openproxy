@@ -1,7 +1,7 @@
 //! Cline OAuth provider.
 
 use crate::error::{CoreError, Result};
-use crate::oauth::{DbRef, DeviceAuthorizationResponse, OAuthFlow, OAuthProvider, TokenResponse};
+use crate::oauth::{DbRef, OAuthFlow, OAuthProvider, TokenResponse};
 use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use std::sync::Arc;
 
@@ -123,25 +123,6 @@ impl OAuthProvider for ClineOAuthProvider {
             scope: None,
             id_token: None,
         })
-    }
-
-    fn request_device_code(
-        &self,
-        _upstream_client: &Arc<UpstreamClient>,
-    ) -> impl std::future::Future<Output = Result<DeviceAuthorizationResponse>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "cline uses auth code flow, not device code".into(),
-        )))
-    }
-
-    fn poll_device_token(
-        &self,
-        _device_code: &str,
-        _upstream_client: &Arc<UpstreamClient>,
-    ) -> impl std::future::Future<Output = Result<Option<TokenResponse>>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "cline uses auth code flow, not device code".into(),
-        )))
     }
 
     async fn refresh_token(

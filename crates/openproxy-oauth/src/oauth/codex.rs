@@ -97,27 +97,6 @@ impl Default for CodexOAuthProvider {
 impl OAuthProvider for CodexOAuthProvider {
     crate::delegate_oauth_to_generic!(name, flow);
 
-    fn build_auth_url(
-        &self,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<(String, String, String, String)>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "codex uses device code flow, not PKCE".into(),
-        )))
-    }
-
-    fn exchange_code(
-        &self,
-        _code: &str,
-        _code_verifier: &str,
-        _upstream_client: &Arc<UpstreamClient>,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<TokenResponse>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "codex uses device code flow, not authorization code".into(),
-        )))
-    }
-
     async fn request_device_code(
         &self,
         upstream_client: &Arc<UpstreamClient>,
@@ -220,12 +199,7 @@ impl OAuthProvider for CodexOAuthProvider {
             ("redirect_uri", REDIRECT_URI),
         ];
 
-        let token_body = crate::oauth::generic::urlencoded_body(&params);
-        let mut token_req = UpstreamRequest::post_json(self.token_url(), token_body);
-        token_req.headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
+        let token_req = crate::oauth::util::post_form_request(self.token_url(), &params);
 
         let token: TokenResponse =
             super::call_oauth_json(upstream_client, token_req, "codex", "codex exchange").await?;
@@ -252,12 +226,7 @@ impl OAuthProvider for CodexOAuthProvider {
             ("client_id", CLIENT_ID),
             ("refresh_token", refresh_token),
         ];
-        let body = crate::oauth::generic::urlencoded_body(&params);
-        let mut req = UpstreamRequest::post_json(self.token_url(), body);
-        req.headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
+        let mut req = crate::oauth::util::post_form_request(self.token_url(), &params);
         req.headers.insert(
             http::header::USER_AGENT,
             http::HeaderValue::from_str(&openproxy_adapters::adapters::codex::codex_user_agent())

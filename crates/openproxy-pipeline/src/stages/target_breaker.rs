@@ -19,6 +19,35 @@ pub(crate) fn should_mark_live_limited(err: &CoreError) -> bool {
 /// The writer lock is taken and released inside the `spawn_blocking`
 /// closure: no guard crosses an `.await` (AGENTS.md §4.3). The handle is
 /// dropped explicitly (fire-and-forget).
+/// Fire-and-forget SQLite write marking `(account_id, model_id)` live-limited
+/// for 5 minutes. The writer lock is taken and released inside `spawn_blocking`
+/// so no guard ever crosses an `.await`.
+pub(crate) fn mark_live_limited_async(
+    conn_arc: Arc<parking_lot::Mutex<rusqlite::Connection>>,
+    aid: openproxy_types::ids::AccountId,
+    model_id: &openproxy_types::ids::ModelId,
+    reason: &'static str,
+) {
+    let model_id = model_id.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let conn = conn_arc.lock();
+        let until = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+        if let Err(e) =
+            openproxy_db::live_limited::mark_limited(&conn, aid, &model_id, &until, reason)
+        {
+            tracing::warn!(
+                account_id = aid.0,
+                model = %model_id.as_str(),
+                reason,
+                error = %e,
+                "failed to mark live_limited_models"
+            );
+        }
+    });
+    // Drop explícito del JoinHandle (AGENTS.md §4.3).
+    std::mem::drop(handle);
+}
+
 pub(crate) fn mark_live_limited_inner(
     conn_arc: Arc<parking_lot::Mutex<rusqlite::Connection>>,
     aid: openproxy_types::ids::AccountId,
@@ -28,26 +57,7 @@ pub(crate) fn mark_live_limited_inner(
     if !should_mark_live_limited(err) {
         return;
     }
-    let model_id = model_id.clone();
-    let handle = tokio::task::spawn_blocking(move || {
-        let conn = conn_arc.lock();
-        let until = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
-        if let Err(e) = openproxy_db::live_limited::mark_limited(
-            &conn,
-            aid,
-            &model_id,
-            &until,
-            "RESOURCE_EXHAUSTED",
-        ) {
-            tracing::warn!(
-                account_id = aid.0,
-                model = %model_id.as_str(),
-                error = %e,
-                "failed to mark live_limited_models from circuit breaker"
-            );
-        }
-    });
-    std::mem::drop(handle);
+    mark_live_limited_async(conn_arc, aid, model_id, "RESOURCE_EXHAUSTED");
 }
 
 pub(crate) fn extract_error_summary(body: &str) -> Option<String> {

@@ -50,19 +50,7 @@ pub(crate) fn transaction<T>(
     conn: &rusqlite::Connection,
     operation: impl FnOnce(&rusqlite::Connection) -> crate::error::Result<T>,
 ) -> crate::error::Result<T> {
-    let owned = if conn.is_autocommit() {
-        Some(
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
-                .map_err(openproxy_db::error::map_db_error)?,
-        )
-    } else {
-        None
-    };
-    let result = operation(conn)?;
-    if let Some(tx) = owned {
-        tx.commit().map_err(openproxy_db::error::map_db_error)?;
-    }
-    Ok(result)
+    openproxy_db::immediate_transaction(conn, operation)
 }
 
 /// Micro-USDC units in one whole USD.

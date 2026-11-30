@@ -148,28 +148,9 @@ fn handle_anthropic_text_delta(
     if text.is_empty() {
         return None;
     }
-    let chunk = serde_json::json!({
-        "id": chunk_id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": {"content": text},
-            "finish_reason": null
-        }]
-    });
-    Some(UpstreamSseChunk {
-        raw_payload: None,
-        payload: chunk,
-        done: false,
-        usage: None,
-        usage_presence: openproxy_types::UsagePresence::none(),
-        stop_reason: None,
-        delta_reasoning: None,
-        delta_tool_calls: Vec::new(),
-        has_content: true,
-    })
+    Some(crate::sse::make_text_delta(
+        chunk_id, created, model, text, false,
+    ))
 }
 
 fn translate_anthropic_content_block_delta(

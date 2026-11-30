@@ -6,6 +6,8 @@ import { requestUpdate } from '../../state/reactive.js';
 import { showToast } from '../../components/toast.js';
 import { showApiError } from '../../lib/ui-utils.js';
 import { showConfirm, showPrompt } from '../../lib/show-confirm.js';
+import { beginButtonBusy, resolveBusyButton } from '../../lib/button-busy.js';
+import { patchProviderAndRefresh } from './shared.js';
 import {
   editProviderEndpointPrompt,
   editProviderHeadersPrompt,
@@ -40,16 +42,7 @@ export async function onRenameProvider(
     )
       return;
   }
-  try {
-    await api('/providers/' + encodeURIComponent(providerId), {
-      method: 'PATCH',
-      body: JSON.stringify({ name: trimmed }),
-    });
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error');
-  }
+  await patchProviderAndRefresh(providerId, { name: trimmed });
 }
 
 export async function onEditBaseUrl(
@@ -75,17 +68,14 @@ export async function onChangeProviderFormat(
   const target = e.target instanceof HTMLSelectElement ? e.target : null;
   if (!target) return;
   const newFormat = target.value;
-  try {
-    await api('/providers/' + encodeURIComponent(providerId), {
-      method: 'PATCH',
-      body: JSON.stringify({ format: newFormat }),
-    });
-    showToast(`Provider format updated to ${newFormat}`, 'success');
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error updating provider format');
-  }
+  await patchProviderAndRefresh(
+    providerId,
+    { format: newFormat },
+    {
+      toast: `Provider format updated to ${newFormat}`,
+      errorLabel: 'Error updating provider format',
+    },
+  );
 }
 
 export async function onCycleStreamMode(
@@ -96,22 +86,19 @@ export async function onCycleStreamMode(
   const cur = currentMode || 'auto';
   const idx = modes.indexOf(cur as 'auto' | 'unary' | 'streaming');
   const nextMode = modes[(idx + 1) % modes.length];
-  try {
-    await api('/providers/' + encodeURIComponent(providerId), {
-      method: 'PATCH',
-      body: JSON.stringify({ stream_mode: nextMode }),
-    });
-    const label = nextMode === 'unary'
-      ? 'unary (forced non-streaming)'
-      : nextMode === 'streaming'
-        ? 'streaming (forced SSE)'
-        : 'auto';
-    showToast(`Stream mode set to ${label}`, 'success');
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error updating stream mode');
-  }
+  const label = nextMode === 'unary'
+    ? 'unary (forced non-streaming)'
+    : nextMode === 'streaming'
+      ? 'streaming (forced SSE)'
+      : 'auto';
+  await patchProviderAndRefresh(
+    providerId,
+    { stream_mode: nextMode },
+    {
+      toast: `Stream mode set to ${label}`,
+      errorLabel: 'Error updating stream mode',
+    },
+  );
 }
 
 export function getProviderTtlOptions(format: string, providerId: string): Array<{ value: string; label: string }> {
@@ -144,17 +131,14 @@ export async function onChangePromptCacheTtl(
   providerId: string,
   newTtl: string,
 ): Promise<void> {
-  try {
-    await api('/providers/' + encodeURIComponent(providerId), {
-      method: 'PATCH',
-      body: JSON.stringify({ prompt_cache_ttl: newTtl }),
-    });
-    showToast(`Prompt cache TTL set to ${newTtl}`, 'success');
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error updating prompt cache TTL');
-  }
+  await patchProviderAndRefresh(
+    providerId,
+    { prompt_cache_ttl: newTtl },
+    {
+      toast: `Prompt cache TTL set to ${newTtl}`,
+      errorLabel: 'Error updating prompt cache TTL',
+    },
+  );
 }
 
 export async function onToggleAllowLoopback(
@@ -174,20 +158,14 @@ export async function onToggleAllowLoopback(
     });
     if (!ok) return;
   }
-  try {
-    await api('/providers/' + encodeURIComponent(providerId), {
-      method: 'PATCH',
-      body: JSON.stringify({ allow_loopback: next }),
-    });
-    showToast(
-      `Loopback upstreams ${next ? 'allowed for' : 'blocked for'} ${providerId}`,
-      'success',
-    );
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error updating allow_loopback');
-  }
+  await patchProviderAndRefresh(
+    providerId,
+    { allow_loopback: next },
+    {
+      toast: `Loopback upstreams ${next ? 'allowed for' : 'blocked for'} ${providerId}`,
+      errorLabel: 'Error updating allow_loopback',
+    },
+  );
 }
 
 export async function onTogglePredictiveRateLimit(
@@ -208,20 +186,14 @@ export async function onTogglePredictiveRateLimit(
     });
     if (!ok) return;
   }
-  try {
-    await api('/providers/' + encodeURIComponent(providerId), {
-      method: 'PATCH',
-      body: JSON.stringify({ predictive_rate_limit_enabled: next }),
-    });
-    showToast(
-      `Rate limiter ${next ? 'enabled' : 'disabled'} for ${providerId}`,
-      'success',
-    );
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error updating predictive_rate_limit_enabled');
-  }
+  await patchProviderAndRefresh(
+    providerId,
+    { predictive_rate_limit_enabled: next },
+    {
+      toast: `Rate limiter ${next ? 'enabled' : 'disabled'} for ${providerId}`,
+      errorLabel: 'Error updating predictive_rate_limit_enabled',
+    },
+  );
 }
 
 export async function onToggleSanitizeErrors(
@@ -241,34 +213,21 @@ export async function onToggleSanitizeErrors(
     });
     if (!ok) return;
   }
-  try {
-    await api('/providers/' + encodeURIComponent(providerId), {
-      method: 'PATCH',
-      body: JSON.stringify({ sanitize_errors: next }),
-    });
-    showToast(
-      `Error masking ${next ? 'enabled' : 'disabled'} for ${providerId}`,
-      'success',
-    );
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error updating sanitize_errors');
-  }
+  await patchProviderAndRefresh(
+    providerId,
+    { sanitize_errors: next },
+    {
+      toast: `Error masking ${next ? 'enabled' : 'disabled'} for ${providerId}`,
+      errorLabel: 'Error updating sanitize_errors',
+    },
+  );
 }
 
 export async function onResetRateLimits(
   providerId: string,
   e: Event | null,
 ): Promise<void> {
-  const target =
-    e && e.target && e.target instanceof HTMLButtonElement ? e.target : null;
-  const btn: HTMLButtonElement | null = target;
-  const original = btn ? btn.textContent : null;
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = 'Resetting...';
-  }
+  const busy = beginButtonBusy(resolveBusyButton(e), { label: 'Resetting...' });
   try {
     const res = (await api(
       '/providers/' + encodeURIComponent(providerId) + '/reset-rate-limits',
@@ -283,10 +242,7 @@ export async function onResetRateLimits(
   } catch (err: unknown) {
     showApiError(err, 'Error resetting rate limits');
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      if (original !== null) btn.textContent = original;
-    }
+    busy.release();
   }
 }
 
@@ -294,14 +250,7 @@ export async function onRefreshProvider(
   providerId: string,
   e: Event | null,
 ): Promise<void> {
-  const target =
-    e && e.target && e.target instanceof HTMLButtonElement ? e.target : null;
-  const btn: HTMLButtonElement | null = target;
-  const original = btn ? btn.textContent : null;
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = 'Refreshing...';
-  }
+  const busy = beginButtonBusy(resolveBusyButton(e), { label: 'Refreshing...' });
   try {
     const result = (await api(
       '/providers/' + encodeURIComponent(providerId) + '/refresh',
@@ -323,10 +272,7 @@ export async function onRefreshProvider(
   } catch (err: unknown) {
     showApiError(err, 'Error');
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = original;
-    }
+    busy.release();
   }
 }
 

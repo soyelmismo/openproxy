@@ -18,6 +18,7 @@ mod tests;
 pub use embeddings::*;
 pub use media::*;
 pub use translate::*;
+pub use translate_response::map_gemini_finish_reason;
 pub use types::*;
 
 /// Adapter for Google's Gemini API (`generativelanguage.googleapis.com`).

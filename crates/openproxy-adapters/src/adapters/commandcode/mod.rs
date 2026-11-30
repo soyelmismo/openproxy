@@ -232,12 +232,13 @@ impl ProviderAdapter for CommandCodeGoAdapter {
         Ok(discovered)
     }
 
-    async fn fetch_quota(
+    async fn fetch_quota_with_proxy(
         &self,
         upstream_client: &Arc<UpstreamClient>,
         api_key: &str,
         access_token: Option<&str>,
         _provider_specific: Option<&str>,
+        _proxy_url: Option<&str>,
     ) -> Option<Result<AccountQuota>> {
         let token = access_token.unwrap_or(api_key);
         if token.is_empty() {

@@ -65,7 +65,7 @@ pub async fn run_autoclaw_checkin_scheduler(
     oauth_registry: Arc<OAuthProviderRegistry>,
     cancel: CancellationToken,
 ) {
-    crate::minimax_checkin::run_periodic_checkin_scheduler(
+    crate::scheduler::run_periodic_scheduler(
         "AutoClawCheckin",
         45,
         CYCLE_INTERVAL_SECS,

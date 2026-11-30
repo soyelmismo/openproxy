@@ -190,6 +190,7 @@ pub async fn execute_warmup_ping(
     provider: &'static str,
     model: &str,
 ) -> bool {
+    let endpoint = req.url.clone();
     let cancel = CancellationToken::new();
     match upstream
         .call(req, TimeoutProfile::ModelDiscovery, cancel)
@@ -218,6 +219,7 @@ pub async fn execute_warmup_ping(
                 account_id = account.account_id,
                 model = %model,
                 status = %status,
+                endpoint = %endpoint,
                 "[SmartWarmup] Ping failed on {provider} for model '{model}' on account {}: {snippet}",
                 account.account_desc,
             );
@@ -227,6 +229,7 @@ pub async fn execute_warmup_ping(
                 provider = %provider,
                 account_id = account.account_id,
                 model = %model,
+                endpoint = %endpoint,
                 error = %e,
                 "[SmartWarmup] Ping request error on {provider} for model '{model}' on account {}: {e}",
                 account.account_desc,

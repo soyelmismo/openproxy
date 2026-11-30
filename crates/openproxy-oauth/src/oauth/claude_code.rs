@@ -338,25 +338,6 @@ impl OAuthProvider for ClaudeCodeOAuthProvider {
         parse_claude_token_response(val, None, "missing access_token in token response")
     }
 
-    async fn request_device_code(
-        &self,
-        _upstream_client: &Arc<UpstreamClient>,
-    ) -> Result<crate::oauth::DeviceAuthorizationResponse> {
-        Err(CoreError::Validation(
-            "claude-code does not support device code flow".into(),
-        ))
-    }
-
-    async fn poll_device_token(
-        &self,
-        _device_code: &str,
-        _upstream_client: &Arc<UpstreamClient>,
-    ) -> Result<Option<TokenResponse>> {
-        Err(CoreError::Validation(
-            "claude-code does not support device code polling".into(),
-        ))
-    }
-
     async fn refresh_token(
         &self,
         refresh_token: &str,

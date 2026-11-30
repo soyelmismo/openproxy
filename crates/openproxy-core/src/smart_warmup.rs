@@ -103,23 +103,16 @@ pub async fn run_smart_warmup_scheduler(
         config.smart_warmup.models.len()
     );
 
-    loop {
-        if cancel.is_cancelled() {
-            tracing::info!("[SmartWarmup] Scheduler shutting down");
-            break;
-        }
-
-        run_warmup_cycle_with_cancel(&db_pool, &config, &upstream, &master_key, Some(&cancel))
-            .await;
-
-        tokio::select! {
-            () = cancel.cancelled() => {
-                tracing::info!("[SmartWarmup] Scheduler shutting down");
-                break;
-            }
-            () = sleep(Duration::from_secs(interval)) => {}
-        }
-    }
+    crate::scheduler::run_periodic_scheduler("SmartWarmup", 0, interval, cancel, move |c| {
+        let db_pool = Arc::clone(&db_pool);
+        let config = config.clone();
+        let upstream = Arc::clone(&upstream);
+        let master_key = Arc::clone(&master_key);
+        Box::pin(async move {
+            run_warmup_cycle_with_cancel(&db_pool, &config, &upstream, &master_key, Some(&c)).await;
+        })
+    })
+    .await;
 }
 
 pub async fn run_warmup_cycle_with_cancel(

@@ -97,11 +97,7 @@ pub async fn onboard_user(
         .map(std::string::ToString::to_string))
 }
 
-pub const SENTINEL_SIGNATURE: &str = "skip_thought_signature_validator";
-
-pub(crate) fn is_real_signature(sig: &str) -> bool {
-    sig.len() >= 50 && sig != SENTINEL_SIGNATURE
-}
+pub use crate::adapters::thought_signature_cache::{SENTINEL_SIGNATURE, is_real_signature};
 
 /// Models that require thinking / thought signatures on Google Cloud Code (Antigravity).
 /// Aligned 1:1 with Antigravity-Manager `model_forces_server_thinking`.
@@ -219,29 +215,10 @@ pub(crate) fn inject_sentinel_thought_signatures(contents: &mut serde_json::Valu
         // Re-inject cached real thoughtSignature onto functionCall parts BEFORE
         // computing turn_real_sig so synthetic or unsigned thinking parts also
         // inherit the cached real signature instead of SENTINEL_SIGNATURE.
-        for part in &mut other_parts {
-            let has_fc = part.get("functionCall").is_some() || part.get("function_call").is_some();
-            if has_fc {
-                let has_real_sig = part
-                    .get("thoughtSignature")
-                    .and_then(|s| s.as_str())
-                    .is_some_and(is_real_signature);
-                if !has_real_sig {
-                    let fc_id = part
-                        .get("functionCall")
-                        .or_else(|| part.get("function_call"))
-                        .and_then(|fc| fc.get("id"))
-                        .and_then(|id| id.as_str());
-                    if let Some(cached) = fc_id.and_then(
-                        crate::adapters::thought_signature_cache::get_cached_thought_signature,
-                    ) {
-                        part["thoughtSignature"] = serde_json::json!(cached);
-                    } else if part.get("thoughtSignature").is_none() {
-                        part["thoughtSignature"] = serde_json::json!(SENTINEL_SIGNATURE);
-                    }
-                }
-            }
-        }
+        crate::adapters::thought_signature_cache::backfill_function_call_thought_signatures(
+            &mut other_parts,
+            true,
+        );
 
         let turn_real_sig = other_parts.iter().find_map(|p| {
             if p.get("functionCall").is_some() || p.get("function_call").is_some() {

@@ -307,6 +307,18 @@ impl BuiltWhere {
         sql.push_str(&joined);
         Self { sql, params }
     }
+
+    /// Combines this filter's `WHERE` clause (if any) with an additional SQL
+    /// predicate using `AND`, wrapping the existing clause in parentheses to
+    /// preserve operator precedence.
+    pub(crate) fn and_clause(&self, expr: &str) -> String {
+        if self.sql.is_empty() {
+            format!("WHERE {expr}")
+        } else {
+            let bare = self.sql.trim_start_matches("WHERE ");
+            format!("WHERE ({bare}) AND {expr}")
+        }
+    }
 }
 
 pub(crate) fn to_params(v: &[Box<dyn ToSql>]) -> Vec<&dyn ToSql> {
@@ -336,6 +348,61 @@ pub(crate) fn as_u64(v: i64, field: &'static str) -> rusqlite::Result<u64> {
         ));
     }
     Ok(v as u64)
+}
+
+pub(crate) fn get_status_code_u16(row: &Row<'_>, idx: usize) -> rusqlite::Result<u16> {
+    let raw: i64 = row.get(idx)?;
+    u16::try_from(raw).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Integer,
+            Box::new(SimpleErr(format!("status_code out of u16 range: {raw}"))),
+        )
+    })
+}
+
+pub(crate) fn get_non_neg_i64(
+    row: &Row<'_>,
+    idx: usize,
+    field: &'static str,
+) -> rusqlite::Result<i64> {
+    let raw: i64 = row.get(idx)?;
+    if raw < 0 {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Integer,
+            Box::new(SimpleErr(format!("{field} unexpectedly negative: {raw}"))),
+        ));
+    }
+    Ok(raw)
+}
+
+pub(crate) fn parse_opt_json<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<T>> {
+    let raw: Option<String> = row.get(idx)?;
+    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+pub(crate) fn query_filtered_rows<T, F>(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[Box<dyn ToSql>],
+    query_name: &'static str,
+    mapper: F,
+) -> openproxy_types::Result<Vec<T>>
+where
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(openproxy_db::error::map_db_error)?;
+    let params_slice = to_params(params);
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params_slice), mapper)
+        .map_err(openproxy_db::error::map_db_error)?;
+    collect_rows(rows, query_name)
 }
 
 #[derive(Debug)]

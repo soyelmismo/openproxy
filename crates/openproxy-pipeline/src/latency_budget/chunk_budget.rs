@@ -30,8 +30,8 @@ use rusqlite::Connection;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::loaders::{CENSORED_LIMIT, HISTORY_WINDOW_DAYS, SAMPLE_LIMIT, SESSION_WINDOW_MINUTES};
-use super::stats::{BucketStats, MIN_BUCKET_SAMPLES, Sample, weighted_stats};
+use super::loaders::{load_censored_max_for_phases, load_metric_samples};
+use super::stats::{BucketStats, MIN_BUCKET_SAMPLES, weighted_stats};
 use super::{BudgetKey, CENSORED_RELAX_MULT, LatencyBudget, TargetStats};
 
 /// Gaps are long-tailed by nature (one reasoning segment can legitimately
@@ -109,130 +109,17 @@ pub(super) fn load_gap_stats(
 
 /// Survived-gap rows for one level: successful streaming requests that
 /// recorded their largest inter-chunk gap.
-fn load_gap_rows(conn: &Connection, key: &BudgetKey) -> Option<Vec<Sample>> {
-    let (window, session_filter) = match key.session_hash {
-        Some(_) => (
-            format!("-{SESSION_WINDOW_MINUTES} minutes"),
-            "AND session_hash = ?5",
-        ),
-        None => (format!("-{HISTORY_WINDOW_DAYS} days"), ""),
-    };
-    let sql = format!(
-        "SELECT max_chunk_gap_ms, prompt_tokens, prompt_tokens_estimated, \
-                (julianday('now') - julianday(created_at)) * 24.0 \
-         FROM usage \
-         WHERE provider_id = ?1 AND model_row_id = ?2 \
-           AND status_code >= 200 AND status_code < 400 \
-           AND max_chunk_gap_ms IS NOT NULL AND max_chunk_gap_ms > 0 \
-           AND created_at >= datetime('now', ?3) \
-           {session_filter} \
-         ORDER BY id DESC LIMIT ?4"
-    );
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return None;
-    };
-    let out: Vec<Sample> = match key.session_hash {
-        Some(hash) => {
-            let Ok(rows) = stmt.query_map(
-                rusqlite::params![
-                    key.provider,
-                    key.model_row_id,
-                    window,
-                    SAMPLE_LIMIT,
-                    hash as i64
-                ],
-                map_gap_row,
-            ) else {
-                return None;
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        }
-        None => {
-            let Ok(rows) = stmt.query_map(
-                rusqlite::params![key.provider, key.model_row_id, window, SAMPLE_LIMIT],
-                map_gap_row,
-            ) else {
-                return None;
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        }
-    };
-    (!out.is_empty()).then_some(out)
-}
-
-fn map_gap_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sample> {
-    Ok(Sample {
-        value_ms: (row.get::<_, Option<i64>>(0)?.unwrap_or(0) as u64).max(1),
-        prompt_tokens: row.get::<_, Option<i64>>(1)?.unwrap_or(0).max(0) as u64,
-        estimated: row.get::<_, Option<i64>>(2)?.unwrap_or(0) != 0,
-        age_hours: row.get::<_, Option<f64>>(3)?.unwrap_or(0.0).max(0.0),
-    })
+fn load_gap_rows(conn: &Connection, key: &BudgetKey) -> Option<Vec<super::stats::Sample>> {
+    load_metric_samples(conn, key, "max_chunk_gap_ms")
 }
 
 /// Largest `idle_chunk`-phase timeout for this target within the window.
 /// Rows look like `upstream timeout in phase idle_chunk after 30000ms`.
 pub(super) fn load_chunk_censored_max(conn: &Connection, key: &BudgetKey) -> u64 {
-    let (window, session_filter) = match key.session_hash {
-        Some(_) => (
-            format!("-{SESSION_WINDOW_MINUTES} minutes"),
-            "AND session_hash = ?5",
-        ),
-        None => (format!("-{HISTORY_WINDOW_DAYS} days"), ""),
-    };
-    let sql = format!(
-        "SELECT error_msg FROM usage \
-         WHERE provider_id = ?1 AND model_row_id = ?2 \
-           AND error_msg LIKE '%in phase idle_chunk after %ms%' \
-           AND created_at >= datetime('now', ?3) \
-           {session_filter} \
-         ORDER BY id DESC LIMIT ?4"
-    );
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return 0;
-    };
-    let mut max_ms: u64 = 0;
-    match key.session_hash {
-        Some(hash) => {
-            let Ok(rows) = stmt.query_map(
-                rusqlite::params![
-                    key.provider,
-                    key.model_row_id,
-                    window,
-                    CENSORED_LIMIT,
-                    hash as i64
-                ],
-                |r| r.get::<_, Option<String>>(0),
-            ) else {
-                return 0;
-            };
-            for msg in rows.filter_map(|r| r.ok()).flatten() {
-                if let Some(ms) = parse_idle_chunk_timeout_ms(&msg) {
-                    max_ms = max_ms.max(ms);
-                }
-            }
-        }
-        None => {
-            let Ok(rows) = stmt.query_map(
-                rusqlite::params![key.provider, key.model_row_id, window, CENSORED_LIMIT],
-                |r| r.get::<_, Option<String>>(0),
-            ) else {
-                return 0;
-            };
-            for msg in rows.filter_map(|r| r.ok()).flatten() {
-                if let Some(ms) = parse_idle_chunk_timeout_ms(&msg) {
-                    max_ms = max_ms.max(ms);
-                }
-            }
-        }
-    }
-    max_ms
-}
-
-/// Parses `upstream timeout in phase idle_chunk after 30000ms` into 30000.
-fn parse_idle_chunk_timeout_ms(error_msg: &str) -> Option<u64> {
-    let marker = "in phase idle_chunk after ";
-    let idx = error_msg.find(marker)?;
-    let rest = &error_msg[idx + marker.len()..];
-    let end = rest.find("ms")?;
-    rest[..end].trim().parse::<u64>().ok()
+    load_censored_max_for_phases(
+        conn,
+        key,
+        "error_msg LIKE '%in phase idle_chunk after %ms%'",
+        &["in phase idle_chunk after "],
+    )
 }

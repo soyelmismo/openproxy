@@ -17,7 +17,7 @@ static SQL_PROFILES: Mutex<BTreeMap<String, DurationHistogram>> = Mutex::new(BTr
 static LOCK_PROFILES: Mutex<BTreeMap<String, DurationHistogram>> = Mutex::new(BTreeMap::new());
 
 const MAX_SQL_ENTRIES: usize = 512;
-const NUM_LOG2_BUCKETS: usize = 32;
+use openproxy_types::{Log2Histogram, NUM_LOG2_BUCKETS};
 
 /// Lock kinds measured during DbPool acquisition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,69 +35,56 @@ impl LockKind {
     }
 }
 
-/// Duration histogram using power-of-two (log2) buckets for nanoseconds.
-/// Also stores total duration and count, enabling exact totals and bounded percentile estimates.
+/// Duration histogram in nanoseconds backed by [`openproxy_types::Log2Histogram`].
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct DurationHistogram {
-    pub count: u64,
-    pub total_ns: u64,
-    pub min_ns: Option<u64>,
-    pub max_ns: Option<u64>,
-    /// Buckets where index `i` (0..=31) covers `[2^i, 2^(i+1) - 1]` ns, with bucket 0 covering `[0, 1]` ns.
-    pub buckets: [u64; NUM_LOG2_BUCKETS],
+    #[serde(flatten)]
+    inner: Log2Histogram,
 }
 
 impl DurationHistogram {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[inline]
-    fn bucket_index(ns: u64) -> usize {
-        if ns == 0 {
-            0
-        } else {
-            let log = 63 - ns.leading_zeros() as usize;
-            log.min(NUM_LOG2_BUCKETS - 1)
+    pub const fn new() -> Self {
+        Self {
+            inner: Log2Histogram::new(),
         }
     }
 
     pub fn record(&mut self, ns: u64) {
-        self.count = self.count.saturating_add(1);
-        self.total_ns = self.total_ns.saturating_add(ns);
-        self.min_ns = Some(self.min_ns.map_or(ns, |m| m.min(ns)));
-        self.max_ns = Some(self.max_ns.map_or(ns, |m| m.max(ns)));
-        let idx = Self::bucket_index(ns);
-        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+        self.inner.record(ns);
     }
 
     /// Upper bound estimate for a given percentile (e.g. 0.95 for p95, 0.99 for p99) in nanoseconds.
     /// Returns 0 if count == 0.
     pub fn percentile_upper_bound_ns(&self, p: f64) -> u64 {
-        if self.count == 0 {
-            return 0;
-        }
-        let target_rank = ((self.count as f64) * p).ceil() as u64;
-        let mut accumulated = 0u64;
-        for (i, &bucket_count) in self.buckets.iter().enumerate() {
-            accumulated = accumulated.saturating_add(bucket_count);
-            if accumulated >= target_rank {
-                if i == NUM_LOG2_BUCKETS - 1 {
-                    return self.max_ns.unwrap_or(0);
-                }
-                // Upper bound of bucket i is 2^(i+1) - 1, except bucket 0 which is 1
-                return (1u64 << (i + 1)).saturating_sub(1);
-            }
-        }
-        self.max_ns.unwrap_or(0)
+        self.inner.percentile_upper_bound(p)
+    }
+
+    pub const fn count(&self) -> u64 {
+        self.inner.count()
+    }
+
+    pub const fn total_ns(&self) -> u64 {
+        self.inner.sum()
+    }
+
+    pub const fn min_ns(&self) -> Option<u64> {
+        self.inner.min()
+    }
+
+    pub const fn max_ns(&self) -> Option<u64> {
+        self.inner.max()
+    }
+
+    pub const fn buckets(&self) -> &[u64; NUM_LOG2_BUCKETS] {
+        self.inner.buckets()
     }
 
     pub fn summarize(&self) -> DurationStats {
         DurationStats {
-            count: self.count,
-            total_ns: self.total_ns,
-            min_ns: self.min_ns.unwrap_or(0),
-            max_ns: self.max_ns.unwrap_or(0),
+            count: self.count(),
+            total_ns: self.total_ns(),
+            min_ns: self.min_ns().unwrap_or(0),
+            max_ns: self.max_ns().unwrap_or(0),
             p95_upper_bound_ns: self.percentile_upper_bound_ns(0.95),
             p99_upper_bound_ns: self.percentile_upper_bound_ns(0.99),
         }
@@ -337,10 +324,10 @@ mod tests {
         hist.record(100);
         hist.record(200);
         hist.record(500);
-        assert_eq!(hist.count, 3);
-        assert_eq!(hist.total_ns, 800);
-        assert_eq!(hist.min_ns, Some(100));
-        assert_eq!(hist.max_ns, Some(500));
+        assert_eq!(hist.count(), 3);
+        assert_eq!(hist.total_ns(), 800);
+        assert_eq!(hist.min_ns(), Some(100));
+        assert_eq!(hist.max_ns(), Some(500));
         let stats = hist.summarize();
         assert_eq!(stats.count, 3);
         assert_eq!(stats.total_ns, 800);

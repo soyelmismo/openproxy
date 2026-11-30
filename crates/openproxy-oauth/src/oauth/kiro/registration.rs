@@ -167,7 +167,7 @@ pub fn peek_last_client() -> Option<(String, String)> {
 
 pub(crate) async fn register_oidc_client(
     upstream_client: &Arc<UpstreamClient>,
-    region: &str,
+    region: Option<&str>,
 ) -> Result<(String, String)> {
     let register_body = serde_json::to_vec(&RegisterClientRequest {
         client_name: "openproxy-kiro".into(),
@@ -182,7 +182,7 @@ pub(crate) async fn register_oidc_client(
         ],
     })
     .map_err(|e| CoreError::Parse(format!("kiro register serialize: {e}")))?;
-    let register_url = kiro_register_url(Some(region));
+    let register_url = kiro_register_url(region);
     let register_req = UpstreamRequest::post_json(&register_url, bytes::Bytes::from(register_body));
 
     let client: RegisterClientResponse = crate::oauth::call_oauth_json(

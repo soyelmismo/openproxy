@@ -4,6 +4,126 @@ use super::{CreditTier, TierConfig, get};
 use openproxy_types::ids::ApiKeyId;
 use rusqlite::{Connection, OptionalExtension, params};
 
+fn update_key_json_col(
+    conn: &Connection,
+    column: &str,
+    key_id: ApiKeyId,
+    payload: Option<&str>,
+    clear_unspecified: bool,
+) -> openproxy_types::Result<()> {
+    if let Some(value) = payload {
+        conn.execute(
+            &format!("UPDATE api_keys SET {column} = ?1 WHERE id = ?2"),
+            params![value, key_id.0],
+        )
+        .map_err(openproxy_db::error::map_db_error)?;
+    } else if clear_unspecified {
+        conn.execute(
+            &format!("UPDATE api_keys SET {column} = NULL WHERE id = ?1"),
+            params![key_id.0],
+        )
+        .map_err(openproxy_db::error::map_db_error)?;
+    }
+    Ok(())
+}
+
+fn push_combo_entries(combos: Option<&Vec<String>>, combo_names: &mut Vec<String>) {
+    if let Some(cs) = combos {
+        for e in cs {
+            let name = e.strip_prefix("combo:").unwrap_or(e);
+            if !name.is_empty() {
+                combo_names.push(name.to_string());
+            }
+        }
+    }
+}
+
+fn apply_to_key_inner(
+    conn: &Connection,
+    key_id: ApiKeyId,
+    config: &TierConfig,
+    clear_unspecified: bool,
+) -> openproxy_types::Result<()> {
+    let caps = crate::api_key_quotas::QuotaCaps {
+        weekly_usd_cap: config.weekly_usd_cap,
+        five_hour_usd_cap: config.five_hour_usd_cap,
+    };
+    crate::api_key_quotas::upsert(conn, key_id, &caps)?;
+
+    let (models_json, combos_json, allowlist_present) = if clear_unspecified {
+        let (models_json, combos_json) = allowlist_payload(
+            conn,
+            config.allowed_models.as_ref(),
+            config.allowed_combos.as_ref(),
+        )?;
+        (models_json, combos_json, false)
+    } else {
+        // Combo entries may ride in allowed_models (merged admin selection);
+        // partition before writing, and store combo ids — the shape the routing
+        // gate consumes (`is_combo_allowed`).
+        let (models, combos) = partition_names(
+            conn,
+            config.allowed_models.as_ref(),
+            config.allowed_combos.as_ref(),
+        )?;
+        let allowlist_present = models.is_some() || combos.is_some();
+        let models_json = models
+            .as_ref()
+            .map(|m| serde_json::to_string(m).unwrap_or_default());
+        let combos_json = match combos.as_ref() {
+            Some(c) => Some(resolve_combo_ids(conn, c)?),
+            None => None,
+        };
+        (models_json, combos_json, allowlist_present)
+    };
+
+    update_key_json_col(
+        conn,
+        "allowed_models_json",
+        key_id,
+        models_json.as_deref(),
+        clear_unspecified,
+    )?;
+
+    let providers_json = config
+        .allowed_providers
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| openproxy_types::CoreError::Internal(e.to_string()))?;
+    update_key_json_col(
+        conn,
+        "allowed_providers_json",
+        key_id,
+        providers_json.as_deref(),
+        clear_unspecified,
+    )?;
+
+    update_key_json_col(
+        conn,
+        "allowed_combos_json",
+        key_id,
+        combos_json.as_deref(),
+        clear_unspecified,
+    )?;
+
+    let forced_gate = if clear_unspecified {
+        config.only_whitelisted
+    } else {
+        config
+            .only_whitelisted
+            .or(if allowlist_present { Some(true) } else { None })
+    };
+    if let Some(only) = forced_gate {
+        conn.execute(
+            "UPDATE api_keys SET only_whitelisted = ?1 WHERE id = ?2",
+            params![i64::from(only), key_id.0],
+        )
+        .map_err(openproxy_db::error::map_db_error)?;
+    }
+    Ok(())
+}
+
 /// Apply a tier to a key: contract of the purchase.
 ///
 /// - Quota caps are written verbatim (a `None` cap means no limit).
@@ -18,57 +138,7 @@ pub fn apply_to_key(
     key_id: ApiKeyId,
     config: &TierConfig,
 ) -> openproxy_types::Result<()> {
-    let caps = crate::api_key_quotas::QuotaCaps {
-        weekly_usd_cap: config.weekly_usd_cap,
-        five_hour_usd_cap: config.five_hour_usd_cap,
-    };
-    crate::api_key_quotas::upsert(conn, key_id, &caps)?;
-
-    // Combo entries may ride in allowed_models (merged admin selection);
-    // partition before writing, and store combo ids — the shape the routing
-    // gate consumes (`is_combo_allowed`).
-    let (models, combos) = partition_names(
-        conn,
-        config.allowed_models.as_ref(),
-        config.allowed_combos.as_ref(),
-    )?;
-    if let Some(models) = &models {
-        conn.execute(
-            "UPDATE api_keys SET allowed_models_json = ?1 WHERE id = ?2",
-            params![serde_json::to_string(models).unwrap_or_default(), key_id.0],
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-    }
-    if let Some(providers) = &config.allowed_providers {
-        conn.execute(
-            "UPDATE api_keys SET allowed_providers_json = ?1 WHERE id = ?2",
-            params![
-                serde_json::to_string(providers).unwrap_or_default(),
-                key_id.0
-            ],
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-    }
-    if let Some(combos) = &combos {
-        let ids = resolve_combo_ids(conn, combos)?;
-        conn.execute(
-            "UPDATE api_keys SET allowed_combos_json = ?1 WHERE id = ?2",
-            params![ids, key_id.0],
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-    }
-    let allowlist_present = models.is_some() || combos.is_some();
-    let forced_gate = config
-        .only_whitelisted
-        .or(if allowlist_present { Some(true) } else { None });
-    if let Some(only) = forced_gate {
-        conn.execute(
-            "UPDATE api_keys SET only_whitelisted = ?1 WHERE id = ?2",
-            params![i64::from(only), key_id.0],
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-    }
-    Ok(())
+    apply_to_key_inner(conn, key_id, config, false)
 }
 
 // ── propagation & key-shaping (moved from packages.rs: the tier domain) ──
@@ -124,14 +194,7 @@ fn allowlist_payload(
             }
         }
     }
-    if let Some(cs) = combos {
-        for e in cs {
-            let name = e.strip_prefix("combo:").unwrap_or(e);
-            if !name.is_empty() {
-                combo_names.push(name.to_string());
-            }
-        }
-    }
+    push_combo_entries(combos, &mut combo_names);
     let models_json =
         models.map(|_| serde_json::to_string(&model_ids).unwrap_or_else(|_| "[]".into()));
     let combos_json = if models.is_some() || combos.is_some() {
@@ -178,27 +241,14 @@ pub(crate) fn partition_names(
     if let Some(ms) = models {
         for e in ms {
             if is_combo_name(conn, e)? {
-                if let Some(name) = e.strip_prefix("combo:") {
-                    combo_names.push(name.to_string());
-                } else {
-                    combo_names.push(e.clone());
-                }
+                let name = e.strip_prefix("combo:").unwrap_or(e);
+                combo_names.push(name.to_string());
             } else {
                 model_ids.push(e.clone());
             }
         }
     }
-    if let Some(cs) = combos {
-        for e in cs {
-            if let Some(name) = e.strip_prefix("combo:") {
-                if !name.is_empty() {
-                    combo_names.push(name.to_string());
-                }
-            } else {
-                combo_names.push(e.clone());
-            }
-        }
-    }
+    push_combo_entries(combos, &mut combo_names);
     combo_names.sort();
     combo_names.dedup();
     let models_out = models.map(|_| model_ids);
@@ -295,64 +345,5 @@ pub fn apply_to_key_forced(
     key_id: ApiKeyId,
     config: &TierConfig,
 ) -> openproxy_types::Result<()> {
-    let caps = crate::api_key_quotas::QuotaCaps {
-        weekly_usd_cap: config.weekly_usd_cap,
-        five_hour_usd_cap: config.five_hour_usd_cap,
-    };
-    crate::api_key_quotas::upsert(conn, key_id, &caps)?;
-    let (models_json, combos_json) = allowlist_payload(
-        conn,
-        config.allowed_models.as_ref(),
-        config.allowed_combos.as_ref(),
-    )?;
-    if let Some(payload) = models_json {
-        conn.execute(
-            "UPDATE api_keys SET allowed_models_json = ?1 WHERE id = ?2",
-            params![payload, key_id.0],
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-    } else {
-        // Unrestricted tier: the tier owns the truth, so the inherited
-        // allowlist is cleared, not preserved (a stale list + strict mode
-        // would lock the key out of everything).
-        conn.execute(
-            "UPDATE api_keys SET allowed_models_json = NULL WHERE id = ?1",
-            params![key_id.0],
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-    }
-    conn.execute(
-        "UPDATE api_keys SET allowed_providers_json = ?1 WHERE id = ?2",
-        params![
-            config
-                .allowed_providers
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(|e| openproxy_types::CoreError::Internal(e.to_string()))?,
-            key_id.0
-        ],
-    )
-    .map_err(openproxy_db::error::map_db_error)?;
-    if let Some(payload) = combos_json {
-        conn.execute(
-            "UPDATE api_keys SET allowed_combos_json = ?1 WHERE id = ?2",
-            params![payload, key_id.0],
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-    } else {
-        conn.execute(
-            "UPDATE api_keys SET allowed_combos_json = NULL WHERE id = ?1",
-            params![key_id.0],
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-    }
-    if let Some(only) = config.only_whitelisted {
-        conn.execute(
-            "UPDATE api_keys SET only_whitelisted = ?1 WHERE id = ?2",
-            params![i64::from(only), key_id.0],
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-    }
-    Ok(())
+    apply_to_key_inner(conn, key_id, config, true)
 }

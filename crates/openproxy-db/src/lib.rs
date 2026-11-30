@@ -180,8 +180,8 @@ pub use batch::{
     values_placeholders,
 };
 pub use conn::{
-    ArcReaderGuard, ArcWriterGuard, DbPool, ReaderGuard, WriterGuard, routing_config_epoch,
-    routing_cooldown_epoch,
+    ArcReaderGuard, ArcWriterGuard, DbPool, ReaderGuard, WriterGuard, immediate_transaction,
+    routing_config_epoch, routing_cooldown_epoch,
 };
 pub use crud::FromRow;
 pub use secrets::MasterKey;

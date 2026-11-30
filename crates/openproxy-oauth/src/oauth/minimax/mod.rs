@@ -23,11 +23,11 @@ use std::time::Instant;
 use self::matrix::MiniMaxRegion;
 use crate::error::{CoreError, Result};
 use crate::ids::AccountId;
-use crate::oauth::generic::{code_challenge_s256, generate_code_verifier, urlencoded_body};
+use crate::oauth::generic::{code_challenge_s256, generate_code_verifier};
 use crate::oauth::{
     DbRef, DeviceAuthorizationResponse, OAuthFlow, OAuthProvider, TokenResponse, decode_jwt_payload,
 };
-use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
+use openproxy_adapters::upstream::UpstreamClient;
 use openproxy_db::secrets::MasterKey;
 use serde::{Deserialize, Serialize};
 
@@ -82,27 +82,6 @@ impl OAuthProvider for MiniMaxOAuthProvider {
         OAuthFlow::DeviceCode
     }
 
-    fn build_auth_url(
-        &self,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<(String, String, String, String)>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "minimax uses device code flow, not PKCE authorization URL".into(),
-        )))
-    }
-
-    fn exchange_code(
-        &self,
-        _code: &str,
-        _code_verifier: &str,
-        _upstream_client: &Arc<UpstreamClient>,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<TokenResponse>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "minimax uses device code flow, not authorization code".into(),
-        )))
-    }
-
     async fn request_device_code(
         &self,
         upstream_client: &Arc<UpstreamClient>,
@@ -123,12 +102,7 @@ impl OAuthProvider for MiniMaxOAuthProvider {
             ("code_challenge_method", "S256"),
         ];
 
-        let body = urlencoded_body(&params);
-        let mut req = UpstreamRequest::post_json(&endpoint, body).with_accept_json();
-        req.headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
+        let mut req = crate::oauth::util::post_form_request(&endpoint, &params).with_accept_json();
         req.headers.insert(
             http::header::USER_AGENT,
             http::HeaderValue::from_static("MiniMaxCode"),
@@ -291,24 +265,22 @@ impl OAuthProvider for MiniMaxOAuthProvider {
         };
 
         // 400 / 428 is the standard pending response
+        if let Some(outcome) =
+            crate::oauth::util::classify_rfc8628_poll_response(status, &body_bytes, "MiniMax")
+        {
+            return outcome;
+        }
         if status.as_u16() == 400 || status.as_u16() == 428 {
             if let Ok(err_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-                let error = err_json.get("error").and_then(serde_json::Value::as_str);
                 let poll_status = err_json.get("status").and_then(serde_json::Value::as_str);
-                if matches!(error, Some("authorization_pending" | "slow_down"))
-                    || matches!(poll_status, Some("pending" | "slow_down"))
-                {
+                if matches!(poll_status, Some("pending" | "slow_down")) {
                     return Ok(None);
                 }
-                if matches!(error, Some("access_denied" | "expired_token"))
-                    || matches!(
-                        poll_status,
-                        Some("denied" | "access_denied" | "expired" | "expired_token")
-                    )
+                if let Some(st @ ("denied" | "access_denied" | "expired" | "expired_token")) =
+                    poll_status
                 {
                     return Err(CoreError::Validation(format!(
-                        "MiniMax device authorization {}",
-                        error.or(poll_status).unwrap_or("failed")
+                        "MiniMax device authorization {st}"
                     )));
                 }
             }
@@ -498,26 +470,26 @@ impl OAuthProvider for MiniMaxOAuthProvider {
             display_label
         };
 
-        let pool = Arc::clone(db_pool);
         let key = master_key.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let conn = pool
-                .try_writer_for(openproxy_db::conn::ADMIN_LOCK_TIMEOUT)
-                .ok_or_else(|| CoreError::Internal("writer timeout".into()))?;
-            let encrypted_meta =
-                openproxy_db::accounts::encrypt_oauth_provider_specific(&meta_json, &key)?;
-            conn.execute(
-                "UPDATE accounts SET oauth_provider_specific = ?1, email = COALESCE(?2, email), \
-                 label = COALESCE(NULLIF(label, ''), ?3) WHERE id = ?4",
-                rusqlite::params![encrypted_meta, final_email, final_label, account_id.0],
-            )
-            .map_err(openproxy_db::error::map_db_error_ctx(
-                "update provider_specific + label",
-            ))?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| CoreError::Internal(format!("spawn failed: {e}")))??;
+        crate::oauth::util::with_writer_timeout(
+            db_pool,
+            openproxy_db::conn::ADMIN_LOCK_TIMEOUT,
+            "minimax post_exchange",
+            move |conn| {
+                let encrypted_meta =
+                    openproxy_db::accounts::encrypt_oauth_provider_specific(&meta_json, &key)?;
+                conn.execute(
+                    "UPDATE accounts SET oauth_provider_specific = ?1, email = COALESCE(?2, email), \
+                     label = COALESCE(NULLIF(label, ''), ?3) WHERE id = ?4",
+                    rusqlite::params![encrypted_meta, final_email, final_label, account_id.0],
+                )
+                .map_err(openproxy_db::error::map_db_error_ctx(
+                    "update provider_specific + label",
+                ))?;
+                Ok(())
+            },
+        )
+        .await?;
 
         Ok(())
     }
@@ -553,12 +525,7 @@ async fn poll_token_request(
         ("client_id", CLIENT_ID),
         ("code_verifier", verifier),
     ];
-    let body = urlencoded_body(&params);
-    let mut req = UpstreamRequest::post_json(endpoint, body).with_accept_json();
-    req.headers.insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
+    let mut req = crate::oauth::util::post_form_request(endpoint, &params).with_accept_json();
     req.headers.insert(
         http::header::USER_AGENT,
         http::HeaderValue::from_static("MiniMaxCode"),
@@ -599,12 +566,7 @@ async fn refresh_minimax_token_inner(
         ("audience", AUDIENCE),
     ];
 
-    let body = urlencoded_body(&params);
-    let mut req = UpstreamRequest::post_json(&endpoint, body).with_accept_json();
-    req.headers.insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
+    let mut req = crate::oauth::util::post_form_request(&endpoint, &params).with_accept_json();
     req.headers.insert(
         http::header::USER_AGENT,
         http::HeaderValue::from_static("MiniMaxCode"),

@@ -5,10 +5,9 @@ import { html, type TemplateResult } from 'lit-html';
 import { requestUpdate } from '../../state/reactive.js';
 import { showToast } from '../../components/toast.js';
 import { icons } from '../../lib/icons.js';
-import { copyToClipboard } from '../../lib/clipboard.js';
 import { t } from '../../i18n/index.js';
 import type { ModalityType, PlaygroundState } from './shared.js';
-import { generateId, setPlaygroundAudioFile } from './shared.js';
+import { copyText, generateId, setPlaygroundAudioFile } from './shared.js';
 import { generateCurlCommand } from './curl.js';
 
 function resetExecutionState(st: PlaygroundState): void {
@@ -57,12 +56,6 @@ export function clearPlayground(st: PlaygroundState): void {
   showToast(t('playground.header.cleared'), 'info');
 }
 
-function copyTextToClipboard(text: string, label = 'Content'): void {
-  copyToClipboard(text)
-    .then(() => showToast(`${label} copied to clipboard!`, 'info'))
-    .catch(() => showToast('Copy failed — please copy manually', 'error'));
-}
-
 function renderStatusBadge(st: PlaygroundState): TemplateResult {
   const status = st.currentMetrics.statusCode;
   const isOk = status !== null && status >= 200 && status < 300;
@@ -91,7 +84,7 @@ export function renderStudioHeader(st: PlaygroundState, callbacks: StudioHeaderC
     st.abortController?.abort();
   };
   const copyCurlToClipboard = (): void => {
-    copyTextToClipboard(generateCurlCommand(st), 'cURL command');
+    copyText(generateCurlCommand(st), 'cURL command');
   };
   const switchModality = (modality: ModalityType): void => {
     st.modality = modality;

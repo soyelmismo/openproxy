@@ -311,10 +311,11 @@ impl ProviderAdapter for HordeAdapter {
         self.build_horde_payload(req, upstream_model_id, None, None, None, None)
     }
 
-    async fn fetch_quota(
+    async fn fetch_quota_with_proxy(
         &self,
         upstream_client: &Arc<UpstreamClient>,
         api_key: &str,
+        _: Option<&str>,
         _: Option<&str>,
         _: Option<&str>,
     ) -> Option<Result<openproxy_types::AccountQuota>> {

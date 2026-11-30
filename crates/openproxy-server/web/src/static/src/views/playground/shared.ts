@@ -2,8 +2,7 @@
 // Playground view. Consumed by chat.ts, image.ts, inspector.ts and index.ts.
 // Rendering lives in lib/markdown.ts, hyperparams.ts and curl.ts.
 
-import { copyToClipboard } from '../../lib/clipboard.js';
-import { showToast } from '../../components/toast.js';
+import { copyWithToast } from '../../lib/clipboard.js';
 
 // Public types
 
@@ -294,15 +293,7 @@ export function generateId(): string {
 }
 
 export function copyText(text: string, label = 'Content'): void {
-  const notify = (): void => {
-    showToast(`${label} copied to clipboard!`, 'info');
-  };
-
-  copyToClipboard(text)
-    .then(notify)
-    .catch(() => {
-      showToast('Copy failed — please copy manually', 'error');
-    });
+  copyWithToast(text, { successMessage: `${label} copied to clipboard!`, kind: 'info' });
 }
 
 // Model type inference

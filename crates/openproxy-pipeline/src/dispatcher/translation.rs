@@ -305,6 +305,13 @@ const USAGE_CACHED_KEYS: [&str; 5] = [
     "cache_read_tokens",
     "prompt_cache_hit_tokens",
 ];
+const USAGE_TOP_LEVEL_CACHED_KEYS: [&str; 5] = [
+    "prompt_cache_hit_tokens",
+    "cached_tokens",
+    "cached_prompt_tokens",
+    "cache_read_input_tokens",
+    "cache_read_tokens",
+];
 
 fn cached_tokens_in(usage: &serde_json::Value) -> Option<u32> {
     USAGE_DETAILS_KEYS
@@ -314,7 +321,7 @@ fn cached_tokens_in(usage: &serde_json::Value) -> Option<u32> {
                 .get(details_key)
                 .and_then(|details| usage_u32(details, &USAGE_CACHED_KEYS))
         })
-        .or_else(|| usage_u32(usage, &USAGE_CACHED_KEYS))
+        .or_else(|| usage_u32(usage, &USAGE_TOP_LEVEL_CACHED_KEYS))
 }
 
 /// Single extraction point for OpenAI-shaped usage: the values and the

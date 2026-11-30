@@ -78,9 +78,7 @@ pub struct DevinFrame {
     pub dim_found: bool,
 }
 
-fn reader_str(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
+use super::protoc::reader_str;
 
 fn parse_tool_call_delta(reader: &mut ProtoReader<'_>) -> Option<DevinToolCallDelta> {
     let mut delta = DevinToolCallDelta::default();

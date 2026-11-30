@@ -1,3 +1,4 @@
+import { copyWithToast } from '../lib/clipboard.js';
 /**
  * Models catalog view — the client-facing table of every model the caller's
  * API key can see (same filtering as `GET /v1/models`), enriched with
@@ -21,7 +22,6 @@
 import { api } from '../state/api.js';
 import { getToken } from '../state/auth.js';
 import { PROXY_PREFIX } from '../state/proxy-prefix.js';
-import { showToast } from '../components/toast.js';
 import { escapeHtml } from '../lib/escape.js';
 import { createVisibilityAwareInterval, type VisibilityAwareHandle } from '../lib/visibility-aware-interval.js';
 import {
@@ -547,9 +547,9 @@ export async function mountModelsCatalog(container?: HTMLElement | string): Prom
     if (!btn) return;
     const action = btn.dataset['ep'];
     if (action === 'copy-base') {
-      void navigator.clipboard?.writeText(apiBase).then(() => showToast('Copied'));
+      copyWithToast(apiBase, 'Copied');
     } else if (action === 'copy-key') {
-      if (token) void navigator.clipboard?.writeText(token).then(() => showToast('Copied'));
+      if (token) copyWithToast(token, 'Copied');
     } else if (action === 'toggle-key') {
       keyRevealed = !keyRevealed;
       syncKeyDisplay();

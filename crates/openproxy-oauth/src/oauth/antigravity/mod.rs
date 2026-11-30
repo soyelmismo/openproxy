@@ -164,12 +164,8 @@ impl OAuthProvider for AntigravityOAuthProvider {
         master_key: &MasterKey,
         upstream: &Arc<UpstreamClient>,
     ) -> Result<()> {
-        let master_key = master_key.clone();
-        let access_token = db_pool
-            .spawn_read(move |conn| {
-                crate::accounts::decrypt_access_token(conn, account_id, &master_key)
-            })
-            .await?;
+        let access_token =
+            crate::oauth::util::decrypt_access_token_async(db_pool, account_id, master_key).await?;
 
         // email is best-effort; the two calls stay sequential
         let email = fetch_user_email(upstream, &access_token).await;

@@ -4,8 +4,17 @@ use openproxy_types::ResultExt;
 crate::define_jump_map! {
     /// O(1) jump-map for translating Gemini finish reasons to OpenAI finish reasons.
     pub fn map_gemini_finish_reason(reason: &str) -> &'static str {
+        "STOP" => "stop",
         "MAX_TOKENS" => "length",
-        "SAFETY" | "RECITATION" | "BLOCKLIST" => "content_filter",
+        "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "LANGUAGE" => "content_filter",
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "TOO_MANY_TOOL_CALLS" => "tool_calls",
         _ => "stop",
     }
 }

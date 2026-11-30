@@ -12,8 +12,7 @@ use axum::{Router, extract::State, http::HeaderMap};
 
 use crate::{
     disconnect::CancelWatch, error::ApiError, extractors::ValidatedToken,
-    middleware::auth::ParsedChatRequest, middleware::routing::ResolvedRoute,
-    services::PipelineRunner, state::AppState,
+    middleware::auth::ParsedChatRequest, middleware::routing::ResolvedRoute, state::AppState,
 };
 
 /// Same middleware stack as `chat_endpoint`: client_disconnect + rate_limit +
@@ -34,36 +33,23 @@ pub async fn responses_completions(
     axum::Extension(parsed_req): axum::Extension<ParsedChatRequest>,
     axum::Extension(resolved_route): axum::Extension<ResolvedRoute>,
 ) -> Result<axum::response::Response, ApiError> {
-    let (pipeline, prepared) = PipelineRunner::prepare_from_handler(
-        crate::services::pipeline_runner::PrepareFromHandlerParams {
-            state: &state,
-            headers: &headers,
-            cancel_watch,
-            auth_token,
-            resolved_route,
-            raw_request_body: parsed_req.bytes,
-            endpoint_kind: openproxy_types::EndpointKind::Chat,
-        },
+    let (pipeline, prepared) = super::chat::prepare_chat_pipeline(
+        &state,
+        &headers,
+        cancel_watch,
+        auth_token,
+        resolved_route,
+        parsed_req.bytes,
     );
 
     if prepared.req.openai_request.stream {
-        let model = prepared.req.openai_request.model.clone();
-        let request_id = prepared.req.request_id;
-        let merged = PipelineRunner::spawn_streaming_bridge(
+        return Ok(super::chat::handle_translated_streaming_response(
             pipeline,
-            prepared.req,
-            prepared.done_tx,
-            prepared.stream_rx,
+            prepared,
             openproxy_types::TargetFormat::Responses,
-        );
-
-        let sse_stream = openproxy_pipeline::translation::OpenAIToResponsesSseStream::new(
-            merged,
-            format!("resp_{request_id}"),
-            model,
-        );
-
-        return Ok(super::chat::into_coalesced_sse_response(sse_stream));
+            "resp",
+            openproxy_pipeline::translation::OpenAIToResponsesSseStream::new,
+        ));
     }
     crate::handlers::chat::handle_sync_response_responses(pipeline, prepared.req, prepared.done_tx)
         .await

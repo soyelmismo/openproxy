@@ -146,6 +146,51 @@ pub const PROTECTED_EXTRA_COLUMNS: &[&str] = &[
     "allow_loopback",
 ];
 
+/// Cached column set for restoring extra columns across all rows of one table.
+pub struct ExtraColumnsRestorer {
+    table_name: &'static str,
+    pk_col: &'static str,
+    existing_cols: HashSet<String>,
+}
+
+impl ExtraColumnsRestorer {
+    pub fn new(
+        tx: &rusqlite::Transaction<'_>,
+        table_name: &'static str,
+        pk_col: &'static str,
+    ) -> Self {
+        let existing_cols = get_table_columns(tx, table_name)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        Self {
+            table_name,
+            pk_col,
+            existing_cols,
+        }
+    }
+
+    pub fn apply<'a>(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        pk_val: impl Into<rusqlite::types::ToSqlOutput<'a>>,
+        extra_fields: &BTreeMap<String, serde_json::Value>,
+    ) {
+        if extra_fields.is_empty() {
+            return;
+        }
+        let pk_output = pk_val.into();
+        let _ = restore_extra_columns(
+            tx,
+            self.table_name,
+            self.pk_col,
+            &pk_output,
+            extra_fields,
+            &self.existing_cols,
+        );
+    }
+}
+
 /// Dynamic restore of extra columns on an existing row via UPDATE if column exists in target table.
 pub fn restore_extra_columns(
     tx: &rusqlite::Transaction<'_>,

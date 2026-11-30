@@ -201,3 +201,9 @@ impl<'a> ProtoReader<'a> {
         }
     }
 }
+
+/// Decode a length-delimited protobuf UTF-8 field lossily into an owned `String`.
+#[must_use]
+pub fn reader_str(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}

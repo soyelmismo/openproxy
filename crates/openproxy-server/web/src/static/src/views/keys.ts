@@ -1,3 +1,4 @@
+import { copyWithToast } from "../lib/clipboard.js";
 // views/keys.ts — API keys list.
 //
 // Creation stays in a modal, while Edit navigates to the integrated key-detail view.
@@ -337,7 +338,7 @@ function renderKeys(): TemplateResult {
           onAction: (k, action) => {
             switch (action) {
               case "rename": return; // handled through inline editing
-              case "copy_prefix": void navigator.clipboard?.writeText(k.key_prefix || ""); showToast(t("grid.toast.copied")); return;
+              case "copy_prefix": copyWithToast(k.key_prefix || "", t("grid.toast.copied")); return;
               case "kind": return void onSetKeyKind(k.id, scopeOf(k) === "customer" ? "personal" : "customer");
               case "edit": return onShowEditKey(k.id);
               case "usage": return onViewKeyUsage(k.id);

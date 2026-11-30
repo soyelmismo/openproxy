@@ -11,24 +11,11 @@ pub fn scan_antigravity_cli() -> Option<DiscoveredAccount> {
         .join("antigravity-cli")
         .join("antigravity-oauth-token");
 
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e,
-                "account_scanner: cannot read antigravity-cli token file");
-            return None;
-        }
-    };
-
-    let v: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e,
-                "account_scanner: antigravity-cli JSON parse failed");
-            return None;
-        }
-    };
+    let v = super::read_json_file_bounded(
+        &path,
+        super::MAX_CRED_FILE_BYTES,
+        "antigravity-cli token file",
+    )?;
 
     let Some(access_token) = v
         .get("token")
@@ -82,24 +69,8 @@ pub fn scan_antigravity_oauth_creds() -> Option<DiscoveredAccount> {
     let home = home_dir()?;
     let path = home.join(".gemini").join("oauth_creds.json");
 
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e,
-                "account_scanner: cannot read oauth_creds.json file");
-            return None;
-        }
-    };
-
-    let v: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e,
-                "account_scanner: oauth_creds.json JSON parse failed");
-            return None;
-        }
-    };
+    let v =
+        super::read_json_file_bounded(&path, super::MAX_CRED_FILE_BYTES, "oauth_creds.json file")?;
 
     let Some(access_token) = v
         .get("access_token")
@@ -207,13 +178,7 @@ pub fn write_antigravity_credentials(
 
     // Gemini CLI también lee ~/.gemini/oauth_creds.json (SSH y contenedores).
     let creds_file = gemini_dir.join("oauth_creds.json");
-    let expiry_ms = opts
-        .expires_at
-        .and_then(|exp| chrono::DateTime::parse_from_rfc3339(exp).ok())
-        .map_or_else(
-            || (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
-            |dt| dt.timestamp_millis(),
-        );
+    let expiry_ms = super::rfc3339_to_expiry_ms_or_default(opts.expires_at);
     let creds_payload = serde_json::json!({
         "access_token": opts.access_token,
         "refresh_token": opts.refresh_token.unwrap_or_default(),

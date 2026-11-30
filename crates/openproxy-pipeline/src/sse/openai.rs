@@ -1,6 +1,6 @@
 //! OpenAI-compatible SSE parser.
 
-use super::{UpstreamSseChunk, build_openai_usage, parse_provider_json, parse_sse_data_or_done};
+use super::{UpstreamSseChunk, parse_provider_json, parse_sse_data_or_done};
 use openproxy_types::error::Result;
 use openproxy_types::message::PromptTokensDetails;
 use serde_json::Value;
@@ -17,38 +17,6 @@ struct OpenAiSseProbe {
     usage: Option<Value>,
     #[serde(default)]
     choices: Option<Vec<OpenAiChoiceProbe>>,
-}
-
-/// First key in `keys` present in `obj` as `u64`. Canonical OpenAI names
-/// take precedence over their Anthropic-style aliases; literal duplicate
-/// keys were already collapsed to the last occurrence by the `Value` parse.
-fn usage_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
-    keys.iter().find_map(|k| obj.get(k).and_then(Value::as_u64))
-}
-
-const USAGE_DETAILS_KEYS: [&str; 4] = [
-    "prompt_tokens_details",
-    "prompt_token_details",
-    "input_tokens_details",
-    "input_token_details",
-];
-const USAGE_CACHED_KEYS: [&str; 5] = [
-    "cached_tokens",
-    "cached_prompt_tokens",
-    "cache_read_input_tokens",
-    "cache_read_tokens",
-    "prompt_cache_hit_tokens",
-];
-
-/// Cached tokens from the usage details object, whichever naming style the
-/// gateway picked.
-fn usage_cached_tokens(usage: &Value) -> Option<u64> {
-    USAGE_DETAILS_KEYS.iter().find_map(|dk| {
-        let details = usage.get(dk)?;
-        USAGE_CACHED_KEYS
-            .iter()
-            .find_map(|ck| details.get(ck).and_then(Value::as_u64))
-    })
 }
 
 #[derive(serde::Deserialize)]
@@ -131,34 +99,21 @@ pub fn parse_openai_sse_line(line: &str) -> Result<Option<UpstreamSseChunk>> {
     // calls are skipped.
     let probe: OpenAiSseProbe = parse_provider_json(payload, "openai")?;
 
-    let usage_presence = probe.usage.as_ref().map_or_else(
+    let observed_usage = probe
+        .usage
+        .as_ref()
+        .map(crate::dispatcher::translation::openai_observed_usage_in);
+    let usage_presence = observed_usage.map_or_else(
         openproxy_types::UsagePresence::none,
-        crate::dispatcher::translation::openai_usage_presence_in,
+        crate::dispatcher::translation::ObservedUsage::presence,
     );
-    let usage = probe.usage.map(|u| {
-        let cached = usage_cached_tokens(&u)
-            .or_else(|| {
-                usage_u64(
-                    &u,
-                    &[
-                        "prompt_cache_hit_tokens",
-                        "cached_tokens",
-                        "cached_prompt_tokens",
-                        "cache_read_input_tokens",
-                        "cache_read_tokens",
-                    ],
-                )
-            })
-            .and_then(|c| u32::try_from(c).ok());
-
-        build_openai_usage(
-            usage_u64(&u, &["prompt_tokens", "input_tokens"]),
-            usage_u64(&u, &["completion_tokens", "output_tokens"]),
-            usage_u64(&u, &["total_tokens"]),
-            cached.map(|c| PromptTokensDetails {
-                cached_tokens: Some(c),
-            }),
-        )
+    let usage = observed_usage.map(|obs| crate::translation::OpenAIUsage {
+        prompt_tokens: obs.prompt.unwrap_or(0),
+        completion_tokens: obs.completion.unwrap_or(0),
+        total_tokens: obs.total.unwrap_or(0),
+        prompt_tokens_details: obs.cached.map(|c| PromptTokensDetails {
+            cached_tokens: Some(c),
+        }),
     });
     // o1-style reasoning models (o1, o3, deepseek-r1) emit
     // `delta.reasoning_content` on chunks that also carry `usage` or a

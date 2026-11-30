@@ -52,6 +52,7 @@ pub mod codex_resets;
 pub mod minimax_checkin;
 pub mod providers;
 pub mod quota_sync;
+pub(crate) mod scheduler;
 
 pub use openproxy_db::batch;
 pub mod seed;

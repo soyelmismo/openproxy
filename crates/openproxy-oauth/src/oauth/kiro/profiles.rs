@@ -50,20 +50,7 @@ pub(crate) fn default_region() -> String {
         .unwrap_or_else(|| DEFAULT_REGION.to_string())
 }
 
-/// Strict AWS region identifier validator (`[a-z0-9-]`, 1..=32 chars, no leading/trailing `-`).
-/// Prevents URL authority/path/fragment injection when interpolating regions into AWS hostnames.
-pub fn is_valid_aws_region(region: &str) -> bool {
-    let bytes = region.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return false;
-    }
-    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
+pub use openproxy_adapters::adapters::kiro_ai::is_valid_aws_region;
 
 /// Returns `region` if it passes [`is_valid_aws_region`], otherwise falls back to [`DEFAULT_REGION`].
 pub fn sanitize_aws_region(region: &str) -> &str {

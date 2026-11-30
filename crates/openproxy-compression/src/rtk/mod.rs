@@ -47,9 +47,7 @@ fn is_protected_rtk_content(content_str: &str) -> bool {
     if content_str.contains("```") {
         return true;
     }
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && serde_json::from_str::<&serde_json::value::RawValue>(trimmed).is_ok()
-    {
+    if crate::text_search::is_valid_json_document(content_str) {
         return true;
     }
     false

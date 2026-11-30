@@ -246,22 +246,20 @@ pub async fn resolve_active_proxy(
     provider_id: &crate::ids::ProviderId,
     account_id: Option<crate::ids::AccountId>,
 ) -> crate::error::Result<Option<String>> {
-    let pool = std::sync::Arc::clone(db_pool);
     let pid = provider_id.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool
-            .try_writer_for(openproxy_db::conn::ADMIN_LOCK_TIMEOUT)
-            .ok_or_else(|| {
-                crate::error::CoreError::Internal(
-                    "timeout waiting for db writer lock during proxy resolution".into(),
-                )
-            })?;
-        openproxy_db::free_proxies::get_or_assign_provider_proxy(&conn, &pid, account_id.as_ref())
-    })
+    super::with_writer_timeout(
+        db_pool,
+        openproxy_db::conn::ADMIN_LOCK_TIMEOUT,
+        "resolve_active_proxy",
+        move |conn| {
+            openproxy_db::free_proxies::get_or_assign_provider_proxy(
+                conn,
+                &pid,
+                account_id.as_ref(),
+            )
+        },
+    )
     .await
-    .map_err(|e| {
-        crate::error::CoreError::Internal(format!("proxy resolution task panicked: {e}"))
-    })?
 }
 
 /// Reports a proxy failure for a provider/account, triggering cooldown, clearing binding,
@@ -273,104 +271,99 @@ pub async fn report_proxy_failure(
     account_id: Option<crate::ids::AccountId>,
     is_connect_error: bool,
 ) -> crate::error::Result<bool> {
-    let pool = std::sync::Arc::clone(db_pool);
     let pid = provider_id.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = pool
-            .try_writer_for(openproxy_db::conn::ADMIN_LOCK_TIMEOUT)
-            .ok_or_else(|| {
-                crate::error::CoreError::Internal(
-                    "timeout waiting for db writer lock during proxy failure reporting".into(),
-                )
-            })?;
+    super::with_writer_timeout(
+        db_pool,
+        openproxy_db::conn::ADMIN_LOCK_TIMEOUT,
+        "report_proxy_failure",
+        move |conn| {
+            let Some(provider) = openproxy_db::providers::get(conn, &pid)? else {
+                return Ok(false);
+            };
+            if !provider.use_proxies {
+                return Ok(false);
+            }
 
-        let Some(provider) = openproxy_db::providers::get(&conn, &pid)? else {
-            return Ok(false);
-        };
-        if !provider.use_proxies {
-            return Ok(false);
-        }
+            let is_per_account = provider.proxy_rotation_mode.as_ref() == "account";
+            let bad_proxy_id = if is_per_account {
+                account_id.and_then(|aid| {
+                    openproxy_db::accounts::get_current_proxy_id(conn, aid).unwrap_or(None)
+                })
+            } else {
+                provider
+                    .current_proxy_id
+                    .as_deref()
+                    .map(ToString::to_string)
+            };
 
-        let is_per_account = provider.proxy_rotation_mode.as_ref() == "account";
-        let bad_proxy_id = if is_per_account {
-            account_id.and_then(|aid| {
-                openproxy_db::accounts::get_current_proxy_id(&conn, aid).unwrap_or(None)
-            })
-        } else {
-            provider
-                .current_proxy_id
-                .as_deref()
-                .map(ToString::to_string)
-        };
+            let Some(bad_proxy) = bad_proxy_id else {
+                if provider.direct_first {
+                    let assigned = openproxy_db::free_proxies::assign_new_proxy(
+                        conn,
+                        &pid,
+                        account_id.as_ref(),
+                        is_per_account,
+                    );
+                    return Ok(assigned.is_ok_and(|opt| opt.is_some()));
+                }
+                return Ok(false);
+            };
 
-        let Some(bad_proxy) = bad_proxy_id else {
+            if is_connect_error {
+                let _ =
+                    openproxy_db::free_proxies::update_proxy_status(conn, &bad_proxy, "dead", None);
+            }
+
+            let _ = openproxy_db::cooldowns::add_provider_proxy_cooldown(
+                conn,
+                pid.as_str(),
+                &bad_proxy,
+                std::time::Duration::from_secs(900),
+            );
+
+            if is_per_account {
+                if let Some(aid) = account_id {
+                    let _ = openproxy_db::accounts::clear_current_proxy_id(conn, aid);
+                }
+            } else {
+                let _ = openproxy_db::providers::update_current_proxy(conn, &pid, None);
+            }
+
             if provider.direct_first {
-                let assigned = openproxy_db::free_proxies::assign_new_proxy(
-                    &conn,
+                let _ = openproxy_db::free_proxies::assign_new_proxy(
+                    conn,
                     &pid,
                     account_id.as_ref(),
                     is_per_account,
                 );
-                return Ok(assigned.is_ok_and(|opt| opt.is_some()));
             }
-            return Ok(false);
-        };
 
-        if is_connect_error {
-            let _ =
-                openproxy_db::free_proxies::update_proxy_status(&conn, &bad_proxy, "dead", None);
-        }
-
-        let _ = openproxy_db::cooldowns::add_provider_proxy_cooldown(
-            &conn,
-            pid.as_str(),
-            &bad_proxy,
-            std::time::Duration::from_secs(900),
-        );
-
-        if is_per_account {
-            if let Some(aid) = account_id {
-                let _ = openproxy_db::accounts::clear_current_proxy_id(&conn, aid);
-            }
-        } else {
-            let _ = openproxy_db::providers::update_current_proxy(&conn, &pid, None);
-        }
-
-        if provider.direct_first {
-            let _ = openproxy_db::free_proxies::assign_new_proxy(
-                &conn,
-                &pid,
-                account_id.as_ref(),
-                is_per_account,
-            );
-        }
-
-        let payload = serde_json::json!({
-            "code": crate::notifications::CODE_PROXY_FAILED,
-            "message": format!(
-                "Proxy {} failed for provider {} (connect_error={}), rotating...",
-                bad_proxy, pid, is_connect_error
-            ),
-            "provider_id": pid.as_str(),
-            "details": {
-                "proxy_id": bad_proxy,
+            let payload = serde_json::json!({
+                "code": crate::notifications::CODE_PROXY_FAILED,
+                "message": format!(
+                    "Proxy {} failed for provider {} (connect_error={}), rotating...",
+                    bad_proxy, pid, is_connect_error
+                ),
                 "provider_id": pid.as_str(),
-                "account_id": account_id.map(|a| a.0),
-                "is_connect_error": is_connect_error,
-            },
-        });
-        let _ = crate::notifications::insert_and_broadcast(
-            &conn,
-            crate::notifications::KIND_SYSTEM,
-            &payload,
-            None,
-            Some(pid.as_str()),
-        );
+                "details": {
+                    "proxy_id": bad_proxy,
+                    "provider_id": pid.as_str(),
+                    "account_id": account_id.map(|a| a.0),
+                    "is_connect_error": is_connect_error,
+                },
+            });
+            let _ = crate::notifications::insert_and_broadcast(
+                conn,
+                crate::notifications::KIND_SYSTEM,
+                &payload,
+                None,
+                Some(pid.as_str()),
+            );
 
-        Ok(true)
-    })
+            Ok(true)
+        },
+    )
     .await
-    .map_err(|e| crate::error::CoreError::Internal(format!("proxy failure task panicked: {e}")))?
 }
 
 pub fn upsert_scraped_proxies(

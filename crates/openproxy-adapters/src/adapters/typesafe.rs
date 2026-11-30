@@ -1,6 +1,6 @@
 use super::{
-    AdapterAuthType, AdapterFormat, Arc, DiscoveredModel, ModelId, ProviderAdapter,
-    ProviderAdapterConfig, ProviderId, Result, TargetFormat, UpstreamClient,
+    AdapterAuthType, AdapterFormat, Arc, DiscoveredModel, ProviderAdapter, ProviderAdapterConfig,
+    ProviderId, Result, UpstreamClient,
 };
 
 /// Adapter for TypeSafe AI (<https://api.typesafe.ai/v1>).
@@ -38,22 +38,22 @@ impl ProviderAdapter for TypeSafeAdapter {
         _upstream_client: &Arc<UpstreamClient>,
         _api_key: &str,
     ) -> impl std::future::Future<Output = Result<Vec<DiscoveredModel>>> + Send {
-        let base = |id: &str, name: &str, ctx: i64, out: i64| DiscoveredModel {
-            model_id: ModelId::new(id),
-            display_name: Some(name.into()),
-            target_format: TargetFormat::SystemOne,
-            context_length: Some(ctx),
-            max_output_tokens: Some(out),
-            input_modalities: Some(vec!["text".into()].into()),
-            output_modalities: Some(vec!["text".into()].into()),
-            model_type: Some("decision".into()),
-            family: Some("typesafe".into()),
-            capabilities: None,
-        };
-
+        use super::laya::system_one_decision_model;
         std::future::ready(Ok(vec![
-            base("jev-latest", "TypeSafe Jev (Latest)", 8_192, 1_024),
-            base("jev-1.13.0", "TypeSafe Jev 1.13.0", 8_192, 1_024),
+            system_one_decision_model(
+                "jev-latest",
+                "TypeSafe Jev (Latest)",
+                "typesafe",
+                8_192,
+                1_024,
+            ),
+            system_one_decision_model(
+                "jev-1.13.0",
+                "TypeSafe Jev 1.13.0",
+                "typesafe",
+                8_192,
+                1_024,
+            ),
         ]))
     }
 }

@@ -19,10 +19,10 @@ use crate::ids::AccountId;
 use crate::oauth::{DbRef, DeviceAuthorizationResponse, OAuthFlow, OAuthProvider, TokenResponse};
 use rusqlite::OptionalExtension;
 
-pub const DEFAULT_CODEBUDDY_BASE_URL: &str = "https://www.workbuddy.ai/v2";
-pub const CN_CODEBUDDY_BASE_URL: &str = "https://www.workbuddy.cn/v2";
-pub const MIRROR_CODEBUDDY_BASE_URL: &str = "https://copilot.tencent.com/v2";
-pub const LEGACY_CODEBUDDY_BASE_URL: &str = "https://www.workbuddy.ai/v2";
+pub use openproxy_adapters::adapters::codebuddy::quota::urls::{
+    CN_CODEBUDDY_BASE_URL, DEFAULT_CODEBUDDY_BASE_URL, LEGACY_CODEBUDDY_BASE_URL,
+    MIRROR_CODEBUDDY_BASE_URL, codebuddy_base_url,
+};
 pub const CODEBUDDY_STATE_PATH: &str = "/plugin/auth/state?platform=CLI";
 pub const CODEBUDDY_TOKEN_PATH: &str = "/plugin/auth/token";
 pub const CODEBUDDY_REFRESH_PATH: &str = "/plugin/auth/token/refresh";
@@ -36,16 +36,6 @@ pub const LOGIN_ACCOUNT_PENDING_CODE: i64 = 12151;
 /// SSO session revokes after 24 idle hours, so 72,000s keeps the background refresh
 /// well inside that deadline.
 pub const CODEBUDDY_MAX_EXPIRES_IN_SECS: u64 = 72_000;
-
-/// Canonical base URL for CodeBuddy calls, honouring
-/// `OPENPROXY_CODEBUDDY_BASE_URL` / `OPENPROXY_CODEBUDDY_AUTH_BASE_URL`.
-pub fn codebuddy_base_url() -> String {
-    std::env::var("OPENPROXY_CODEBUDDY_BASE_URL")
-        .or_else(|_| std::env::var("OPENPROXY_CODEBUDDY_AUTH_BASE_URL"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_CODEBUDDY_BASE_URL.to_string())
-}
 
 /// Numeric return code from the standard envelope or the nested response.
 pub(crate) fn read_envelope_code(val: &serde_json::Value) -> Option<i64> {
@@ -187,27 +177,6 @@ impl OAuthProvider for CodeBuddyOAuthProvider {
 
     fn flow(&self) -> OAuthFlow {
         OAuthFlow::DeviceCode
-    }
-
-    fn build_auth_url(
-        &self,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<(String, String, String, String)>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "codebuddy uses device code flow, not PKCE".into(),
-        )))
-    }
-
-    fn exchange_code(
-        &self,
-        _code: &str,
-        _code_verifier: &str,
-        _upstream_client: &Arc<UpstreamClient>,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<TokenResponse>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "codebuddy uses device code flow, not authorization code".into(),
-        )))
     }
 
     async fn request_device_code(
@@ -535,14 +504,8 @@ impl OAuthProvider for CodeBuddyOAuthProvider {
         master_key: &MasterKey,
         upstream: &Arc<UpstreamClient>,
     ) -> Result<()> {
-        let pool = Arc::clone(db_pool);
-        let key = master_key.clone();
-        let decrypted_token = tokio::task::spawn_blocking(move || {
-            let conn = pool.reader();
-            crate::accounts::decrypt_access_token(&conn, account_id, &key)
-        })
-        .await
-        .map_err(|e| CoreError::Internal(e.to_string()))??;
+        let decrypted_token =
+            crate::oauth::util::decrypt_access_token_async(db_pool, account_id, master_key).await?;
 
         let quota = crate::admin::fetch_account_quota_with_proxy(
             "codebuddy",

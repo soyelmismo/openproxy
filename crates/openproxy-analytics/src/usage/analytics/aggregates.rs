@@ -5,7 +5,10 @@ use openproxy_types::ids::{AccountId, ProviderId};
 use rusqlite::{Connection, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
 
-use super::filter::{BuiltWhere, UsageFilter, as_u64, collect_rows, get_u64_col, to_params};
+use super::filter::{
+    BuiltWhere, UsageFilter, as_u64, get_status_code_u16, get_u64_col, query_filtered_rows,
+    to_params,
+};
 
 /// Aggregate roll-up of a filtered set of usage rows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,8 +244,17 @@ fn row_to_by_model(row: &Row<'_>) -> rusqlite::Result<ByModelRow> {
     })
 }
 
+/// Shared core aggregate expressions (unique_requests, total_rows, prompt/completion tokens, cost_usd)
+/// used by `monthly_by_provider` and `by_day`.
+const CORE_AGG_COLS: &str = "\
+             COUNT(DISTINCT CASE WHEN status_code >= 200 AND status_code < 400 THEN request_id END) AS unique_requests, \
+             COUNT(*) AS total_rows, \
+             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN prompt_tokens ELSE 0 END), 0) AS total_prompt_tokens, \
+             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN completion_tokens ELSE 0 END), 0) AS total_completion_tokens, \
+             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN cost_usd ELSE 0.0 END), 0.0) AS total_cost_usd";
+
 /// Shared aggregate expressions for the per-entity rankings (by model,
-/// by provider, monthly). Public and internal variants both emit the same
+/// by provider). Public and internal variants both emit the same
 /// column order so the row parsers read by index stay valid.
 const AGG_COLS: &str = "\
              COUNT(DISTINCT CASE WHEN status_code >= 200 AND status_code < 400 THEN request_id END) AS unique_requests, \
@@ -289,17 +301,7 @@ pub fn by_model(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByModelRow>> {
         )
     };
     let sql = format!("{select} {from} {} {group} {order}", w.sql);
-
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    let params_slice = to_params(&w.params);
-    let rows = stmt
-        .query_map(params_from_iter(params_slice), row_to_by_model)
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    collect_rows(rows, "by_model")
+    query_filtered_rows(conn, &sql, &w.params, "by_model", row_to_by_model)
 }
 
 fn row_to_by_provider(row: &Row<'_>) -> rusqlite::Result<ByProviderRow> {
@@ -343,16 +345,7 @@ pub fn by_provider(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByProviderR
         )
     };
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    let params_slice = to_params(&w.params);
-    let rows = stmt
-        .query_map(params_from_iter(params_slice), row_to_by_provider)
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    collect_rows(rows, "by_provider")
+    query_filtered_rows(conn, &sql, &w.params, "by_provider", row_to_by_provider)
 }
 
 pub fn monthly_by_provider(
@@ -365,11 +358,7 @@ pub fn monthly_by_provider(
             "SELECT \
              COALESCE(c.name, m.model_id) AS provider_id, \
              strftime('%Y-%m', usage.created_at) AS month, \
-             COUNT(DISTINCT CASE WHEN status_code >= 200 AND status_code < 400 THEN request_id END) AS unique_requests, \
-             COUNT(*) AS total_rows, \
-             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN prompt_tokens ELSE 0 END), 0) AS total_prompt_tokens, \
-             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN completion_tokens ELSE 0 END), 0) AS total_completion_tokens, \
-             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN cost_usd ELSE 0.0 END), 0.0) AS total_cost_usd \
+             {CORE_AGG_COLS} \
          {PUBLIC_FROM} {} \
          GROUP BY 1, 2 \
          ORDER BY month ASC, total_cost_usd DESC, 1 ASC",
@@ -380,11 +369,7 @@ pub fn monthly_by_provider(
             "SELECT \
              provider_id, \
              strftime('%Y-%m', created_at) AS month, \
-             COUNT(DISTINCT CASE WHEN status_code >= 200 AND status_code < 400 THEN request_id END) AS unique_requests, \
-             COUNT(*) AS total_rows, \
-             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN prompt_tokens ELSE 0 END), 0) AS total_prompt_tokens, \
-             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN completion_tokens ELSE 0 END), 0) AS total_completion_tokens, \
-             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN cost_usd ELSE 0.0 END), 0.0) AS total_cost_usd \
+             {CORE_AGG_COLS} \
          FROM usage {} \
          GROUP BY provider_id, strftime('%Y-%m', created_at) \
          ORDER BY month ASC, total_cost_usd DESC, provider_id ASC",
@@ -392,26 +377,17 @@ pub fn monthly_by_provider(
         )
     };
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    let params_slice = to_params(&w.params);
-    let rows = stmt
-        .query_map(params_from_iter(params_slice), |row| {
-            Ok(MonthlyByProviderRow {
-                provider_id: row.get(0)?,
-                month: row.get(1)?,
-                unique_requests: get_u64_col(row, 2, "unique_requests")?,
-                total_rows: get_u64_col(row, 3, "total_rows")?,
-                total_prompt_tokens: get_u64_col(row, 4, "total_prompt_tokens")?,
-                total_completion_tokens: get_u64_col(row, 5, "total_completion_tokens")?,
-                total_cost_usd: row.get(6)?,
-            })
+    query_filtered_rows(conn, &sql, &w.params, "monthly_by_provider", |row| {
+        Ok(MonthlyByProviderRow {
+            provider_id: row.get(0)?,
+            month: row.get(1)?,
+            unique_requests: get_u64_col(row, 2, "unique_requests")?,
+            total_rows: get_u64_col(row, 3, "total_rows")?,
+            total_prompt_tokens: get_u64_col(row, 4, "total_prompt_tokens")?,
+            total_completion_tokens: get_u64_col(row, 5, "total_completion_tokens")?,
+            total_cost_usd: row.get(6)?,
         })
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    collect_rows(rows, "monthly_by_provider")
+    })
 }
 
 pub fn by_day(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByDayRow>> {
@@ -419,11 +395,7 @@ pub fn by_day(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByDayRow>> {
     let sql = format!(
         "SELECT \
              strftime('%Y-%m-%d', created_at) AS date, \
-             COUNT(DISTINCT CASE WHEN status_code >= 200 AND status_code < 400 THEN request_id END) AS unique_requests, \
-             COUNT(*) AS total_rows, \
-             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN prompt_tokens ELSE 0 END), 0) AS total_prompt_tokens, \
-             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN completion_tokens ELSE 0 END), 0) AS total_completion_tokens, \
-             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN cost_usd ELSE 0.0 END), 0.0) AS total_cost_usd, \
+             {CORE_AGG_COLS}, \
              SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors \
          FROM usage {} \
          GROUP BY strftime('%Y-%m-%d', created_at) \
@@ -431,35 +403,22 @@ pub fn by_day(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByDayRow>> {
         w.sql,
     );
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    let params_slice = to_params(&w.params);
-    let rows = stmt
-        .query_map(params_from_iter(params_slice), |row| {
-            Ok(ByDayRow {
-                date: row.get(0)?,
-                unique_requests: get_u64_col(row, 1, "unique_requests")?,
-                total_rows: get_u64_col(row, 2, "total_rows")?,
-                total_prompt_tokens: get_u64_col(row, 3, "total_prompt_tokens")?,
-                total_completion_tokens: get_u64_col(row, 4, "total_completion_tokens")?,
-                total_cost_usd: row.get(5)?,
-                errors: as_u64(row.get::<_, Option<i64>>(6)?.unwrap_or(0), "errors")?,
-            })
+    query_filtered_rows(conn, &sql, &w.params, "by_day", |row| {
+        Ok(ByDayRow {
+            date: row.get(0)?,
+            unique_requests: get_u64_col(row, 1, "unique_requests")?,
+            total_rows: get_u64_col(row, 2, "total_rows")?,
+            total_prompt_tokens: get_u64_col(row, 3, "total_prompt_tokens")?,
+            total_completion_tokens: get_u64_col(row, 4, "total_completion_tokens")?,
+            total_cost_usd: row.get(5)?,
+            errors: as_u64(row.get::<_, Option<i64>>(6)?.unwrap_or(0), "errors")?,
         })
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    collect_rows(rows, "by_day")
+    })
 }
 
 pub fn by_account(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByAccountRow>> {
     let w = BuiltWhere::from_filter(f);
-    let where_clause = if w.sql.is_empty() {
-        "WHERE account_id IS NOT NULL".to_string()
-    } else {
-        format!("{} AND account_id IS NOT NULL", w.sql)
-    };
+    let where_clause = w.and_clause("account_id IS NOT NULL");
 
     let sql = format!(
         "SELECT \
@@ -474,27 +433,18 @@ pub fn by_account(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByAccountRow
          ORDER BY total_cost_usd DESC, account_id ASC"
     );
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    let params_slice = to_params(&w.params);
-    let rows = stmt
-        .query_map(params_from_iter(params_slice), |row| {
-            let aid: i64 = row.get(0)?;
-            let pid: String = row.get(1)?;
-            Ok(ByAccountRow {
-                account_id: AccountId(aid),
-                provider_id: ProviderId::new(pid),
-                unique_requests: get_u64_col(row, 2, "unique_requests")?,
-                total_rows: get_u64_col(row, 3, "total_rows")?,
-                errors: as_u64(row.get::<_, Option<i64>>(4)?.unwrap_or(0), "errors")?,
-                total_cost_usd: row.get(5)?,
-            })
+    query_filtered_rows(conn, &sql, &w.params, "by_account", |row| {
+        let aid: i64 = row.get(0)?;
+        let pid: String = row.get(1)?;
+        Ok(ByAccountRow {
+            account_id: AccountId(aid),
+            provider_id: ProviderId::new(pid),
+            unique_requests: get_u64_col(row, 2, "unique_requests")?,
+            total_rows: get_u64_col(row, 3, "total_rows")?,
+            errors: as_u64(row.get::<_, Option<i64>>(4)?.unwrap_or(0), "errors")?,
+            total_cost_usd: row.get(5)?,
         })
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    collect_rows(rows, "by_account")
+    })
 }
 
 /// Health of one combo at request granularity.
@@ -534,15 +484,14 @@ pub struct ByComboRow {
 /// "the combo retried and recovered" from "the combo never covered it".
 pub fn by_combo(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByComboRow>> {
     let w = BuiltWhere::from_filter(f);
-    let sep = if w.sql.is_empty() { "WHERE" } else { "AND" };
+    let where_clause = w.and_clause("request_id IS NOT NULL");
     let sql = format!(
         "WITH req AS ( \
              SELECT request_id, combo_id, \
                     MAX(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END) AS ok, \
                     COUNT(*) AS attempts, \
                     COALESCE(SUM(COALESCE(total_ms, 0)), 0) AS waited_ms \
-             FROM usage {where_sql} \
-             {sep} request_id IS NOT NULL \
+             FROM usage {where_clause} \
              GROUP BY request_id, combo_id \
          ) \
          SELECT r.combo_id, COALESCE(c.name, '') AS combo_name, \
@@ -559,34 +508,24 @@ pub fn by_combo(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByComboRow>> {
          LEFT JOIN combos c ON c.id = r.combo_id \
          WHERE r.combo_id IS NOT NULL AND r.combo_id > 0 \
          GROUP BY r.combo_id, c.name \
-         ORDER BY requests DESC, r.combo_id ASC",
-        where_sql = w.sql,
-        sep = sep,
+         ORDER BY requests DESC, r.combo_id ASC"
     );
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(openproxy_db::error::map_db_error)?;
-    let params_slice = to_params(&w.params);
-    let rows = stmt
-        .query_map(params_from_iter(params_slice), |row| {
-            Ok(ByComboRow {
-                combo_id: row.get(0)?,
-                combo_name: row.get(1)?,
-                requests: get_u64_col(row, 2, "requests")?,
-                ok_requests: get_u64_col(row, 3, "ok_requests")?,
-                error_requests: get_u64_col(row, 4, "error_requests")?,
-                total_attempts: get_u64_col(row, 5, "total_attempts")?,
-                success_rate_pct: row.get(6)?,
-                error_rate_pct: row.get(7)?,
-                avg_attempts: row.get(8)?,
-                avg_ok_ms: row.get(9)?,
-                avg_error_ms: row.get(10)?,
-            })
+    query_filtered_rows(conn, &sql, &w.params, "by_combo", |row| {
+        Ok(ByComboRow {
+            combo_id: row.get(0)?,
+            combo_name: row.get(1)?,
+            requests: get_u64_col(row, 2, "requests")?,
+            ok_requests: get_u64_col(row, 3, "ok_requests")?,
+            error_requests: get_u64_col(row, 4, "error_requests")?,
+            total_attempts: get_u64_col(row, 5, "total_attempts")?,
+            success_rate_pct: row.get(6)?,
+            error_rate_pct: row.get(7)?,
+            avg_attempts: row.get(8)?,
+            avg_ok_ms: row.get(9)?,
+            avg_error_ms: row.get(10)?,
         })
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    collect_rows(rows, "by_combo")
+    })
 }
 
 pub fn by_status(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByStatusRow>> {
@@ -599,42 +538,17 @@ pub fn by_status(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByStatusRow>>
         w.sql,
     );
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    let params_slice = to_params(&w.params);
-    let rows = stmt
-        .query_map(params_from_iter(params_slice), |row| {
-            let status_code_i: i64 = row.get(0)?;
-            let count: i64 = row.get(1)?;
-            let status_code = u16::try_from(status_code_i).map_err(|_| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Integer,
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "status_code out of u16 range",
-                    )),
-                )
-            })?;
-            Ok(ByStatusRow {
-                status_code,
-                count: as_u64(count, "count")?,
-            })
+    query_filtered_rows(conn, &sql, &w.params, "by_status", |row| {
+        Ok(ByStatusRow {
+            status_code: get_status_code_u16(row, 0)?,
+            count: get_u64_col(row, 1, "count")?,
         })
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    collect_rows(rows, "by_status")
+    })
 }
 
 pub fn errors(conn: &Connection, f: &UsageFilter, limit: u32) -> Result<Vec<ErrorRow>> {
-    let w = BuiltWhere::from_filter(f);
-    let where_clause = if w.sql.is_empty() {
-        "WHERE status_code >= 400".to_string()
-    } else {
-        format!("{} AND status_code >= 400", w.sql)
-    };
+    let mut w = BuiltWhere::from_filter(f);
+    let where_clause = w.and_clause("status_code >= 400");
 
     let limit_param: i64 = i64::from(limit);
     let sql = if f.scope_public.is_some() {
@@ -659,42 +573,17 @@ pub fn errors(conn: &Connection, f: &UsageFilter, limit: u32) -> Result<Vec<Erro
         )
     };
 
-    let mut all_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(w.params.len() + 1);
-    for p in w.params {
-        all_params.push(p);
-    }
-    all_params.push(Box::new(limit_param));
-    let params_slice = to_params(&all_params);
-
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    let rows = stmt
-        .query_map(params_from_iter(params_slice), |row| {
-            let pid: String = row.get(2)?;
-            let status_i: i64 = row.get(4)?;
-            let status_code = u16::try_from(status_i).map_err(|_| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    4,
-                    rusqlite::types::Type::Integer,
-                    Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "status_code out of u16 range",
-                    )),
-                )
-            })?;
-            Ok(ErrorRow {
-                request_id: row.get(0)?,
-                trace_id: row.get(1)?,
-                provider_id: ProviderId::new(pid),
-                upstream_model_id: row.get(3)?,
-                status_code,
-                error_msg_redacted: row.get(5)?,
-                created_at: row.get(6)?,
-            })
+    w.params.push(Box::new(limit_param));
+    query_filtered_rows(conn, &sql, &w.params, "errors", |row| {
+        let pid: String = row.get(2)?;
+        Ok(ErrorRow {
+            request_id: row.get(0)?,
+            trace_id: row.get(1)?,
+            provider_id: ProviderId::new(pid),
+            upstream_model_id: row.get(3)?,
+            status_code: get_status_code_u16(row, 4)?,
+            error_msg_redacted: row.get(5)?,
+            created_at: row.get(6)?,
         })
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    collect_rows(rows, "errors")
+    })
 }

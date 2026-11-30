@@ -179,12 +179,13 @@ impl ProviderAdapter for MiniMaxAdapter {
         models::fetch_minimax_models_pipeline(upstream_client, api_key).await
     }
 
-    async fn fetch_quota(
+    async fn fetch_quota_with_proxy(
         &self,
         upstream_client: &Arc<UpstreamClient>,
         api_key: &str,
         access_token: Option<&str>,
         provider_specific: Option<&str>,
+        _: Option<&str>,
     ) -> Option<Result<openproxy_types::AccountQuota>> {
         Some(
             self.fetch_minimax_quota_unified(

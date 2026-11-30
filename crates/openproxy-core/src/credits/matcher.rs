@@ -227,6 +227,23 @@ struct PayableOrder {
     credit_units: i64,
 }
 
+const PAYABLE_ORDER_COLS: &str = "id, order_code, api_key_id, ttl_days, tier_id, \
+     COALESCE(credit_units, base_units), amount_units";
+
+fn row_to_payable_order(row: &rusqlite::Row<'_>) -> rusqlite::Result<(PayableOrder, i64)> {
+    Ok((
+        PayableOrder {
+            id: row.get(0)?,
+            code: row.get(1)?,
+            key_id: row.get(2)?,
+            ttl_days: row.get(3)?,
+            tier_id: row.get(4)?,
+            credit_units: row.get(5)?,
+        },
+        row.get(6)?,
+    ))
+}
+
 fn settle_payment(
     conn: &Connection,
     master_key: &MasterKey,
@@ -302,30 +319,18 @@ fn settle_payment(
     let grace = format!("+{} seconds", super::orders::CONFIRMATION_GRACE_SECS);
     let exact: Option<(PayableOrder, i64)> = conn
         .query_row(
-            "SELECT id, order_code, api_key_id, ttl_days, tier_id, \
-             COALESCE(credit_units, base_units), amount_units \
-             FROM credit_orders \
-             WHERE amount_units = ?1 AND status IN ('pending', 'expired') \
-               AND created_at <= datetime(?2, 'unixepoch') \
-               AND datetime(expires_at, ?3) >= datetime(?2, 'unixepoch') \
-               AND (SELECT COUNT(*) FROM credit_orders c WHERE c.amount_units = ?1 \
-                    AND c.status != 'cancelled' \
-                    AND c.created_at <= datetime(?2, 'unixepoch') \
-                    AND datetime(c.expires_at, ?3) >= datetime(?2, 'unixepoch')) = 1",
+            &format!(
+                "SELECT {PAYABLE_ORDER_COLS} FROM credit_orders \
+                 WHERE amount_units = ?1 AND status IN ('pending', 'expired') \
+                   AND created_at <= datetime(?2, 'unixepoch') \
+                   AND datetime(expires_at, ?3) >= datetime(?2, 'unixepoch') \
+                   AND (SELECT COUNT(*) FROM credit_orders c WHERE c.amount_units = ?1 \
+                        AND c.status != 'cancelled' \
+                        AND c.created_at <= datetime(?2, 'unixepoch') \
+                        AND datetime(c.expires_at, ?3) >= datetime(?2, 'unixepoch')) = 1"
+            ),
             rusqlite::params![amount_units, block.timestamp, grace],
-            |row| {
-                Ok((
-                    PayableOrder {
-                        id: row.get(0)?,
-                        code: row.get(1)?,
-                        key_id: row.get(2)?,
-                        ttl_days: row.get(3)?,
-                        tier_id: row.get(4)?,
-                        credit_units: row.get(5)?,
-                    },
-                    row.get(6)?,
-                ))
-            },
+            row_to_payable_order,
         )
         .optional()
         .map_err(openproxy_db::error::map_db_error)?;
@@ -333,33 +338,19 @@ fn settle_payment(
     // pending order for tolerance candidates when the exact match exists.
     let near = if exact.is_none() {
         let mut stmt = conn
-            .prepare(
-                "SELECT id, order_code, api_key_id, ttl_days, tier_id, \
-             COALESCE(credit_units, base_units), amount_units \
-             FROM credit_orders \
-             WHERE status IN ('pending', 'expired') \
-               AND ABS(amount_units - ?1) <= ?4 \
-               AND ABS(amount_units - ?1) > 0 \
-               AND created_at <= datetime(?2, 'unixepoch') \
-               AND datetime(expires_at, ?3) >= datetime(?2, 'unixepoch')",
-            )
+            .prepare(&format!(
+                "SELECT {PAYABLE_ORDER_COLS} FROM credit_orders \
+                 WHERE status IN ('pending', 'expired') \
+                   AND ABS(amount_units - ?1) <= ?4 \
+                   AND ABS(amount_units - ?1) > 0 \
+                   AND created_at <= datetime(?2, 'unixepoch') \
+                   AND datetime(expires_at, ?3) >= datetime(?2, 'unixepoch')"
+            ))
             .map_err(openproxy_db::error::map_db_error)?;
         let near: Vec<(PayableOrder, i64)> = stmt
             .query_map(
                 rusqlite::params![amount_units, block.timestamp, grace, tolerance_units],
-                |row| {
-                    Ok((
-                        PayableOrder {
-                            id: row.get(0)?,
-                            code: row.get(1)?,
-                            key_id: row.get(2)?,
-                            ttl_days: row.get(3)?,
-                            tier_id: row.get(4)?,
-                            credit_units: row.get(5)?,
-                        },
-                        row.get(6)?,
-                    ))
-                },
+                row_to_payable_order,
             )
             .map_err(openproxy_db::error::map_db_error)?
             .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()

@@ -294,12 +294,13 @@ impl ProviderAdapter for KiroAdapter {
         ))
     }
 
-    async fn fetch_quota(
+    async fn fetch_quota_with_proxy(
         &self,
         upstream_client: &Arc<UpstreamClient>,
         _: &str,
         access_token: Option<&str>,
         provider_specific: Option<&str>,
+        _: Option<&str>,
     ) -> Option<Result<openproxy_types::AccountQuota>> {
         if let Some(token) = access_token {
             Some(
@@ -340,12 +341,15 @@ pub fn kiro_runtime_url(region: &str) -> String {
     format!("{host}/generateAssistantResponse")
 }
 
-fn is_valid_aws_region(r: &str) -> bool {
-    let bytes = r.as_bytes();
+/// Strict AWS region identifier validator (`>= 3` hyphen-separated segments,
+/// 2-letter lowercase prefix, numeric suffix, 6..=32 ASCII bytes).
+#[must_use]
+pub fn is_valid_aws_region(region: &str) -> bool {
+    let bytes = region.as_bytes();
     if bytes.len() < 6 || bytes.len() > 32 {
         return false;
     }
-    let parts: Vec<&str> = r.split('-').collect();
+    let parts: Vec<&str> = region.split('-').collect();
     if parts.len() < 3 {
         return false;
     }

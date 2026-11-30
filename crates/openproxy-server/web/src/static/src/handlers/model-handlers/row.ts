@@ -1,3 +1,4 @@
+import { runSingleModelTest } from "./shared.js";
 // handlers/model-handlers/row.ts — per-row model handlers, multi-select management and the
 // shared bulk-bar DOM patch. `updateBulkBar` and the `TestResult` interface are exported from
 // here because both this module and bulk.ts reference them.
@@ -14,10 +15,9 @@ import {
   syncModelRowActive,
 } from "../../components/model-table.js";
 import { renderBulkActionsBar } from "../../components/model-bulk-actions.js";
-import { statusPillClass } from "../../lib/constants.js";
 import { requestUpdate } from "../../state/reactive.js";
-import { flashButton, showApiError } from "../../lib/ui-utils.js";
-import { beginButtonBusy, resolveBusyButton } from "../../lib/button-busy.js";
+import { showApiError } from "../../lib/ui-utils.js";
+import { resolveBusyButton } from "../../lib/button-busy.js";
 
 export interface TestResult {
   status: number;
@@ -62,43 +62,10 @@ export async function toggleModel(rowId: number, newActive: boolean | unknown, e
 // released in `finally`, so a network error can never leave the button stuck on "Testing…".
 export async function testModel(rowId: number, _modelId: string, e: Event | null): Promise<void> {
   const btn = resolveBusyButton(e) ?? (document.getElementById(`test-btn-${rowId}`) as HTMLButtonElement | null);
-  const originalHtml = btn ? btn.innerHTML : "";
-  const busy = beginButtonBusy(btn, { label: "Testing…" });
-  let flash: { text: string; color: string } | null = null;
-  try {
-    const result = (await api(`/models/${rowId}/test`, { method: "POST" })) as TestResult;
-    // Repaint only the "last test" cell to preserve scroll/focus. The server sets the row id in
-    // its response; fall back to the request rowId if it omits it (older builds).
-    const rid = result.row_id ?? rowId;
-    const row = document.getElementById(`model-row-${rid}`);
-    if (row) {
-      // Located by class, not index: the "Last test" cell's position shifts with column reorders.
-      const cell = row.querySelector(".last-test-cell");
-      if (cell instanceof HTMLElement) {
-        render(html`<span class="status-pill ${statusPillClass(result.status)}">${result.status}</span> <small>${result.elapsed_ms}ms</small>`, cell);
-      }
-    }
-    if (result.status >= 200 && result.status < 300) {
-      flash = { text: "✓", color: "#a6e3a1" };
-    } else if (result.status === 0) {
-      flash = { text: "✗ net", color: "#f38ba8" };
-    } else {
-      flash = { text: "✗ " + result.status, color: "#f38ba8" };
-    }
-  } catch (err: unknown) {
-    flash = { text: "✗", color: "#f38ba8" };
-    setTimeout(() => showApiError(err, "Test failed"), 100);
-  } finally {
-    busy.release();
-    if (flash && btn) {
-      flashButton(btn, flash.text, flash.color);
-      btn.disabled = true;
-      setTimeout(() => {
-        btn.disabled = false;
-        if (btn.isConnected) btn.innerHTML = originalHtml;
-      }, 1500);
-    }
-  }
+  await runSingleModelTest(rowId, btn, {
+    labelNetworkZero: true,
+    onError: (err) => setTimeout(() => showApiError(err, "Test failed"), 100),
+  });
 }
 
 // ── Selection (multi-select) ───────────────────────────────────────────────

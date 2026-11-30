@@ -105,27 +105,6 @@ impl OAuthProvider for EacOAuthProvider {
         OAuthFlow::DeviceCode
     }
 
-    fn build_auth_url(
-        &self,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<(String, String, String, String)>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "EAC Gateway uses device code flow, not authorization code".into(),
-        )))
-    }
-
-    fn exchange_code(
-        &self,
-        _code: &str,
-        _code_verifier: &str,
-        _upstream_client: &Arc<UpstreamClient>,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<TokenResponse>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "EAC Gateway uses device code flow, not authorization code".into(),
-        )))
-    }
-
     async fn request_device_code(
         &self,
         upstream_client: &Arc<UpstreamClient>,
@@ -290,44 +269,37 @@ impl OAuthProvider for EacOAuthProvider {
         _master_key: &MasterKey,
         _upstream: &Arc<UpstreamClient>,
     ) -> Result<()> {
-        const WRITER_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-        let pool = Arc::clone(db_pool);
+        crate::oauth::util::with_writer_timeout(
+            db_pool,
+            crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
+            "eac post_exchange",
+            move |conn| {
+                let meta_raw: Option<String> = conn
+                    .query_row(
+                        "SELECT oauth_provider_specific FROM accounts WHERE id = ?1",
+                        rusqlite::params![account_id.0],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten();
 
-        tokio::task::spawn_blocking(move || {
-            let conn = pool.try_writer_for(WRITER_LOCK_TIMEOUT).ok_or_else(|| {
-                CoreError::Internal(format!(
-                    "eac post_exchange: writer lock not acquired within {WRITER_LOCK_TIMEOUT:?}"
-                ))
-            })?;
-
-            let meta_raw: Option<String> = conn
-                .query_row(
-                    "SELECT oauth_provider_specific FROM accounts WHERE id = ?1",
-                    rusqlite::params![account_id.0],
-                    |row| row.get(0),
-                )
-                .ok()
-                .flatten();
-
-            if let Some(raw) = meta_raw
-                && let Ok(meta) = serde_json::from_str::<EacAccountMeta>(&raw)
-            {
-                let login = meta.login.trim();
-                if !login.is_empty() {
-                    let label = format!("EAC ({login})");
-                    let _ = conn.execute(
-                        "UPDATE accounts SET label = COALESCE(NULLIF(label, ''), ?1) WHERE id = ?2",
-                        rusqlite::params![label, account_id.0],
-                    );
+                if let Some(raw) = meta_raw
+                    && let Ok(meta) = serde_json::from_str::<EacAccountMeta>(&raw)
+                {
+                    let login = meta.login.trim();
+                    if !login.is_empty() {
+                        let label = format!("EAC ({login})");
+                        let _ = conn.execute(
+                            "UPDATE accounts SET label = COALESCE(NULLIF(label, ''), ?1) WHERE id = ?2",
+                            rusqlite::params![label, account_id.0],
+                        );
+                    }
                 }
-            }
 
-            Ok::<(), CoreError>(())
-        })
+                Ok(())
+            },
+        )
         .await
-        .map_err(|e| CoreError::Internal(format!("eac post_exchange spawn join error: {e}")))??;
-
-        Ok(())
     }
 }
 

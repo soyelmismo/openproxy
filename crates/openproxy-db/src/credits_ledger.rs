@@ -35,12 +35,22 @@ pub fn count_customer_keys(conn: &Connection) -> openproxy_types::Result<i64> {
 ///
 /// # Errors
 /// Propagates DB failures.
+/// Shared SQL predicate for active, unexpired credit lots of `api_key_id = ?1`.
+macro_rules! active_lot_where {
+    () => {
+        "api_key_id = ?1 AND status = 'active' AND kind IN ('topup', 'adjust', 'grant')          AND (expires_at IS NULL OR expires_at > datetime('now'))"
+    };
+}
+
+pub const ACTIVE_LOT_WHERE: &str = active_lot_where!();
+
 pub fn balance_units(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<i64> {
     let sum: i64 = conn
         .query_row(
-            "SELECT COALESCE(SUM(remaining_units), 0) FROM credit_transactions \
-             WHERE api_key_id = ?1 AND status = 'active' AND kind IN ('topup', 'adjust', 'grant') \
-               AND (expires_at IS NULL OR expires_at > datetime('now'))",
+            concat!(
+                "SELECT COALESCE(SUM(remaining_units), 0) FROM credit_transactions WHERE ",
+                active_lot_where!()
+            ),
             params![api_key_id],
             |row| row.get(0),
         )
@@ -66,51 +76,6 @@ pub fn is_credit_based(conn: &Connection, api_key_id: i64) -> openproxy_types::R
     Ok(exists)
 }
 
-/// RAII guard for a SQLite `SAVEPOINT` used when [`record_spend`] joins a
-/// caller-owned transaction (`!conn.is_autocommit()`). Dropping without
-/// calling [`Self::commit`] rolls back only the nested spend updates while
-/// leaving the outer transaction intact.
-struct NestedSavepoint<'a> {
-    conn: &'a Connection,
-    name: String,
-    committed: bool,
-}
-
-impl<'a> NestedSavepoint<'a> {
-    fn new(conn: &'a Connection) -> openproxy_types::Result<Self> {
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("credit_spend_sp_{id}");
-        conn.execute_batch(&format!("SAVEPOINT {name};"))
-            .map_err(crate::error::map_db_error)?;
-        Ok(Self {
-            conn,
-            name,
-            committed: false,
-        })
-    }
-
-    fn commit(mut self) -> openproxy_types::Result<()> {
-        let name = &self.name;
-        self.conn
-            .execute_batch(&format!("RELEASE SAVEPOINT {name};"))
-            .map_err(crate::error::map_db_error)?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for NestedSavepoint<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            let name = &self.name;
-            let _ = self.conn.execute_batch(&format!(
-                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
-            ));
-        }
-    }
-}
-
 /// Consume `cost_units` from the key's balance, FIFO by expiry.
 ///
 /// Runs inside one immediate transaction (or a `SAVEPOINT` when joining a
@@ -129,99 +94,63 @@ pub fn record_spend(
     if cost_units <= 0 {
         return Ok(0);
     }
-    // The caller may already hold a transaction (the usage-marking path runs
-    // inside one). When autocommit is active we open an IMMEDIATE transaction;
-    // when already inside a caller transaction we wrap updates in a SAVEPOINT
-    // so any failure rolls back partial lot decrements atomically.
-    let (owned_tx, nested_sp) = if conn.is_autocommit() {
-        (
-            Some(
-                rusqlite::Transaction::new_unchecked(
-                    conn,
-                    rusqlite::TransactionBehavior::Immediate,
-                )
-                .map_err(crate::error::map_db_error)?,
+    crate::immediate_transaction(conn, |tx| {
+        // Fetch active lots in a single query (one evaluation of `datetime('now')`)
+        // and derive the live balance from their saturated sum, eliminating any
+        // TOCTOU window where a lot expires between a balance check and lot fetch.
+        let lots: Vec<(i64, i64)> = crate::db_query_all!(
+            tx,
+            concat!(
+                "SELECT id, remaining_units FROM credit_transactions WHERE ",
+                active_lot_where!(),
+                " AND remaining_units > 0                  ORDER BY (expires_at IS NULL), expires_at ASC, id ASC"
             ),
-            None,
-        )
-    } else {
-        (None, Some(NestedSavepoint::new(conn)?))
-    };
-    let tx: &Connection = owned_tx.as_deref().unwrap_or(conn);
+            params![api_key_id],
+            |row| crate::map_row_tuple!(row => ((0, i64), (1, i64))),
+            "fetch active credit lots for spend"
+        )?;
 
-    // Fetch active lots in a single query (one evaluation of `datetime('now')`)
-    // and derive the live balance from their saturated sum, eliminating any
-    // TOCTOU window where a lot expires between a balance check and lot fetch.
-    let lots: Vec<(i64, i64)> = {
-        let mut stmt = tx
-            .prepare(
-                "SELECT id, remaining_units FROM credit_transactions \
-                 WHERE api_key_id = ?1 AND status = 'active' AND kind IN ('topup', 'adjust', 'grant') \
-                   AND remaining_units > 0 \
-                   AND (expires_at IS NULL OR expires_at > datetime('now')) \
-                 ORDER BY (expires_at IS NULL), expires_at ASC, id ASC",
+        let balance: i64 = lots.iter().fold(0i64, |acc, &(_, remaining)| {
+            acc.saturating_add(remaining.max(0))
+        });
+
+        // LAST-DRAW: charge whatever the plan still holds instead of failing. The
+        // gate admits requests while the balance is positive, so a request whose
+        // real cost exceeds the balance pays with the remainder and the plan
+        // closes at exactly 0; the middleware refuses everything after that. A
+        // concurrent sibling may have drained it first: charge nothing, close.
+        let cost_units = cost_units.min(balance.max(0));
+        if cost_units <= 0 {
+            return Ok(0);
+        }
+
+        let mut need = cost_units;
+        for (id, remaining) in lots {
+            if need == 0 {
+                break;
+            }
+            let take = remaining.min(need);
+            let new_remaining = remaining - take;
+            let new_status = if new_remaining == 0 {
+                "exhausted"
+            } else {
+                "active"
+            };
+            tx.execute(
+                "UPDATE credit_transactions SET remaining_units = ?1, status = ?2 WHERE id = ?3",
+                params![new_remaining, new_status, id],
             )
             .map_err(crate::error::map_db_error)?;
-        let rows = stmt
-            .query_map(params![api_key_id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(crate::error::map_db_error)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(crate::error::map_db_error)?
-    };
-
-    let balance: i64 = lots.iter().fold(0i64, |acc, &(_, remaining)| {
-        acc.saturating_add(remaining.max(0))
-    });
-
-    // LAST-DRAW: charge whatever the plan still holds instead of failing. The
-    // gate admits requests while the balance is positive, so a request whose
-    // real cost exceeds the balance pays with the remainder and the plan
-    // closes at exactly 0; the middleware refuses everything after that. A
-    // concurrent sibling may have drained it first: charge nothing, close.
-    let cost_units = cost_units.min(balance.max(0));
-    if cost_units <= 0 {
-        if let Some(sp) = nested_sp {
-            sp.commit()?;
+            need -= take;
         }
-        if let Some(t) = owned_tx {
-            t.commit().map_err(crate::error::map_db_error)?;
-        }
-        return Ok(0);
-    }
 
-    let mut need = cost_units;
-    for (id, remaining) in lots {
-        if need == 0 {
-            break;
+        if need > 0 {
+            return Err(CoreError::InsufficientCredits {
+                balance_usd: balance as f64 / 1_000_000.0,
+            });
         }
-        let take = remaining.min(need);
-        let new_remaining = remaining - take;
-        let new_status = if new_remaining == 0 {
-            "exhausted"
-        } else {
-            "active"
-        };
-        tx.execute(
-            "UPDATE credit_transactions SET remaining_units = ?1, status = ?2 WHERE id = ?3",
-            params![new_remaining, new_status, id],
-        )
-        .map_err(crate::error::map_db_error)?;
-        need -= take;
-    }
-
-    if need > 0 {
-        // Defensive: dropping `owned_tx` / `nested_sp` rolls back all updates.
-        return Err(CoreError::InsufficientCredits {
-            balance_usd: balance as f64 / 1_000_000.0,
-        });
-    }
-    if let Some(sp) = nested_sp {
-        sp.commit()?;
-    }
-    if let Some(t) = owned_tx {
-        t.commit().map_err(crate::error::map_db_error)?;
-    }
-    Ok(cost_units)
+        Ok(cost_units)
+    })
 }
 
 /// Kill expired lots: `active` rows past their `expires_at` become `expired`
@@ -407,13 +336,24 @@ pub fn reconcile(conn: &Connection) -> openproxy_types::Result<ReconcileReport> 
         }
     }
 
-    let (topup_rows, credited_actual): (i64, i64) = conn
-        .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(amount_units), 0) FROM credit_transactions              WHERE kind = 'topup'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(crate::error::map_db_error)?;
+    let kind_totals: Vec<(String, i64, i64)> = crate::db_query_all!(
+        conn,
+        "SELECT kind, COUNT(*), COALESCE(SUM(amount_units), 0)          FROM credit_transactions          WHERE kind IN ('topup', 'adjust', 'grant')          GROUP BY kind",
+        [],
+        |row| crate::map_row_tuple!(row => ((0, String), (1, i64), (2, i64))),
+        "reconcile credit_transactions totals by kind"
+    )?;
+    let (mut topup_rows, mut credited_actual) = (0i64, 0i64);
+    let (mut adjust_rows, mut adjust_units) = (0i64, 0i64);
+    let (mut grant_rows, mut grant_units) = (0i64, 0i64);
+    for (kind, count, sum) in kind_totals {
+        match kind.as_str() {
+            "topup" => (topup_rows, credited_actual) = (count, sum),
+            "adjust" => (adjust_rows, adjust_units) = (count, sum),
+            "grant" => (grant_rows, grant_units) = (count, sum),
+            _ => {}
+        }
+    }
     let orphan_rows: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM credit_transactions t \
@@ -421,22 +361,6 @@ pub fn reconcile(conn: &Connection) -> openproxy_types::Result<ReconcileReport> 
              WHERE t.kind = 'topup' AND (o.id IS NULL OR o.status NOT IN ('paid', 'minted'))",
             [],
             |row| row.get(0),
-        )
-        .map_err(crate::error::map_db_error)?;
-    let (adjust_rows, adjust_units): (i64, i64) = conn
-        .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(amount_units), 0) FROM credit_transactions \
-             WHERE kind = 'adjust'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(crate::error::map_db_error)?;
-    let (grant_rows, grant_units): (i64, i64) = conn
-        .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(amount_units), 0) FROM credit_transactions \
-             WHERE kind = 'grant'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(crate::error::map_db_error)?;
     Ok(ReconcileReport {
@@ -475,29 +399,26 @@ pub fn list_transactions(
     api_key_id: i64,
     limit: i64,
 ) -> openproxy_types::Result<Vec<CreditTxRow>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT t.kind, t.amount_units, t.remaining_units, t.tx_hash, t.status, \
-             o.order_code, t.created_at \
-             FROM credit_transactions t LEFT JOIN credit_orders o ON o.id = t.order_id \
-             WHERE t.api_key_id = ?1 ORDER BY t.created_at DESC, t.id DESC LIMIT ?2",
-        )
-        .map_err(crate::error::map_db_error)?;
-    let rows = stmt
-        .query_map(rusqlite::params![api_key_id, limit], |row| {
-            Ok(CreditTxRow {
-                kind: row.get(0)?,
-                amount_units: row.get(1)?,
-                remaining_units: row.get(2)?,
-                tx_hash: row.get(3)?,
-                status: row.get(4)?,
-                order_code: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })
-        .map_err(crate::error::map_db_error)?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(crate::error::map_db_error)
+    crate::db_query_all!(
+        conn,
+        "SELECT t.kind, t.amount_units, t.remaining_units, t.tx_hash, t.status,          o.order_code, t.created_at          FROM credit_transactions t LEFT JOIN credit_orders o ON o.id = t.order_id          WHERE t.api_key_id = ?1 ORDER BY t.created_at DESC, t.id DESC LIMIT ?2",
+        rusqlite::params![api_key_id, limit],
+        |row| {
+            crate::map_row_struct!(
+                row,
+                CreditTxRow {
+                    kind: 0,
+                    amount_units: 1,
+                    remaining_units: 2,
+                    tx_hash: 3,
+                    status: 4,
+                    order_code: 5,
+                    created_at: 6,
+                }
+            )
+        },
+        "list credit transactions"
+    )
 }
 
 /// One active credit lot (a top-up with its own expiry).
@@ -513,23 +434,24 @@ pub struct CreditLot {
 /// # Errors
 /// Propagates DB failures.
 pub fn active_lots(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<Vec<CreditLot>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT remaining_units, expires_at, created_at FROM credit_transactions \
-             WHERE api_key_id = ?1 AND kind IN ('topup', 'adjust', 'grant') AND status = 'active' \
-               AND (expires_at IS NULL OR expires_at > datetime('now')) \
-             ORDER BY (expires_at IS NULL), expires_at ASC, id ASC",
-        )
-        .map_err(crate::error::map_db_error)?;
-    let rows = stmt
-        .query_map(rusqlite::params![api_key_id], |row| {
-            Ok(CreditLot {
-                remaining_units: row.get(0)?,
-                expires_at: row.get(1)?,
-                created_at: row.get(2)?,
-            })
-        })
-        .map_err(crate::error::map_db_error)?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(crate::error::map_db_error)
+    crate::db_query_all!(
+        conn,
+        concat!(
+            "SELECT remaining_units, expires_at, created_at FROM credit_transactions WHERE ",
+            active_lot_where!(),
+            " ORDER BY (expires_at IS NULL), expires_at ASC, id ASC"
+        ),
+        rusqlite::params![api_key_id],
+        |row| {
+            crate::map_row_struct!(
+                row,
+                CreditLot {
+                    remaining_units: 0,
+                    expires_at: 1,
+                    created_at: 2,
+                }
+            )
+        },
+        "list active credit lots"
+    )
 }

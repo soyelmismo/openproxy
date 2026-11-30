@@ -1,11 +1,11 @@
 // handlers/proxy-handlers.ts — sync, test, delete proxies and open the custom proxy modal.
 
-import { html, render } from 'lit-html';
+import { html } from 'lit-html';
 import { state } from "../state/index.js";
 import { api } from "../state/api.js";
 import { requestUpdate } from "../state/reactive.js";
 import { showToast } from "../components/toast.js";
-import { ensureModalRoot, showApiError } from "../lib/ui-utils.js";
+import { openFormModal, showApiError } from "../lib/ui-utils.js";
 import { showConfirm } from "../lib/show-confirm.js";
 import { t } from "../i18n/index.js";
 import { beginButtonBusy, resolveBusyButton } from "../lib/button-busy.js";
@@ -138,90 +138,58 @@ export async function deleteProxy(id: string): Promise<void> {
 }
 
 export function showAddCustomProxy(): void {
-  const wrapper = document.createElement("div");
-  ensureModalRoot().appendChild(wrapper);
-  render(
-    html`
-      <div
-        class="modal-bg"
-        id="add-proxy-modal"
-        @click=${(e: Event) => {
-        if (e.target === e.currentTarget) wrapper.remove();
-      }}
-      >
-        <div class="modal">
-          <div class="modal-header">
-            <h2>${t("proxies.add_modal.title")}</h2>
-            <button
-              type="button"
-              class="close-btn"
-              @click=${() => wrapper.remove()}
-              aria-label="Close"
-            >
-              &times;
-            </button>
-          </div>
-          <form
-            @submit=${(e: Event) => {
-        e.preventDefault();
-        void createCustomProxy(e, wrapper);
-      }}
-          >
-            <div class="modal-body">
-              <div class="field">
-                <label for="proxy-host">${t("proxies.add_modal.host")}</label>
-                <input
-                  id="proxy-host"
-                  name="host"
-                  type="text"
-                  placeholder="1.2.3.4 or example.com"
-                  required
-                />
-              </div>
-              <div class="field">
-                <label for="proxy-port">${t("proxies.add_modal.port")}</label>
-                <input
-                  id="proxy-port"
-                  name="port"
-                  type="number"
-                  min="1"
-                  max="65535"
-                  value="8080"
-                  required
-                />
-              </div>
-              <div class="field">
-                <label for="proxy-type">${t("proxies.add_modal.type")}</label>
-                <select id="proxy-type" name="type">
-                  <option value="http">HTTP</option>
-                  <option value="https">HTTPS</option>
-                  <option value="socks4">SOCKS4</option>
-                  <option value="socks5">SOCKS5</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="proxy-country">${t("proxies.add_modal.country")}</label>
-                <input
-                  id="proxy-country"
-                  name="country_code"
-                  type="text"
-                  placeholder="US"
-                  maxlength="2"
-                />
-              </div>
-            </div>
-            <div class="modal-footer">
-              <button type="button" @click=${() => wrapper.remove()}>
-                ${t("common.cancel")}
-              </button>
-              <button type="submit" class="primary">${t("proxies.btn.add")}</button>
-            </div>
-          </form>
-        </div>
+  openFormModal({
+    id: "add-proxy-modal",
+    title: t("proxies.add_modal.title"),
+    cancelLabel: t("common.cancel"),
+    submitLabel: t("proxies.btn.add"),
+    onSubmit: (e, wrapper) => {
+      void createCustomProxy(e, wrapper);
+    },
+    body: html`
+      <div class="field">
+        <label for="proxy-host">${t("proxies.add_modal.host")}</label>
+        <input
+          id="proxy-host"
+          name="host"
+          type="text"
+          placeholder="1.2.3.4 or example.com"
+          required
+        />
+      </div>
+      <div class="field">
+        <label for="proxy-port">${t("proxies.add_modal.port")}</label>
+        <input
+          id="proxy-port"
+          name="port"
+          type="number"
+          min="1"
+          max="65535"
+          value="8080"
+          required
+        />
+      </div>
+      <div class="field">
+        <label for="proxy-type">${t("proxies.add_modal.type")}</label>
+        <select id="proxy-type" name="type">
+          <option value="http">HTTP</option>
+          <option value="https">HTTPS</option>
+          <option value="socks4">SOCKS4</option>
+          <option value="socks5">SOCKS5</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="proxy-country">${t("proxies.add_modal.country")}</label>
+        <input
+          id="proxy-country"
+          name="country_code"
+          type="text"
+          placeholder="US"
+          maxlength="2"
+        />
       </div>
     `,
-    wrapper
-  );
+  });
 }
 
 /** Body shape for `POST /admin/proxies`, mirroring the Rust `CreateCustomProxyRequest` so

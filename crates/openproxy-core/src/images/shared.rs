@@ -14,7 +14,8 @@ use openproxy_types::{
 
 use crate::images::horde_poll::{HordePollContext, poll_horde_image_generation};
 use crate::unary::{
-    BudgetQuote, UnaryCreditLease, UnaryTarget, UnaryUsageArgs, map_upstream_status_error,
+    BudgetQuote, UnaryCharge, UnaryCreditLease, UnaryDeps, UnaryTarget, UnaryUsageArgs,
+    map_upstream_status_error, resolve_api_key_async,
 };
 
 /// Build the comma-joined Horde model list when multiple Horde targets share an account.
@@ -217,4 +218,212 @@ pub(crate) async fn settle_image_usage(
     .with_json(args.request_body_json, args.response_body_json);
     // The debit rides on this row; persist it before releasing the key.
     credit.settle_quoted(db_pool, &usage_args, args.bound).await
+}
+
+pub(crate) struct ImageTargetExecConfig<'a> {
+    pub(crate) model_name: &'a str,
+    pub(crate) api_key_id: Option<ApiKeyId>,
+    pub(crate) requested_images: Option<u32>,
+    pub(crate) response_format: Option<&'a str>,
+    pub(crate) log_prefix: &'static str,
+    pub(crate) horde_err_prefix: &'static str,
+    pub(crate) success_label: &'static str,
+}
+
+pub(crate) struct ImageDispatchTarget {
+    pub(crate) adapter: ProviderAdapterEnum,
+    pub(crate) api_key: String,
+    pub(crate) target: UnaryTarget,
+    pub(crate) effective_upstream_model: String,
+}
+
+/// Shared image target resolution, credit admission, failover loop, Horde polling,
+/// and usage settlement used by both generation and multipart edit/variation endpoints.
+pub(crate) async fn execute_image_targets<F, Fut, R>(
+    deps: UnaryDeps<'_>,
+    cfg: ImageTargetExecConfig<'_>,
+    mut dispatch_target: F,
+    record_bodies: R,
+) -> Result<ImageGenerationResponse>
+where
+    F: FnMut(ImageDispatchTarget) -> Fut,
+    Fut: std::future::Future<Output = Result<(UpstreamResponse, String)>>,
+    R: Fn(&ImageGenerationResponse) -> (Option<bytes::Bytes>, Option<serde_json::Value>),
+{
+    let started = Instant::now();
+
+    // Take the key's turn before resolving or dispatching: a second concurrent
+    // image request for the same prepaid key must read its balance only after
+    // this request's debit is persisted.
+    let mut credit = UnaryCreditLease::admit(deps.db_pool, cfg.api_key_id).await?;
+
+    let routing_plan = crate::routing::resolve_routing(deps.db_pool, cfg.model_name).await?;
+
+    let targets = super::resolve_image_targets_async(
+        deps.db_pool,
+        routing_plan,
+        cfg.model_name,
+        cfg.api_key_id,
+        started,
+    )
+    .await?;
+
+    let request_id = RequestId::new();
+    let mut last_error = None;
+    let mut attempt = 0;
+
+    for target in &targets {
+        attempt += 1;
+        let trace_id = format!("{request_id}:{attempt}");
+        let has_alternatives = targets
+            .iter()
+            .skip(attempt)
+            .any(|t| t.provider.as_str() != "horde");
+
+        crate::guarded_unary_target!(check_async: deps.db_pool, deps.circuit_breaker, target);
+
+        let bound = match credit
+            .authorize_dispatch(
+                deps.db_pool,
+                target,
+                UnaryCharge::Image {
+                    images: cfg.requested_images,
+                },
+                None,
+            )
+            .await
+        {
+            Ok(bound) => bound,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            }
+        };
+
+        openproxy_types::emit_stage_event!(
+            request_id: request_id,
+            trace_id: trace_id,
+            stage: "attempt_started",
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            provider_id: target.provider.as_str(),
+            upstream_model_id: target.upstream_model.clone(),
+            endpoint_kind: EndpointKind::Image,
+        );
+
+        let Some(adapter) = deps
+            .adapters
+            .iter()
+            .find(|a| a.id() == &target.provider)
+            .cloned()
+        else {
+            last_error = Some(CoreError::Internal(format!(
+                "no adapter registered for provider '{}'",
+                target.provider
+            )));
+            continue;
+        };
+
+        let api_key = match resolve_api_key_async(
+            deps.db_pool,
+            deps.master_key,
+            target.account_id,
+            &target.provider,
+        )
+        .await
+        {
+            Ok(k) => k,
+            Err(e) => {
+                last_error = Some(e);
+                continue;
+            }
+        };
+
+        let effective_upstream_model = effective_horde_model(&targets, target);
+
+        let (response, upstream_url) = match dispatch_target(ImageDispatchTarget {
+            adapter: adapter.clone(),
+            api_key: api_key.clone(),
+            target: target.clone(),
+            effective_upstream_model,
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                crate::guarded_unary_target!(record_failure: deps.circuit_breaker, target);
+                openproxy_types::emit_stage_event!(
+                    request_id: request_id,
+                    trace_id: trace_id,
+                    stage: "failed",
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    provider_id: target.provider.as_str(),
+                    upstream_model_id: target.upstream_model.clone(),
+                    status_code: 503,
+                    error: format!("{e:?}"),
+                    endpoint_kind: EndpointKind::Image,
+                );
+                tracing::warn!(
+                    "{} failed (connection error): provider={}, error={:?}",
+                    cfg.log_prefix,
+                    target.provider,
+                    e
+                );
+                last_error = Some(e);
+                continue;
+            }
+        };
+
+        let attempt_ctx = ImageAttemptContext {
+            request_id,
+            trace_id: &trace_id,
+            started,
+            target,
+            circuit_breaker: deps.circuit_breaker,
+            log_prefix: cfg.log_prefix,
+            horde_err_prefix: cfg.horde_err_prefix,
+        };
+        let horde_args = HordePollArgs {
+            upstream_client: deps.upstream_client,
+            adapter: &adapter,
+            api_key: &api_key,
+            response_format: cfg.response_format,
+            has_alternatives,
+        };
+        let (parsed_response, status_code) =
+            match collect_and_parse_image_response(response, &attempt_ctx, horde_args).await {
+                Ok(res) => res,
+                Err(err) => {
+                    last_error = Some(err);
+                    continue;
+                }
+            };
+
+        let total_ms = started.elapsed().as_millis() as u64;
+        let (request_body_json, response_body_json) = record_bodies(&parsed_response);
+        settle_image_usage(
+            &mut credit,
+            deps.db_pool,
+            &parsed_response,
+            SettleImageUsageArgs {
+                request_id,
+                api_key_id: cfg.api_key_id,
+                target,
+                status_code,
+                total_ms,
+                requested_images: cfg.requested_images,
+                request_body_json,
+                response_body_json,
+                bound: bound.as_ref(),
+            },
+        )
+        .await?;
+
+        tracing::info!(
+            "{} succeeded after {attempt} attempts, url={upstream_url}",
+            cfg.success_label
+        );
+        return Ok(parsed_response);
+    }
+
+    Err(last_error.unwrap_or_else(|| CoreError::Internal("No valid targets found".into())))
 }

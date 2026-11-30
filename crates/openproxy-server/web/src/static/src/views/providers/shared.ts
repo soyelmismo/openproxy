@@ -5,7 +5,11 @@
 import { html, type TemplateResult } from 'lit-html';
 import { ref } from 'lit-html/directives/ref.js';
 import { state } from '../../state/index.js';
+import { api } from '../../state/api.js';
+import { requestUpdate } from '../../state/reactive.js';
 import { getToken } from '../../state/auth.js';
+import { showToast } from '../../components/toast.js';
+import { showApiError } from '../../lib/ui-utils.js';
 import type { ModelSort } from '../../components/model-table.js';
 import { parseCapabilityKeys } from '../../lib/capabilities.js';
 import type { Provider } from '../../lib/types/api.js';
@@ -270,4 +274,33 @@ export function renderCapabilityBadges(
     icons.push(capIcon(CAP_ICONS[key]!));
   }
   return icons.length > 0 ? html`<span class="caps-row">${icons}</span>` : html`<span class="muted">—</span>`;
+}
+
+export interface PatchProviderOpts {
+  toast?: string;
+  errorLabel?: string;
+}
+
+/** PATCH `/providers/:id`, optionally show a success toast, refresh `state.providers`,
+ *  and trigger a reactive re-render. Errors surface through `showApiError`. */
+export async function patchProviderAndRefresh(
+  providerId: string,
+  body: Record<string, unknown>,
+  opts: PatchProviderOpts = {},
+): Promise<boolean> {
+  try {
+    await api('/providers/' + encodeURIComponent(providerId), {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+    if (opts.toast) {
+      showToast(opts.toast, 'success');
+    }
+    state.providers = (await api('/providers')) as typeof state.providers;
+    requestUpdate();
+    return true;
+  } catch (err: unknown) {
+    showApiError(err, opts.errorLabel ?? 'Error');
+    return false;
+  }
 }

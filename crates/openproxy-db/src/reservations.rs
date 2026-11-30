@@ -135,29 +135,23 @@ pub fn hold(
 /// # Errors
 /// Propagates DB failures.
 pub fn open(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<Vec<OpenReservation>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, request_id, attempt, reserved_units, delivery_started, generated_units, \
-                    created_at \
-             FROM credit_reservations WHERE api_key_id = ?1 AND state = 'held' ORDER BY id ASC",
-        )
-        .map_err(crate::error::map_db_error)?;
-    let rows = stmt
-        .query_map(params![api_key_id], |row| {
-            Ok(OpenReservation {
-                id: row.get(0)?,
-                request_id: row.get(1)?,
-                attempt: u8::try_from(row.get::<_, i64>(2)?).unwrap_or(1),
-                reserved_units: row.get(3)?,
-                delivery_started: row.get::<_, i64>(4)? != 0,
-                generated_units: row.get(5)?,
-                created_at: row.get(6)?,
+    crate::db_query_all!(
+        conn,
+        "SELECT id, request_id, attempt, reserved_units, delivery_started, generated_units,                 created_at          FROM credit_reservations WHERE api_key_id = ?1 AND state = 'held' ORDER BY id ASC",
+        params![api_key_id],
+        |row| {
+            crate::map_row_struct!(row, OpenReservation {
+                id: 0,
+                request_id: 1,
+                attempt: @expr(u8::try_from(row.get::<_, i64>(2)?).unwrap_or(1)),
+                reserved_units: 3,
+                delivery_started: @bool(4),
+                generated_units: 5,
+                created_at: 6,
             })
-        })
-        .map_err(crate::error::map_db_error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(crate::error::map_db_error)?;
-    Ok(rows)
+        },
+        "list open credit reservations"
+    )
 }
 
 /// Close an open intent exactly once. Returns `false` when it was already
@@ -276,13 +270,13 @@ pub fn delivered_usage(
         params![request_id, api_key_id],
         |row| {
             let cost_usd: f64 = row.get(3)?;
-            Ok(UsageEvidence {
-                row_id: row.get(0)?,
-                attempt: u8::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
-                target_id: row.get(2)?,
-                cost_units: crate::credits_billing::usd_to_micro_units_ceil(cost_usd),
-                debited: row.get::<_, i64>(4)? != 0,
-                client_response: row.get::<_, i64>(5)? != 0,
+            crate::map_row_struct!(row, UsageEvidence {
+                row_id: 0,
+                attempt: @expr(u8::try_from(row.get::<_, i64>(1)?).unwrap_or(1)),
+                target_id: 2,
+                cost_units: @expr(crate::credits_billing::usd_to_micro_units_ceil(cost_usd)),
+                debited: @bool(4),
+                client_response: @bool(5),
             })
         },
     )

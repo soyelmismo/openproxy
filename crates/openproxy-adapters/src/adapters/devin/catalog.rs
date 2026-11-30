@@ -243,9 +243,7 @@ fn pick_labeled_row(rows: &[DevinLiveModelRow], base_id: &str, label: &str) -> O
 // Wire parsing — ClientModelConfig inside cascade_model_config_data
 // ---------------------------------------------------------------------------
 
-fn reader_str(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
+use super::protoc::reader_str;
 
 /// Effort label selected on a display dimension (`f30.2`): keeps only
 /// dimensions whose name mentions "Effort" (`Reasoning Effort`, `Effort`);

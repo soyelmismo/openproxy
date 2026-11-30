@@ -1,3 +1,4 @@
+import { copyWithToast } from "../lib/clipboard.js";
 // views/proxy-sources.ts — Proxy sources management view.
 // Ported to the dense data-grid primitive with full actions, inline rename,
 // reorder controls, toggle switch, context menu, and bulk deletion.
@@ -360,8 +361,7 @@ function renderProxySourcesList(sources: ProxySource[]): TemplateResult {
             case "toggle":
               return void toggleProxySourceActive(s.id);
             case "copy_url":
-              void navigator.clipboard?.writeText(s.url);
-              showToast(t("grid.toast.copied"));
+              copyWithToast(s.url, t("grid.toast.copied"));
               return;
             case "delete":
               return void deleteProxySource(s.id);

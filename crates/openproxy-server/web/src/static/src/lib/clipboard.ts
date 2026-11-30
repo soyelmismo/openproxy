@@ -1,3 +1,5 @@
+import { showToast, type ToastType } from "../components/toast.js";
+
 // lib/clipboard.ts — centralized clipboard write with an HTTP fallback.
 //
 // In secure contexts we use `navigator.clipboard.writeText`. On plain HTTP (e.g. LAN dashboard
@@ -25,4 +27,29 @@ export async function copyToClipboard(text: string): Promise<void> {
   } finally {
     document.body.removeChild(ta);
   }
+}
+
+export interface CopyWithToastOpts {
+  /** Message displayed on success (default: `"Copied"`). */
+  successMessage?: string;
+  /** Toast kind on success (default: `"info"`). */
+  kind?: ToastType;
+  /** Optional message displayed on failure (default: `"Copy failed — please copy manually"`). */
+  errorMessage?: string;
+}
+
+/** Copy `text` using the centralized fallback chain and show a toast notification. */
+export function copyWithToast(
+  text: string,
+  opts: CopyWithToastOpts | string = {},
+): void {
+  const resolved: CopyWithToastOpts = typeof opts === "string"
+    ? { successMessage: opts }
+    : opts;
+  const successMessage = resolved.successMessage ?? "Copied";
+  const kind = resolved.kind ?? "info";
+  const errorMessage = resolved.errorMessage ?? "Copy failed — please copy manually";
+  void copyToClipboard(text)
+    .then(() => showToast(successMessage, kind))
+    .catch(() => showToast(errorMessage, "error"));
 }

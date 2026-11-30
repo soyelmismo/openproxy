@@ -85,9 +85,8 @@ pub(crate) fn parse_autoclaw_pools(json: &Value, now: u64) -> Result<Vec<QuotaPo
 // Daily check-in
 // ---------------------------------------------------------------------------
 
-const APP_ID: &str = "100003";
 const TASK_APP_KEY: &str = "6c79a4059ae078650bc7886b627cf9f9";
-const USER_INFO_APP_KEY: &str = "38d2391985e2369a5fb8227d8e6cd5e5";
+const USER_INFO_APP_KEY: &str = crate::adapters::zai::AUTOCLAW_APP_KEY;
 
 const TASK_COMPLETE_URL: &str =
     "https://autoglm-api.autoglm.ai/autoclaw-proxy/proxy/autoclaw-task-complete";
@@ -195,8 +194,7 @@ fn apply_signed_headers(req: &mut UpstreamRequest, profile: &SignProfile, raw_to
     } else {
         openproxy_types::now_unix_secs_str()
     };
-    let sign =
-        crate::adapters::zai::md5::md5_hex(format!("{}&{}&{}", APP_ID, now, profile.app_key));
+    let sign = crate::adapters::zai::autoclaw_auth_sign_with_key(&now, profile.app_key);
 
     if let Ok(val) = crate::antigravity_headers::build_bearer_header(raw_token) {
         req.headers.insert(http::header::AUTHORIZATION, val);
@@ -207,7 +205,7 @@ fn apply_signed_headers(req: &mut UpstreamRequest, profile: &SignProfile, raw_to
     );
     req.headers.insert(
         http::HeaderName::from_static("x-auth-appid"),
-        http::HeaderValue::from_static(APP_ID),
+        http::HeaderValue::from_static(crate::adapters::zai::AUTOCLAW_APP_ID),
     );
     if let Ok(ts_val) = http::HeaderValue::from_str(&now) {
         req.headers

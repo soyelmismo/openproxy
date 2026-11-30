@@ -7,8 +7,7 @@ use openproxy_types::TargetFormat;
 use std::sync::Arc;
 
 use crate::{
-    disconnect::CancelWatch, error::ApiError, middleware::auth::ParsedChatRequest,
-    services::PipelineRunner, state::AppState,
+    disconnect::CancelWatch, error::ApiError, middleware::auth::ParsedChatRequest, state::AppState,
 };
 
 pub fn router(state: &AppState) -> axum::Router<AppState> {
@@ -33,35 +32,23 @@ pub async fn anthropic_messages(
     let openai_req = Arc::new(anthropic_request_to_openai(anthropic_req));
     resolved_route.openai_req = Arc::clone(&openai_req);
 
-    let (pipeline, prepared) = PipelineRunner::prepare_from_handler(
-        crate::services::pipeline_runner::PrepareFromHandlerParams {
-            state: &state,
-            headers: &headers,
-            cancel_watch,
-            auth_token,
-            resolved_route,
-            raw_request_body: parsed_req.bytes,
-            endpoint_kind: openproxy_types::EndpointKind::Chat,
-        },
+    let (pipeline, prepared) = super::chat::prepare_chat_pipeline(
+        &state,
+        &headers,
+        cancel_watch,
+        auth_token,
+        resolved_route,
+        parsed_req.bytes,
     );
 
-    let request_id = prepared.req.request_id;
-    let is_stream = prepared.req.openai_request.stream;
-
-    if is_stream {
-        let model = prepared.req.openai_request.model.clone();
-        let merged = PipelineRunner::spawn_streaming_bridge(
+    if prepared.req.openai_request.stream {
+        Ok(super::chat::handle_translated_streaming_response(
             pipeline,
-            prepared.req,
-            prepared.done_tx,
-            prepared.stream_rx,
+            prepared,
             TargetFormat::Anthropic,
-        );
-
-        let sse_stream =
-            OpenAIToAnthropicSseStream::new(merged, format!("msg_{request_id}"), model);
-
-        Ok(super::chat::into_coalesced_sse_response(sse_stream))
+            "msg",
+            OpenAIToAnthropicSseStream::new,
+        ))
     } else {
         let (final_response, _, _) = super::chat::run_sync_pipeline(
             pipeline,

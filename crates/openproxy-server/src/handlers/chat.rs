@@ -79,6 +79,54 @@ impl Stream for SseBytesStream {
     }
 }
 
+/// Prepare a chat-class pipeline (`EndpointKind::Chat`) from handler extractors.
+pub(crate) fn prepare_chat_pipeline(
+    state: &AppState,
+    headers: &HeaderMap,
+    cancel_watch: Option<axum::Extension<crate::disconnect::CancelWatch>>,
+    auth_token: Option<crate::middleware::auth::ValidatedApiToken>,
+    resolved_route: crate::middleware::routing::ResolvedRoute,
+    raw_request_body: Bytes,
+) -> (Pipeline, crate::services::PreparedPipelineRequest) {
+    PipelineRunner::prepare_from_handler(
+        crate::services::pipeline_runner::PrepareFromHandlerParams {
+            state,
+            headers,
+            cancel_watch,
+            auth_token,
+            resolved_route,
+            raw_request_body,
+            endpoint_kind: openproxy_types::EndpointKind::Chat,
+        },
+    )
+}
+
+/// Bridge a streaming pipeline into a translated SSE response (Anthropic / Responses)
+/// wrapped in [`crate::services::sse_coalesce::CoalescedSse`].
+pub(crate) fn handle_translated_streaming_response<S, F>(
+    pipeline: Pipeline,
+    prepared: crate::services::PreparedPipelineRequest,
+    target_format: TargetFormat,
+    id_prefix: &'static str,
+    build_stream: F,
+) -> axum::response::Response
+where
+    S: Stream<Item = Result<Bytes, Infallible>> + Send + Unpin + 'static,
+    F: FnOnce(futures::stream::SelectAll<ReceiverStream<Bytes>>, String, String) -> S,
+{
+    let model = prepared.req.openai_request.model.clone();
+    let request_id = prepared.req.request_id;
+    let merged = PipelineRunner::spawn_streaming_bridge(
+        pipeline,
+        prepared.req,
+        prepared.done_tx,
+        prepared.stream_rx,
+        target_format,
+    );
+    let sse_stream = build_stream(merged, format!("{id_prefix}_{request_id}"), model);
+    into_coalesced_sse_response(sse_stream)
+}
+
 pub async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -87,16 +135,13 @@ pub async fn chat_completions(
     crate::extractors::ValidatedToken(auth_token): crate::extractors::ValidatedToken,
     axum::Extension(resolved_route): axum::Extension<crate::middleware::routing::ResolvedRoute>,
 ) -> Result<axum::response::Response, ApiError> {
-    let (pipeline, prepared) = PipelineRunner::prepare_from_handler(
-        crate::services::pipeline_runner::PrepareFromHandlerParams {
-            state: &state,
-            headers: &headers,
-            cancel_watch,
-            auth_token,
-            resolved_route,
-            raw_request_body: parsed_req.bytes,
-            endpoint_kind: openproxy_types::EndpointKind::Chat,
-        },
+    let (pipeline, prepared) = prepare_chat_pipeline(
+        &state,
+        &headers,
+        cancel_watch,
+        auth_token,
+        resolved_route,
+        parsed_req.bytes,
     );
 
     if prepared.req.openai_request.stream {

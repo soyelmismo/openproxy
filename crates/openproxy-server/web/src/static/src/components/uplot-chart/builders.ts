@@ -62,9 +62,79 @@ function compactNumber(_u: uPlot, vals: number[]): string[] {
   return vals.map((v: number) => Number.isFinite(v) ? compactValue(v) : "");
 }
 
+function latencyAxisFormatter(_u: uPlot, vals: number[]): string[] {
+  return vals.map((v: number) => {
+    if (!Number.isFinite(v)) return "";
+    if (v >= 1000) return (v / 1000).toFixed(1) + "s";
+    return Math.round(v) + "ms";
+  });
+}
+
 function positiveRange(_u: uPlot, _min: number, max: number): [number, number] {
   if (!Number.isFinite(max) || max <= 0) return [0, 1];
   return [0, max * 1.05];
+}
+
+// ── Shared axis / series factories ─────────────────────────────────────────
+
+function timeXAxis(values: uPlot.Axis.Values): uPlot.Axis {
+  return {
+    grid: { stroke: cssVar("--color-border-soft"), width: 1 },
+    ticks: { stroke: cssVar("--color-border"), width: 1 },
+    stroke: cssVar("--color-text-muted"),
+    font: AXIS_FONT,
+    values,
+  };
+}
+
+interface YAxisOpts {
+  scale?: string;
+  side?: uPlot.Axis.Side;
+  stroke?: string;
+  values?: uPlot.Axis.Values;
+  size?: number;
+}
+
+function yAxis(opts: YAxisOpts = {}): uPlot.Axis {
+  const axis: uPlot.Axis = {
+    side: opts.side ?? 3,
+    grid: { show: false },
+    stroke: opts.stroke ?? cssVar("--color-text-muted"),
+    font: AXIS_FONT,
+    values: opts.values ?? compactNumber,
+    size: opts.size ?? 40,
+  };
+  if (opts.scale !== undefined) axis.scale = opts.scale;
+  return axis;
+}
+
+function smoothSeries(
+  label: string,
+  stroke: string,
+  extra: Partial<uPlot.Series> = {},
+): uPlot.Series {
+  return {
+    label,
+    stroke,
+    width: 2,
+    paths: smoothPath,
+    points: { show: false },
+    ...extra,
+  };
+}
+
+function pointSeries(
+  label: string,
+  stroke: string,
+  extra: Partial<uPlot.Series> = {},
+): uPlot.Series {
+  return {
+    label,
+    stroke,
+    width: 2,
+    points: { show: true, size: 5, width: 2 },
+    ...extra,
+  };
 }
 
 // ── Home dashboard builders ────────────────────────────────────────────────
@@ -74,24 +144,8 @@ export function buildThroughputChart(container: HTMLElement): uPlot {
   return createLiveChart(container, {
     series: [
       { label: "Time" },
-      {
-        label: "Requests",
-        stroke: CHART_COLORS.blue,
-        width: 2,
-        paths: smoothPath,
-        points: { show: false },
-        scale: "rps",
-        value: formatRate,
-      },
-      {
-        label: "Tokens",
-        stroke: CHART_COLORS.green,
-        width: 2,
-        paths: smoothPath,
-        points: { show: false },
-        scale: "tps",
-        value: formatRate,
-      },
+      smoothSeries("Requests", CHART_COLORS.blue, { scale: "rps", value: formatRate }),
+      smoothSeries("Tokens", CHART_COLORS.green, { scale: "tps", value: formatRate }),
     ],
     scales: {
       x: { time: true },
@@ -99,31 +153,9 @@ export function buildThroughputChart(container: HTMLElement): uPlot {
       tps: { auto: true, range: positiveRange },
     },
     axes: [
-      {
-        grid: { stroke: cssVar("--color-border-soft"), width: 1 },
-        ticks: { stroke: cssVar("--color-border"), width: 1 },
-        stroke: cssVar("--color-text-muted"),
-        font: AXIS_FONT,
-        values: timeFormatter,
-      },
-      {
-        scale: "rps",
-        side: 3, // left
-        grid: { show: false },
-        stroke: CHART_COLORS.blue,
-        font: AXIS_FONT,
-        values: compactNumber,
-        size: 44,
-      },
-      {
-        scale: "tps",
-        side: 1, // right
-        grid: { show: false },
-        stroke: CHART_COLORS.green,
-        font: AXIS_FONT,
-        values: compactNumber,
-        size: 52,
-      },
+      timeXAxis(timeFormatter),
+      yAxis({ scale: "rps", side: 3, stroke: CHART_COLORS.blue, size: 44 }),
+      yAxis({ scale: "tps", side: 1, stroke: CHART_COLORS.green, size: 52 }),
     ],
   });
 }
@@ -133,52 +165,20 @@ export function buildStatusCodesChart(container: HTMLElement): uPlot {
   return createLiveChart(container, {
     series: [
       { label: "Time" },
-      {
-        label: "Successful",
-        stroke: CHART_COLORS.status2xx,
+      smoothSeries("Successful", CHART_COLORS.status2xx, {
         fill: areaFill(CHART_COLORS.status2xx, 0.18),
-        width: 2,
-        paths: smoothPath,
-        points: { show: false },
         value: formatCount,
-      },
-      {
-        label: "Client error",
-        stroke: CHART_COLORS.status4xx,
-        width: 2,
-        paths: smoothPath,
-        points: { show: false },
-        value: formatCount,
-      },
-      {
-        label: "Server error",
-        stroke: CHART_COLORS.status5xx,
-        width: 2,
-        paths: smoothPath,
-        points: { show: false },
-        value: formatCount,
-      },
+      }),
+      smoothSeries("Client error", CHART_COLORS.status4xx, { value: formatCount }),
+      smoothSeries("Server error", CHART_COLORS.status5xx, { value: formatCount }),
     ],
     scales: {
       x: { time: true },
       y: { auto: true, range: positiveRange },
     },
     axes: [
-      {
-        grid: { stroke: cssVar("--color-border-soft"), width: 1 },
-        ticks: { stroke: cssVar("--color-border"), width: 1 },
-        stroke: cssVar("--color-text-muted"),
-        font: AXIS_FONT,
-        values: timeFormatter,
-      },
-      {
-        side: 3,
-        grid: { show: false },
-        stroke: cssVar("--color-text-muted"),
-        font: AXIS_FONT,
-        values: compactNumber,
-        size: 40,
-      },
+      timeXAxis(timeFormatter),
+      yAxis(),
     ],
   });
 }
@@ -188,58 +188,20 @@ export function buildLatencyChart(container: HTMLElement): uPlot {
   return createLiveChart(container, {
     series: [
       { label: "Time" },
-      {
-        label: "p50",
-        stroke: CHART_COLORS.blue,
-        width: 2,
-        paths: smoothPath,
-        points: { show: false },
+      smoothSeries("p50", CHART_COLORS.blue, {
         fill: areaFill(CHART_COLORS.blue, 0.14),
         value: formatDuration,
-      },
-      {
-        label: "p95",
-        stroke: CHART_COLORS.orange,
-        width: 2,
-        paths: smoothPath,
-        points: { show: false },
-        value: formatDuration,
-      },
-      {
-        label: "p99",
-        stroke: CHART_COLORS.red,
-        width: 2,
-        paths: smoothPath,
-        points: { show: false },
-        value: formatDuration,
-      },
+      }),
+      smoothSeries("p95", CHART_COLORS.orange, { value: formatDuration }),
+      smoothSeries("p99", CHART_COLORS.red, { value: formatDuration }),
     ],
     scales: {
       x: { time: true },
       y: { auto: true, range: positiveRange },
     },
     axes: [
-      {
-        grid: { stroke: cssVar("--color-border-soft"), width: 1 },
-        ticks: { stroke: cssVar("--color-border"), width: 1 },
-        stroke: cssVar("--color-text-muted"),
-        font: AXIS_FONT,
-        values: timeFormatter,
-      },
-      {
-        side: 3,
-        grid: { show: false },
-        stroke: cssVar("--color-text-muted"),
-        font: AXIS_FONT,
-        values: (_u: uPlot, vals: number[]): string[] => {
-          return vals.map((v: number) => {
-            if (!Number.isFinite(v)) return "";
-            if (v >= 1000) return (v / 1000).toFixed(1) + "s";
-            return Math.round(v) + "ms";
-          });
-        },
-        size: 40,
-      },
+      timeXAxis(timeFormatter),
+      yAxis({ values: latencyAxisFormatter }),
     ],
   });
 }
@@ -279,24 +241,16 @@ export function buildDailyUsageChart(container: HTMLElement): uPlot {
   return createLiveChart(container, {
     series: [
       { label: "Date" },
-      {
-        label: "Cost",
-        stroke: CHART_COLORS.orange,
-        width: 2,
-        points: { show: true, size: 5, width: 2 },
+      pointSeries("Cost", CHART_COLORS.orange, {
         fill: areaFill(CHART_COLORS.orange, 0.14),
         scale: "cost",
         value: (_u: uPlot, raw: number): string => Number.isFinite(raw) ? "$" + raw.toFixed(4) : "",
-      },
-      {
-        label: "Tokens",
-        stroke: CHART_COLORS.green,
-        width: 2,
-        points: { show: true, size: 5, width: 2 },
+      }),
+      pointSeries("Tokens", CHART_COLORS.green, {
         fill: areaFill(CHART_COLORS.green, 0.12),
         scale: "tokens",
         value: formatCount,
-      },
+      }),
     ],
     scales: {
       x: { time: true },
@@ -304,31 +258,9 @@ export function buildDailyUsageChart(container: HTMLElement): uPlot {
       tokens: { auto: true, range: positiveRange },
     },
     axes: [
-      {
-        grid: { stroke: cssVar("--color-border-soft"), width: 1 },
-        ticks: { stroke: cssVar("--color-border"), width: 1 },
-        stroke: cssVar("--color-text-muted"),
-        font: AXIS_FONT,
-        values: dateFormatter,
-      },
-      {
-        scale: "cost",
-        side: 3, // left
-        grid: { show: false },
-        stroke: CHART_COLORS.orange,
-        font: AXIS_FONT,
-        values: costAxisFormatter,
-        size: 44,
-      },
-      {
-        scale: "tokens",
-        side: 1, // right
-        grid: { show: false },
-        stroke: CHART_COLORS.green,
-        font: AXIS_FONT,
-        values: compactNumber,
-        size: 52,
-      },
+      timeXAxis(dateFormatter),
+      yAxis({ scale: "cost", side: 3, stroke: CHART_COLORS.orange, values: costAxisFormatter, size: 44 }),
+      yAxis({ scale: "tokens", side: 1, stroke: CHART_COLORS.green, size: 52 }),
     ],
   });
 }

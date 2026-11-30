@@ -206,12 +206,13 @@ impl ProviderAdapter for CodexAdapter {
         models::fetch_codex_models_pipeline(upstream_client, api_key).await
     }
 
-    async fn fetch_quota(
+    async fn fetch_quota_with_proxy(
         &self,
         upstream_client: &Arc<UpstreamClient>,
         _: &str,
         access_token: Option<&str>,
         provider_specific: Option<&str>,
+        _: Option<&str>,
     ) -> Option<Result<openproxy_types::AccountQuota>> {
         if let Some(token) = access_token {
             Some(

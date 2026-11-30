@@ -96,27 +96,17 @@ export function generateCurlCommand(
       if (st.imagePostProcessing.length > 0) payload['post_processing'] = st.imagePostProcessing;
       const body = JSON.stringify(payload, null, 2);
       return `curl -X POST "${host}/v1/images/generations" \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json"${extraHeaders} \\\n  -d '${body.replace(/'/g, "'\\''")}'`;
-    } else if (st.imageMode === 'edit') {
-      let cmd = `curl -X POST "${host}/v1/images/edits" \\\n  -H "Authorization: Bearer ${key}"${extraHeaders} \\\n  -F "image=@${st.imageSourceFile ? st.imageSourceFile.name : 'image.png'}" \\\n  -F "prompt=${st.imagePrompt}" \\\n  -F "model=${model}" \\\n  -F "size=${st.imageSize}" \\\n  -F "quality=${st.imageQuality}" \\\n  -F "n=${st.imageN}" \\\n  -F "denoising_strength=${st.imageDenoisingStrength}"`;
-      if (st.imageMaskFile) cmd += ` \\\n  -F "mask=@${st.imageMaskFile.name}"`;
-      if (st.imageSourceProcessing) cmd += ` \\\n  -F "source_processing=${st.imageSourceProcessing}"`;
-      for (const pp of st.imagePostProcessing) cmd += ` \\\n  -F "post_processing=${pp}"`;
-      if (st.imageNegativePrompt.trim()) {
-        cmd += ` \\\n  -F "negative_prompt=${st.imageNegativePrompt.trim()}"`;
-      }
-      if (st.imageSeed !== null && !isNaN(st.imageSeed)) cmd += ` \\\n  -F "seed=${st.imageSeed}"`;
-      return cmd;
     } else {
-      let cmd = `curl -X POST "${host}/v1/images/variations" \\\n  -H "Authorization: Bearer ${key}"${extraHeaders} \\\n  -F "image=@${st.imageSourceFile ? st.imageSourceFile.name : 'image.png'}" \\\n  -F "model=${model}" \\\n  -F "size=${st.imageSize}" \\\n  -F "quality=${st.imageQuality}" \\\n  -F "n=${st.imageN}" \\\n  -F "denoising_strength=${st.imageDenoisingStrength}"`;
-      if (st.imageMaskFile) cmd += ` \\\n  -F "mask=@${st.imageMaskFile.name}"`;
-      if (st.imagePrompt.trim()) cmd += ` \\\n  -F "prompt=${st.imagePrompt.trim()}"`;
-      if (st.imageSourceProcessing) cmd += ` \\\n  -F "source_processing=${st.imageSourceProcessing}"`;
-      for (const pp of st.imagePostProcessing) cmd += ` \\\n  -F "post_processing=${pp}"`;
-      if (st.imageNegativePrompt.trim()) {
-        cmd += ` \\\n  -F "negative_prompt=${st.imageNegativePrompt.trim()}"`;
-      }
-      if (st.imageSeed !== null && !isNaN(st.imageSeed)) cmd += ` \\\n  -F "seed=${st.imageSeed}"`;
-      return cmd;
+      const isEdit = st.imageMode === 'edit';
+      return buildImageMultipartCurl(
+        st,
+        host,
+        key,
+        model,
+        extraHeaders,
+        isEdit ? '/v1/images/edits' : '/v1/images/variations',
+        isEdit,
+      );
     }
   } else if (st.modality === 'embedding') {
     const payload: Record<string, unknown> = {
@@ -156,4 +146,30 @@ export function getEffectiveApiKeyFromState(st: PlaygroundState): string {
     return st.customApiKey.trim();
   }
   return getToken() || '';
+}
+
+function buildImageMultipartCurl(
+  st: PlaygroundState,
+  host: string,
+  key: string,
+  model: string,
+  extraHeaders: string,
+  endpoint: string,
+  alwaysIncludePrompt: boolean,
+): string {
+  const promptPart = alwaysIncludePrompt
+    ? ` \\\n  -F "prompt=${st.imagePrompt}"`
+    : '';
+  let cmd = `curl -X POST "${host}${endpoint}" \\\n  -H "Authorization: Bearer ${key}"${extraHeaders} \\\n  -F "image=@${st.imageSourceFile ? st.imageSourceFile.name : 'image.png'}"${promptPart} \\\n  -F "model=${model}" \\\n  -F "size=${st.imageSize}" \\\n  -F "quality=${st.imageQuality}" \\\n  -F "n=${st.imageN}" \\\n  -F "denoising_strength=${st.imageDenoisingStrength}"`;
+  if (st.imageMaskFile) cmd += ` \\\n  -F "mask=@${st.imageMaskFile.name}"`;
+  if (!alwaysIncludePrompt && st.imagePrompt.trim()) {
+    cmd += ` \\\n  -F "prompt=${st.imagePrompt.trim()}"`;
+  }
+  if (st.imageSourceProcessing) cmd += ` \\\n  -F "source_processing=${st.imageSourceProcessing}"`;
+  for (const pp of st.imagePostProcessing) cmd += ` \\\n  -F "post_processing=${pp}"`;
+  if (st.imageNegativePrompt.trim()) {
+    cmd += ` \\\n  -F "negative_prompt=${st.imageNegativePrompt.trim()}"`;
+  }
+  if (st.imageSeed !== null && !isNaN(st.imageSeed)) cmd += ` \\\n  -F "seed=${st.imageSeed}"`;
+  return cmd;
 }

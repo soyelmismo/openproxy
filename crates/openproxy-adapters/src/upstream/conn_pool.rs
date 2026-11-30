@@ -14,7 +14,7 @@
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `scheme://host:port` tuple (with optional proxy) that keys a pooled connection.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -66,22 +66,6 @@ impl HostKey {
     }
 }
 
-/// Process-wide `Instant` captured at first use. Stored as millis in an
-/// `AtomicU64` per pool entry to get a monotonic, lock-free "last used"
-/// stamp: `Instant` is not storable in an atomic, so it converts on store and
-/// load. Monotonicity comes from `Instant` (NTP-immune).
-static PROCESS_START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-
-fn process_start() -> Instant {
-    *PROCESS_START
-}
-
-/// Monotonic millis since `process_start()`, stored in
-/// `PoolEntry::last_used_ms`.
-fn now_ms() -> u64 {
-    Instant::now().duration_since(process_start()).as_millis() as u64
-}
-
 /// Per-host pool entry: the warm-connection hint plus observability counters.
 /// Actual reuse happens in `hyper_util::client::legacy::Client`'s internal
 /// pool.
@@ -103,7 +87,7 @@ impl PoolEntry {
         Self {
             reuses: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
-            last_used_ms: AtomicU64::new(now_ms()),
+            last_used_ms: AtomicU64::new(openproxy_types::now_ms()),
         }
     }
 }
@@ -176,7 +160,9 @@ impl UpstreamConnectionPool {
     pub fn record_dial(&self, key: HostKey) {
         let entry = self.inner.entry(key).or_insert_with(PoolEntry::new);
         entry.total.fetch_add(1, Ordering::Relaxed);
-        entry.last_used_ms.store(now_ms(), Ordering::Relaxed);
+        entry
+            .last_used_ms
+            .store(openproxy_types::now_ms(), Ordering::Relaxed);
     }
 
     /// Record a request to `key` that reused a pooled connection.
@@ -184,13 +170,15 @@ impl UpstreamConnectionPool {
         let entry = self.inner.entry(key).or_insert_with(PoolEntry::new);
         entry.total.fetch_add(1, Ordering::Relaxed);
         entry.reuses.fetch_add(1, Ordering::Relaxed);
-        entry.last_used_ms.store(now_ms(), Ordering::Relaxed);
+        entry
+            .last_used_ms
+            .store(openproxy_types::now_ms(), Ordering::Relaxed);
     }
 
     /// Drop entries idle for longer than `max_age` (wall-clock, not ticks).
     /// Returns how many were evicted.
     pub fn evict_older_than(&self, max_age: Duration) -> usize {
-        let cutoff = now_ms().saturating_sub(max_age.as_millis() as u64);
+        let cutoff = openproxy_types::now_ms().saturating_sub(max_age.as_millis() as u64);
         let mut evicted = 0;
         self.inner.retain(|_, e| {
             if e.last_used_ms.load(Ordering::SeqCst) >= cutoff {
@@ -217,7 +205,8 @@ impl UpstreamConnectionPool {
                 let Some(inner) = weak_inner.upgrade() else {
                     break;
                 };
-                let cutoff = now_ms().saturating_sub(Duration::from_mins(1).as_millis() as u64);
+                let cutoff = openproxy_types::now_ms()
+                    .saturating_sub(Duration::from_mins(1).as_millis() as u64);
                 let mut evicted = 0;
                 inner.retain(|_, e| {
                     if e.last_used_ms.load(Ordering::SeqCst) >= cutoff {

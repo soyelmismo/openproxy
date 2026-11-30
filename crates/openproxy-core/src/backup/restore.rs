@@ -1,6 +1,7 @@
 //! Restore state and configuration from a backup bundle into SQLite.
 
 use super::crypto::decrypt_bundle_payload;
+use super::introspection::ExtraColumnsRestorer;
 use openproxy_db::MasterKey;
 use openproxy_db::error::{map_db_error, map_db_error_ctx};
 use openproxy_types::backup::{BACKUP_FORMAT_VERSION, BackupBundle, RestoreOptions, RestoreReport};
@@ -134,11 +135,7 @@ pub fn restore_payload(
             .map_err(|e| map_db_error_ctx("clean tables for restore")(e))?;
 
         // Restore providers
-        let provider_cols: std::collections::HashSet<String> =
-            crate::backup::introspection::get_table_columns(&tx, "providers")
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+        let provider_extra = ExtraColumnsRestorer::new(&tx, "providers", "id");
 
         let mut stmt = tx
         .prepare(
@@ -177,16 +174,7 @@ pub fn restore_payload(
             ])
             .map_err(|e| map_db_error_ctx(format!("restore provider {}", p.id))(e))?;
 
-            if !p.extra_fields.is_empty() {
-                let _ = crate::backup::introspection::restore_extra_columns(
-                    &tx,
-                    "providers",
-                    "id",
-                    &rusqlite::types::ToSqlOutput::from(p.id.as_str()),
-                    &p.extra_fields,
-                    &provider_cols,
-                );
-            }
+            provider_extra.apply(&tx, p.id.as_str(), &p.extra_fields);
 
             providers_restored += 1;
         }
@@ -201,11 +189,7 @@ pub fn restore_payload(
     .map_err(|e| map_db_error_ctx("seed virtual combo provider")(e))?;
 
         // Restore accounts with re-encryption using local MasterKey
-        let account_cols: std::collections::HashSet<String> =
-            crate::backup::introspection::get_table_columns(&tx, "accounts")
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+        let account_extra = ExtraColumnsRestorer::new(&tx, "accounts", "id");
 
         let mut stmt = tx
             .prepare(
@@ -265,27 +249,14 @@ pub fn restore_payload(
             ])
             .map_err(|e| map_db_error_ctx(format!("restore account {}", a.id))(e))?;
 
-            if !a.extra_fields.is_empty() {
-                let _ = crate::backup::introspection::restore_extra_columns(
-                    &tx,
-                    "accounts",
-                    "id",
-                    &rusqlite::types::ToSqlOutput::from(a.id),
-                    &a.extra_fields,
-                    &account_cols,
-                );
-            }
+            account_extra.apply(&tx, a.id, &a.extra_fields);
 
             accounts_restored += 1;
         }
         drop(stmt);
 
         // Restore models
-        let model_cols: std::collections::HashSet<String> =
-            crate::backup::introspection::get_table_columns(&tx, "models")
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+        let model_extra = ExtraColumnsRestorer::new(&tx, "models", "id");
 
         let mut stmt = tx
             .prepare(
@@ -320,27 +291,14 @@ pub fn restore_payload(
             ])
             .map_err(|e| map_db_error_ctx(format!("restore model {}", m.model_id))(e))?;
 
-            if !m.extra_fields.is_empty() {
-                let _ = crate::backup::introspection::restore_extra_columns(
-                    &tx,
-                    "models",
-                    "id",
-                    &rusqlite::types::ToSqlOutput::from(m.id),
-                    &m.extra_fields,
-                    &model_cols,
-                );
-            }
+            model_extra.apply(&tx, m.id, &m.extra_fields);
 
             models_restored += 1;
         }
         drop(stmt);
 
         // Restore combos
-        let combo_cols: std::collections::HashSet<String> =
-            crate::backup::introspection::get_table_columns(&tx, "combos")
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+        let combo_extra = ExtraColumnsRestorer::new(&tx, "combos", "id");
 
         let mut stmt = tx
             .prepare(
@@ -375,27 +333,14 @@ pub fn restore_payload(
             ])
             .map_err(|e| map_db_error_ctx(format!("restore combo {}", c.name))(e))?;
 
-            if !c.extra_fields.is_empty() {
-                let _ = crate::backup::introspection::restore_extra_columns(
-                    &tx,
-                    "combos",
-                    "id",
-                    &rusqlite::types::ToSqlOutput::from(c.id),
-                    &c.extra_fields,
-                    &combo_cols,
-                );
-            }
+            combo_extra.apply(&tx, c.id, &c.extra_fields);
 
             combos_restored += 1;
         }
         drop(stmt);
 
         // Restore combo targets
-        let target_cols: std::collections::HashSet<String> =
-            crate::backup::introspection::get_table_columns(&tx, "combo_targets")
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+        let target_extra = ExtraColumnsRestorer::new(&tx, "combo_targets", "id");
 
         let mut stmt = tx
             .prepare(
@@ -443,27 +388,14 @@ pub fn restore_payload(
             ])
             .map_err(|e| map_db_error_ctx(format!("restore combo target {}", t.id))(e))?;
 
-            if !t.extra_fields.is_empty() {
-                let _ = crate::backup::introspection::restore_extra_columns(
-                    &tx,
-                    "combo_targets",
-                    "id",
-                    &rusqlite::types::ToSqlOutput::from(t.id),
-                    &t.extra_fields,
-                    &target_cols,
-                );
-            }
+            target_extra.apply(&tx, t.id, &t.extra_fields);
 
             combo_targets_restored += 1;
         }
         drop(stmt);
 
         // Restore proxy sources
-        let proxy_source_cols: std::collections::HashSet<String> =
-            crate::backup::introspection::get_table_columns(&tx, "proxy_sources")
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+        let proxy_source_extra = ExtraColumnsRestorer::new(&tx, "proxy_sources", "id");
 
         let mut stmt = tx
             .prepare(
@@ -484,27 +416,14 @@ pub fn restore_payload(
             ])
             .map_err(|e| map_db_error_ctx(format!("restore proxy source {}", ps.name))(e))?;
 
-            if !ps.extra_fields.is_empty() {
-                let _ = crate::backup::introspection::restore_extra_columns(
-                    &tx,
-                    "proxy_sources",
-                    "id",
-                    &rusqlite::types::ToSqlOutput::from(ps.id.as_str()),
-                    &ps.extra_fields,
-                    &proxy_source_cols,
-                );
-            }
+            proxy_source_extra.apply(&tx, ps.id.as_str(), &ps.extra_fields);
 
             proxy_sources_restored += 1;
         }
         drop(stmt);
 
         // Restore API keys
-        let api_key_cols: std::collections::HashSet<String> =
-            crate::backup::introspection::get_table_columns(&tx, "api_keys")
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+        let api_key_extra = ExtraColumnsRestorer::new(&tx, "api_keys", "id");
 
         let mut stmt = tx
             .prepare(
@@ -538,16 +457,7 @@ pub fn restore_payload(
             ])
             .map_err(|e| map_db_error_ctx(format!("restore api key {}", k.id))(e))?;
 
-            if !k.extra_fields.is_empty() {
-                let _ = crate::backup::introspection::restore_extra_columns(
-                    &tx,
-                    "api_keys",
-                    "id",
-                    &rusqlite::types::ToSqlOutput::from(k.id),
-                    &k.extra_fields,
-                    &api_key_cols,
-                );
-            }
+            api_key_extra.apply(&tx, k.id, &k.extra_fields);
 
             api_keys_restored += 1;
         }

@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use crate::error::{CoreError, Result};
 use crate::ids::AccountId;
-use crate::oauth::{DbRef, DeviceAuthorizationResponse, OAuthFlow, OAuthProvider, TokenResponse};
+use crate::oauth::{DbRef, OAuthFlow, OAuthProvider, TokenResponse};
 use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use openproxy_db::secrets::MasterKey;
 
@@ -190,25 +190,6 @@ impl OAuthProvider for DevinOAuthProvider {
         })
     }
 
-    fn request_device_code(
-        &self,
-        _upstream_client: &Arc<UpstreamClient>,
-    ) -> impl std::future::Future<Output = Result<DeviceAuthorizationResponse>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "devin uses the PKCE CLI flow, not device code".into(),
-        )))
-    }
-
-    fn poll_device_token(
-        &self,
-        _device_code: &str,
-        _upstream_client: &Arc<UpstreamClient>,
-    ) -> impl std::future::Future<Output = Result<Option<TokenResponse>>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "devin uses the PKCE CLI flow, not device code".into(),
-        )))
-    }
-
     fn refresh_token(
         &self,
         _refresh_token: &str,
@@ -252,10 +233,8 @@ impl OAuthProvider for DevinOAuthProvider {
         master_key: &MasterKey,
         upstream: &Arc<UpstreamClient>,
     ) -> Result<()> {
-        let mk = master_key.clone();
-        let access_token = db_pool
-            .spawn_read(move |conn| crate::accounts::decrypt_access_token(conn, account_id, &mk))
-            .await?;
+        let access_token =
+            crate::oauth::util::decrypt_access_token_async(db_pool, account_id, master_key).await?;
         let mk = master_key.clone();
         let device_seed = db_pool
             .spawn_read(move |conn| {

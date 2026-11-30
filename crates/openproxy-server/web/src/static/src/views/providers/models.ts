@@ -1,3 +1,4 @@
+import { copyWithToast } from '../../lib/clipboard.js';
 // views/providers/models.ts — models section: filter bar, table, bulk actions,
 // pagination, UI-state setters, and the auto-activate / proxy handlers.
 
@@ -6,12 +7,11 @@ import { state } from '../../state/index.js';
 import { api } from '../../state/api.js';
 import { requestUpdate } from '../../state/reactive.js';
 import { showApiError } from '../../lib/ui-utils.js';
-import { showToast } from '../../components/toast.js';
 import { icons } from '../../lib/icons.js';
 import { t } from '../../i18n/index.js';
 import { statusPillClass } from '../../lib/constants.js';
 import { formatContextBadge } from '../../lib/format.js';
-import { renderCapabilityBadges } from './shared.js';
+import { renderCapabilityBadges, patchProviderAndRefresh } from './shared.js';
 import { renderDataGrid, toggleGridRowExpansion, type GridColumn } from '../../components/data-grid.js';
 import { MODEL_DRAG_MIME, setDraggedModel, type DraggedModelPayload } from '../../lib/drag-model.js';
 import type { Model, Provider } from '../../lib/types/api.js';
@@ -139,18 +139,7 @@ async function onUpdateUseProxies(
 ): Promise<void> {
   const target = e.target instanceof HTMLInputElement ? e.target : null;
   if (!target) return;
-  const value = target.checked;
-  const body = { use_proxies: value };
-  try {
-    await api(`/providers/${encodeURIComponent(providerId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    });
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error');
-  }
+  await patchProviderAndRefresh(providerId, { use_proxies: target.checked });
 }
 
 async function onUpdateProxyRotationErrors(
@@ -161,19 +150,9 @@ async function onUpdateProxyRotationErrors(
   const target = e.target instanceof HTMLInputElement ? e.target : null;
   if (!target) return;
   const value = target.value.trim();
-  const body = {
+  await patchProviderAndRefresh(providerId, {
     proxy_rotation_errors: value || '429,connect_error,timeout',
-  };
-  try {
-    await api(`/providers/${encodeURIComponent(providerId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    });
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error');
-  }
+  });
 }
 
 async function onUpdateProxyRotationMode(
@@ -183,17 +162,9 @@ async function onUpdateProxyRotationMode(
   const target = e.target instanceof HTMLSelectElement ? e.target : null;
   if (!target) return;
   const value = target.value.trim();
-  const body = { proxy_rotation_mode: value || 'global' };
-  try {
-    await api(`/providers/${encodeURIComponent(providerId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    });
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error');
-  }
+  await patchProviderAndRefresh(providerId, {
+    proxy_rotation_mode: value || 'global',
+  });
 }
 
 async function onToggleIncrementalRace(
@@ -203,16 +174,7 @@ async function onToggleIncrementalRace(
   const target = e.target instanceof HTMLInputElement ? e.target : null;
   if (!target) return;
   const newMode = target.checked ? 'incremental_race' : 'global';
-  try {
-    await api(`/providers/${encodeURIComponent(providerId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ proxy_rotation_mode: newMode }),
-    });
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error');
-  }
+  await patchProviderAndRefresh(providerId, { proxy_rotation_mode: newMode });
 }
 
 async function onToggleDirectFirst(
@@ -228,29 +190,11 @@ async function onToggleDirectFirst(
   if (value) {
     body.current_proxy_id = null;
   }
-  try {
-    await api(`/providers/${encodeURIComponent(providerId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    });
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error');
-  }
+  await patchProviderAndRefresh(providerId, body);
 }
 
 async function onResetToDirectIp(providerId: string): Promise<void> {
-  try {
-    await api(`/providers/${encodeURIComponent(providerId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ current_proxy_id: null }),
-    });
-    state.providers = (await api('/providers')) as typeof state.providers;
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error');
-  }
+  await patchProviderAndRefresh(providerId, { current_proxy_id: null });
 }
 
 
@@ -541,8 +485,7 @@ export function renderModelsSection(
                     return;
                   }
                   case 'copy_usage': {
-                    void navigator.clipboard?.writeText(`${m.provider_id}/${m.model_id}`);
-                    showToast(t('grid.toast.copied'));
+                    copyWithToast(`${m.provider_id}/${m.model_id}`, t('grid.toast.copied'));
                     return;
                   }
                   case 'test': return void onTestModel(m.row_id, rowEl.querySelector<HTMLButtonElement>('[title="Test model"]'));

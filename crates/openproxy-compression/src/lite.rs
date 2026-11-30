@@ -1,3 +1,4 @@
+use crate::text_search::{is_closing_fence, is_valid_json_document, opening_fence};
 use crate::visitor::mutate_message_text;
 use openproxy_types::OpenAIMessage;
 /// 5 técnicas deterministas de compresión ligera (zero semantic change).
@@ -443,30 +444,6 @@ fn flush_char_run(out: &mut String, ch: char, count: usize) {
     for _ in 0..repeat_count {
         out.push(ch);
     }
-}
-
-fn is_valid_json_document(text: &str) -> bool {
-    let trimmed = text.trim();
-    let has_delims = (trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
-    has_delims && serde_json::from_str::<&serde_json::value::RawValue>(trimmed).is_ok()
-}
-
-fn opening_fence(line: &str) -> Option<char> {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    if trimmed.starts_with("```") {
-        Some('`')
-    } else if trimmed.starts_with("~~~") {
-        Some('~')
-    } else {
-        None
-    }
-}
-
-fn is_closing_fence(line: &str, fence: char) -> bool {
-    let trimmed = line.trim();
-    let count = trimmed.chars().take_while(|&c| c == fence).count();
-    count >= 3 && count == trimmed.len()
 }
 
 fn collapse_separator_runs_line(out: &mut String, line: &str) {

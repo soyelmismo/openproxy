@@ -72,7 +72,7 @@ pub async fn generate_images(
     Ok(Json(response).into_response())
 }
 
-fn validate_image_edit_body(body: &ParsedImageMultipartBody) -> Result<(), ApiError> {
+fn require_non_empty_image(body: &ParsedImageMultipartBody) -> Result<(), ApiError> {
     if !body
         .files
         .iter()
@@ -82,6 +82,29 @@ fn validate_image_edit_body(body: &ParsedImageMultipartBody) -> Result<(), ApiEr
             "missing or empty 'image' in request body".into(),
         )));
     }
+    Ok(())
+}
+
+async fn push_resolved_image(
+    raw: &str,
+    field_name: &str,
+    upstream_client: &Arc<openproxy_adapters::UpstreamClient>,
+    files: &mut Vec<MultipartFile>,
+    total_image_bytes: &mut usize,
+) -> Result<(), ApiError> {
+    let resolved = resolve_image_input(raw, field_name, upstream_client).await?;
+    *total_image_bytes = total_image_bytes.saturating_add(resolved.bytes.len());
+    if *total_image_bytes > IMAGE_FETCH_LIMIT_BYTES {
+        return Err(ApiError(CoreError::Validation(format!(
+            "total image payload exceeds limit of {IMAGE_FETCH_LIMIT_BYTES} bytes"
+        ))));
+    }
+    files.push(resolved);
+    Ok(())
+}
+
+fn validate_image_edit_body(body: &ParsedImageMultipartBody) -> Result<(), ApiError> {
+    require_non_empty_image(body)?;
 
     let has_prompt = body
         .form_fields
@@ -131,15 +154,7 @@ pub async fn create_image_variation(
     )
     .await?;
 
-    if !parsed_body
-        .files
-        .iter()
-        .any(|f| (f.name == "image" || f.name == "image[]") && !f.bytes.is_empty())
-    {
-        return Err(ApiError(CoreError::Validation(
-            "missing or empty 'image' in request body".into(),
-        )));
-    }
+    require_non_empty_image(&parsed_body)?;
 
     let response = call_unary_executor!(execute_image_variation, state, parsed_body, api_key_id);
 
@@ -198,14 +213,8 @@ async fn parse_image_json(
                             "too many image inputs (max {MAX_IMAGE_INPUTS})"
                         ))));
                     }
-                    let resolved = resolve_image_input(s, k, upstream_client).await?;
-                    total_image_bytes = total_image_bytes.saturating_add(resolved.bytes.len());
-                    if total_image_bytes > IMAGE_FETCH_LIMIT_BYTES {
-                        return Err(ApiError(CoreError::Validation(format!(
-                            "total image payload exceeds limit of {IMAGE_FETCH_LIMIT_BYTES} bytes"
-                        ))));
-                    }
-                    files.push(resolved);
+                    push_resolved_image(s, k, upstream_client, &mut files, &mut total_image_bytes)
+                        .await?;
                 } else if (k == "image" || k == "image[]")
                     && let Some(arr) = v.as_array()
                 {
@@ -216,16 +225,14 @@ async fn parse_image_json(
                     }
                     for item in arr {
                         if let Some(s) = item.as_str() {
-                            let resolved =
-                                resolve_image_input(s, "image[]", upstream_client).await?;
-                            total_image_bytes =
-                                total_image_bytes.saturating_add(resolved.bytes.len());
-                            if total_image_bytes > IMAGE_FETCH_LIMIT_BYTES {
-                                return Err(ApiError(CoreError::Validation(format!(
-                                    "total image payload exceeds limit of {IMAGE_FETCH_LIMIT_BYTES} bytes"
-                                ))));
-                            }
-                            files.push(resolved);
+                            push_resolved_image(
+                                s,
+                                "image[]",
+                                upstream_client,
+                                &mut files,
+                                &mut total_image_bytes,
+                            )
+                            .await?;
                         }
                     }
                 }

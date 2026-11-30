@@ -130,3 +130,6 @@ pub use systemone::{
 
 pub mod backup;
 pub use backup::*;
+
+pub mod histogram;
+pub use histogram::{Log2Histogram, NUM_LOG2_BUCKETS};

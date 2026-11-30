@@ -27,6 +27,68 @@ pub trait BackgroundService: Send + Sync + 'static {
     fn run(&self, cancel: CancellationToken) -> impl std::future::Future<Output = ()> + Send;
 }
 
+/// Run an async callback on a fixed interval until `cancel` fires or the callback returns `false`.
+pub(crate) async fn run_periodic<F, Fut>(
+    interval: Duration,
+    skip_first_tick: bool,
+    missed_tick_behavior: Option<tokio::time::MissedTickBehavior>,
+    cancel: CancellationToken,
+    mut tick_fn: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut tick = tokio::time::interval(interval);
+    if let Some(behavior) = missed_tick_behavior {
+        tick.set_missed_tick_behavior(behavior);
+    }
+    if skip_first_tick {
+        tick.tick().await;
+    }
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            _ = tick.tick() => {
+                if !tick_fn().await {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Run a periodic DB write task via [`openproxy_db::DbPool::spawn_write`] with
+/// `MissedTickBehavior::Delay` until `cancel` fires, logging errors uniformly.
+#[cfg(feature = "payments")]
+pub(crate) async fn run_periodic_db_write<T, W, H>(
+    db_pool: &Arc<openproxy_db::DbPool>,
+    interval: Duration,
+    cancel: CancellationToken,
+    error_msg: &'static str,
+    work: W,
+    on_ok: H,
+) where
+    T: Send + 'static,
+    W: Fn(&mut rusqlite::Connection) -> openproxy_types::Result<T> + Copy + Send + 'static,
+    H: Fn(T),
+{
+    run_periodic(
+        interval,
+        false,
+        Some(tokio::time::MissedTickBehavior::Delay),
+        cancel,
+        || async {
+            let pool = Arc::clone(db_pool);
+            match pool.spawn_write(work).await {
+                Ok(value) => on_ok(value),
+                Err(e) => tracing::warn!(error = %e, "{error_msg}"),
+            }
+            true
+        },
+    )
+    .await;
+}
+
 /// Periodically prunes expired combo target cooldowns.
 pub struct CooldownPrunerService {
     pub db_pool: Arc<openproxy_db::DbPool>,
@@ -39,25 +101,19 @@ impl BackgroundService for CooldownPrunerService {
     }
 
     async fn run(&self, cancel: CancellationToken) {
-        let mut tick = tokio::time::interval(self.interval);
-        tick.tick().await;
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                _ = tick.tick() => {
-                    let pool = Arc::clone(&self.db_pool);
-                    if let Err(e) =
-                        tokio::task::spawn_blocking(move || {
-                            let w = pool.writer();
-                            let _ = openproxy_pipeline::repository::prune_expired_cooldowns(&w);
-                        })
-                        .await
-                    {
-                        tracing::warn!(service = "cooldown_pruner", "prune task join failed: {e}");
-                    }
-                }
+        run_periodic(self.interval, true, None, cancel, || async {
+            let pool = Arc::clone(&self.db_pool);
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                let w = pool.writer();
+                let _ = openproxy_pipeline::repository::prune_expired_cooldowns(&w);
+            })
+            .await
+            {
+                tracing::warn!(service = "cooldown_pruner", "prune task join failed: {e}");
             }
-        }
+            true
+        })
+        .await;
     }
 }
 
@@ -74,28 +130,22 @@ impl BackgroundService for RecordingTtlPrunerService {
     }
 
     async fn run(&self, cancel: CancellationToken) {
-        let mut tick = tokio::time::interval(self.interval);
-        tick.tick().await;
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                _ = tick.tick() => {
-                    let ttl = *self.recording_ttl_secs_cell.read();
-                    let pool = Arc::clone(&self.db_pool);
-                    if let Err(e) =
-                        tokio::task::spawn_blocking(move || {
-                            let _ = openproxy_core::usage::prune_expired_recording_bodies(
-                                &pool.writer(),
-                                ttl,
-                            );
-                        })
-                        .await
-                    {
-                        tracing::warn!(service = "recording_ttl_pruner", "prune task join failed: {e}");
-                    }
-                }
+        run_periodic(self.interval, true, None, cancel, || async {
+            let ttl = *self.recording_ttl_secs_cell.read();
+            let pool = Arc::clone(&self.db_pool);
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                let _ = openproxy_core::usage::prune_expired_recording_bodies(&pool.writer(), ttl);
+            })
+            .await
+            {
+                tracing::warn!(
+                    service = "recording_ttl_pruner",
+                    "prune task join failed: {e}"
+                );
             }
-        }
+            true
+        })
+        .await;
     }
 }
 
@@ -111,16 +161,11 @@ impl BackgroundService for RateLimiterCleanupService {
     }
 
     async fn run(&self, cancel: CancellationToken) {
-        let mut tick = tokio::time::interval(self.interval);
-        tick.tick().await;
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                _ = tick.tick() => {
-                    self.rate_limiter.cleanup();
-                }
-            }
-        }
+        run_periodic(self.interval, true, None, cancel, || async {
+            self.rate_limiter.cleanup();
+            true
+        })
+        .await;
     }
 }
 
@@ -325,19 +370,11 @@ impl BackgroundService for BackfillService {
             return;
         }
 
-        let mut tick = tokio::time::interval(self.interval);
         // Skip the immediate tick: one pass already ran above.
-        tick.tick().await;
-        loop {
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                _ = tick.tick() => {
-                    if self.run_one_pass().await.is_none() {
-                        return;
-                    }
-                }
-            }
-        }
+        run_periodic(self.interval, true, None, cancel, || async {
+            self.run_one_pass().await.is_some()
+        })
+        .await;
     }
 }
 

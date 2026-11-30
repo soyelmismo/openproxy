@@ -484,25 +484,31 @@ pub trait ProviderAdapter: Send + Sync {
 
     fn fetch_quota(
         &self,
+        upstream_client: &Arc<UpstreamClient>,
+        api_key: &str,
+        access_token: Option<&str>,
+        provider_specific: Option<&str>,
+    ) -> impl std::future::Future<Output = Option<Result<openproxy_types::AccountQuota>>> + Send
+    {
+        self.fetch_quota_with_proxy(
+            upstream_client,
+            api_key,
+            access_token,
+            provider_specific,
+            None,
+        )
+    }
+
+    fn fetch_quota_with_proxy(
+        &self,
         _: &Arc<UpstreamClient>,
         _: &str,
+        _: Option<&str>,
         _: Option<&str>,
         _: Option<&str>,
     ) -> impl std::future::Future<Output = Option<Result<openproxy_types::AccountQuota>>> + Send
     {
         std::future::ready(None)
-    }
-
-    fn fetch_quota_with_proxy(
-        &self,
-        upstream_client: &Arc<UpstreamClient>,
-        api_key: &str,
-        access_token: Option<&str>,
-        provider_specific: Option<&str>,
-        _proxy_url: Option<&str>,
-    ) -> impl std::future::Future<Output = Option<Result<openproxy_types::AccountQuota>>> + Send
-    {
-        self.fetch_quota(upstream_client, api_key, access_token, provider_specific)
     }
 
     fn normalize_openai_request(&self, view: &mut openproxy_types::OpenAIRequestView) {

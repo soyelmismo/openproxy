@@ -21,9 +21,7 @@ pub const OPENCODE_LATEST_VERSION_URL: &str = "https://registry.npmjs.org/@openc
 
 static OPENCODE_OVERRIDES: DynamicHeaderOverrides = DynamicHeaderOverrides::new();
 
-fn safe_env_value(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
-}
+use super::safe_env_value;
 
 /// Canonical npm registry URL for OpenCode CLI, configurable via
 /// `OPENPROXY_OPENCODE_LATEST_VERSION_URL`.

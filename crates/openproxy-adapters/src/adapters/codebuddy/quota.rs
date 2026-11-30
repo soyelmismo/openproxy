@@ -8,7 +8,7 @@ mod auth;
 mod fetch;
 mod parse;
 mod request;
-mod urls;
+pub mod urls;
 
 pub use auth::{is_codebuddy_auth_error, parse_codebuddy_provider_specific};
 pub use fetch::fetch_codebuddy_quota_unified;

@@ -1,28 +1,13 @@
 //! Exactly-once debit for billable usage rows, shared by insert and callbacks.
+#[cfg(feature = "payments")]
 use crate::error::map_db_error;
+#[cfg(feature = "payments")]
 use openproxy_types::Result;
+use rusqlite::Connection;
 #[cfg(feature = "payments")]
 use rusqlite::OptionalExtension;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-pub(crate) fn transaction<T>(
-    conn: &Connection,
-    op: impl FnOnce(&Connection) -> Result<T>,
-) -> Result<T> {
-    let owned = if conn.is_autocommit() {
-        Some(
-            Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
-                .map_err(map_db_error)?,
-        )
-    } else {
-        None
-    };
-    let result = op(conn)?;
-    if let Some(tx) = owned {
-        tx.commit().map_err(map_db_error)?;
-    }
-    Ok(result)
-}
+pub(crate) use crate::immediate_transaction as transaction;
 
 /// Convert a USD cost to billable integer micro-USDC (`1e-6 USD`), rounding up
 /// with a floor of 1 micro-USDC for any finite positive cost, and capping at

@@ -130,20 +130,7 @@ impl SessionAffinityRegistry {
 
     /// Evict the soonest-expiring entries so the map stays strictly within `max_entries`.
     fn evict_oldest_to_fit(&self) {
-        let excess = self.entries.len().saturating_sub(self.max_entries) + 1;
-        let evict_count = excess.max((self.max_entries / 10).max(1));
-        let mut candidates: Vec<(SessionAffinityKey, Instant)> = self
-            .entries
-            .iter()
-            .map(|entry| (*entry.key(), entry.value().expires_at))
-            .collect();
-        if candidates.len() > evict_count {
-            candidates.select_nth_unstable_by_key(evict_count, |(_, exp)| *exp);
-            candidates.truncate(evict_count);
-        }
-        for (key, _) in candidates {
-            self.entries.remove(&key);
-        }
+        evict_oldest_dashmap_entries(&self.entries, self.max_entries, |entry| entry.expires_at);
     }
 
     /// Invalidate an affinity entry (e.g. if the target became unhealthy).
@@ -172,6 +159,34 @@ impl SessionAffinityRegistry {
             }
         });
         pruned
+    }
+}
+
+/// Evicts the entries with the smallest timestamp from a `DashMap` so inserting
+/// one more entry keeps `map.len() <= max_entries`.
+///
+/// Collects owned keys and drops all `DashMap` shard read guards before calling
+/// `remove`, preventing intra-shard deadlocks.
+pub(crate) fn evict_oldest_dashmap_entries<K, V, F>(
+    map: &DashMap<K, V>,
+    max_entries: usize,
+    timestamp: F,
+) where
+    K: Eq + std::hash::Hash + Clone,
+    F: Fn(&V) -> Instant,
+{
+    let excess = map.len().saturating_sub(max_entries) + 1;
+    let evict_count = excess.max((max_entries / 10).max(1));
+    let mut candidates: Vec<(K, Instant)> = map
+        .iter()
+        .map(|entry| (entry.key().clone(), timestamp(entry.value())))
+        .collect();
+    if candidates.len() > evict_count {
+        candidates.select_nth_unstable_by_key(evict_count, |(_, ts)| *ts);
+        candidates.truncate(evict_count);
+    }
+    for (key, _) in candidates {
+        map.remove(&key);
     }
 }
 

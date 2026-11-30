@@ -44,59 +44,15 @@ impl OAuthProvider for KiroOAuthProvider {
         OAuthFlow::DeviceCode
     }
 
-    fn build_auth_url(
-        &self,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<(String, String, String, String)>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "kiro uses device code flow, not PKCE".into(),
-        )))
-    }
-
-    fn exchange_code(
-        &self,
-        _code: &str,
-        _code_verifier: &str,
-        _upstream_client: &Arc<UpstreamClient>,
-        _redirect_uri: &str,
-    ) -> impl std::future::Future<Output = Result<TokenResponse>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "kiro uses device code flow, not authorization code".into(),
-        )))
-    }
-
     async fn request_device_code(
         &self,
         upstream_client: &Arc<UpstreamClient>,
     ) -> Result<DeviceAuthorizationResponse> {
-        let register_body = serde_json::to_vec(&RegisterClientRequest {
-            client_name: "openproxy-kiro".into(),
-            client_type: "public".into(),
-            scopes: SCOPES
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect(),
-            grant_types: vec![
-                "urn:ietf:params:oauth:grant-type:device_code".into(),
-                "refresh_token".into(),
-            ],
-        })
-        .map_err(|e| CoreError::Parse(format!("kiro register serialize: {e}")))?;
-        let register_url = kiro_register_url(None);
-        let register_req =
-            UpstreamRequest::post_json(&register_url, bytes::Bytes::from(register_body));
-
-        let client: RegisterClientResponse = crate::oauth::call_oauth_json(
-            upstream_client,
-            register_req,
-            "kiro",
-            "kiro client register",
-        )
-        .await?;
+        let (client_id, client_secret) = register_oidc_client(upstream_client, None).await?;
 
         let auth_body = serde_json::json!({
-            "clientId": client.client_id,
-            "clientSecret": client.client_secret,
+            "clientId": client_id,
+            "clientSecret": client_secret,
             "startUrl": "https://view.awsapps.com/start",
         });
         let auth_body_bytes = serde_json::to_vec(&auth_body)
@@ -113,7 +69,7 @@ impl OAuthProvider for KiroOAuthProvider {
         )
         .await?;
 
-        store_client_for_device(&dar.device_code, client.client_id, client.client_secret);
+        store_client_for_device(&dar.device_code, client_id, client_secret);
 
         Ok(dar)
     }
@@ -138,6 +94,11 @@ impl OAuthProvider for KiroOAuthProvider {
         let (status, body) =
             crate::oauth::call_oauth(upstream_client, req, "kiro device poll").await?;
 
+        if let Some(outcome) =
+            crate::oauth::util::classify_rfc8628_poll_response(status, &body, "Kiro")
+        {
+            return outcome;
+        }
         if status.as_u16() == 400 || status.as_u16() == 428 {
             return Ok(None);
         }
@@ -254,7 +215,9 @@ impl OAuthProvider for KiroOAuthProvider {
                 status = status.as_u16(),
                 "kiro token refresh failed; attempting dynamic client re-registration..."
             );
-            if let Ok((new_cid, new_csec)) = register_oidc_client(upstream_client, region).await {
+            if let Ok((new_cid, new_csec)) =
+                register_oidc_client(upstream_client, Some(region)).await
+            {
                 let retry_body = serde_json::json!({
                     "clientId": new_cid,
                     "clientSecret": new_csec,
@@ -419,13 +382,16 @@ impl OAuthProvider for KiroOAuthProvider {
         }
 
         let master_key = master_key.clone();
-        let db_pool = Arc::clone(db_pool);
-        tokio::task::spawn_blocking(move || -> std::result::Result<(), CoreError> {
-            let conn = db_pool.writer();
-            profiles::store_kiro_provider_specific(&conn, account_id, &meta, Some(&master_key))?;
-            Ok(())
-        })
-        .await??;
+        crate::oauth::util::with_writer_timeout(
+            db_pool,
+            crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
+            "kiro post_exchange",
+            move |conn| {
+                profiles::store_kiro_provider_specific(conn, account_id, &meta, Some(&master_key))?;
+                Ok(())
+            },
+        )
+        .await?;
 
         Ok(())
     }

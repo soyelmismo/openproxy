@@ -9,7 +9,7 @@
 use crate::error::{CoreError, Result};
 use crate::ids::AccountId;
 use crate::oauth::zai::exchange::{apply_autoclaw_identity_headers, strip_bearer};
-use crate::oauth::{DbRef, DeviceAuthorizationResponse, OAuthFlow, OAuthProvider, TokenResponse};
+use crate::oauth::{DbRef, OAuthFlow, OAuthProvider, TokenResponse};
 use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use openproxy_db::secrets::MasterKey;
 use serde::{Deserialize, Serialize};
@@ -356,104 +356,81 @@ impl OAuthProvider for ZaiOAuthProvider {
         master_key: &MasterKey,
         _upstream: &Arc<UpstreamClient>,
     ) -> Result<()> {
-        const WRITER_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-        let pool = Arc::clone(db_pool);
         let read_master_key = master_key.clone();
 
-        tokio::task::spawn_blocking(move || {
-            let conn = pool.try_writer_for(WRITER_LOCK_TIMEOUT).ok_or_else(|| {
-                CoreError::Internal(format!(
-                    "zai post_exchange: writer lock not acquired within {WRITER_LOCK_TIMEOUT:?}"
-                ))
-            })?;
-
-            let meta_raw: Option<String> = conn
-                .query_row(
-                    "SELECT oauth_provider_specific FROM accounts WHERE id = ?1",
-                    rusqlite::params![account_id.0],
-                    |row| row.get(0),
-                )
-                .ok()
-                .flatten();
-
-            // The blob is stored encrypted by store_oauth_tokens, so decrypt
-            // before parsing. The fallback keeps blobs written by older paths
-            // (plain JSON) working.
-            let meta = meta_raw
-                .as_deref()
-                .and_then(|raw| {
-                    openproxy_db::accounts::decrypt_oauth_provider_specific(
-                        Some(raw),
-                        &read_master_key,
+        crate::oauth::util::with_writer_timeout(
+            db_pool,
+            crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
+            "zai post_exchange",
+            move |conn| {
+                let meta_raw: Option<String> = conn
+                    .query_row(
+                        "SELECT oauth_provider_specific FROM accounts WHERE id = ?1",
+                        rusqlite::params![account_id.0],
+                        |row| row.get(0),
                     )
-                })
-                .and_then(|plain| serde_json::from_str::<ZaiAccountMeta>(&plain).ok());
+                    .ok()
+                    .flatten();
 
-            if let Some(meta) = meta {
-                // The email is the label users recognize. A credential blob may
-                // only carry a numeric user id or a display name, so only treat
-                // an email-looking value as one.
-                let email = meta
-                    .email
-                    .clone()
-                    .filter(|e| e.contains('@') && !e.trim().is_empty());
+                // The blob is stored encrypted by store_oauth_tokens, so decrypt
+                // before parsing. The fallback keeps blobs written by older paths
+                // (plain JSON) working.
+                let meta = meta_raw
+                    .as_deref()
+                    .and_then(|raw| {
+                        openproxy_db::accounts::decrypt_oauth_provider_specific(
+                            Some(raw),
+                            &read_master_key,
+                        )
+                    })
+                    .and_then(|plain| serde_json::from_str::<ZaiAccountMeta>(&plain).ok());
 
-                if let Some(ident) = meta
-                    .name
-                    .or(meta.email)
-                    .or(meta.user_id)
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    let label = format!("Z.ai ({ident})");
-                    let _ = conn.execute(
+                if let Some(meta) = meta {
+                    // The email is the label users recognize. A credential blob may
+                    // only carry a numeric user id or a display name, so only treat
+                    // an email-looking value as one.
+                    let email = meta
+                        .email
+                        .clone()
+                        .filter(|e| e.contains('@') && !e.trim().is_empty());
+
+                    if let Some(ident) = meta
+                        .name
+                        .or(meta.email)
+                        .or(meta.user_id)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let label = format!("Z.ai ({ident})");
+                        let _ = conn.execute(
                         "UPDATE accounts SET label = COALESCE(NULLIF(label, ''), ?1) WHERE id = ?2",
                         rusqlite::params![label, account_id.0],
                     );
-                }
+                    }
 
-                if let Some(email) = email {
-                    // Backfill the email column, and replace labels generated by
-                    // older zai logins ("AutoClaw (...)" / "Z.ai (...)") with the
-                    // address itself. Hand-written labels are left alone.
-                    let _ = conn.execute(
-                        "UPDATE accounts SET \
+                    if let Some(email) = email {
+                        // Backfill the email column, and replace labels generated by
+                        // older zai logins ("AutoClaw (...)" / "Z.ai (...)") with the
+                        // address itself. Hand-written labels are left alone.
+                        let _ = conn.execute(
+                            "UPDATE accounts SET \
                              email = COALESCE(NULLIF(email, ''), ?1), \
                              label = CASE \
                                  WHEN label IS NULL OR TRIM(label) = '' \
                                       OR label LIKE 'AutoClaw (%' OR label LIKE 'Z.ai (%' \
                                  THEN ?1 ELSE label END \
                          WHERE id = ?2",
-                        rusqlite::params![email, account_id.0],
-                    );
+                            rusqlite::params![email, account_id.0],
+                        );
+                    }
                 }
-            }
 
-            Ok::<(), CoreError>(())
-        })
-        .await
-        .map_err(|e| CoreError::Internal(format!("zai post_exchange spawn join error: {e}")))??;
+                Ok(())
+            },
+        )
+        .await?;
 
         Ok(())
     }
-    fn request_device_code(
-        &self,
-        _upstream_client: &Arc<UpstreamClient>,
-    ) -> impl std::future::Future<Output = Result<DeviceAuthorizationResponse>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "Z.ai uses Authorization Code flow, not Device Code".into(),
-        )))
-    }
-
-    fn poll_device_token(
-        &self,
-        _device_code: &str,
-        _upstream_client: &Arc<UpstreamClient>,
-    ) -> impl std::future::Future<Output = Result<Option<TokenResponse>>> + Send {
-        std::future::ready(Err(CoreError::Validation(
-            "Z.ai uses Authorization Code flow, not Device Code".into(),
-        )))
-    }
-
     fn supports_refresh(&self) -> bool {
         true
     }

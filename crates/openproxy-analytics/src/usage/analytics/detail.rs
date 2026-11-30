@@ -16,7 +16,9 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::filter::{SimpleErr, UsageFlagBits, pack_usage_flags};
+use super::filter::{
+    UsageFlagBits, get_non_neg_i64, get_status_code_u16, pack_usage_flags, parse_opt_json,
+};
 
 /// Full `usage` row projection for live-log detail views.
 #[derive(Debug, Clone)]
@@ -262,10 +264,6 @@ impl<'de> Deserialize<'de> for UsageDetailRow {
     }
 }
 
-fn parse_json_from_row<T: serde::de::DeserializeOwned>(raw: Option<String>) -> Option<T> {
-    raw.and_then(|s| serde_json::from_str(&s).ok())
-}
-
 fn row_to_usage_detail(row: &Row<'_>) -> rusqlite::Result<UsageDetailRow> {
     let id: i64 = row.get(0)?;
     let request_id: String = row.get(1)?;
@@ -281,9 +279,9 @@ fn row_to_usage_detail(row: &Row<'_>) -> rusqlite::Result<UsageDetailRow> {
     let completion_tokens: Option<i64> = row.get(11)?;
     let connect_ms: Option<i64> = row.get(12)?;
     let ttft_ms: Option<i64> = row.get(13)?;
-    let total_ms: i64 = row.get(14)?;
+    let total_ms = get_non_neg_i64(row, 14, "total_ms")?;
     let tokens_per_sec: Option<f64> = row.get(15)?;
-    let status_code: i64 = row.get(16)?;
+    let status_code = get_status_code_u16(row, 16)?;
     let error_msg: Option<String> = row.get(17)?;
     let error_msg_redacted: Option<String> = row.get(18)?;
     let race_total: i64 = row.get(19)?;
@@ -293,65 +291,27 @@ fn row_to_usage_detail(row: &Row<'_>) -> rusqlite::Result<UsageDetailRow> {
     let created_at: String = row.get(23)?;
     let is_streaming: i64 = row.get(24)?;
     let stream_complete: i64 = row.get(25)?;
-    let mut col_idx = 26;
-    let request_body_json = parse_json_from_row(row.get(col_idx)?);
-    col_idx += 1;
-    let response_body_json = parse_json_from_row(row.get(col_idx)?);
-    col_idx += 1;
-    let request_headers = parse_json_from_row(row.get(col_idx)?);
-    col_idx += 1;
-    let response_headers = parse_json_from_row(row.get(col_idx)?);
-    col_idx += 1;
-    let error_message: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let client_response: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let prompt_tokens_estimated: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let completion_tokens_estimated: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let endpoint_kind_str: String = row.get(col_idx)?;
-    col_idx += 1;
-    let proxy_url: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let proxy_status: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let is_proxy_rotated: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let pii_redacted: Option<String> = row.get(col_idx).unwrap_or(None);
-    col_idx += 1;
-    let audio_ms: Option<i64> = row.get(col_idx).unwrap_or(None);
-    col_idx += 1;
-    let account_label: Option<String> = row.get(col_idx).unwrap_or(None);
-    col_idx += 1;
-    let combo_name: Option<String> = row.get(col_idx).unwrap_or(None);
-    col_idx += 1;
+    let request_body_json = parse_opt_json(row, 26)?;
+    let response_body_json = parse_opt_json(row, 27)?;
+    let request_headers = parse_opt_json(row, 28)?;
+    let response_headers = parse_opt_json(row, 29)?;
+    let error_message: Option<String> = row.get(30)?;
+    let client_response: i64 = row.get(31)?;
+    let prompt_tokens_estimated: i64 = row.get(32)?;
+    let completion_tokens_estimated: i64 = row.get(33)?;
+    let endpoint_kind_str: String = row.get(34)?;
+    let proxy_url: Option<String> = row.get(35)?;
+    let proxy_status: Option<String> = row.get(36)?;
+    let is_proxy_rotated: i64 = row.get(37)?;
+    let pii_redacted: Option<String> = row.get(38).unwrap_or(None);
+    let audio_ms: Option<i64> = row.get(39).unwrap_or(None);
+    let account_label: Option<String> = row.get(40).unwrap_or(None);
+    let combo_name: Option<String> = row.get(41).unwrap_or(None);
     // Charge evidence and the calculated price, appended last in the SELECT.
     // No premigration fallback: a missing column fails `prepare` anyway.
-    let charged_units: Option<i64> = row.get(col_idx)?;
-    col_idx += 1;
-    let credits_debited: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let cost_usd: Option<f64> = row.get(col_idx)?;
-
-    if !(0..=i64::from(u16::MAX)).contains(&status_code) {
-        return Err(rusqlite::Error::FromSqlConversionFailure(
-            16,
-            rusqlite::types::Type::Integer,
-            Box::new(SimpleErr(format!(
-                "status_code out of u16 range: {status_code}"
-            ))),
-        ));
-    }
-    if total_ms < 0 {
-        return Err(rusqlite::Error::FromSqlConversionFailure(
-            14,
-            rusqlite::types::Type::Integer,
-            Box::new(SimpleErr(format!(
-                "total_ms unexpectedly negative: {total_ms}"
-            ))),
-        ));
-    }
+    let charged_units: Option<i64> = row.get(42)?;
+    let credits_debited: i64 = row.get(43)?;
+    let cost_usd: Option<f64> = row.get(44)?;
     let endpoint_kind = endpoint_kind_str.parse().unwrap_or_default();
 
     let flags = pack_usage_flags(&UsageFlagBits {
@@ -383,7 +343,7 @@ fn row_to_usage_detail(row: &Row<'_>) -> rusqlite::Result<UsageDetailRow> {
         ttft_ms,
         total_ms,
         tokens_per_sec,
-        status_code: status_code as u16,
+        status_code,
         error_msg,
         error_msg_redacted,
         request_body_json,
@@ -407,66 +367,33 @@ fn row_to_usage_detail(row: &Row<'_>) -> rusqlite::Result<UsageDetailRow> {
     })
 }
 
-pub fn detail_by_id(conn: &Connection, id: i64) -> Result<Option<UsageDetailRow>> {
+const USAGE_DETAIL_SELECT: &str = "SELECT u.id, u.request_id, u.trace_id, u.attempt, u.provider_id, u.account_id,             u.combo_id, u.combo_target_id, u.model_row_id, u.upstream_model_id,             u.prompt_tokens, u.completion_tokens, u.connect_ms, u.ttft_ms,             u.total_ms, u.tokens_per_sec, u.status_code, u.error_msg,             u.error_msg_redacted, u.race_total, u.race_attempts, u.race_lost,             u.api_key_id, u.created_at, u.is_streaming, u.stream_complete,             u.request_body_json, u.response_body_json, u.request_headers,             u.response_headers, u.error_message, u.client_response,             u.prompt_tokens_estimated, u.completion_tokens_estimated,             u.endpoint_kind, u.proxy_url, u.proxy_status, u.is_proxy_rotated,             u.pii_redacted, u.audio_ms, a.label, c.name,             u.charged_units, u.credits_debited, u.cost_usd      FROM usage u      LEFT JOIN accounts a ON u.account_id = a.id      LEFT JOIN combos c ON u.combo_id = c.id ";
+
+fn query_detail_one(
+    conn: &Connection,
+    clause: &str,
+    param: impl rusqlite::ToSql,
+) -> Result<Option<UsageDetailRow>> {
+    let sql = format!("{USAGE_DETAIL_SELECT}{clause}");
     let mut stmt = conn
-        .prepare(
-            "SELECT u.id, u.request_id, u.trace_id, u.attempt, u.provider_id, u.account_id, \
-                    u.combo_id, u.combo_target_id, u.model_row_id, u.upstream_model_id, \
-                    u.prompt_tokens, u.completion_tokens, u.connect_ms, u.ttft_ms, \
-                    u.total_ms, u.tokens_per_sec, u.status_code, u.error_msg, \
-                    u.error_msg_redacted, u.race_total, u.race_attempts, u.race_lost, \
-                    u.api_key_id, u.created_at, u.is_streaming, u.stream_complete, \
-                    u.request_body_json, u.response_body_json, u.request_headers, \
-                    u.response_headers, u.error_message, u.client_response, \
-                    u.prompt_tokens_estimated, u.completion_tokens_estimated, \
-                    u.endpoint_kind, u.proxy_url, u.proxy_status, u.is_proxy_rotated, \
-                    u.pii_redacted, u.audio_ms, a.label, c.name, \
-                    u.charged_units, u.credits_debited, u.cost_usd \
-             FROM usage u \
-             LEFT JOIN accounts a ON u.account_id = a.id \
-             LEFT JOIN combos c ON u.combo_id = c.id \
-             WHERE u.id = ?1",
-        )
+        .prepare(&sql)
         .map_err(openproxy_db::error::map_db_error)?;
 
-    let row = stmt
-        .query_row(params![id], row_to_usage_detail)
+    stmt.query_row(params![param], row_to_usage_detail)
         .optional()
-        .map_err(openproxy_db::error::map_db_error)?;
+        .map_err(openproxy_db::error::map_db_error)
+}
 
-    Ok(row)
+pub fn detail_by_id(conn: &Connection, id: i64) -> Result<Option<UsageDetailRow>> {
+    query_detail_one(conn, "WHERE u.id = ?1", id)
 }
 
 pub fn detail_by_trace_id(conn: &Connection, trace_id: &str) -> Result<Option<UsageDetailRow>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT u.id, u.request_id, u.trace_id, u.attempt, u.provider_id, u.account_id, \
-                    u.combo_id, u.combo_target_id, u.model_row_id, u.upstream_model_id, \
-                    u.prompt_tokens, u.completion_tokens, u.connect_ms, u.ttft_ms, \
-                    u.total_ms, u.tokens_per_sec, u.status_code, u.error_msg, \
-                    u.error_msg_redacted, u.race_total, u.race_attempts, u.race_lost, \
-                    u.api_key_id, u.created_at, u.is_streaming, u.stream_complete, \
-                    u.request_body_json, u.response_body_json, u.request_headers, \
-                    u.response_headers, u.error_message, u.client_response, \
-                    u.prompt_tokens_estimated, u.completion_tokens_estimated, \
-                    u.endpoint_kind, u.proxy_url, u.proxy_status, u.is_proxy_rotated, \
-                    u.pii_redacted, u.audio_ms, a.label, c.name, \
-                    u.charged_units, u.credits_debited, u.cost_usd \
-             FROM usage u \
-             LEFT JOIN accounts a ON u.account_id = a.id \
-             LEFT JOIN combos c ON u.combo_id = c.id \
-             WHERE u.trace_id = ?1 \
-             ORDER BY u.client_response DESC, u.id DESC \
-             LIMIT 1",
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    let row = stmt
-        .query_row(params![trace_id], row_to_usage_detail)
-        .optional()
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    Ok(row)
+    query_detail_one(
+        conn,
+        "WHERE u.trace_id = ?1 ORDER BY u.client_response DESC, u.id DESC LIMIT 1",
+        trace_id,
+    )
 }
 
 pub fn prune_expired_recording_bodies(conn: &Connection, ttl_secs: i64) -> Result<usize> {

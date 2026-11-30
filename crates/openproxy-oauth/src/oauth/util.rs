@@ -148,6 +148,92 @@ pub fn parse_oauth_callback_input(input: &str) -> (String, Option<String>) {
     }
 }
 
+/// Default timeout for acquiring the shared SQLite writer lock in OAuth hooks.
+pub const DEFAULT_WRITER_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Decrypt an account's OAuth access token on the blocking pool via `db_pool.spawn_read`.
+pub async fn decrypt_access_token_async(
+    db_pool: &std::sync::Arc<openproxy_db::DbPool>,
+    account_id: crate::ids::AccountId,
+    master_key: &openproxy_db::secrets::MasterKey,
+) -> Result<String> {
+    let key = master_key.clone();
+    db_pool
+        .spawn_read(move |conn| crate::accounts::decrypt_access_token(conn, account_id, &key))
+        .await
+}
+
+/// Run a synchronous SQLite write closure on the blocking pool, acquiring the
+/// shared writer connection with a bounded timeout.
+pub async fn with_writer_timeout<F, T>(
+    db_pool: &std::sync::Arc<openproxy_db::DbPool>,
+    timeout: std::time::Duration,
+    context: &'static str,
+    f: F,
+) -> Result<T>
+where
+    F: FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let pool = std::sync::Arc::clone(db_pool);
+    tokio::task::spawn_blocking(move || {
+        let conn = pool.try_writer_for(timeout).ok_or_else(|| {
+            CoreError::Internal(format!(
+                "{context}: writer lock not acquired within {timeout:?}"
+            ))
+        })?;
+        f(&conn)
+    })
+    .await
+    .map_err(|e| CoreError::Internal(format!("{context} join error: {e}")))?
+}
+
+/// Build an `UpstreamRequest` POSTing `application/x-www-form-urlencoded` params.
+pub fn post_form_request(
+    url: impl Into<String>,
+    params: &[(&str, &str)],
+) -> openproxy_adapters::upstream::UpstreamRequest {
+    let body = crate::oauth::generic::urlencoded_body(params);
+    let mut req = openproxy_adapters::upstream::UpstreamRequest::post_json(url, body);
+    req.headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    req
+}
+
+/// Classify RFC 8628 HTTP 400/428 device-token poll responses.
+///
+/// Returns `Some(Ok(None))` for `authorization_pending` / `slow_down` (or bare
+/// HTTP 428), `Some(Err(CoreError::Validation(..)))` for terminal
+/// `access_denied` / `expired_token`, and `None` for all other responses so
+/// callers fall through to `check_oauth_status` and token parsing.
+pub fn classify_rfc8628_poll_response(
+    status: http::StatusCode,
+    body: &[u8],
+    provider_label: &str,
+) -> Option<Result<Option<TokenResponse>>> {
+    let code = status.as_u16();
+    if code != 400 && code != 428 {
+        return None;
+    }
+    if let Ok(err_json) = serde_json::from_slice::<serde_json::Value>(body) {
+        let error = err_json.get("error").and_then(serde_json::Value::as_str);
+        if matches!(error, Some("authorization_pending" | "slow_down")) {
+            return Some(Ok(None));
+        }
+        if let Some(err_code @ ("access_denied" | "expired_token")) = error {
+            return Some(Err(CoreError::Validation(format!(
+                "{provider_label} device authorization {err_code}"
+            ))));
+        }
+    }
+    if code == 428 {
+        return Some(Ok(None));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

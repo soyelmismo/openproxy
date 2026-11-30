@@ -100,7 +100,7 @@ pub async fn execute_image_edit(
         circuit_breaker,
         master_key,
     };
-    execute_image_multipart(&ctx, body, ImageMultipartKind::Edit, api_key_id).await
+    execute_image_multipart(ctx, body, ImageMultipartKind::Edit, api_key_id).await
 }
 
 pub async fn execute_image_variation(
@@ -119,5 +119,5 @@ pub async fn execute_image_variation(
         circuit_breaker,
         master_key,
     };
-    execute_image_multipart(&ctx, body, ImageMultipartKind::Variation, api_key_id).await
+    execute_image_multipart(ctx, body, ImageMultipartKind::Variation, api_key_id).await
 }

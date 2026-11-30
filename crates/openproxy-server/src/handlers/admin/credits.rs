@@ -67,6 +67,63 @@ fn core_err(
     err(status, code, &sanitized)
 }
 
+fn json_or_err<T: serde::Serialize>(
+    res: openproxy_types::Result<T>,
+    op: &'static str,
+    status: StatusCode,
+    code: &str,
+) -> Response {
+    match res {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => core_err(op, status, code, e),
+    }
+}
+
+fn ok_json_or_err(
+    res: openproxy_types::Result<()>,
+    op: &'static str,
+    status: StatusCode,
+    code: &str,
+) -> Response {
+    json_or_err(res.map(|()| json!({"ok": true})), op, status, code)
+}
+
+#[derive(Debug, Deserialize)]
+struct BoolToggleRequest {
+    enabled: bool,
+}
+
+async fn load_bool_toggle(
+    state: &AppState,
+    load: fn(&rusqlite::Connection) -> openproxy_types::Result<Option<bool>>,
+) -> Response {
+    let enabled = state
+        .db_pool()
+        .spawn_read(move |r| load(r).map(|v| v.unwrap_or(true)))
+        .await
+        .unwrap_or(true);
+    Json(json!({ "enabled": enabled })).into_response()
+}
+
+async fn save_bool_toggle(
+    state: &AppState,
+    enabled: bool,
+    save: fn(&rusqlite::Connection, bool, i64) -> openproxy_types::Result<()>,
+    op: &'static str,
+    err_code: &str,
+) -> Response {
+    let res = state
+        .db_pool()
+        .spawn_write(move |w| save(w, enabled, 0))
+        .await;
+    json_or_err(
+        res.map(|()| json!({ "enabled": enabled })),
+        op,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        err_code,
+    )
+}
+
 /// Session key of the caller: the admin identity's key, or `?key_id=` for
 /// an operator acting on someone else's key.
 ///
@@ -104,33 +161,27 @@ async fn quota_status(
         .db_pool()
         .spawn_read(move |w| openproxy_core::api_key_quotas::status(w, kid))
         .await;
-    match res {
-        Ok(s) => Json(s).into_response(),
-        Err(e) => core_err(
-            "quota_status",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "quota_status_failed",
-            e,
-        ),
-    }
+    json_or_err(
+        res,
+        "quota_status",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "quota_status_failed",
+    )
 }
 
 // ── tier presets (the access contract packages point at) ────────────
 
 async fn list_tiers(State(state): State<AppState>) -> Response {
-    match state
+    let res = state
         .db_pool()
         .spawn_read(openproxy_core::credits::tiers::list)
-        .await
-    {
-        Ok(rows) => Json(rows).into_response(),
-        Err(e) => core_err(
-            "list_tiers",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "tiers_failed",
-            e,
-        ),
-    }
+        .await;
+    json_or_err(
+        res,
+        "list_tiers",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "tiers_failed",
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,21 +328,15 @@ async fn update_tier(
             Ok(())
         })
         .await;
-    match res {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => core_err("update_tier", StatusCode::BAD_REQUEST, "tier_failed", e),
-    }
+    ok_json_or_err(res, "update_tier", StatusCode::BAD_REQUEST, "tier_failed")
 }
 
 async fn delete_tier(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    match state
+    let res = state
         .db_pool()
         .spawn_write(move |w| openproxy_core::credits::tiers::delete(w, id))
-        .await
-    {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => core_err("delete_tier", StatusCode::BAD_REQUEST, "tier_failed", e),
-    }
+        .await;
+    ok_json_or_err(res, "delete_tier", StatusCode::BAD_REQUEST, "tier_failed")
 }
 
 /// The full order ledger for the admin: every checkout, its status, exact
@@ -390,15 +435,12 @@ async fn list_orders(
             Ok(json!({ "orders": rows, "total": total }))
         })
         .await;
-    match res {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => core_err(
-            "list_orders",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "orders_failed",
-            e,
-        ),
-    }
+    json_or_err(
+        res,
+        "list_orders",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "orders_failed",
+    )
 }
 
 /// Every model and combo the tier editor can allowlist: all of them, active
@@ -452,78 +494,59 @@ async fn admin_catalog(State(state): State<AppState>) -> Response {
             Ok(json!({ "models": models, "combos": combos }))
         })
         .await;
-    match res {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => core_err(
-            "admin_catalog",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "catalog_failed",
-            e,
-        ),
-    }
+    json_or_err(
+        res,
+        "admin_catalog",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "catalog_failed",
+    )
 }
 
 // ── gateway master switch ───────────────────────────────────────────
 
 async fn gateway_status(State(state): State<AppState>) -> Response {
-    let enabled = state
-        .db_pool()
-        .spawn_read(|r| {
-            openproxy_db::app_config::load_credits_gateway_enabled_from_db(r)
-                .map(|v| v.unwrap_or(true))
-        })
-        .await
-        .unwrap_or(true);
-    Json(json!({ "enabled": enabled })).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-struct GatewayToggleRequest {
-    enabled: bool,
+    load_bool_toggle(
+        &state,
+        openproxy_db::app_config::load_credits_gateway_enabled_from_db,
+    )
+    .await
 }
 
 async fn set_gateway(
     State(state): State<AppState>,
-    Json(req): Json<GatewayToggleRequest>,
+    Json(req): Json<BoolToggleRequest>,
 ) -> Response {
-    let res = state
-        .db_pool()
-        .spawn_write(move |w| {
-            openproxy_db::app_config::save_credits_gateway_enabled_to_db(w, req.enabled, 0)
-        })
-        .await;
-    match res {
-        Ok(()) => Json(json!({ "enabled": req.enabled })).into_response(),
-        Err(e) => core_err(
-            "set_gateway",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "gateway_failed",
-            e,
-        ),
-    }
+    save_bool_toggle(
+        &state,
+        req.enabled,
+        openproxy_db::app_config::save_credits_gateway_enabled_to_db,
+        "set_gateway",
+        "gateway_failed",
+    )
+    .await
 }
 
 // ── registration quota ("registrados / máximo") ─────────────────────
 
 async fn registration_quota(State(state): State<AppState>) -> Response {
-    let res = state.db_pool().spawn_read(|r| {
-        let registered = openproxy_db::credits_ledger::count_customer_keys(r)?;
-        let max = openproxy_db::app_config::load_credits_registration_quota_from_db(r)?;
-        Ok::<_, openproxy_types::CoreError>(json!({
-            "registered": registered,
-            // None/<=0 = unlimited; the dashboard renders that as "sin límite".
-            "max": max.filter(|m| *m > 0),
-        }))
-    });
-    match res.await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => core_err(
-            "registration_quota",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "registration_quota_failed",
-            e,
-        ),
-    }
+    let res = state
+        .db_pool()
+        .spawn_read(|r| {
+            let registered = openproxy_db::credits_ledger::count_customer_keys(r)?;
+            let max = openproxy_db::app_config::load_credits_registration_quota_from_db(r)?;
+            Ok::<_, openproxy_types::CoreError>(json!({
+                "registered": registered,
+                // None/<=0 = unlimited; the dashboard renders that as "sin límite".
+                "max": max.filter(|m| *m > 0),
+            }))
+        })
+        .await;
+    json_or_err(
+        res,
+        "registration_quota",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "registration_quota_failed",
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -544,55 +567,36 @@ async fn set_registration_quota(
             openproxy_db::app_config::save_credits_registration_quota_to_db(w, max, 0)
         })
         .await;
-    match res {
-        Ok(()) => Json(json!({ "max": max })).into_response(),
-        Err(e) => core_err(
-            "set_registration_quota",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "registration_quota_failed",
-            e,
-        ),
-    }
+    json_or_err(
+        res.map(|()| json!({ "max": max })),
+        "set_registration_quota",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "registration_quota_failed",
+    )
 }
 
 // ── renewals: plan purchases on existing keys ────────────────────────
 
 async fn renewals_status(State(state): State<AppState>) -> Response {
-    let enabled = state
-        .db_pool()
-        .spawn_read(|r| {
-            openproxy_db::app_config::load_credits_renewals_enabled_from_db(r)
-                .map(|v| v.unwrap_or(true))
-        })
-        .await
-        .unwrap_or(true);
-    Json(json!({ "enabled": enabled })).into_response()
-}
-
-#[derive(Debug, Deserialize)]
-struct RenewalsToggleRequest {
-    enabled: bool,
+    load_bool_toggle(
+        &state,
+        openproxy_db::app_config::load_credits_renewals_enabled_from_db,
+    )
+    .await
 }
 
 async fn set_renewals(
     State(state): State<AppState>,
-    Json(req): Json<RenewalsToggleRequest>,
+    Json(req): Json<BoolToggleRequest>,
 ) -> Response {
-    let res = state
-        .db_pool()
-        .spawn_write(move |w| {
-            openproxy_db::app_config::save_credits_renewals_enabled_to_db(w, req.enabled, 0)
-        })
-        .await;
-    match res {
-        Ok(()) => Json(json!({ "enabled": req.enabled })).into_response(),
-        Err(e) => core_err(
-            "set_renewals",
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "renewals_failed",
-            e,
-        ),
-    }
+    save_bool_toggle(
+        &state,
+        req.enabled,
+        openproxy_db::app_config::save_credits_renewals_enabled_to_db,
+        "set_renewals",
+        "renewals_failed",
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -19,17 +19,7 @@ pub trait ProviderSessionTranslator: Send + Sync {
 
 /// Replaces the value of an existing key regardless of its casing, otherwise
 /// appends a new `(key, value)` pair.
-#[inline]
-pub fn upsert_header(headers: &mut Vec<(String, String)>, key: &str, val: impl Into<String>) {
-    if let Some(pos) = headers
-        .iter()
-        .position(|(hk, _)| hk.eq_ignore_ascii_case(key))
-    {
-        headers[pos].1 = val.into();
-    } else {
-        headers.push((key.to_string(), val.into()));
-    }
-}
+pub use openproxy_adapters::spoofer::upsert_header;
 
 /// Case-insensitive lookup in a `BTreeMap`.
 #[inline]

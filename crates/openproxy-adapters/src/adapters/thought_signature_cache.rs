@@ -14,9 +14,68 @@ struct CachedSignature {
 static THOUGHT_SIGNATURE_CACHE: LazyLock<DashMap<(String, String), CachedSignature>> =
     LazyLock::new(DashMap::new);
 
+/// Sentinel signature accepted by Google's Gemini / Cloud Code backends when no
+/// real cached thought signature is available for a synthetic or unsigned turn.
+pub const SENTINEL_SIGNATURE: &str = "skip_thought_signature_validator";
+
 pub fn is_real_thought_signature(sig: &str) -> bool {
     let trimmed = sig.trim();
-    !trimmed.is_empty() && trimmed != "skip_thought_signature_validator"
+    !trimmed.is_empty() && trimmed != SENTINEL_SIGNATURE
+}
+
+/// Strict predicate used by Gemini / Antigravity translators (`>= 50` bytes and
+/// not [`SENTINEL_SIGNATURE`]).
+pub fn is_real_signature(sig: &str) -> bool {
+    sig.len() >= 50 && sig != SENTINEL_SIGNATURE
+}
+
+/// Backfill `thoughtSignature` on `functionCall` / `function_call` parts from
+/// the in-memory signature cache, falling back to [`SENTINEL_SIGNATURE`] when
+/// missing. When `strict_len` is `true`, existing signatures are validated with
+/// [`is_real_signature`] and only absent fields receive the sentinel; when
+/// `false`, [`is_real_thought_signature`] is used and blank strings also receive
+/// the sentinel.
+pub fn backfill_function_call_thought_signatures(
+    parts: &mut [serde_json::Value],
+    strict_len: bool,
+) {
+    let real_check = if strict_len {
+        is_real_signature
+    } else {
+        is_real_thought_signature
+    };
+    for part in parts {
+        let has_fc = part.get("functionCall").is_some() || part.get("function_call").is_some();
+        if !has_fc {
+            continue;
+        }
+        let has_real_sig = part
+            .get("thoughtSignature")
+            .and_then(|s| s.as_str())
+            .is_some_and(real_check);
+        if has_real_sig {
+            continue;
+        }
+        let fc_id = part
+            .get("functionCall")
+            .or_else(|| part.get("function_call"))
+            .and_then(|fc| fc.get("id"))
+            .and_then(|id| id.as_str());
+        if let Some(cached) = fc_id.and_then(get_cached_thought_signature) {
+            part["thoughtSignature"] = serde_json::json!(cached);
+        } else {
+            let needs_sentinel = if strict_len {
+                part.get("thoughtSignature").is_none()
+            } else {
+                part.get("thoughtSignature")
+                    .and_then(|s| s.as_str())
+                    .is_none_or(|s| s.trim().is_empty())
+            };
+            if needs_sentinel {
+                part["thoughtSignature"] = serde_json::json!(SENTINEL_SIGNATURE);
+            }
+        }
+    }
 }
 
 pub fn cache_thought_signature(call_id: &str, signature: &str) {

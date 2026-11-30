@@ -1,3 +1,4 @@
+import { copyWithToast } from '../../lib/clipboard.js';
 // views/providers/list.ts — dense listing for every provider based on renderDataGrid.
 // Includes status filter tabs, refresh-all header, empty state, error banner,
 // inline rename, right-click context menu, hover quick actions, and bulk delete.
@@ -449,8 +450,7 @@ export function renderProvidersGrid(): TemplateResult {
                 case 'open':
                   return onOpenProviderDetail(p.id);
                 case 'copy_id':
-                  void navigator.clipboard?.writeText(p.id);
-                  showToast(t('grid.toast.copied'));
+                  copyWithToast(p.id, t('grid.toast.copied'));
                   return;
                 case 'refresh':
                   return void refreshProvider(p.id, null);

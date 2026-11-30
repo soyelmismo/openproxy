@@ -85,20 +85,14 @@ pub async fn sync_proxifly(url: &str) -> crate::error::Result<Vec<ScrapedProxy>>
         .into_iter()
         .take(MAX_PROXIES_PER_SOURCE)
         .map(|item| {
-            let country_code = item
-                .geolocation
-                .and_then(|g| g.country)
-                .filter(|c| !c.is_empty());
-            ScrapedProxy {
-                source: "proxifly".to_string(),
-                host: item.ip,
-                port: item.port,
-                r#type: item.protocol.to_lowercase(),
-                country_code,
-                username: None,
-                password: None,
-                priority: 0,
-            }
+            ScrapedProxy::public(
+                "proxifly",
+                item.ip,
+                item.port,
+                item.protocol.to_lowercase(),
+                item.geolocation.and_then(|g| g.country),
+                0,
+            )
         })
         .collect();
     Ok(list)
@@ -202,15 +196,15 @@ pub async fn sync_proxmint(url: &str) -> crate::error::Result<Vec<ScrapedProxy>>
         .proxies
         .into_iter()
         .take(MAX_PROXIES_PER_SOURCE)
-        .map(|p| ScrapedProxy {
-            source: "proxmint".to_string(),
-            host: p.ip,
-            port: p.port,
-            r#type: p.protocol.to_lowercase(),
-            country_code: p.country.filter(|c| !c.is_empty()),
-            username: None,
-            password: None,
-            priority: 10,
+        .map(|p| {
+            ScrapedProxy::public(
+                "proxmint",
+                p.ip,
+                p.port,
+                p.protocol.to_lowercase(),
+                p.country,
+                10,
+            )
         })
         .collect();
     Ok(list)
@@ -234,15 +228,15 @@ async fn fetch_protocol_proxies(
     let list = items
         .into_iter()
         .take(MAX_PROXIES_PER_SOURCE)
-        .map(|item| ScrapedProxy {
-            source: source.to_string(),
-            host: item.ip,
-            port: item.port,
-            r#type: item.protocol.to_lowercase(),
-            country_code: item.country_code.filter(|c| !c.is_empty()),
-            username: None,
-            password: None,
-            priority: 0,
+        .map(|item| {
+            ScrapedProxy::public(
+                source,
+                item.ip,
+                item.port,
+                item.protocol.to_lowercase(),
+                item.country_code,
+                0,
+            )
         })
         .collect();
     Ok(list)
@@ -283,16 +277,14 @@ pub(super) async fn sync_public_proxy_text(
             if is_private_or_reserved(&ip) || ip.is_multicast() {
                 return None;
             }
-            Some(ScrapedProxy {
-                source: source.to_string(),
-                host: ip.to_string(),
+            Some(ScrapedProxy::public(
+                source,
+                ip.to_string(),
                 port,
-                r#type: proto.to_string(),
-                country_code: None,
-                username: None,
-                password: None,
-                priority: 0,
-            })
+                proto,
+                None,
+                0,
+            ))
         })
         .take(MAX_PROXIES_PER_SOURCE)
         .collect();
@@ -342,16 +334,14 @@ pub async fn sync_geonode(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> 
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| "http".to_string());
-            Some(ScrapedProxy {
-                source: "geonode".to_string(),
-                host: item.ip,
+            Some(ScrapedProxy::public(
+                "geonode",
+                item.ip,
                 port,
-                r#type: proto.to_lowercase(),
-                country_code: item.country.filter(|c| !c.is_empty()),
-                username: None,
-                password: None,
-                priority: 0,
-            })
+                proto.to_lowercase(),
+                item.country,
+                0,
+            ))
         })
         .take(MAX_PROXIES_PER_SOURCE)
         .collect();
@@ -385,16 +375,14 @@ pub async fn sync_vakhov(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
         .into_iter()
         .filter_map(|item| {
             let port = parse_vakhov_port(&item.port)?;
-            Some(ScrapedProxy {
-                source: "vakhov".to_string(),
-                host: item.ip,
+            Some(ScrapedProxy::public(
+                "vakhov",
+                item.ip,
                 port,
-                r#type: "http".to_string(),
-                country_code: item.country_code.filter(|c| !c.is_empty()),
-                username: None,
-                password: None,
-                priority: 0,
-            })
+                "http",
+                item.country_code,
+                0,
+            ))
         })
         .take(MAX_PROXIES_PER_SOURCE)
         .collect();
@@ -416,16 +404,14 @@ pub async fn sync_gproxynet(url: &str) -> crate::error::Result<Vec<ScrapedProxy>
         .filter_map(|item| {
             let (host, port) = parse_proxy_host_port(&item.proxy)?;
             let proto = item.protocol.unwrap_or_else(|| "http".to_string());
-            Some(ScrapedProxy {
-                source: "gproxynet".to_string(),
+            Some(ScrapedProxy::public(
+                "gproxynet",
                 host,
                 port,
-                r#type: proto.to_lowercase(),
-                country_code: item.country.filter(|c| !c.is_empty()),
-                username: None,
-                password: None,
-                priority: 0,
-            })
+                proto.to_lowercase(),
+                item.country,
+                0,
+            ))
         })
         .take(MAX_PROXIES_PER_SOURCE)
         .collect();

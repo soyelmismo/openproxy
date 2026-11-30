@@ -202,27 +202,20 @@ impl GenericOAuthProvider {
         purpose: &str,
         params: &[(&str, &str)],
     ) -> Result<TokenResponse> {
-        let body = match self.spec.request_encoding {
-            OAuthRequestEncoding::FormUrlEncoded => urlencoded_body(params),
-            OAuthRequestEncoding::Json => json_body(params)?,
-        };
-
         let token_url = self.resolved_token_url();
-        let mut req = UpstreamRequest::post_json(&token_url, body);
-        match self.spec.request_encoding {
+        let mut req = match self.spec.request_encoding {
             OAuthRequestEncoding::FormUrlEncoded => {
-                req.headers.insert(
-                    http::header::CONTENT_TYPE,
-                    http::HeaderValue::from_static("application/x-www-form-urlencoded"),
-                );
+                crate::oauth::util::post_form_request(&token_url, params)
             }
             OAuthRequestEncoding::Json => {
+                let mut req = UpstreamRequest::post_json(&token_url, json_body(params)?);
                 req.headers.insert(
                     http::header::CONTENT_TYPE,
                     http::HeaderValue::from_static("application/json"),
                 );
+                req
             }
-        }
+        };
         if let Some(user_agent) = self.spec.user_agent
             && let Ok(value) = http::HeaderValue::from_str(&user_agent())
         {
@@ -361,17 +354,12 @@ impl OAuthProvider for GenericOAuthProvider {
             params.push(("client_secret", secret.as_str()));
         }
 
-        let body = match self.spec.request_encoding {
-            OAuthRequestEncoding::FormUrlEncoded => urlencoded_body(&params),
-            OAuthRequestEncoding::Json => json_body(&params)?,
+        let req = match self.spec.request_encoding {
+            OAuthRequestEncoding::FormUrlEncoded => {
+                crate::oauth::util::post_form_request(url, &params)
+            }
+            OAuthRequestEncoding::Json => UpstreamRequest::post_json(url, json_body(&params)?),
         };
-        let mut req = UpstreamRequest::post_json(url, body);
-        if let OAuthRequestEncoding::FormUrlEncoded = self.spec.request_encoding {
-            req.headers.insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("application/x-www-form-urlencoded"),
-            );
-        }
         let body =
             call_oauth_endpoint(upstream_client, &self.spec, req, "device authorization").await?;
         serde_json::from_slice::<DeviceAuthorizationResponse>(&body)
@@ -405,8 +393,17 @@ impl OAuthProvider for GenericOAuthProvider {
             .await
         {
             Ok(token) => Ok(Some(token)),
-            Err(CoreError::UpstreamError { status, .. }) if status == 400 || status == 428 => {
-                Ok(None)
+            Err(CoreError::UpstreamError {
+                status, ref body, ..
+            }) if status == 400 || status == 428 => {
+                let status_code =
+                    http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_REQUEST);
+                crate::oauth::util::classify_rfc8628_poll_response(
+                    status_code,
+                    body.as_bytes(),
+                    self.spec.id,
+                )
+                .unwrap_or(Ok(None))
             }
             Err(e) => Err(e),
         }

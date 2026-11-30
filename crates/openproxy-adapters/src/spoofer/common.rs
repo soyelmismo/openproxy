@@ -271,3 +271,9 @@ where
     overrides.apply_to_list(&mut list);
     list
 }
+
+/// Read a non-empty, trimmed-non-blank environment variable value.
+#[must_use]
+pub fn safe_env_value(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}

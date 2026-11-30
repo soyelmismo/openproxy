@@ -51,6 +51,51 @@ pub fn extract_responses_cached_tokens(usage_val: &Value) -> Option<u32> {
     chosen.and_then(|count| u32::try_from(count).ok())
 }
 
+/// Extracts an [`OpenAIUsage`] from a Responses API payload (`usage` or `response.usage`).
+/// When `synthesize_total` is `true`, an omitted `total_tokens` is derived as
+/// `prompt_tokens.saturating_add(completion_tokens)`; when `false` (streaming),
+/// an omitted total remains `0` so the fold keeps only observed fields.
+pub(crate) fn extract_responses_usage(val: &Value, synthesize_total: bool) -> Option<OpenAIUsage> {
+    let u = val
+        .get("usage")
+        .or_else(|| val.get("response").and_then(|r| r.get("usage")))?;
+    let prompt_tokens = u
+        .get("input_tokens")
+        .or_else(|| u.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let completion_tokens = u
+        .get("output_tokens")
+        .or_else(|| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let total_tokens = u
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or_else(|| {
+            if synthesize_total {
+                prompt_tokens.saturating_add(completion_tokens)
+            } else {
+                0
+            }
+        });
+
+    let cached_tokens = extract_responses_cached_tokens(u);
+    let prompt_tokens_details = cached_tokens.map(|cached| openproxy_types::PromptTokensDetails {
+        cached_tokens: Some(cached),
+    });
+
+    Some(OpenAIUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        prompt_tokens_details,
+    })
+}
+
 pub fn responses_to_openai(val: &Value, fallback_model: &str) -> Result<OpenAIResponse> {
     if let Some(error) = val.get("error")
         && !error.is_null()
@@ -183,42 +228,7 @@ pub fn responses_to_openai(val: &Value, fallback_model: &str) -> Result<OpenAIRe
         Some("stop".to_string())
     };
 
-    let usage = val
-        .get("usage")
-        .or_else(|| val.get("response").and_then(|r| r.get("usage")))
-        .map(|u| {
-            let prompt_tokens = u
-                .get("input_tokens")
-                .or_else(|| u.get("prompt_tokens"))
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(0);
-            let completion_tokens = u
-                .get("output_tokens")
-                .or_else(|| u.get("completion_tokens"))
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(0);
-            let total_tokens = u
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
-
-            let cached_tokens = extract_responses_cached_tokens(u);
-
-            let prompt_tokens_details =
-                cached_tokens.map(|cached| openproxy_types::PromptTokensDetails {
-                    cached_tokens: Some(cached),
-                });
-
-            OpenAIUsage {
-                prompt_tokens,
-                completion_tokens,
-                total_tokens,
-                prompt_tokens_details,
-            }
-        });
+    let usage = extract_responses_usage(val, true);
 
     let tool_calls_opt = if tool_calls.is_empty() {
         None

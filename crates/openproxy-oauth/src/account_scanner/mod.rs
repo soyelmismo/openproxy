@@ -303,3 +303,47 @@ pub(crate) fn read_regular_file_bounded(
     }
     Ok(buf)
 }
+
+/// Reads and parses a bounded regular JSON file (refusing symlinks via
+/// [`read_regular_file_bounded`]). Returns `None` on `NotFound`, or logs a
+/// warning and returns `None` on I/O or JSON parse errors.
+pub(crate) fn read_json_file_bounded(
+    path: &std::path::Path,
+    max_bytes: u64,
+    context: &str,
+) -> Option<serde_json::Value> {
+    let bytes = match read_regular_file_bounded(path, max_bytes) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "account_scanner: cannot read {context}"
+            );
+            return None;
+        }
+    };
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "account_scanner: {context} JSON parse failed"
+            );
+            None
+        }
+    }
+}
+
+/// Parse an optional RFC 3339 expiry string to Unix epoch milliseconds,
+/// falling back to `now + 1h` when absent or unparseable.
+pub(crate) fn rfc3339_to_expiry_ms_or_default(expires_at: Option<&str>) -> i64 {
+    expires_at
+        .and_then(|exp| chrono::DateTime::parse_from_rfc3339(exp).ok())
+        .map_or_else(
+            || (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
+            |dt| dt.timestamp_millis(),
+        )
+}

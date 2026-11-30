@@ -14,84 +14,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ADMISSION_METRICS: Mutex<StageMetrics> = Mutex::new(StageMetrics::new());
 static REPLAY_METRICS: Mutex<StageMetrics> = Mutex::new(StageMetrics::new());
 
-const NUM_LOG2_BUCKETS: usize = 32;
-
 /// Bounded log2 histogram for non-negative values (counts or microseconds).
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct Histogram {
-    pub count: u64,
-    pub sum: u64,
-    pub min: Option<u64>,
-    pub max: Option<u64>,
-    /// Buckets where index `i` (0..=31) covers `[2^i, 2^(i+1) - 1]`, with bucket 0 covering `[0, 1]`.
-    pub buckets: [u64; NUM_LOG2_BUCKETS],
-}
-
-impl Default for Histogram {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            sum: 0,
-            min: None,
-            max: None,
-            buckets: [0; NUM_LOG2_BUCKETS],
-        }
-    }
-}
-
-impl Histogram {
-    pub const fn new() -> Self {
-        Self {
-            count: 0,
-            sum: 0,
-            min: None,
-            max: None,
-            buckets: [0; NUM_LOG2_BUCKETS],
-        }
-    }
-
-    #[inline]
-    fn bucket_index(val: u64) -> usize {
-        if val == 0 {
-            0
-        } else {
-            let log = 63 - val.leading_zeros() as usize;
-            log.min(NUM_LOG2_BUCKETS - 1)
-        }
-    }
-
-    pub fn record(&mut self, val: u64) {
-        self.count = self.count.saturating_add(1);
-        self.sum = self.sum.saturating_add(val);
-        self.min = Some(self.min.map_or(val, |m| m.min(val)));
-        self.max = Some(self.max.map_or(val, |m| m.max(val)));
-        let idx = Self::bucket_index(val);
-        self.buckets[idx] = self.buckets[idx].saturating_add(1);
-    }
-
-    /// Estimated upper bound for percentile `p` (e.g. 0.95 for p95).
-    pub fn quantile_upper_bound(&self, p: f64) -> u64 {
-        if self.count == 0 {
-            return 0;
-        }
-        let target_rank = ((self.count as f64) * p).ceil() as u64;
-        let mut accumulated = 0u64;
-        for (i, &bucket_count) in self.buckets.iter().enumerate() {
-            accumulated = accumulated.saturating_add(bucket_count);
-            if accumulated >= target_rank {
-                if i == NUM_LOG2_BUCKETS - 1 {
-                    return self.max.unwrap_or(0);
-                }
-                return (1u64 << (i + 1)).saturating_sub(1);
-            }
-        }
-        self.max.unwrap_or(0)
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-}
+pub use openproxy_types::Log2Histogram as Histogram;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StageMetrics {

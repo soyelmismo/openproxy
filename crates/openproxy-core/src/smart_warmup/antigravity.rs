@@ -1,11 +1,9 @@
-use super::common::format_account_desc;
+use super::common::{execute_warmup_ping, format_account_desc};
 use super::traits::{WarmupAccountContext, WarmupStrategy, is_future_reset};
 use crate::accounts::{self, Account};
 use crate::error::Result;
 use crate::ids::ProviderId;
-use openproxy_adapters::upstream::{
-    CancellationToken, TimeoutProfile, UpstreamClient, UpstreamRequest,
-};
+use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use openproxy_db::secrets::MasterKey;
 use openproxy_types::{AccountQuota, OpenAIMessage, OpenAIRequest};
 use std::sync::Arc;
@@ -259,58 +257,8 @@ impl WarmupStrategy for AntigravityWarmupStrategy {
                 None,
             );
 
-            let cancel = CancellationToken::new();
-            match upstream
-                .call(req, TimeoutProfile::ModelDiscovery, cancel)
-                .await
-            {
-                Ok(resp) => {
-                    let status = resp.status;
-                    let body = resp.collect().await.unwrap_or_default();
-                    if status.is_success() {
-                        return true;
-                    }
-                    let body_str = String::from_utf8_lossy(&body);
-                    let snippet = if body_str.len() > 200 {
-                        let boundary = body_str
-                            .char_indices()
-                            .map(|(i, _)| i)
-                            .take_while(|&i| i <= 200)
-                            .last()
-                            .unwrap_or(0);
-                        &body_str[..boundary]
-                    } else {
-                        &body_str
-                    };
-                    tracing::warn!(
-                        provider = "antigravity",
-                        account_id = account.account_id,
-                        model = %model,
-                        status = %status,
-                        endpoint = %url,
-                        response = %snippet,
-                        "[SmartWarmup] Ping failed with status {} on '{}' for model '{}' on account {}: {}",
-                        status,
-                        url,
-                        model,
-                        account.account_desc,
-                        snippet
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = "antigravity",
-                        account_id = account.account_id,
-                        model = %model,
-                        endpoint = %url,
-                        error = %e,
-                        "[SmartWarmup] Ping request failed on '{}' for model '{}' on account {}: {}",
-                        url,
-                        model,
-                        account.account_desc,
-                        e
-                    );
-                }
+            if execute_warmup_ping(upstream, req, account, "antigravity", model).await {
+                return true;
             }
         }
 

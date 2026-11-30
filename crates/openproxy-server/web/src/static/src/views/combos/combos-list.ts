@@ -1,3 +1,4 @@
+import { copyWithToast } from "../../lib/clipboard.js";
 // views/combos/combos-list.ts — dense listing primitive for combos view.
 //
 // Powered by renderDataGrid: one line per row (32px), elastic name column with min,
@@ -314,8 +315,7 @@ export function renderCombosList(): TemplateResult {
                     void cloneCombo(c.id, c.name);
                     return;
                   case "copy_name":
-                    void navigator.clipboard?.writeText(c.name);
-                    showToast(t("grid.toast.copied") || "Copied to clipboard");
+                    copyWithToast(c.name, t("grid.toast.copied") || "Copied to clipboard");
                     return;
                   case "delete":
                     void deleteCombo(c.id);

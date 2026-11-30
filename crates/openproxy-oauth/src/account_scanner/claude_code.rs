@@ -42,24 +42,11 @@ pub fn scan_claude_code_cli() -> Option<DiscoveredAccount> {
     let config_dir = claude_config_dir()?;
     let creds_path = config_dir.join(".credentials.json");
 
-    let bytes = match std::fs::read(&creds_path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            tracing::warn!(path = %creds_path.display(), error = %e,
-                "account_scanner: cannot read claude credentials file");
-            return None;
-        }
-    };
-
-    let v: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(path = %creds_path.display(), error = %e,
-                "account_scanner: claude credentials JSON parse failed");
-            return None;
-        }
-    };
+    let v = super::read_json_file_bounded(
+        &creds_path,
+        super::MAX_CRED_FILE_BYTES,
+        "claude credentials file",
+    )?;
 
     let oauth_obj = v.get("claudeAiOauth").unwrap_or(&v);
 
@@ -345,11 +332,12 @@ pub fn write_claude_code_credentials(
     let creds_file = config_dir.join(".credentials.json");
 
     // Read existing credentials JSON to preserve other fields
-    let mut creds_root = match std::fs::read(&creds_file) {
-        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-            .unwrap_or_else(|_| serde_json::json!({})),
-        Err(_) => serde_json::json!({}),
-    };
+    let mut creds_root = super::read_json_file_bounded(
+        &creds_file,
+        super::MAX_CRED_FILE_BYTES,
+        "claude credentials file",
+    )
+    .unwrap_or_else(|| serde_json::json!({}));
 
     if !creds_root.is_object() {
         creds_root = serde_json::json!({});
@@ -376,13 +364,7 @@ pub fn write_claude_code_credentials(
         .or(existing_tier)
         .unwrap_or_else(|| "default_claude_ai".to_string());
 
-    let expiry_ms = opts
-        .expires_at
-        .and_then(|exp| chrono::DateTime::parse_from_rfc3339(exp).ok())
-        .map_or_else(
-            || (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
-            |dt| dt.timestamp_millis(),
-        );
+    let expiry_ms = super::rfc3339_to_expiry_ms_or_default(opts.expires_at);
 
     let claude_ai_oauth = serde_json::json!({
         "accessToken": opts.access_token,

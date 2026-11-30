@@ -417,28 +417,12 @@ impl UpstreamDispatcher {
                 && body_str.contains("RESOURCE_EXHAUSTED")
                 && let Some(aid) = target.account_id
             {
-                let model_id = dctx.model.model_id.clone();
-                let conn_clone = Arc::clone(&self.conn);
-                let handle = tokio::task::spawn_blocking(move || {
-                    let conn = conn_clone.lock();
-                    let until = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
-                    if let Err(e) = openproxy_db::live_limited::mark_limited(
-                        &conn,
-                        aid,
-                        &model_id,
-                        &until,
-                        "RESOURCE_EXHAUSTED",
-                    ) {
-                        tracing::warn!(
-                            account_id = aid.0,
-                            model = %model_id.as_str(),
-                            error = %e,
-                            "failed to mark live_limited_models"
-                        );
-                    }
-                });
-                // Drop explícito del JoinHandle (AGENTS.md §4.3).
-                std::mem::drop(handle);
+                crate::stages::target_breaker::mark_live_limited_async(
+                    Arc::clone(&self.conn),
+                    aid,
+                    &dctx.model.model_id,
+                    "RESOURCE_EXHAUSTED",
+                );
             }
             CoreError::RateLimited {
                 provider: target.provider_id.to_string(),

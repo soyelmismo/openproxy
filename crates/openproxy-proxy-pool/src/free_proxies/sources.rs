@@ -2,6 +2,7 @@
 
 use super::builtin::BuiltinProxySourceDef;
 use super::models::{CreateProxySourceInput, ProxySource, UpdateProxySourceInput};
+use openproxy_db::error::map_db_error;
 use rusqlite::Connection;
 
 pub fn resolve_scraped_sources<'a>(is_builtin: bool, id: &str, name: &'a str) -> Vec<&'a str> {
@@ -32,10 +33,7 @@ fn fetch_proxy_source_stats(
 ) -> crate::error::Result<std::collections::HashMap<String, Vec<(String, i64)>>> {
     let mut stats_stmt = conn
         .prepare("SELECT source, status, COUNT(*) FROM free_proxies GROUP BY source, status")
-        .map_err(|e| crate::error::CoreError::Database {
-            message: e.to_string(),
-            source: Some(std::sync::Arc::new(e)),
-        })?;
+        .map_err(map_db_error)?;
     let mut stats = std::collections::HashMap::new();
     let stats_rows = stats_stmt
         .query_map([], |row| {
@@ -45,10 +43,7 @@ fn fetch_proxy_source_stats(
                 row.get::<_, i64>(2)?,
             ))
         })
-        .map_err(|e| crate::error::CoreError::Database {
-            message: e.to_string(),
-            source: Some(std::sync::Arc::new(e)),
-        })?;
+        .map_err(map_db_error)?;
     for row in stats_rows.flatten() {
         stats
             .entry(row.0)
@@ -80,25 +75,16 @@ fn apply_source_stats(
 pub fn list_proxy_sources(conn: &Connection) -> crate::error::Result<Vec<ProxySource>> {
     let mut stmt = conn
         .prepare("SELECT id, name, url, priority, active, is_builtin, created_at, updated_at FROM proxy_sources ORDER BY priority DESC, name ASC")
-        .map_err(|e| crate::error::CoreError::Database {
-            message: e.to_string(),
-            source: Some(std::sync::Arc::new(e)),
-        })?;
+        .map_err(map_db_error)?;
 
     let stats = fetch_proxy_source_stats(conn)?;
-    let rows =
-        stmt.query_map([], row_to_proxy_source)
-            .map_err(|e| crate::error::CoreError::Database {
-                message: e.to_string(),
-                source: Some(std::sync::Arc::new(e)),
-            })?;
+    let rows = stmt
+        .query_map([], row_to_proxy_source)
+        .map_err(map_db_error)?;
 
     let mut result = Vec::new();
     for row_res in rows {
-        let mut r = row_res.map_err(|e| crate::error::CoreError::Database {
-            message: e.to_string(),
-            source: Some(std::sync::Arc::new(e)),
-        })?;
+        let mut r = row_res.map_err(map_db_error)?;
         apply_source_stats(&mut r, &stats);
         result.push(r);
     }
@@ -109,18 +95,12 @@ pub fn get_proxy_source(conn: &Connection, id: &str) -> crate::error::Result<Opt
     use rusqlite::OptionalExtension;
     let mut stmt = conn
         .prepare("SELECT id, name, url, priority, active, is_builtin, created_at, updated_at FROM proxy_sources WHERE id = ?1")
-        .map_err(|e| crate::error::CoreError::Database {
-            message: e.to_string(),
-            source: Some(std::sync::Arc::new(e)),
-        })?;
+        .map_err(map_db_error)?;
 
     let res = stmt
         .query_row(rusqlite::params![id], row_to_proxy_source)
         .optional()
-        .map_err(|e| crate::error::CoreError::Database {
-            message: e.to_string(),
-            source: Some(std::sync::Arc::new(e)),
-        })?;
+        .map_err(map_db_error)?;
 
     let Some(mut r) = res else {
         return Ok(None);
@@ -143,10 +123,7 @@ pub fn create_proxy_source(
         "INSERT INTO proxy_sources (id, name, url, priority, active, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         rusqlite::params![id, input.name, input.url, priority, active as i32, now, now],
     )
-    .map_err(|e| crate::error::CoreError::Database {
-        message: e.to_string(),
-        source: Some(std::sync::Arc::new(e)),
-    })?;
+    .map_err(map_db_error)?;
 
     get_proxy_source(conn, &id)?
         .ok_or_else(|| crate::error::CoreError::not_found("proxy_source", id))
@@ -166,10 +143,7 @@ pub fn purge_proxies_for_source(
                 "DELETE FROM free_proxies WHERE source = ?1",
                 rusqlite::params![s],
             )
-            .map_err(|e| crate::error::CoreError::Database {
-                message: e.to_string(),
-                source: Some(std::sync::Arc::new(e)),
-            })?;
+            .map_err(map_db_error)?;
         total_deleted += count;
     }
     Ok(total_deleted)
@@ -204,10 +178,7 @@ pub fn update_proxy_source(
         "UPDATE proxy_sources SET name = ?1, url = ?2, priority = ?3, active = ?4, updated_at = ?5 WHERE id = ?6",
         rusqlite::params![name, url, priority, active as i32, now, id],
     )
-    .map_err(|e| crate::error::CoreError::Database {
-        message: e.to_string(),
-        source: Some(std::sync::Arc::new(e)),
-    })?;
+    .map_err(map_db_error)?;
 
     if existing.active && !active {
         let _ = purge_proxies_for_source(conn, existing.is_builtin, id, &name);

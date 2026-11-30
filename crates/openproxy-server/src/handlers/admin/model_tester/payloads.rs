@@ -26,16 +26,7 @@ pub async fn load_model_for_test(
         .await
     {
         Ok(Some(mut m)) => {
-            let inferred_type =
-                openproxy_types::capabilities::infer_model_type(m.model_id.as_str());
-            let effective_type = openproxy_types::capabilities::resolve_effective_model_type(
-                &m.model_type,
-                m.custom,
-                inferred_type,
-            );
-            if m.model_type.as_ref() != effective_type {
-                m.model_type = effective_type.to_string().into_boxed_str();
-            }
+            super::super::models::normalize_effective_model_type(&mut m);
             Ok(m)
         }
         Ok(None) => Err(test_error_result(

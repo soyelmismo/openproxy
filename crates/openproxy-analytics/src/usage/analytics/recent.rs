@@ -5,119 +5,56 @@ use openproxy_types::ids::{ProviderId, UsageId};
 use openproxy_types::usage::RecentUsageRow;
 use rusqlite::{Connection, Row, params};
 
-use super::filter::{SimpleErr, UsageFlagBits, collect_rows, pack_usage_flags};
+use super::filter::{
+    UsageFlagBits, collect_rows, get_non_neg_i64, get_status_code_u16, pack_usage_flags,
+    parse_opt_json,
+};
 
 /// Map a rusqlite Row to `RecentUsageRow`. Reads columns sequentially from
 /// col_idx 0. Used by `recent()`, `recent_desc()`, and `row_for_broadcast_by_id()`.
 pub(crate) fn map_usage_row(row: &Row<'_>) -> rusqlite::Result<RecentUsageRow> {
-    let mut col_idx = 0;
-    let id: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let request_id: String = row.get(col_idx)?;
-    col_idx += 1;
-    let trace_id: String = row.get(col_idx)?;
-    col_idx += 1;
-    let provider_id: String = row.get(col_idx)?;
-    col_idx += 1;
-    let upstream_model_id: String = row.get(col_idx)?;
-    col_idx += 1;
-    let status_code: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let total_ms: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let prompt_tokens: Option<i64> = row.get(col_idx)?;
-    col_idx += 1;
-    let completion_tokens: Option<i64> = row.get(col_idx)?;
-    col_idx += 1;
-    let cost_usd: Option<f64> = row.get(col_idx)?;
-    col_idx += 1;
-    let connect_ms: Option<i64> = row.get(col_idx)?;
-    col_idx += 1;
-    let ttft_ms: Option<i64> = row.get(col_idx)?;
-    col_idx += 1;
-    let request_body_json: Option<serde_json::Value> = row
-        .get::<_, Option<String>>(col_idx)?
-        .and_then(|s| serde_json::from_str(&s).ok());
-    col_idx += 1;
-    let response_body_json: Option<serde_json::Value> = row
-        .get::<_, Option<String>>(col_idx)?
-        .and_then(|s| serde_json::from_str(&s).ok());
-    col_idx += 1;
-    let request_headers: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let response_headers: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let error_msg_redacted: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let error_msg: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let race_total: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let race_attempts: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let is_streaming: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let stream_complete: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let race_lost: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let created_at: String = row.get(col_idx)?;
-    col_idx += 1;
-    let stop_reason: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let compression_savings_pct: Option<f64> = row.get(col_idx)?;
-    col_idx += 1;
-    let compression_techniques: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let client_response: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let prompt_tokens_estimated: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let completion_tokens_estimated: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let endpoint_kind_str: String = row.get(col_idx)?;
-    col_idx += 1;
-    let proxy_url: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let proxy_status: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let is_proxy_rotated: i64 = row.get(col_idx)?;
-    col_idx += 1;
-    let cached_tokens: Option<i64> = row.get(col_idx)?;
-    col_idx += 1;
-    let pii_redacted: Option<String> = row.get(col_idx)?;
-    col_idx += 1;
-    let api_key_id: Option<i64> = row.get(col_idx)?;
-    col_idx += 1;
-    let audio_ms: Option<i64> = row.get(col_idx)?;
-    col_idx += 1;
-    let session_hash: Option<i64> = row.get(col_idx)?;
-    col_idx += 1;
+    let id: i64 = row.get(0)?;
+    let request_id: String = row.get(1)?;
+    let trace_id: String = row.get(2)?;
+    let provider_id: String = row.get(3)?;
+    let upstream_model_id: String = row.get(4)?;
+    let status_code = get_status_code_u16(row, 5)?;
+    let total_ms = get_non_neg_i64(row, 6, "total_ms")?;
+    let prompt_tokens: Option<i64> = row.get(7)?;
+    let completion_tokens: Option<i64> = row.get(8)?;
+    let cost_usd: Option<f64> = row.get(9)?;
+    let connect_ms: Option<i64> = row.get(10)?;
+    let ttft_ms: Option<i64> = row.get(11)?;
+    let request_body_json: Option<serde_json::Value> = parse_opt_json(row, 12)?;
+    let response_body_json: Option<serde_json::Value> = parse_opt_json(row, 13)?;
+    let request_headers = parse_opt_json(row, 14)?;
+    let response_headers = parse_opt_json(row, 15)?;
+    let error_msg_redacted: Option<String> = row.get(16)?;
+    let error_msg: Option<String> = row.get(17)?;
+    let race_total: i64 = row.get(18)?;
+    let race_attempts: i64 = row.get(19)?;
+    let is_streaming: i64 = row.get(20)?;
+    let stream_complete: i64 = row.get(21)?;
+    let race_lost: i64 = row.get(22)?;
+    let created_at: String = row.get(23)?;
+    let stop_reason: Option<String> = row.get(24)?;
+    let compression_savings_pct: Option<f64> = row.get(25)?;
+    let compression_techniques: Option<String> = row.get(26)?;
+    let client_response: i64 = row.get(27)?;
+    let prompt_tokens_estimated: i64 = row.get(28)?;
+    let completion_tokens_estimated: i64 = row.get(29)?;
+    let endpoint_kind_str: String = row.get(30)?;
+    let proxy_url: Option<String> = row.get(31)?;
+    let proxy_status: Option<String> = row.get(32)?;
+    let is_proxy_rotated: i64 = row.get(33)?;
+    let cached_tokens: Option<i64> = row.get(34)?;
+    let pii_redacted: Option<String> = row.get(35)?;
+    let api_key_id: Option<i64> = row.get(36)?;
+    let audio_ms: Option<i64> = row.get(37)?;
+    let session_hash: Option<i64> = row.get(38)?;
     // Durable charge evidence (see `openproxy_types::usage::ChargeState`).
-    let charged_units: Option<i64> = row.get(col_idx)?;
-    col_idx += 1;
-    let credits_debited: i64 = row.get(col_idx)?;
-
-    if !(0..=i64::from(u16::MAX)).contains(&status_code) {
-        return Err(rusqlite::Error::FromSqlConversionFailure(
-            5,
-            rusqlite::types::Type::Integer,
-            Box::new(SimpleErr(format!(
-                "status_code out of u16 range: {status_code}"
-            ))),
-        ));
-    }
-    if total_ms < 0 {
-        return Err(rusqlite::Error::FromSqlConversionFailure(
-            6,
-            rusqlite::types::Type::Integer,
-            Box::new(SimpleErr(format!(
-                "total_ms unexpectedly negative: {total_ms}"
-            ))),
-        ));
-    }
-    let request_headers = request_headers.and_then(|s| serde_json::from_str(&s).ok());
-    let response_headers = response_headers.and_then(|s| serde_json::from_str(&s).ok());
+    let charged_units: Option<i64> = row.get(39)?;
+    let credits_debited: i64 = row.get(40)?;
     let error_message = error_msg_redacted.or(error_msg);
     let prompt_tokens = prompt_tokens.and_then(|v| u32::try_from(v).ok());
     let completion_tokens = completion_tokens.and_then(|v| u32::try_from(v).ok());
@@ -140,7 +77,7 @@ pub(crate) fn map_usage_row(row: &Row<'_>) -> rusqlite::Result<RecentUsageRow> {
         trace_id,
         provider_id: ProviderId::new(provider_id),
         upstream_model_id,
-        status_code: status_code as u16,
+        status_code,
         total_ms: total_ms as u64,
         prompt_tokens,
         completion_tokens,

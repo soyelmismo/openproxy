@@ -612,5 +612,76 @@ impl DbPool {
     }
 }
 
+/// RAII guard for a SQLite `SAVEPOINT` used when [`immediate_transaction`] is
+/// invoked while `conn` is already inside an outer transaction
+/// (`!conn.is_autocommit()`). Dropping without calling [`Self::commit`] rolls
+/// back only the nested mutations while leaving the outer transaction intact.
+struct NestedSavepoint<'a> {
+    conn: &'a Connection,
+    name: String,
+    committed: bool,
+}
+
+impl<'a> NestedSavepoint<'a> {
+    fn new(conn: &'a Connection) -> openproxy_types::Result<Self> {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("openproxy_sp_{id}");
+        conn.execute_batch(&format!("SAVEPOINT {name};"))
+            .map_err(crate::error::map_db_error)?;
+        Ok(Self {
+            conn,
+            name,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> openproxy_types::Result<()> {
+        let name = &self.name;
+        self.conn
+            .execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+            .map_err(crate::error::map_db_error)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for NestedSavepoint<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let name = &self.name;
+            let _ = self.conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+        }
+    }
+}
+
+/// Execute `f` atomically on `conn`.
+///
+/// - When `conn.is_autocommit()` is true, opens an `IMMEDIATE` transaction and
+///   commits it on `Ok` (rolling back automatically on `Err` or panic).
+/// - When `conn` is already inside a caller-owned transaction, wraps `f` in a
+///   re-entrant `SAVEPOINT` so failures roll back only the nested work without
+///   aborting the outer transaction.
+pub fn immediate_transaction<T, F>(conn: &Connection, f: F) -> openproxy_types::Result<T>
+where
+    F: FnOnce(&Connection) -> openproxy_types::Result<T>,
+{
+    if conn.is_autocommit() {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(crate::error::map_db_error)?;
+        let result = f(&tx)?;
+        tx.commit().map_err(crate::error::map_db_error)?;
+        Ok(result)
+    } else {
+        let sp = NestedSavepoint::new(conn)?;
+        let result = f(conn)?;
+        sp.commit()?;
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod tests;

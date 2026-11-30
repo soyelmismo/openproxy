@@ -30,7 +30,7 @@ pub mod refresh;
 pub mod store;
 pub mod validation;
 
-pub use generic_runtime::{GenericContractRuntime, ReleaseDriverFactory};
+pub use generic_runtime::{GenericContractRuntime, ReleaseDriverFactory, StoreOnlyContractRuntime};
 
 #[cfg(feature = "upstream-hyper")]
 pub use refresh::UpstreamHttpTransport;

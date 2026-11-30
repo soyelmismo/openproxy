@@ -42,11 +42,7 @@ struct AccountBreaker {
     state: Health,
 }
 
-fn now_ms() -> u64 {
-    use std::sync::LazyLock;
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    Instant::now().duration_since(*START).as_millis() as u64
-}
+use openproxy_types::now_ms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FailureOutcome {

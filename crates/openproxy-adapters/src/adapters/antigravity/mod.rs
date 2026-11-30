@@ -378,11 +378,12 @@ impl ProviderAdapter for AntigravityAdapter {
         ))
     }
 
-    async fn fetch_quota(
+    async fn fetch_quota_with_proxy(
         &self,
         upstream_client: &Arc<UpstreamClient>,
         _: &str,
         access_token: Option<&str>,
+        _: Option<&str>,
         _: Option<&str>,
     ) -> Option<Result<openproxy_types::AccountQuota>> {
         if let Some(token) = access_token {

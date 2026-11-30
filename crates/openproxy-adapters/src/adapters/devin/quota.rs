@@ -44,9 +44,7 @@ pub struct DevinUserStatus {
     pub model_configs: Vec<DevinLiveModelRow>,
 }
 
-fn reader_str(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
+use super::protoc::reader_str;
 
 /// Percent/seconds fields arrive as varint in practice; accept fixed64
 /// doubles as well so an upstream wire-type change can't zero out the quota.
