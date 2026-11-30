@@ -254,12 +254,29 @@ impl UpstreamDispatcher {
                 .await;
         }
 
-        let is_empty_stream = state
-            .acc
-            .as_ref()
-            .is_some_and(crate::sse_accumulator::ResponseAccumulator::is_empty)
-            && state.stop_reason.is_none();
+        // Flush any buffered normalizer/PII residuals through the same meaningful-token
+        // gate before deciding whether the attempt emitted any real client tokens.
+        if !state.done_sent {
+            if let Some(residual_json) = state.normalizer.finalize() {
+                let sse_bytes = crate::sse::build_sse_frame(&residual_json);
+                let _ = state.send_gated(sink, sse_bytes).await;
+            }
+            if let Some(residual_json) = state.pii_stage.as_mut().and_then(|s| s.finalize()) {
+                let sse_bytes = crate::sse::build_sse_frame(&residual_json);
+                let _ = state.send_gated(sink, sse_bytes).await;
+            }
+        }
+
+        let no_client_tokens =
+            !matches!(sink, crate::race_sink::StreamSink::Discard) && !state.meaningful_token_sent;
+        let is_empty_stream = no_client_tokens
+            || (state
+                .acc
+                .as_ref()
+                .is_some_and(crate::sse_accumulator::ResponseAccumulator::is_empty)
+                && state.stop_reason.is_none());
         if is_empty_stream {
+            state.pre_token_buf.clear();
             let err = CoreError::UpstreamConnection(
                 "streaming response was empty (no content, no reasoning, no tool_calls) — treating as error for retry".to_string(),
             );
@@ -283,16 +300,8 @@ impl UpstreamDispatcher {
         }
 
         // A stream that ended without [DONE] still completes successfully:
-        // flush the normalizer and PII buffers, then send the terminal frame.
+        // emit the terminal frame only when meaningful tokens were delivered.
         if !state.done_sent {
-            if let Some(residual_json) = state.normalizer.finalize() {
-                let sse_bytes = crate::sse::build_sse_frame(&residual_json);
-                let _ = sink.send(sse_bytes).await;
-            }
-            if let Some(residual_json) = state.pii_stage.as_mut().and_then(|s| s.finalize()) {
-                let sse_bytes = crate::sse::build_sse_frame(&residual_json);
-                let _ = sink.send(sse_bytes).await;
-            }
             let _ = sink
                 .send(bytes::Bytes::clone(&crate::pipeline::SSE_DONE_BYTES))
                 .await;

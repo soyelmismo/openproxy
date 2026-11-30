@@ -27,10 +27,12 @@ use serde_json::Value;
 mod chunk;
 mod framing;
 mod inline_error;
+mod meaningful;
 
 pub use chunk::*;
 pub use framing::SseParser;
 pub use inline_error::{ParsedInlineError, parse_inline_sse_error};
+pub use meaningful::{sse_chunk_has_meaningful_token_for_format, sse_chunk_is_comment_only};
 
 /// Maximum bytes for one buffered SSE line (4 MiB) — guards the line buffer
 /// against unbounded allocation from malformed upstream streams.

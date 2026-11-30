@@ -10,9 +10,12 @@ impl ChunkProcessor<'_> {
         json_payload: &str,
     ) -> Option<crate::streaming::ChunkEvent> {
         let parsed = crate::sse::parse_inline_sse_error(json_payload)?;
-        let provider_name = parsed.provider.unwrap_or(ctx.target.provider_id.as_str());
+        let provider_name = parsed
+            .provider
+            .as_deref()
+            .unwrap_or(ctx.target.provider_id.as_str());
         let code = parsed.status_code;
-        let message = parsed.message;
+        let message = parsed.message.as_ref();
 
         tracing::warn!(
             combo_id = ctx.combo.id.0,
@@ -157,7 +160,7 @@ impl ChunkProcessor<'_> {
         }
 
         stream.note_content_chunk();
-        if let Err(e) = self.send_to_sink(ctx, sse_bytes).await {
+        if let Err(e) = self.state.send_gated(ctx.sink, sse_bytes).await {
             let fail_ctx = self.state.make_failure_context(ctx);
             return Ok(crate::streaming::ChunkEvent::Return(Box::new(
                 self.dispatcher.fail_on_sink_send_error(e, fail_ctx).await,

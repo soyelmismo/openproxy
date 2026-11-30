@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 #[derive(serde::Deserialize)]
 struct InlineErrorProbe<'a> {
     #[serde(borrow)]
@@ -5,7 +7,7 @@ struct InlineErrorProbe<'a> {
     #[serde(borrow)]
     error: Option<InlineErrorPayload<'a>>,
     #[serde(borrow)]
-    provider: Option<&'a str>,
+    provider: Option<Cow<'a, str>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -13,7 +15,7 @@ struct InlineErrorProbe<'a> {
 enum InlineErrorPayload<'a> {
     Obj(InlineErrorObjProbe<'a>),
     #[serde(borrow)]
-    Str(&'a str),
+    Str(Cow<'a, str>),
 }
 
 #[derive(serde::Deserialize)]
@@ -21,9 +23,9 @@ struct InlineErrorObjProbe<'a> {
     #[serde(borrow)]
     code: Option<InlineErrorCodeProbe<'a>>,
     #[serde(borrow)]
-    message: Option<&'a str>,
+    message: Option<Cow<'a, str>>,
     #[serde(borrow)]
-    r#type: Option<&'a str>,
+    r#type: Option<Cow<'a, str>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -31,20 +33,18 @@ struct InlineErrorObjProbe<'a> {
 enum InlineErrorCodeProbe<'a> {
     Num(u64),
     #[serde(borrow)]
-    Str(&'a str),
+    Str(Cow<'a, str>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedInlineError<'a> {
     pub status_code: u16,
-    pub message: &'a str,
-    pub provider: Option<&'a str>,
+    pub message: Cow<'a, str>,
+    pub provider: Option<Cow<'a, str>>,
 }
 
 pub fn parse_inline_sse_error<'a>(json_payload: &'a str) -> Option<ParsedInlineError<'a>> {
-    if !json_payload.contains("\"error\"")
-        || (json_payload.contains("\"choices\":") && !json_payload.contains("\"choices\":[]"))
-    {
+    if !json_payload.contains("\"error\"") {
         return None;
     }
 
@@ -58,10 +58,10 @@ pub fn parse_inline_sse_error<'a>(json_payload: &'a str) -> Option<ParsedInlineE
         InlineErrorPayload::Obj(obj) => {
             let msg = obj
                 .message
-                .unwrap_or("unknown upstream error in SSE stream");
+                .unwrap_or(Cow::Borrowed("unknown upstream error in SSE stream"));
             let mut resolved = match obj.code {
                 Some(InlineErrorCodeProbe::Num(n)) if (400..=599).contains(&n) => n as u16,
-                Some(InlineErrorCodeProbe::Str(s)) => {
+                Some(InlineErrorCodeProbe::Str(ref s)) => {
                     if let Ok(n) = s.parse::<u16>()
                         && (400..=599).contains(&n)
                     {
@@ -95,7 +95,7 @@ pub fn parse_inline_sse_error<'a>(json_payload: &'a str) -> Option<ParsedInlineE
             };
 
             if resolved == 502
-                && let Some(t) = obj.r#type
+                && let Some(ref t) = obj.r#type
             {
                 const TYPE_PATTERNS: &[(&[&str], u16)] = &[
                     (&["rate_limit"], 429),

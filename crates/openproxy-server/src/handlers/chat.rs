@@ -221,12 +221,14 @@ pub(crate) async fn handle_streaming_response(
         PipelineRunner::spawn_streaming_bridge(pipeline, req, done_tx, rx, TargetFormat::Openai)
             .await?;
 
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL,
+        SSE_KEEPALIVE_INTERVAL,
+    );
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let sse_stream = SseBytesStream {
         inner: merged,
-        keepalive: tokio::time::interval_at(
-            tokio::time::Instant::now() + SSE_KEEPALIVE_INTERVAL,
-            SSE_KEEPALIVE_INTERVAL,
-        ),
+        keepalive,
     };
 
     Ok(into_coalesced_sse_response(sse_stream))

@@ -71,7 +71,17 @@ pub async fn client_disconnect_middleware(mut req: Request, next: Next) -> Respo
         rx,
     });
 
+    let mut pre_response_guard = PreResponseDisconnectGuard {
+        tx: tokio::sync::watch::Sender::clone(&tx),
+        fired: Arc::clone(&fired),
+        armed: true,
+    };
+
     let mut response = next.run(req).await;
+
+    // Hand off disconnect tracking to `DisconnectBody` now that response headers
+    // are ready to be sent.
+    pre_response_guard.armed = false;
 
     // Wrapped regardless of HTTP status: a 4xx on a closed socket is still a
     // disconnect.
@@ -80,6 +90,30 @@ pub async fn client_disconnect_middleware(mut req: Request, next: Next) -> Respo
     *response.body_mut() = Body::new(wrapped);
 
     response
+}
+
+/// Fires [`CancelReason::ClientDisconnected`] if the handler future is dropped
+/// before returning a [`Response`] (e.g. client disconnects while awaiting the
+/// first streaming token or during a unary upstream call).
+struct PreResponseDisconnectGuard {
+    tx: watch::Sender<Option<openproxy_types::CancelReason>>,
+    fired: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for PreResponseDisconnectGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && self
+                .fired
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            let _ = self
+                .tx
+                .send(Some(openproxy_types::CancelReason::ClientDisconnected));
+        }
+    }
 }
 
 // http_body::Body is implemented directly because it is the only trait that

@@ -507,14 +507,21 @@ fn delivered_text_bytes(frame: &[u8]) -> u64 {
     };
     let mut total = 0u64;
     let mut parsed = false;
+    let mut saw_non_framing_line = false;
     for line in text.lines() {
-        let Some(payload) = line.strip_prefix("data:") else {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        let Some(payload) = trimmed.strip_prefix("data:") else {
+            saw_non_framing_line = true;
             continue;
         };
         let payload = payload.trim();
         if payload.is_empty() || payload == "[DONE]" {
             continue;
         }
+        saw_non_framing_line = true;
         let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
             continue;
         };
@@ -548,7 +555,13 @@ fn delivered_text_bytes(frame: &[u8]) -> u64 {
             }
         }
     }
-    if parsed { total } else { frame.len() as u64 }
+    if parsed {
+        total
+    } else if !saw_non_framing_line {
+        0
+    } else {
+        frame.len() as u64
+    }
 }
 
 /// Durable, incremental cost evidence for a prepaid stream.

@@ -378,28 +378,36 @@ use extra::run_with_big_stack;
 
 #[test]
 fn chunk_has_meaningful_token_distinguishes_empty_headers_from_tokens() {
-    use crate::services::pipeline_runner::chunk_has_meaningful_token;
-    assert!(!chunk_has_meaningful_token(&Bytes::from_static(
-        b": keep-alive\n\n"
-    )));
-    assert!(!chunk_has_meaningful_token(&Bytes::from_static(
-        b"data: [DONE]\n\n"
-    )));
-    assert!(!chunk_has_meaningful_token(&Bytes::from_static(
-        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n"
-    )));
-    assert!(chunk_has_meaningful_token(&Bytes::from_static(
-        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"
-    )));
-    assert!(chunk_has_meaningful_token(&Bytes::from_static(
-        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"step\"},\"finish_reason\":null}]}\n\n"
-    )));
-    assert!(chunk_has_meaningful_token(&Bytes::from_static(
-        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step\"},\"finish_reason\":null}]}\n\n"
-    )));
-    assert!(chunk_has_meaningful_token(&Bytes::from_static(
-        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0}]},\"finish_reason\":null}]}\n\n"
-    )));
+    use openproxy_pipeline::sse::sse_chunk_has_meaningful_token_for_format;
+
+    assert!(!sse_chunk_has_meaningful_token_for_format(
+        b": keep-alive\n\n",
+        TargetFormat::Openai,
+    ));
+    assert!(!sse_chunk_has_meaningful_token_for_format(
+        b"data: [DONE]\n\n",
+        TargetFormat::Openai,
+    ));
+    assert!(!sse_chunk_has_meaningful_token_for_format(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+        TargetFormat::Openai,
+    ));
+    assert!(sse_chunk_has_meaningful_token_for_format(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        TargetFormat::Openai,
+    ));
+    assert!(sse_chunk_has_meaningful_token_for_format(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"step\"},\"finish_reason\":null}]}\n\n",
+        TargetFormat::Openai,
+    ));
+    assert!(sse_chunk_has_meaningful_token_for_format(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step\"},\"finish_reason\":null}]}\n\n",
+        TargetFormat::Openai,
+    ));
+    assert!(sse_chunk_has_meaningful_token_for_format(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\"}}]},\"finish_reason\":null}]}\n\n",
+        TargetFormat::Openai,
+    ));
 }
 
 #[tokio::test]
@@ -491,5 +499,242 @@ async fn pre_token_upstream_failure_returns_http_error_instead_of_200_sse() {
             "must preserve real 429 HTTP status, got: {}",
             err.0
         );
+    });
+}
+
+#[tokio::test]
+async fn pre_token_client_disconnect_fires_cancel_watch() {
+    use axum::Router;
+    use axum::middleware::from_fn;
+    use axum::routing::post;
+
+    let (watch_tx, watch_rx) = tokio::sync::oneshot::channel::<CancelWatch>();
+    let watch_tx = Arc::new(tokio::sync::Mutex::new(Some(watch_tx)));
+    let app = Router::new()
+        .route(
+            "/slow",
+            post({
+                let watch_tx = Arc::clone(&watch_tx);
+                move |req: Request<Body>| async move {
+                    if let Some(cancel) = req.extensions().get::<CancelWatch>().cloned()
+                        && let Some(tx) = watch_tx.lock().await.take()
+                    {
+                        let _ = tx.send(cancel);
+                    }
+                    // Simulate awaiting first token indefinitely.
+                    std::future::pending::<()>().await;
+                    StatusCode::OK
+                }
+            }),
+        )
+        .layer(from_fn(crate::disconnect::client_disconnect_middleware));
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/slow")
+        .body(Body::empty())
+        .unwrap();
+
+    let mut fut = Box::pin(app.oneshot(req));
+
+    let mut cancel = tokio::select! {
+        _ = &mut fut => panic!("handler must not complete"),
+        cw = watch_rx => cw.expect("receive cancel watch"),
+    };
+    assert_eq!(*cancel.rx.borrow(), None);
+
+    // Drop the in-flight HTTP request future before response headers are returned.
+    drop(fut);
+
+    tokio::time::timeout(Duration::from_secs(1), cancel.rx.changed())
+        .await
+        .expect("CancelWatch must fire immediately on pre-token disconnect")
+        .expect("watch channel open");
+    assert_eq!(
+        *cancel.rx.borrow(),
+        Some(openproxy_types::CancelReason::ClientDisconnected)
+    );
+}
+
+#[tokio::test]
+async fn pre_token_empty_delta_then_cut_fails_over_cleanly_to_second_target() {
+    run_with_big_stack(|| async {
+        // Target 1: emits 20 keepalives + empty role-only delta, then abruptly closes socket.
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        let t1_hits = Arc::new(AtomicUsize::new(0));
+        let t1_hits_c = Arc::clone(&t1_hits);
+        let s1 = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = l1.accept().await {
+                let hits = Arc::clone(&t1_hits_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let hdr = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 999999\r\nconnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    for _ in 0..20 {
+                        let _ = sock.write_all(b": keep-alive\n\n").await;
+                    }
+                    let empty_role = "data: {\"id\":\"t1-leak\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n";
+                    let _ = sock.write_all(empty_role.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    drop(sock);
+                });
+            }
+        });
+
+        // Target 2: returns a real reasoning_content token and finishes cleanly.
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = l2.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "data: {\"id\":\"t2-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thought-1\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"t2-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let env = setup_test_env(false).await;
+        {
+            let w = env.state.db_pool().writer();
+            w.execute(
+                "UPDATE providers SET base_url = ?1 WHERE id = 'wire-p1'",
+                rusqlite::params![format!("http://{addr1}/v1")],
+            )
+            .unwrap();
+            w.execute(
+                "UPDATE providers SET base_url = ?1 WHERE id = 'wire-p2'",
+                rusqlite::params![format!("http://{addr2}/v1")],
+            )
+            .unwrap();
+        }
+        env.state
+            .rebuild_adapters()
+            .await
+            .expect("rebuild adapters");
+
+        let app = build_router(env.state.clone());
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header("authorization", format!("Bearer {}", env.client_key))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"bridge-combo","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let wire = String::from_utf8_lossy(&body);
+
+        s1.abort();
+        s2.abort();
+
+        assert_eq!(status, StatusCode::OK, "expected failover to T2: {wire}");
+        assert!(
+            t1_hits.load(Ordering::SeqCst) >= 1,
+            "T1 should have been tried"
+        );
+        assert!(
+            wire.contains("thought-1"),
+            "expected T2 reasoning token: {wire}"
+        );
+        assert!(
+            !wire.contains("t1-leak"),
+            "T1 uncommitted empty delta must NOT leak into T2 stream: {wire}"
+        );
+    });
+}
+
+#[tokio::test]
+async fn pre_token_429_returns_http_429_json_across_all_streaming_endpoints() {
+    run_with_big_stack(|| async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"error":{"message":"rate limited"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let cases = [
+            (
+                "/v1/chat/completions",
+                r#"{"model":"bridge-combo","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            (
+                "/v1/messages",
+                r#"{"model":"bridge-combo","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            (
+                "/v1/responses",
+                r#"{"model":"bridge-combo","stream":true,"input":"hi"}"#,
+            ),
+        ];
+
+        for (uri, payload) in cases {
+            let env = setup_test_env(false).await;
+            {
+                let w = env.state.db_pool().writer();
+                w.execute(
+                    "UPDATE providers SET base_url = ?1",
+                    rusqlite::params![format!("http://{addr}/v1")],
+                )
+                .unwrap();
+            }
+            env.state
+                .rebuild_adapters()
+                .await
+                .expect("rebuild adapters");
+            let app = build_router(env.state.clone());
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("authorization", format!("Bearer {}", env.client_key))
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{uri} must return 429, not 200 SSE; body={}",
+                String::from_utf8_lossy(&body)
+            );
+            assert!(
+                ct.contains("application/json"),
+                "{uri} must return JSON content-type, got {ct}"
+            );
+        }
+
+        server.abort();
     });
 }

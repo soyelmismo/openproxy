@@ -301,6 +301,7 @@ async fn test_finish_chat_stream_terminal_done_received() {
     let harness = TestStreamHarness::new(&sink);
     let ctx = harness.context(&sink);
     let mut state = super::StreamingState::new(false);
+    state.meaningful_token_sent = true;
     assert!(!state.done_sent);
 
     let mut processor = super::processor::ChunkProcessor {
@@ -371,6 +372,7 @@ async fn test_finish_chat_stream_sink_lost_preserves_done_sent_false() {
     let harness = TestStreamHarness::new(&sink);
     let ctx = harness.context(&sink);
     let mut state = super::StreamingState::new(false);
+    state.meaningful_token_sent = true;
     assert!(!state.done_sent);
 
     let mut processor = super::processor::ChunkProcessor {

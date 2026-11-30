@@ -111,28 +111,20 @@ impl ChunkProcessor<'_> {
         }
     }
 
-    pub(super) async fn send_to_sink(
-        &mut self,
-        ctx: &StreamContext<'_>,
-        chunk: bytes::Bytes,
-    ) -> Result<(), crate::race_sink::StreamSinkError> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        ctx.sink.send(chunk).await
-    }
-
     pub(super) async fn finish_chat_stream(
         &mut self,
         ctx: &StreamContext<'_>,
     ) -> Result<crate::streaming::ChunkEvent, CoreError> {
         if let Some(residual) = self.state.pii_stage.as_mut().and_then(|s| s.finalize()) {
             let sse_bytes = crate::sse::build_sse_frame(&residual);
-            let _ = self.send_to_sink(ctx, sse_bytes).await;
+            let _ = self.state.send_gated(ctx.sink, sse_bytes).await;
         }
-        if let Err(crate::race_sink::StreamSinkError::Lost) = self
-            .send_to_sink(ctx, bytes::Bytes::clone(&SSE_DONE_BYTES))
-            .await
+        if !self.state.meaningful_token_sent {
+            self.state.pre_token_buf.clear();
+            return Ok(crate::streaming::ChunkEvent::Done);
+        }
+        if let Err(crate::race_sink::StreamSinkError::Lost) =
+            ctx.sink.send(bytes::Bytes::clone(&SSE_DONE_BYTES)).await
         {
             let fail_ctx = self.state.make_failure_context(ctx);
             return Ok(crate::streaming::ChunkEvent::Return(Box::new(
@@ -328,7 +320,7 @@ impl ChunkProcessor<'_> {
 
         let sse_bytes = crate::sse::build_sse_frame(payload_to_send);
 
-        if let Err(e) = self.send_to_sink(ctx, sse_bytes).await {
+        if let Err(e) = self.state.send_gated(ctx.sink, sse_bytes).await {
             self.emit_reasoning_summary_if_needed(ctx);
             let fail_ctx = self.state.make_failure_context(ctx);
             return Ok(crate::streaming::ChunkEvent::Return(Box::new(

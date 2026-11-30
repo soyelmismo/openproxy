@@ -44,6 +44,8 @@ pub(crate) struct StreamingState {
     pub gemini_thought_signature: Option<String>,
     pub current_event_type: Option<String>,
     pub done_sent: bool,
+    pub meaningful_token_sent: bool,
+    pub pre_token_buf: std::collections::VecDeque<bytes::Bytes>,
     pub acc: Option<ResponseAccumulator>,
     pub responses_sse_state: crate::sse::ResponsesSseState,
     pub commandcode_sse_state: crate::sse::CommandCodeSseState,
@@ -110,6 +112,8 @@ impl StreamingState {
             gemini_thought_signature: None,
             current_event_type: None,
             done_sent: false,
+            meaningful_token_sent: false,
+            pre_token_buf: std::collections::VecDeque::new(),
             acc: if needs_accumulator {
                 Some(ResponseAccumulator::new())
             } else {
@@ -168,6 +172,37 @@ impl StreamingState {
             )));
         }
         Ok(ChunkResult::Break)
+    }
+
+    /// Sends an SSE chunk to `sink`, buffering non-token frames per attempt until
+    /// the first meaningful token for `sink.client_format()` arrives.
+    pub(crate) async fn send_gated(
+        &mut self,
+        sink: &StreamSink,
+        chunk: bytes::Bytes,
+    ) -> Result<(), crate::race_sink::StreamSinkError> {
+        const MAX_PRE_TOKEN_BUFFERED: usize = 16;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if !self.meaningful_token_sent {
+            if crate::sse::sse_chunk_is_comment_only(&chunk) {
+                return Ok(());
+            }
+            if !crate::sse::sse_chunk_has_meaningful_token_for_format(&chunk, sink.client_format())
+            {
+                if self.pre_token_buf.len() >= MAX_PRE_TOKEN_BUFFERED {
+                    self.pre_token_buf.pop_front();
+                }
+                self.pre_token_buf.push_back(chunk);
+                return Ok(());
+            }
+            self.meaningful_token_sent = true;
+            while let Some(buffered) = self.pre_token_buf.pop_front() {
+                sink.send(buffered).await?;
+            }
+        }
+        sink.send(chunk).await
     }
 
     pub(crate) fn make_failure_context<'c>(

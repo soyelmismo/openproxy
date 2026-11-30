@@ -23,6 +23,9 @@ pub enum StreamSinkError {
 pub struct DirectSink {
     tx: mpsc::Sender<bytes::Bytes>,
     output: Arc<AtomicU8>,
+    /// Client-facing SSE protocol format (`0 = Openai`, `1 = Anthropic`, `2 = Responses`),
+    /// shared across all clones and race lanes so pre-token gating matches the HTTP bridge.
+    client_format: Arc<AtomicU8>,
     /// Set by the prepaid dispatcher before the first chunk. The guard commits
     /// the durable quote and delivery flag once, for the lane that actually
     /// reaches the client.
@@ -33,11 +36,32 @@ const PENDING: u8 = 0;
 const COMMITTED: u8 = 1;
 const EXPIRED: u8 = 2;
 
+const CLIENT_FMT_OPENAI: u8 = 0;
+const CLIENT_FMT_ANTHROPIC: u8 = 1;
+const CLIENT_FMT_RESPONSES: u8 = 2;
+
+fn encode_client_format(fmt: openproxy_types::TargetFormat) -> u8 {
+    match fmt {
+        openproxy_types::TargetFormat::Anthropic => CLIENT_FMT_ANTHROPIC,
+        openproxy_types::TargetFormat::Responses => CLIENT_FMT_RESPONSES,
+        _ => CLIENT_FMT_OPENAI,
+    }
+}
+
+fn decode_client_format(raw: u8) -> openproxy_types::TargetFormat {
+    match raw {
+        CLIENT_FMT_ANTHROPIC => openproxy_types::TargetFormat::Anthropic,
+        CLIENT_FMT_RESPONSES => openproxy_types::TargetFormat::Responses,
+        _ => openproxy_types::TargetFormat::Openai,
+    }
+}
+
 impl From<mpsc::Sender<bytes::Bytes>> for DirectSink {
     fn from(tx: mpsc::Sender<bytes::Bytes>) -> Self {
         Self {
             tx,
             output: Arc::new(AtomicU8::new(PENDING)),
+            client_format: Arc::new(AtomicU8::new(CLIENT_FMT_OPENAI)),
             delivery: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
@@ -144,6 +168,36 @@ impl StreamSink {
                         .is_some_and(DirectSink::has_output)
             }
             Self::Discard => false,
+        }
+    }
+
+    /// Sets the client-facing SSE format on the underlying sink so per-attempt
+    /// pre-token buffering matches the HTTP streaming bridge.
+    pub fn set_client_format(&self, format: openproxy_types::TargetFormat) {
+        let encoded = encode_client_format(format);
+        match self {
+            Self::Direct(sink) => sink.client_format.store(encoded, Ordering::Release),
+            Self::Race(handle) => {
+                if let Some(inner) = handle.sink.inner.as_ref() {
+                    inner.client_format.store(encoded, Ordering::Release);
+                }
+            }
+            Self::Discard => {}
+        }
+    }
+
+    /// Returns the client-facing SSE format for meaningful-token gating.
+    pub fn client_format(&self) -> openproxy_types::TargetFormat {
+        match self {
+            Self::Direct(sink) => decode_client_format(sink.client_format.load(Ordering::Acquire)),
+            Self::Race(handle) => handle
+                .sink
+                .inner
+                .as_ref()
+                .map_or(openproxy_types::TargetFormat::Openai, |s| {
+                    decode_client_format(s.client_format.load(Ordering::Acquire))
+                }),
+            Self::Discard => openproxy_types::TargetFormat::Openai,
         }
     }
 
