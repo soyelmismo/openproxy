@@ -428,7 +428,16 @@ fn allocate_order(
         && let Some(max) = openproxy_db::app_config::load_credits_registration_quota_from_db(conn)?
         && max > 0
     {
-        let registered = openproxy_db::credits_ledger::count_customer_keys(conn)?;
+        let grace = format!("+{CONFIRMATION_GRACE_SECS} seconds");
+        let pending_anon: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM credit_orders                   WHERE api_key_id IS NULL                     AND (status = 'pending'                          OR (status = 'expired'                              AND datetime(expires_at, ?1) >= datetime('now')))",
+                params![grace],
+                |row| row.get(0),
+            )
+            .map_err(openproxy_db::error::map_db_error)?;
+        let registered =
+            openproxy_db::credits_ledger::count_customer_keys(conn)?.saturating_add(pending_anon);
         if registered >= max {
             return Err(crate::error::CoreError::Validation(format!(
                 "registration quota is full ({registered}/{max}); new signups are closed"

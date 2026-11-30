@@ -95,10 +95,14 @@ impl Log2Histogram {
     /// Upper-bound estimate for percentile `p` (e.g. `0.95` for p95, `0.99` for p99).
     /// Returns `0` when the histogram is empty.
     pub fn percentile_upper_bound(&self, p: f64) -> u64 {
-        if self.count == 0 {
+        if self.count == 0 || p.is_nan() {
             return 0;
         }
-        let target_rank = ((self.count as f64) * p).ceil() as u64;
+        if p.is_infinite() && p.is_sign_positive() {
+            return self.max.unwrap_or(0);
+        }
+        let p = p.clamp(0.0, 1.0);
+        let target_rank = ((self.count as f64) * p).ceil().max(1.0) as u64;
         let mut accumulated = 0u64;
         for (i, &bucket_count) in self.buckets.iter().enumerate() {
             accumulated = accumulated.saturating_add(bucket_count);

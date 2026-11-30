@@ -265,8 +265,14 @@ impl ProviderAdapter for AntigravityAdapter {
             let is_claude = physical_model.to_ascii_lowercase().contains("claude");
 
             if let Some(contents) = json.get_mut("contents") {
+                let sig_scope =
+                    crate::adapters::thought_signature_cache::scope_for_target(resolved_target);
                 sanitize_antigravity_contents(contents, physical_model);
-                tokens::inject_sentinel_thought_signatures(contents, physical_model);
+                tokens::inject_sentinel_thought_signatures_scoped(
+                    contents,
+                    physical_model,
+                    &sig_scope,
+                );
             }
 
             PromptSanitizer::sanitize_gemini_request(&mut json);

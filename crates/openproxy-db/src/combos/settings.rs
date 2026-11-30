@@ -45,9 +45,6 @@ define_column_updaters! {
     pub fn update_sanitize_response(enabled: Option<bool> => enabled.map(i64::from)) => "sanitize_response";
     pub fn update_real_model_id(model_id: Option<&str>) => "real_model_id";
     pub fn update_purge_reasoning(purge: Option<bool> => purge.map(i64::from)) => "purge_reasoning";
-    pub(crate) fn raw_update_combo_pricing(input: Option<f64>) => "pricing_input_per_1m";
-    pub(crate) fn raw_update_combo_pricing_output(output: Option<f64>) => "pricing_output_per_1m";
-    pub(crate) fn raw_update_combo_pricing_cached(cached: Option<f64>) => "pricing_cached_per_1m";
     pub(crate) fn raw_update_combo_pricing_schedule(schedule: Option<&str>) => "pricing_schedule";
     pub(crate) fn raw_update_combo_timeout_overrides(overrides: Option<&str>) => "timeout_overrides";
 }
@@ -86,9 +83,13 @@ pub fn update_combo_pricing(
             )));
         }
     }
-    raw_update_combo_pricing(conn, id, input_per_1m)?;
-    raw_update_combo_pricing_output(conn, id, output_per_1m)?;
-    raw_update_combo_pricing_cached(conn, id, cached_per_1m)
+    crate::crud::execute_check_affected(
+        conn,
+        "UPDATE combos SET pricing_input_per_1m = ?1, pricing_output_per_1m = ?2, pricing_cached_per_1m = ?3 WHERE id = ?4",
+        rusqlite::params![input_per_1m, output_per_1m, cached_per_1m, id.0],
+        "failed to update combo pricing",
+        || CoreError::ComboNotFound(id.0),
+    )
 }
 
 /// Replace (or clear, with `None`) the combo's time-of-day price schedule.

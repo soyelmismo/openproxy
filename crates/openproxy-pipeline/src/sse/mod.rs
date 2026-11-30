@@ -210,57 +210,63 @@ pub(crate) fn make_tool_call_delta(
 }
 
 fn check_finish_reason_non_null(payload: &str) -> bool {
-    let Some(idx) = payload.find("\"finish_reason\"") else {
-        return false;
-    };
-    let rest = &payload[idx + 15..];
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b':' {
-        return false;
-    }
-    i += 1;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return false;
-    }
-    if bytes[i..].starts_with(b"null") {
-        let after = i + 4;
-        if after == bytes.len()
-            || matches!(
-                bytes[after],
-                b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
-            )
-        {
-            return false;
+    let needle = b"\"finish_reason\"";
+    let bytes = payload.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = memchr::memmem::find(&bytes[pos..], needle) {
+        let mut i = pos + rel + needle.len();
+        pos = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            continue;
+        }
+        if bytes[i..].starts_with(b"null") {
+            let after = i + 4;
+            if after == bytes.len()
+                || matches!(
+                    bytes[after],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                continue;
+            }
+        }
+        return true;
     }
-    true
+    false
 }
 
 fn check_usage_present(payload: &str) -> bool {
-    let Some(idx) = payload.find("\"usage\"") else {
-        return false;
-    };
-    let rest = &payload[idx + 7..];
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    let needle = b"\"usage\"";
+    let bytes = payload.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = memchr::memmem::find(&bytes[pos..], needle) {
+        let mut i = pos + rel + needle.len();
+        pos = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
         i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'{' {
+            return true;
+        }
     }
-    if i >= bytes.len() || bytes[i] != b':' {
-        return false;
-    }
-    i += 1;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i < bytes.len() && bytes[i] == b'{'
+    false
 }
 
 pub fn sse_payload_needs_parse(payload: &str) -> bool {

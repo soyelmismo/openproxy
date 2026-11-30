@@ -365,9 +365,6 @@ pub fn parse_gemini_sse_line_with_sig(
         if let Some(sig) = resolved_sig
             && let Some(obj) = tc_val.as_object_mut()
         {
-            openproxy_adapters::adapters::thought_signature_cache::cache_thought_signature(
-                &call_id, &sig,
-            );
             obj.insert("thought_signature".to_string(), json!(sig));
         }
         delta_tool_calls.push(tc_val);

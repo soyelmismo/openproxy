@@ -14,32 +14,33 @@ fn extract_defs_from_key(
     }
 }
 
-fn collect_defs_from_object(
-    map: &serde_json::Map<String, Value>,
-    defs: &mut serde_json::Map<String, Value>,
-) {
-    extract_defs_from_key(map, "$defs", defs);
-    extract_defs_from_key(map, "definitions", defs);
-    for (key, v) in map {
-        if key != "$defs" && key != "definitions" {
-            collect_all_defs(v, defs);
-        }
-    }
-}
-
 /// [NEW #952] 递归收集所有层级的 $defs 和 definitions
 ///
 /// MCP 工具的 schema 可能在任意嵌套层级定义 $defs，而非仅在根层级。
 /// 此函数深度遍历整个 schema，收集所有定义到统一的 map 中。
 pub fn collect_all_defs(value: &Value, defs: &mut serde_json::Map<String, Value>) {
-    match value {
-        Value::Object(map) => collect_defs_from_object(map, defs),
-        Value::Array(arr) => {
-            for item in arr {
-                collect_all_defs(item, defs);
-            }
+    let mut stack = vec![(value, 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > MAX_RECURSION_DEPTH {
+            continue;
         }
-        _ => {}
+        match cur {
+            Value::Object(map) => {
+                extract_defs_from_key(map, "$defs", defs);
+                extract_defs_from_key(map, "definitions", defs);
+                for (key, v) in map {
+                    if key != "$defs" && key != "definitions" {
+                        stack.push((v, depth + 1));
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
     }
 }
 

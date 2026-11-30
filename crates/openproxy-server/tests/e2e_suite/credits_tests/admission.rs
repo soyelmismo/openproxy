@@ -208,21 +208,23 @@ async fn checkout_admission_control_blocks_the_order_flood() {
         openproxy_db::migrations::run(&mut w).expect("migrate");
     }
     let master_key = Arc::new(MasterKey::generate().expect("mk"));
-    let mut cfg = openproxy_core::AppConfig::default();
-    cfg.credits = Some(openproxy_types::config::CreditsConfig {
-        rpc_url: "http://127.0.0.1:1".into(),
-        usdc_address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".into(),
-        collector_address: "0x12c7ab78f21ba0253a21d34a0151d44ddb824950".into(),
-        payment_window_minutes: 15,
-        scan_interval_secs: 5,
-        ttl_days: vec![7, 15, 30],
-        chain_id: 8453,
-        max_block_chunk: 500,
-        payment_tolerance_units: 250_000,
-        checkout_order_creations_per_ip: 5,
-        checkout_order_window_secs: 600,
-        checkout_poll_per_ip_per_min: 20,
-    });
+    let cfg = openproxy_core::AppConfig {
+        credits: Some(openproxy_types::config::CreditsConfig {
+            rpc_url: "http://127.0.0.1:1".into(),
+            usdc_address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".into(),
+            collector_address: "0x12c7ab78f21ba0253a21d34a0151d44ddb824950".into(),
+            payment_window_minutes: 15,
+            scan_interval_secs: 5,
+            ttl_days: vec![7, 15, 30],
+            chain_id: 8453,
+            max_block_chunk: 500,
+            payment_tolerance_units: 250_000,
+            checkout_order_creations_per_ip: 5,
+            checkout_order_window_secs: 600,
+            checkout_poll_per_ip_per_min: 20,
+        }),
+        ..Default::default()
+    };
     let adapters = Arc::new(parking_lot::RwLock::new(Arc::new(vec![])));
     let state = AppState::for_test(cfg, Arc::clone(&db_pool), Arc::clone(&master_key), adapters);
     state.rebuild_adapters().await.expect("adapters");

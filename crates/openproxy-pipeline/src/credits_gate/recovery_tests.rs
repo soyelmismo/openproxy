@@ -334,7 +334,7 @@ async fn client_disconnect_mid_stream_bills_the_delivered_checkpoint() {
         error: Some(CoreError::Cancelled(CancelReason::ClientDisconnected)),
         final_response: None,
         attempts: 1,
-        usage_tuple: Some((req.request_id.clone(), 1, harness.target_id)),
+        usage_tuple: Some((req.request_id, 1, harness.target_id)),
     };
 
     let before = harness.balance();

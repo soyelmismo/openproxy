@@ -77,9 +77,11 @@ pub fn scan_claude_code_cli() -> Option<DiscoveredAccount> {
     let local_config = config_dir.join(".config.json");
 
     for candidate in [global_config, Some(local_config)].into_iter().flatten() {
-        if let Ok(cfg_bytes) = std::fs::read(&candidate)
-            && let Ok(cfg_v) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes)
-        {
+        if let Some(cfg_v) = super::read_json_file_bounded(
+            &candidate,
+            super::MAX_CRED_FILE_BYTES,
+            "claude config file",
+        ) {
             if let Some(acc) = cfg_v.get("oauthAccount").and_then(|v| v.as_object()) {
                 if email.is_none()
                     && let Some(em) = acc
@@ -387,11 +389,12 @@ pub fn write_claude_code_credentials(
     // Update global ~/.claude.json oauthAccount and hasAvailableSubscription
     if let Some(home) = home_dir() {
         let global_config = home.join(".claude.json");
-        let mut global_root = match std::fs::read(&global_config) {
-            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                .unwrap_or_else(|_| serde_json::json!({})),
-            Err(_) => serde_json::json!({}),
-        };
+        let mut global_root = super::read_json_file_bounded(
+            &global_config,
+            super::MAX_CRED_FILE_BYTES,
+            "claude global config",
+        )
+        .unwrap_or_else(|| serde_json::json!({}));
 
         if !global_root.is_object() {
             global_root = serde_json::json!({});
@@ -437,7 +440,7 @@ pub fn write_claude_code_credentials(
 
         // Synchronize with Claude-Swap backup folder if present
         let cswap_backup_dir = home.join(".claude-swap-backup");
-        if cswap_backup_dir.is_dir() {
+        if std::fs::symlink_metadata(&cswap_backup_dir).is_ok_and(|m| m.file_type().is_dir()) {
             let backup_file_name = if let Some(em) = opts.email.filter(|s| !s.trim().is_empty()) {
                 let safe_em: String = em
                     .chars()

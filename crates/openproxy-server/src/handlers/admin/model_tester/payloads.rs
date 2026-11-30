@@ -115,7 +115,9 @@ pub async fn decrypt_test_account_key(
                 row_id: model_row_id,
                 status: e.http_status(),
                 elapsed_ms,
-                error_msg: Some(format!("resolve oauth token: {e}")),
+                error_msg: Some(openproxy_core::cost::redact_error_msg(&format!(
+                    "resolve oauth token: {e}"
+                ))),
                 skipped: false,
                 skip_reason: None,
             }

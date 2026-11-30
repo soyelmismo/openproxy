@@ -475,16 +475,24 @@ pub fn is_model_wide_failure(target: &openproxy_types::ComboTarget, err: &CoreEr
     }
 }
 
+/// Cap parsed Retry-After values at 8 days (in ms) so adversarial headers like
+/// `Retry-After: 1e16` cannot overflow `chrono::Duration` or `DateTime`.
+const MAX_RETRY_AFTER_MS: u64 = 8 * 24 * 3600 * 1000;
+
 fn parse_retry_after_seconds(trimmed: &str) -> Option<u64> {
     let secs = trimmed.parse::<f64>().ok()?;
-    (secs.is_finite() && secs >= 0.0).then_some((secs * 1000.0) as u64)
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    let ms = (secs * 1000.0).min(MAX_RETRY_AFTER_MS as f64) as u64;
+    Some(ms)
 }
 
 fn parse_retry_after_date(trimmed: &str) -> Option<u64> {
     let parsed = chrono::DateTime::parse_from_rfc2822(trimmed).ok()?;
     let now = chrono::Utc::now();
     let target = parsed.with_timezone(&chrono::Utc);
-    let diff_ms = (target - now).num_milliseconds().max(0) as u64;
+    let diff_ms = ((target - now).num_milliseconds().max(0) as u64).min(MAX_RETRY_AFTER_MS);
     Some(diff_ms)
 }
 

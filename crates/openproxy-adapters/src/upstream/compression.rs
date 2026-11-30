@@ -586,8 +586,11 @@ impl BodyDecoding {
                     .map_err(|e| UpstreamError::Decode(format!("br body: {e}")))?;
             }
             Codec::Zstd => {
-                let reader = zstd::stream::read::Decoder::new(&raw[..])
+                let mut reader = zstd::stream::read::Decoder::new(&raw[..])
                     .map_err(|e| UpstreamError::Decode(format!("zstd body: {e}")))?;
+                reader
+                    .window_log_max(25)
+                    .map_err(|e| UpstreamError::Decode(format!("zstd window limit: {e}")))?;
                 std::io::Read::read_to_end(&mut reader.take(oneshot_decode_cap()), &mut out)
                     .map_err(|e| UpstreamError::Decode(format!("zstd body: {e}")))?;
             }

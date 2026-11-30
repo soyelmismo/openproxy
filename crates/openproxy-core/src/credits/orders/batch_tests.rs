@@ -225,11 +225,16 @@ fn quota_below_the_cap_and_hot_raise_unblock_mints() {
     insert_customer_key(&conn, "sold-1");
     let out = create_orders_with_receipts_batch(&conn, &[item(&receipt(1), 5)]).expect("batch");
     assert!(out[0].is_ok(), "1/2 keeps minting");
-    // Fill the cap, then raise it hot: the very next mint passes.
+    // Fill the cap: 2 customer keys + 1 pending anonymous order (receipt 1) = 3 slots used.
     insert_customer_key(&conn, "sold-2");
     let out = create_orders_with_receipts_batch(&conn, &[item(&receipt(2), 5)]).expect("batch");
     assert!(matches!(out[0], Err(CoreError::Validation(_))));
+    // Quota=3 is still full (3/3 including the pending anonymous order).
     set_quota(&conn, 3);
+    let out = create_orders_with_receipts_batch(&conn, &[item(&receipt(3), 5)]).expect("batch");
+    assert!(matches!(out[0], Err(CoreError::Validation(_))));
+    // Raise quota above 3 -> 3/4 unblocks the next mint.
+    set_quota(&conn, 4);
     let out = create_orders_with_receipts_batch(&conn, &[item(&receipt(3), 5)]).expect("batch");
     assert!(
         out[0].is_ok(),
@@ -292,7 +297,8 @@ fn renewals_toggle_gates_only_existing_key_orders() {
         payment_window_secs: PAYMENT_WINDOW_SECS,
         receipt: receipt(3),
     };
-    let created = create_orders_with_receipts_batch(&conn, &[pre_toggle.clone()]).expect("batch");
+    let created =
+        create_orders_with_receipts_batch(&conn, std::slice::from_ref(&pre_toggle)).expect("batch");
     let order = created[0].as_ref().expect("created while open");
     set_renewals(&conn, false);
     let out = create_orders_with_receipts_batch(&conn, &[pre_toggle]).expect("batch");
@@ -467,7 +473,8 @@ fn seat_grace_and_hot_stock_raise() {
         payment_window_secs: PAYMENT_WINDOW_SECS,
         receipt: receipt(1),
     };
-    let created = create_orders_with_receipts_batch(&conn, &[mint.clone()]).expect("batch");
+    let created =
+        create_orders_with_receipts_batch(&conn, std::slice::from_ref(&mint)).expect("batch");
     let order = created[0].as_ref().expect("sold while seats were left");
     // The plan fills (a key lands on it); the pending order replays anyway.
     conn.execute(

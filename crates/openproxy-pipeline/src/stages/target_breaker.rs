@@ -344,10 +344,15 @@ pub(crate) fn update_account_rate_limited_until_on_result(
                         return;
                     }
                 }
+                let capped_secs = secs.min(8 * 24 * 3600);
                 let until = devin_quota
                     .and_then(|kind| devin_quota_reset_until(&conn, aid, kind))
                     .unwrap_or_else(|| {
-                        (chrono::Utc::now() + chrono::Duration::seconds(secs as i64)).to_rfc3339()
+                        let now = chrono::Utc::now();
+                        chrono::Duration::try_seconds(capped_secs as i64)
+                            .and_then(|d| now.checked_add_signed(d))
+                            .unwrap_or(now)
+                            .to_rfc3339()
                     });
                 if let Err(e) =
                     openproxy_db::accounts::set_rate_limited_until(&conn, aid, Some(&until))

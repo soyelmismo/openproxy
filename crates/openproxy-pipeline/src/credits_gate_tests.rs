@@ -586,9 +586,8 @@ async fn settle_drains_journal_before_posting_debit_for_delivered_and_cancel() {
     let h = Harness::start(&upstream, Some(KEY_GRANT_UNITS), false);
     let (req, _cancel) = h.request();
     let request_id = req.request_id;
-    let lane = match h.pipeline.admit_credit_request(&req).await {
-        CreditAdmission::Open(Some(lane)) => lane,
-        _ => panic!("expected open prepaid lane"),
+    let CreditAdmission::Open(Some(lane)) = h.pipeline.admit_credit_request(&req).await else {
+        panic!("expected open prepaid lane");
     };
 
     let usage = openproxy_types::usage::UsageInput {
@@ -660,9 +659,8 @@ async fn settle_keeps_reservation_open_when_delivered_usage_row_is_missing() {
     let h = Harness::start(&upstream, Some(KEY_GRANT_UNITS), false);
     let (req, _cancel) = h.request();
     let request_id = req.request_id;
-    let lane = match h.pipeline.admit_credit_request(&req).await {
-        CreditAdmission::Open(Some(lane)) => lane,
-        _ => panic!("expected open prepaid lane"),
+    let CreditAdmission::Open(Some(lane)) = h.pipeline.admit_credit_request(&req).await else {
+        panic!("expected open prepaid lane");
     };
 
     // Delivered 2xx with a usage_tuple whose row was never written to `usage`.

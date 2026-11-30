@@ -324,12 +324,16 @@ pub async fn run_test_for_model(
             let result = s.upstream_client().call(req, profile, cancel).await;
             let elapsed_ms = start_req.elapsed().as_millis() as u64;
 
+            let redacted_proxy = effective_proxy
+                .as_deref()
+                .map(openproxy_core::cost::redact_error_msg);
+            let redacted_url = openproxy_core::cost::redact_error_msg(&url);
             let mut debug_payload = request_headers_map.map(|req_headers| {
                 serde_json::json!({
                     "request_headers": req_headers,
-                    "request_url": url,
+                    "request_url": redacted_url,
                     "request_body": body_value,
-                    "proxy_used": effective_proxy.clone(),
+                    "proxy_used": redacted_proxy.clone(),
                 })
             });
 
@@ -338,20 +342,23 @@ pub async fn run_test_for_model(
                     let status = response.status.as_u16();
                     if status >= 400 {
                         let body = response.collect().await.unwrap_or_default();
-                        let text = String::from_utf8_lossy(&body);
+                        let text =
+                            openproxy_core::cost::redact_error_msg(&String::from_utf8_lossy(&body));
                         if let Some(dp) = debug_payload.as_mut() {
                             dp["response_body"] = serde_json::from_str(&text)
-                                .unwrap_or_else(|_| serde_json::json!(text.to_string()));
+                                .unwrap_or_else(|_| serde_json::json!(text));
                         }
                         let truncated: String =
                             text.chars().take(TEST_ERROR_BODY_MAX_CHARS).collect();
                         (status, Some(truncated))
                     } else {
                         let body = response.collect().await.unwrap_or_default();
-                        let text = String::from_utf8_lossy(&body);
+                        let text = openproxy_types::redaction::redact_secrets(
+                            &String::from_utf8_lossy(&body),
+                        );
                         if let Some(dp) = debug_payload.as_mut() {
                             dp["response_body"] = serde_json::from_str(&text)
-                                .unwrap_or_else(|_| serde_json::json!(text.to_string()));
+                                .unwrap_or_else(|_| serde_json::json!(text));
                         }
                         decision_ok =
                             serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|v| {
@@ -363,7 +370,10 @@ pub async fn run_test_for_model(
                         (status, None)
                     }
                 }
-                Err(e) => (0, Some(format!("{e:?}"))),
+                Err(e) => (
+                    0,
+                    Some(openproxy_core::cost::redact_error_msg(&format!("{e:?}"))),
+                ),
             };
             (status, error_msg, elapsed_ms, debug_payload)
         };
@@ -450,8 +460,9 @@ pub async fn run_test_for_model(
 
         let error_msg = error_msg.map(|msg| {
             if let Some(ref purl) = effective_proxy {
-                if !msg.contains(purl) {
-                    format!("{msg} (via proxy {purl})")
+                let redacted_purl = openproxy_core::cost::redact_error_msg(purl);
+                if !msg.contains(&redacted_purl) {
+                    format!("{msg} (via proxy {redacted_purl})")
                 } else {
                     msg
                 }
@@ -547,7 +558,7 @@ pub async fn run_test_for_model(
             (0, Some("Cancel".to_string()))
         } else if let Some(ref err) = pipeline_res.error {
             let status = err.http_status();
-            let err_str = err.to_string();
+            let err_str = openproxy_core::cost::redact_error_msg(&err.to_string());
             let truncated: String = err_str.chars().take(TEST_ERROR_BODY_MAX_CHARS).collect();
             (status, Some(truncated))
         } else if !has_usable_tokens(pipeline_res.final_response.as_ref()) {
@@ -604,16 +615,22 @@ pub async fn run_test_for_model(
             let response_body = if let Some(ref resp) = pipeline_res.final_response {
                 serde_json::to_value(resp).unwrap_or_default()
             } else if let Some(ref err) = pipeline_res.error {
-                serde_json::json!({ "error": err.to_string() })
+                serde_json::json!({ "error": openproxy_core::cost::redact_error_msg(&err.to_string()) })
             } else {
                 serde_json::Value::Null
             };
+            let redacted_diag_url = diagnostic_url
+                .as_deref()
+                .map(openproxy_core::cost::redact_error_msg);
+            let redacted_proxy = effective_proxy
+                .as_deref()
+                .map(openproxy_core::cost::redact_error_msg);
             Some(serde_json::json!({
                 "request_headers": req_headers,
-                "request_url": diagnostic_url,
+                "request_url": redacted_diag_url,
                 "request_body": openai_req,
                 "response_body": response_body,
-                "proxy_used": effective_proxy.clone(),
+                "proxy_used": redacted_proxy,
             }))
         };
 
@@ -621,10 +638,11 @@ pub async fn run_test_for_model(
     };
 
     let mut error_msg = error_msg;
-    if let (Some(err), Some(purl)) = (&mut error_msg, &effective_proxy)
-        && !err.contains(purl)
-    {
-        *err = format!("{err} (via proxy {purl})");
+    if let (Some(err), Some(purl)) = (&mut error_msg, &effective_proxy) {
+        let redacted_purl = openproxy_core::cost::redact_error_msg(purl);
+        if !err.contains(&redacted_purl) {
+            *err = format!("{err} (via proxy {redacted_purl})");
+        }
     }
 
     if !opts.in_combo_fanout {

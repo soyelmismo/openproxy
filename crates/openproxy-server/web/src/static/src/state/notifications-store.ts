@@ -305,13 +305,14 @@ export function initNotificationsStore(): void {
   // Keepalive re-opens the WS if anything closed it. 5s is generous enough not to fight the
   // logs view's own 1–30s reconnect backoff, acting as a safety net once that window elapses.
   // The handle is intentionally not stored: the store is process-global and never cancels it.
-  void setInterval(() => {
+  void createVisibilityAwareInterval(() => {
     if (!isLoggedIn()) return;
+    if (state.logs.reconnectTimer !== null) return;
     const ws: WebSocket | null = state.logs.ws;
     if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
       try { connectLogsWebSocket(); } catch { /* swallow — next tick */ }
     }
-  }, 5000);
+  }, 5000, { suppressMissedTicks: true });
 
   // The ws-bus is independent of WS connection state — with the WS closed no events arrive
   // and the 30s poll is the only source of truth.

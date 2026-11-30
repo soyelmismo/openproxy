@@ -6,12 +6,23 @@ use openproxy_types::AccountQuota;
 use std::sync::Arc;
 
 /// Decrypted account context and provider metadata needed for warmup execution.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WarmupAccountContext {
     pub account_id: i64,
     pub access_token: String,
     pub account_desc: String,
     pub extra: serde_json::Value,
+}
+
+impl std::fmt::Debug for WarmupAccountContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarmupAccountContext")
+            .field("account_id", &self.account_id)
+            .field("access_token", &"[REDACTED]")
+            .field("account_desc", &self.account_desc)
+            .field("extra", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Unified abstraction for provider-specific quota warmup strategies.

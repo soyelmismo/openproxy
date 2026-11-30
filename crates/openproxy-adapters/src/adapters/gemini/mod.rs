@@ -187,9 +187,10 @@ impl ProviderAdapter for GeminiAdapter {
         body: bytes::Bytes,
         _target_format: TargetFormat,
         model: &ModelId,
-        _resolved_target: &openproxy_types::context::ResolvedTarget,
+        resolved_target: &openproxy_types::context::ResolvedTarget,
     ) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError> {
         let supports_thinking = gemini_model_supports_thinking(model.as_str());
+        let sig_scope = crate::adapters::thought_signature_cache::scope_for_target(resolved_target);
         crate::adapters::traits::patch_json_request_body(body, |obj| {
             if !supports_thinking {
                 if let Some(gen_cfg) = obj
@@ -199,7 +200,7 @@ impl ProviderAdapter for GeminiAdapter {
                     gen_cfg.remove("thinkingConfig");
                 }
             } else if let Some(contents) = obj.get_mut("contents").and_then(|v| v.as_array_mut()) {
-                inject_gemini_thought_signatures(contents);
+                inject_gemini_thought_signatures_scoped(contents, &sig_scope);
             }
         })
     }

@@ -29,7 +29,15 @@ pub fn seats_taken(conn: &Connection, tier_id: i64) -> openproxy_types::Result<i
                  WHERE o.tier_id = ?1 AND o.api_key_id IS NULL \
                    AND (o.status = 'pending' \
                         OR (o.status = 'expired' \
-                            AND datetime(o.expires_at, ?2) >= datetime('now'))))",
+                            AND datetime(o.expires_at, ?2) >= datetime('now')))) \
+             + (SELECT COUNT(DISTINCT o.api_key_id) FROM credit_orders o \
+                 WHERE o.tier_id = ?1 AND o.api_key_id IS NOT NULL \
+                   AND (o.status = 'pending' \
+                        OR (o.status = 'expired' \
+                            AND datetime(o.expires_at, ?2) >= datetime('now'))) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM api_keys k \
+                        WHERE k.id = o.api_key_id AND k.tier_id = ?1 AND k.kind = 'customer'))",
         params![tier_id, grace],
         |row| row.get(0),
     )

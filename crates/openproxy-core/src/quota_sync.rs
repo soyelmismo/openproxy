@@ -246,7 +246,7 @@ mod pool_tests;
 
 pub fn compute_low_quota_signal(q: &AccountQuota) -> Option<(&'static str, i64, i64)> {
     if let (Some(used), Some(limit)) = (q.session_used, q.session_limit) {
-        let remaining = (limit - used).max(0);
+        let remaining = limit.saturating_sub(used).max(0);
         if is_low(remaining, limit) {
             return Some(("session", remaining, limit));
         }
@@ -255,7 +255,7 @@ pub fn compute_low_quota_signal(q: &AccountQuota) -> Option<(&'static str, i64, 
     }
 
     if let (Some(used), Some(limit)) = (q.weekly_used, q.weekly_limit) {
-        let remaining = (limit - used).max(0);
+        let remaining = limit.saturating_sub(used).max(0);
         if is_low(remaining, limit) {
             return Some(("weekly", remaining, limit));
         }
@@ -265,7 +265,7 @@ pub fn compute_low_quota_signal(q: &AccountQuota) -> Option<(&'static str, i64, 
 
 pub fn is_low(remaining: i64, limit: i64) -> bool {
     if limit > 0 {
-        remaining * 10 < limit
+        i128::from(remaining) * 10 < i128::from(limit)
     } else {
         remaining < QUOTA_LOW_ABSOLUTE_FLOOR
     }

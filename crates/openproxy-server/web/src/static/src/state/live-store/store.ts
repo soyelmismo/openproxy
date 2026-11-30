@@ -29,7 +29,22 @@ import {
 
 const recentRows: RecentUsageRow[] = [];
 const recentRowIds: Set<number> = new Set<number>();
-const activeRequests: Map<string, StageEvent> = new Map<string, StageEvent>();
+const MAX_ACTIVE_REQUESTS = 1_000;
+const ACTIVE_REQUEST_TTL_MS = 300_000;
+const activeRequests: Map<string, { event: StageEvent; seenAtMs: number }> = new Map();
+
+function pruneActiveRequests(nowMs: number): void {
+  for (const [id, entry] of activeRequests) {
+    if (nowMs - entry.seenAtMs > ACTIVE_REQUEST_TTL_MS) {
+      activeRequests.delete(id);
+    }
+  }
+  while (activeRequests.size > MAX_ACTIVE_REQUESTS) {
+    const oldestKey = activeRequests.keys().next().value;
+    if (oldestKey === undefined) break;
+    activeRequests.delete(oldestKey);
+  }
+}
 let lastSeenRowId = 0;
 let connectionState: LiveConnectionState = "disconnected";
 
@@ -201,10 +216,20 @@ function handleStage(msg: WsEnvelope): void {
   const event = candidate;
   if (!event.request_id) return;
   const stage: string = event.stage;
-  if (stage === "completed" || stage === "failed" || stage === "cancelled") {
+  if (
+    stage === "completed" ||
+    stage === "failed" ||
+    stage === "cancelled" ||
+    stage === "predict_skipped"
+  ) {
     activeRequests.delete(event.request_id);
   } else {
-    activeRequests.set(event.request_id, event);
+    const nowMs = Date.now();
+    activeRequests.delete(event.request_id);
+    activeRequests.set(event.request_id, { event, seenAtMs: nowMs });
+    if (activeRequests.size > MAX_ACTIVE_REQUESTS) {
+      pruneActiveRequests(nowMs);
+    }
   }
   connectionState = "connected";
   scheduleUpdate();

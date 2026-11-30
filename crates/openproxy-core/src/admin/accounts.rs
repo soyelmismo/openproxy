@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 /// Inputs for [`create_account`]. The plaintext `api_key` is encrypted via
 /// `master_key` before insertion.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CreateAccountInput {
     pub provider_id: String,
     /// API key for api_key accounts, `None` for OAuth accounts. Accepts `api_key`
@@ -20,6 +20,21 @@ pub struct CreateAccountInput {
     pub label: Option<String>,
     pub priority: Option<i32>,
     pub extra_config_json: Option<String>,
+}
+
+impl std::fmt::Debug for CreateAccountInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateAccountInput")
+            .field("provider_id", &self.provider_id)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("label", &self.label)
+            .field("priority", &self.priority)
+            .field(
+                "extra_config_json",
+                &self.extra_config_json.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Insert a new account, storing only the encrypted `api_key` BLOB.
@@ -70,13 +85,27 @@ pub fn create_account(
 }
 
 /// Single item for bulk account creation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BulkCreateAccountItem {
     #[serde(alias = "secret")]
     pub api_key: String,
     pub label: Option<String>,
     pub priority: Option<i32>,
     pub extra_config_json: Option<String>,
+}
+
+impl std::fmt::Debug for BulkCreateAccountItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BulkCreateAccountItem")
+            .field("api_key", &"[REDACTED]")
+            .field("label", &self.label)
+            .field("priority", &self.priority)
+            .field(
+                "extra_config_json",
+                &self.extra_config_json.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Inputs for [`bulk_create_accounts`].
@@ -179,10 +208,18 @@ pub fn delete_account(conn: &Connection, id: AccountId) -> Result<()> {
 }
 
 /// Input for [`update_account_api_key`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct UpdateAccountApiKeyInput {
     /// New API key. `null` clears the key (OAuth-only account).
     pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateAccountApiKeyInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateAccountApiKeyInput")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Encrypt and store (or clear) an existing account's API key.

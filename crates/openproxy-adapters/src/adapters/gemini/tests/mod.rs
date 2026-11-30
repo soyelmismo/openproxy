@@ -525,8 +525,8 @@ fn gemini_to_openai_propagates_thought_signature_from_thought_part_and_avoids_ca
         "consecutive calls must generate unique call_ids without millisecond collision"
     );
     let id1 = tc1["id"].as_str().unwrap();
-    assert_eq!(
-        crate::adapters::thought_signature_cache::get_cached_thought_signature(id1).as_deref(),
-        Some("sig_from_thought_part_abc123")
+    assert!(
+        crate::adapters::thought_signature_cache::get_cached_thought_signature_scoped("", id1)
+            .is_none()
     );
 }

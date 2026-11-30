@@ -250,7 +250,7 @@ pub async fn refresh_single_account_quota(
         && let Some(limit) = q.session_limit
     {
         let used = q.session_used.unwrap_or(0);
-        let balance = (limit - used).max(0);
+        let balance = limit.saturating_sub(used).max(0);
         let db_pool_meta = Arc::clone(db_pool);
         let master_key_meta = Arc::clone(master_key);
         let _ = tokio::task::spawn_blocking(move || {
@@ -350,18 +350,22 @@ pub async fn refresh_single_account_quota(
             notifications::CODE_QUOTA_FETCH_FAILED,
             account_id.0
         );
+        let sanitized_err = openproxy_types::redaction::sanitize_error_message(err);
+        let redacted_proxy = active_proxy
+            .as_deref()
+            .map(openproxy_types::redaction::redact_secrets);
         let payload = serde_json::json!({
             "code": notifications::CODE_QUOTA_FETCH_FAILED,
             "message": format!(
                 "Account {} on {} quota fetch failed: {}",
-                account_id.0, provider_id_str, err,
+                account_id.0, provider_id_str, sanitized_err,
             ),
             "provider_id": &provider_id_str,
             "details": {
                 "account_id": account_id.0,
                 "provider_id": &provider_id_str,
-                "error": err,
-                "proxy_used": active_proxy,
+                "error": sanitized_err,
+                "proxy_used": redacted_proxy,
             },
         });
         let db_pool_notif = Arc::clone(db_pool);

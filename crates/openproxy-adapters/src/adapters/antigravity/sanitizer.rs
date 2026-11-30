@@ -261,34 +261,43 @@ pub fn normalize_antigravity_tools(tools_val: &mut serde_json::Value) {
     *tools_arr = expanded;
 }
 
-fn enforce_uppercase_schema_types(val: &mut serde_json::Value) {
-    match val {
-        serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::String(s)) = map.get_mut("type") {
-                *s = s.to_uppercase();
-            }
-            if !map.contains_key("type") {
-                map.insert("type".to_string(), serde_json::json!("OBJECT"));
-            }
-            if map.get("type").and_then(|t| t.as_str()) == Some("OBJECT")
-                && !map.contains_key("properties")
-            {
-                map.insert("properties".to_string(), serde_json::json!({}));
-            }
-            if let Some(serde_json::Value::Object(props)) = map.get_mut("properties") {
-                for prop in props.values_mut() {
-                    enforce_uppercase_schema_types(prop);
+fn enforce_uppercase_schema_types(root: &mut serde_json::Value) {
+    let mut stack = vec![(root, 0usize)];
+    while let Some((val, depth)) = stack.pop() {
+        if depth > crate::schema_cleaner::MAX_RECURSION_DEPTH {
+            continue;
+        }
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(s)) = map.get_mut("type") {
+                    *s = s.to_uppercase();
+                }
+                if !map.contains_key("type") {
+                    map.insert("type".to_string(), serde_json::json!("OBJECT"));
+                }
+                if map.get("type").and_then(|t| t.as_str()) == Some("OBJECT")
+                    && !map.contains_key("properties")
+                {
+                    map.insert("properties".to_string(), serde_json::json!({}));
+                }
+                for (key, child) in map.iter_mut() {
+                    if key == "properties" {
+                        if let serde_json::Value::Object(props) = child {
+                            for prop in props.values_mut() {
+                                stack.push((prop, depth + 1));
+                            }
+                        }
+                    } else if key == "items" {
+                        stack.push((child, depth + 1));
+                    }
                 }
             }
-            if let Some(items) = map.get_mut("items") {
-                enforce_uppercase_schema_types(items);
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    stack.push((item, depth + 1));
+                }
             }
+            _ => {}
         }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                enforce_uppercase_schema_types(item);
-            }
-        }
-        _ => {}
     }
 }

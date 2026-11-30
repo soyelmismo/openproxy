@@ -54,9 +54,8 @@ async fn settle_499_client_cancel_drains_journal_before_debit_and_closes_billed(
     let h = Harness::start(&upstream, Some(KEY_GRANT_UNITS), false);
     let (req, _cancel) = h.request();
     let request_id = req.request_id;
-    let lane = match h.pipeline.admit_credit_request(&req).await {
-        CreditAdmission::Open(Some(lane)) => lane,
-        _ => panic!("expected open prepaid lane"),
+    let CreditAdmission::Open(Some(lane)) = h.pipeline.admit_credit_request(&req).await else {
+        panic!("expected open prepaid lane");
     };
 
     // Simulate a 499 disconnect whose RecordAttempt is only in usage_journal
@@ -103,9 +102,8 @@ async fn settle_2xx_zero_cost_row_closes_reservation_as_billed() {
     let h = Harness::start(&upstream, Some(KEY_GRANT_UNITS), false);
     let (req, _cancel) = h.request();
     let request_id = req.request_id;
-    let lane = match h.pipeline.admit_credit_request(&req).await {
-        CreditAdmission::Open(Some(lane)) => lane,
-        _ => panic!("expected open prepaid lane"),
+    let CreditAdmission::Open(Some(lane)) = h.pipeline.admit_credit_request(&req).await else {
+        panic!("expected open prepaid lane");
     };
 
     // Unpriced / 0-token 2xx response => cost_usd is NULL/0.0, credits_debited stays 0,

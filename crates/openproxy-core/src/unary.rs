@@ -547,10 +547,11 @@ pub async fn collect_unary_response(
     let body_bytes = response.collect().await.map_err(|e| {
         let err = CoreError::UpstreamConnection(format!("read body: {e:?}"));
         crate::guarded_unary_target!(record_failure: circuit_breaker, target);
+        let sanitized = openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"));
         tracing::warn!(
-            "{endpoint_label} target body read failed: provider={}, error={:?}",
+            "{endpoint_label} target body read failed: provider={}, error={}",
             target.provider,
-            err
+            sanitized
         );
         err
     })?;
@@ -558,11 +559,12 @@ pub async fn collect_unary_response(
     if status_code >= 400 {
         crate::guarded_unary_target!(record_failure: circuit_breaker, target);
         let err_text = String::from_utf8_lossy(&body_bytes);
+        let sanitized_err = openproxy_types::redaction::sanitize_error_message(&err_text);
         tracing::warn!(
             "{endpoint_label} target returned error status: provider={}, status={}, body={}",
             target.provider,
             status_code,
-            err_text
+            sanitized_err
         );
         return Err(map_upstream_status_error(
             status_code,

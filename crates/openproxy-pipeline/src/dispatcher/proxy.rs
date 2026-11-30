@@ -35,8 +35,11 @@ impl UpstreamDispatcher {
 
         let proxy_status = self.fetch_proxy_status(proxy_url.as_deref()).await;
 
+        let redacted_proxy = proxy_url
+            .as_deref()
+            .map(openproxy_types::redaction::redact_secrets);
         tracing::info!(
-            proxy_used = ?proxy_url,
+            proxy_used = ?redacted_proxy,
             proxy_status = %proxy_status.as_ref().unwrap_or(&"none".to_string()),
             "assigned proxy for upstream request"
         );

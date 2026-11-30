@@ -25,11 +25,21 @@ use std::path::{Path, PathBuf};
 /// Public, HTTP-friendly view of a bootstrap-key row. Returned to
 /// the admin handler so the UI can render the plaintext in a copy-
 /// able modal without a second DB round-trip.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BootstrapResult {
     pub id: ApiKeyId,
     pub plaintext: String,
     pub key_prefix: Option<String>,
+}
+
+impl std::fmt::Debug for BootstrapResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapResult")
+            .field("id", &self.id)
+            .field("plaintext", &"[REDACTED]")
+            .field("key_prefix", &self.key_prefix)
+            .finish()
+    }
 }
 
 /// Environment variable to explicitly opt-in to logging the bootstrap key plaintext to stdout/stderr.

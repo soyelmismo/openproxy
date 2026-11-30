@@ -471,7 +471,10 @@ fn test_antigravity_default_headers_contract() {
 fn test_inject_sentinel_thought_signatures_propagates_cached_sig_to_synthetic_thinking() {
     let call_id = "call_antigravity_cached_sig_repro_1";
     let real_sig = "sig_real_antigravity_0123456789012345678901234567890123456789";
-    crate::adapters::thought_signature_cache::cache_thought_signature(call_id, real_sig);
+    let scope = "antigravity:42";
+    crate::adapters::thought_signature_cache::cache_thought_signature_scoped(
+        scope, call_id, real_sig,
+    );
 
     let mut contents = serde_json::json!([
         {
@@ -488,7 +491,7 @@ fn test_inject_sentinel_thought_signatures_propagates_cached_sig_to_synthetic_th
         }
     ]);
 
-    tokens::inject_sentinel_thought_signatures(&mut contents, "gemini-2.5-pro");
+    tokens::inject_sentinel_thought_signatures_scoped(&mut contents, "gemini-2.5-pro", scope);
 
     let parts = contents[0]["parts"].as_array().unwrap();
     assert_eq!(parts.len(), 2);

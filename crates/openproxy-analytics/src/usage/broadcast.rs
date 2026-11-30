@@ -157,7 +157,10 @@ fn update_inflight_attempt(
     }
 }
 
-fn publish_stage_global(event: openproxy_types::usage::StageEvent) {
+fn publish_stage_global(mut event: openproxy_types::usage::StageEvent) {
+    event.error = event
+        .error
+        .map(|e| openproxy_types::redaction::sanitize_error_message(&e));
     if is_terminal_stage_event(&event) {
         with_attempt_key(&event.trace_id, &event.request_id, |key| {
             INFLIGHT_REGISTRY.remove(key);

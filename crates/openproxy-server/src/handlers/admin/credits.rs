@@ -646,6 +646,9 @@ mod tests {
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["error"]["code"], "tier_failed");
-        assert_eq!(json["error"]["message"], "tier name already exists");
+        assert_eq!(
+            json["error"]["message"],
+            "validation: tier name already exists"
+        );
     }
 }

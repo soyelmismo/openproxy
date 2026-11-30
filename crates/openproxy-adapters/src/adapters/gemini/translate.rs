@@ -174,13 +174,12 @@ fn partition_messages_for_gemini(
                             .get("thoughtSignature")
                             .or_else(|| tc.get("thought_signature"))
                             .and_then(|s| s.as_str())
-                            .filter(|s| crate::adapters::thought_signature_cache::is_real_thought_signature(s))
-                            .map(String::from)
-                            .or_else(|| {
-                                id.as_deref().and_then(
-                                    crate::adapters::thought_signature_cache::get_cached_thought_signature,
+                            .filter(|s| {
+                                crate::adapters::thought_signature_cache::is_real_thought_signature(
+                                    s,
                                 )
                             })
+                            .map(String::from)
                             .or_else(|| {
                                 if inject_signatures {
                                     Some(SENTINEL_SIGNATURE.to_string())
@@ -455,7 +454,7 @@ pub fn gemini_model_supports_thinking(model: &str) -> bool {
 }
 
 /// Normalizes and ensures `thoughtSignature` is present for function calls in Gemini thinking models.
-pub fn inject_gemini_thought_signatures(contents: &mut [serde_json::Value]) {
+pub fn inject_gemini_thought_signatures_scoped(contents: &mut [serde_json::Value], scope: &str) {
     for msg in contents.iter_mut() {
         let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
         let is_model = role == "model" || role == "assistant";
@@ -479,9 +478,13 @@ pub fn inject_gemini_thought_signatures(contents: &mut [serde_json::Value]) {
         }
 
         crate::adapters::thought_signature_cache::backfill_function_call_thought_signatures(
-            parts, false,
+            parts, false, scope,
         );
     }
+}
+
+pub fn inject_gemini_thought_signatures(contents: &mut [serde_json::Value]) {
+    inject_gemini_thought_signatures_scoped(contents, "");
 }
 
 /// Convert an OpenAI-format chat completion request to Gemini format.

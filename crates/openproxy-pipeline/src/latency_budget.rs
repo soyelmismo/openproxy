@@ -354,9 +354,10 @@ impl LatencyBudget {
     /// Schedules a background refresh from the pool if none is in flight.
     /// Falls back to the inline sync path when no tokio runtime is available.
     fn kick_background_refresh(self: &Arc<Self>, key: BudgetKey) {
+        const MAX_INFLIGHT_REFRESHES: usize = 64;
         {
             let mut inflight = self.inflight.lock();
-            if !inflight.insert(key.clone()) {
+            if inflight.len() >= MAX_INFLIGHT_REFRESHES || !inflight.insert(key.clone()) {
                 return;
             }
         }
@@ -369,22 +370,13 @@ impl LatencyBudget {
         let pool = self.pool.clone();
         let key_for_task = key.clone();
         tokio::spawn(async move {
-            let loaded = match pool {
-                Some(pool) => {
-                    let this_for_task = Arc::clone(&this);
-                    tokio::task::spawn_blocking(move || {
-                        pool.open_connection()
-                            .ok()
-                            .and_then(|conn| this_for_task.load_sync(&conn, key_for_task.clone()))
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                }
-                None => None,
-            };
-            if let Some(stats) = loaded {
-                this.cache.lock().insert(key.clone(), stats);
+            if let Some(pool) = pool {
+                let this_for_task = Arc::clone(&this);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let conn = pool.reader_guard();
+                    this_for_task.load_sync(&conn, key_for_task)
+                })
+                .await;
             }
             this.inflight.lock().remove(&key);
         });

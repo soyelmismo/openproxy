@@ -551,6 +551,7 @@ mod tests {
             row_id: openproxy_types::ids::ModelRowId(1),
             provider_id: openproxy_types::ids::ProviderId::new("openai"),
             model_id: openproxy_types::ids::ModelId::new("gpt-4o"),
+            max_output_tokens: Some(4096),
             ..Default::default()
         };
         // No open reservation intent exists in SQLite for req.request_id, so

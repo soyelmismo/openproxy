@@ -34,7 +34,13 @@ const MAX_RENDER_INPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RENDER_MESSAGES: usize = 4_096;
 /// Maximum total tool calls across all messages accepted for template rendering.
 const MAX_RENDER_TOOL_CALLS: usize = 1_024;
-/// Conservative per-message / per-tool-call framing overhead in bytes.
+/// Maximum number of tool definitions accepted for template rendering.
+const MAX_RENDER_TOOLS: usize = 256;
+/// Maximum JSON nodes traversed while accounting input size.
+const MAX_RENDER_JSON_NODES: usize = 32_768;
+/// Maximum minijinja VM fuel per render to prevent pathological template CPU amplification.
+const MAX_TEMPLATE_FUEL: u64 = 500_000;
+/// Conservative per-message / per-tool-call / per-tool framing overhead in bytes.
 const MESSAGE_FRAMING_OVERHEAD_BYTES: usize = 32;
 
 fn add_input_bytes(input_bytes: &mut usize, delta: usize) -> Result<(), PromptRenderError> {
@@ -47,7 +53,12 @@ fn add_input_bytes(input_bytes: &mut usize, delta: usize) -> Result<(), PromptRe
 
 fn account_json_bytes(value: &Value, input_bytes: &mut usize) -> Result<(), PromptRenderError> {
     let mut stack = vec![value];
+    let mut nodes = 0usize;
     while let Some(v) = stack.pop() {
+        nodes = nodes.saturating_add(1);
+        if nodes > MAX_RENDER_JSON_NODES {
+            return Err(PromptRenderError::Oversized);
+        }
         match v {
             Value::Null => add_input_bytes(input_bytes, 4)?,
             Value::Bool(_) => add_input_bytes(input_bytes, 5)?,
@@ -101,6 +112,7 @@ fn template_environment() -> Result<&'static Environment<'static>, PromptRenderE
     static ENV: OnceLock<Result<Environment<'static>, ()>> = OnceLock::new();
     match ENV.get_or_init(|| {
         let mut env = Environment::new();
+        env.set_fuel(Some(MAX_TEMPLATE_FUEL));
         env.add_template_owned("qwen3-coder-next", QWEN3_CODER_NEXT_TEMPLATE.to_string())
             .map_err(|_| ())?;
         Ok(env)
@@ -129,10 +141,10 @@ fn content_for_template(
                     return Err(PromptRenderError::UnsupportedMedia);
                 }
                 if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    add_input_bytes(input_bytes, text.len())?;
+                    add_input_bytes(input_bytes, text.len().saturating_add(1))?;
                     texts.push(text);
                 } else if let Some(text) = part.get("content").and_then(Value::as_str) {
-                    add_input_bytes(input_bytes, text.len())?;
+                    add_input_bytes(input_bytes, text.len().saturating_add(1))?;
                     texts.push(text);
                 } else {
                     return Err(PromptRenderError::UnsupportedContent);
@@ -254,7 +266,11 @@ pub(crate) fn render_qwen3_coder_next_prompt(
         )?);
     }
     if let Some(tools) = tools {
+        if tools.len() > MAX_RENDER_TOOLS {
+            return Err(PromptRenderError::Oversized);
+        }
         for tool in tools {
+            add_input_bytes(&mut input_bytes, MESSAGE_FRAMING_OVERHEAD_BYTES)?;
             account_json_bytes(tool, &mut input_bytes)?;
         }
     }

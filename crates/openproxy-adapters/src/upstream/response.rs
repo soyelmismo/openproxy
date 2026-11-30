@@ -212,16 +212,43 @@ impl UpstreamBodyStream {
     /// `Timeout(Body)`, since the caller can disambiguate from the request
     /// start instant against `total_deadline`.
     pub async fn collect_all(mut self) -> UpstreamResult<Bytes> {
+        let cap = NON_STREAMING_BODY_LIMIT_BYTES;
         let Some(first_chunk) = self.next_chunk().await? else {
             return Ok(Bytes::new());
         };
+        if (first_chunk.len() as u64) > cap {
+            return Err(UpstreamError::Http(format!(
+                "upstream body exceeded {cap}-byte collect_all limit"
+            )));
+        }
         let Some(second_chunk) = self.next_chunk().await? else {
             return Ok(first_chunk);
         };
+        let mut total_len = first_chunk
+            .len()
+            .checked_add(second_chunk.len())
+            .ok_or_else(|| {
+                UpstreamError::Http(format!(
+                    "upstream body exceeded {cap}-byte collect_all limit"
+                ))
+            })?;
+        if (total_len as u64) > cap {
+            return Err(UpstreamError::Http(format!(
+                "upstream body exceeded {cap}-byte collect_all limit"
+            )));
+        }
         let mut chunks = vec![first_chunk, second_chunk];
-        let mut total_len = chunks[0].len() + chunks[1].len();
         while let Some(chunk) = self.next_chunk().await? {
-            total_len += chunk.len();
+            total_len = total_len.checked_add(chunk.len()).ok_or_else(|| {
+                UpstreamError::Http(format!(
+                    "upstream body exceeded {cap}-byte collect_all limit"
+                ))
+            })?;
+            if (total_len as u64) > cap {
+                return Err(UpstreamError::Http(format!(
+                    "upstream body exceeded {cap}-byte collect_all limit"
+                )));
+            }
             chunks.push(chunk);
         }
         let mut buf = BytesMut::with_capacity(total_len);

@@ -59,6 +59,16 @@ pub(crate) async fn poll_horde_image_generation(
             "horde submission failed: {msg}"
         )));
     };
+    if job_id.is_empty()
+        || job_id.len() > 128
+        || !job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(CoreError::Validation(
+            "horde submission returned an invalid job id".into(),
+        ));
+    }
 
     let base_url = adapter.config().base_url.as_str();
     let check_url = format!("{base_url}/generate/check/{job_id}");

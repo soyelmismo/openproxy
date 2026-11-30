@@ -91,9 +91,6 @@ pub fn gemini_to_openai(resp: &GeminiResponse) -> openproxy_types::OpenAIRespons
                 if let Some(sig) = effective_sig
                     && let Some(obj) = tc_obj.as_object_mut()
                 {
-                    crate::adapters::thought_signature_cache::cache_thought_signature(
-                        &call_id, &sig,
-                    );
                     obj.insert(
                         "thought_signature".to_string(),
                         serde_json::Value::String(sig),

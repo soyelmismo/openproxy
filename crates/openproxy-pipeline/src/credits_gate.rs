@@ -601,7 +601,22 @@ async fn admit_prepaid<D: CreditGateDb>(
     let db_path = db.database_path().await?;
     let mut lane = gate.acquire_leased(db_id, &db_path, key).await?;
 
-    // 3. Charges this key still owes from a previous request.
+    // 3. Drain durable journal FIRST so any RecordAttempt / RecordUsage already
+    //    journaled is materialized in `usage` before pending_debit /
+    //    pending_unary_usage checks whether rows exist (prevents double-settlement
+    //    and premature pending_debit clearing).
+    if let Err(error) = db.drain_journal().await {
+        tracing::error!(
+            %error,
+            api_key_id = key,
+            "credit admission: journal drain failed; denying request instead of trusting a stale balance"
+        );
+        return Err(CoreError::Internal(
+            "credit ledger: pending charges could not be applied before admitting".into(),
+        ));
+    }
+
+    // 4. Charges this key still owes from a previous request.
     if let Some(debit) = gate.pending_debit(db_id, key) {
         match db.post_chat_debit(&debit).await {
             Ok(()) => gate.clear_pending_debit(db_id, key),
@@ -617,12 +632,15 @@ async fn admit_prepaid<D: CreditGateDb>(
             }
         }
     }
+    let mut needs_redrain = false;
     if let Some(pending) = gate.pending_unary_usage(db_id, key) {
         match db.post_unary_usage(&pending).await {
-            // Applied now, or durably journalled: either way the marker's job
-            // is done and a later drain owns the rest.
-            Ok(()) | Err(UnaryPersistError::Journaled(_)) => {
+            Ok(()) => {
                 gate.clear_pending_unary_usage(db_id, key);
+            }
+            Err(UnaryPersistError::Journaled(_)) => {
+                gate.clear_pending_unary_usage(db_id, key);
+                needs_redrain = true;
             }
             Err(UnaryPersistError::Lost(error)) => {
                 tracing::error!(
@@ -636,14 +654,11 @@ async fn admit_prepaid<D: CreditGateDb>(
             }
         }
     }
-
-    // 4. Durable debits whose settlement task never ran (aborted request,
-    //    closed worker channel). Without them the balance below is stale.
-    if let Err(error) = db.drain_journal().await {
+    if needs_redrain && let Err(error) = db.drain_journal().await {
         tracing::error!(
             %error,
             api_key_id = key,
-            "credit admission: journal drain failed; denying request instead of trusting a stale balance"
+            "credit admission: post-pending journal drain failed; denying request"
         );
         return Err(CoreError::Internal(
             "credit ledger: pending charges could not be applied before admitting".into(),

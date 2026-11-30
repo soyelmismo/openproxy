@@ -71,21 +71,35 @@ class LiveLogsStore {
 
   public enforceCapacity(maxRows = MAX_STORED_ROWS) {
     const finished: AttemptState[] = [];
+    const inflight: AttemptState[] = [];
     for (const a of this.attemptsByKey.values()) {
       if (a.terminal) {
         finished.push(a);
+      } else {
+        inflight.push(a);
       }
     }
 
-    if (finished.length <= maxRows) return;
+    if (finished.length > maxRows) {
+      finished.sort((a, b) => this.stableSortFinished(b, a));
+      const toEvict = finished.length - maxRows;
+      for (let i = 0; i < toEvict; i++) {
+        const a = finished[i];
+        if (a) {
+          this.evictAttempt(a);
+        }
+      }
+    }
 
-    finished.sort((a, b) => this.stableSortFinished(b, a));
-
-    const toEvict = finished.length - maxRows;
-    for (let i = 0; i < toEvict; i++) {
-      const a = finished[i];
-      if (a) {
-        this.evictAttempt(a);
+    const maxInflight = Math.max(MAX_STORED_ROWS, maxRows);
+    if (inflight.length > maxInflight) {
+      inflight.sort((a, b) => a.updatedAtMs - b.updatedAtMs);
+      const toEvict = inflight.length - maxInflight;
+      for (let i = 0; i < toEvict; i++) {
+        const a = inflight[i];
+        if (a) {
+          this.evictAttempt(a);
+        }
       }
     }
   }
@@ -354,7 +368,7 @@ class LiveLogsStore {
 
     this.attemptsByKey.set(event.attempt_key, a);
     this.trackRequestGroup(a.requestId, a.attemptKey);
-    if (terminal) {
+    if (terminal || this.attemptsByKey.size > MAX_STORED_ROWS) {
       this.enforceCapacity();
     }
   }
@@ -569,6 +583,7 @@ class LiveLogsStore {
     const nowMs = Date.now() - this.clockOffsetMs;
     const arr: AttemptState[] = [];
 
+    let expiredAny = false;
     for (const a of this.attemptsByKey.values()) {
       if (a.terminal) continue;
       // Auto-expire inflight entries untouched for 5m (matches backend memory cleanup).
@@ -577,9 +592,14 @@ class LiveLogsStore {
         a.terminalKind = "failed";
         a.stage = "failed";
         a.error = a.error || "Inflight timeout (stale request)";
+        expiredAny = true;
         continue;
       }
       arr.push(a);
+    }
+
+    if (expiredAny) {
+      this.enforceCapacity();
     }
 
     arr.sort((a, b) => this.stableSort(a, b));

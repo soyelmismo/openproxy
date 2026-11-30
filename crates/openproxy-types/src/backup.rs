@@ -89,7 +89,7 @@ pub struct BackupPayload {
     pub extra_tables: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupProvider {
     pub id: ProviderId,
     pub name: String,
@@ -124,6 +124,35 @@ pub struct BackupProvider {
     pub prompt_cache_ttl: String,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_fields: BTreeMap<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for BackupProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupProvider")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("auth_type", &self.auth_type)
+            .field("format", &self.format)
+            .field(
+                "extra_headers_json",
+                &self.extra_headers_json.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("auto_activate_keyword", &self.auto_activate_keyword)
+            .field("active", &self.active)
+            .field("use_proxies", &self.use_proxies)
+            .field("current_proxy_id", &self.current_proxy_id)
+            .field("proxy_rotation_errors", &self.proxy_rotation_errors)
+            .field("rate_limit_scope", &self.rate_limit_scope)
+            .field("notif_keyword_only", &self.notif_keyword_only)
+            .field("proxy_rotation_mode", &self.proxy_rotation_mode)
+            .field("direct_first", &self.direct_first)
+            .field("stream_mode", &self.stream_mode)
+            .field("prune_models", &self.prune_models)
+            .field("prompt_cache_ttl", &self.prompt_cache_ttl)
+            .field("extra_fields", &self.extra_fields)
+            .finish()
+    }
 }
 
 fn default_stream_mode_str() -> String {
@@ -313,7 +342,7 @@ pub struct BackupComboTarget {
     pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupProxySource {
     pub id: String,
     pub name: String,
@@ -326,6 +355,21 @@ pub struct BackupProxySource {
     pub is_builtin: bool,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_fields: BTreeMap<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for BackupProxySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_url = crate::redaction::redact_secrets(&self.url);
+        f.debug_struct("BackupProxySource")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("url", &redacted_url)
+            .field("priority", &self.priority)
+            .field("active", &self.active)
+            .field("is_builtin", &self.is_builtin)
+            .field("extra_fields", &self.extra_fields)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

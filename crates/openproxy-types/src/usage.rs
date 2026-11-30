@@ -590,6 +590,9 @@ pub fn redact_for_broadcast(mut row: RecentUsageRow) -> RecentUsageRow {
     row.request_headers = None;
     row.response_headers = None;
     row.proxy_url = row.proxy_url.map(|u| crate::redaction::redact_secrets(&u));
+    row.error_message = row
+        .error_message
+        .map(|m| crate::redaction::sanitize_error_message(&m));
     row
 }
 

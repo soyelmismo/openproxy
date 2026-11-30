@@ -218,7 +218,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Provider {
     pub id: crate::ids::ProviderId,
     pub name: Box<str>,
@@ -279,6 +279,42 @@ pub struct Provider {
     /// logs and traces. Default true.
     #[serde(default = "default_true")]
     pub sanitize_errors: bool,
+}
+
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Provider")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("auth_type", &self.auth_type)
+            .field("format", &self.format)
+            .field(
+                "extra_headers_json",
+                &self.extra_headers_json.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("auto_activate_keyword", &self.auto_activate_keyword)
+            .field("active", &self.active)
+            .field("created_at", &self.created_at)
+            .field("use_proxies", &self.use_proxies)
+            .field("current_proxy_id", &self.current_proxy_id)
+            .field("proxy_rotation_errors", &self.proxy_rotation_errors)
+            .field("rate_limit_scope", &self.rate_limit_scope)
+            .field("notif_keyword_only", &self.notif_keyword_only)
+            .field("proxy_rotation_mode", &self.proxy_rotation_mode)
+            .field("has_favicon", &self.has_favicon)
+            .field("direct_first", &self.direct_first)
+            .field("stream_mode", &self.stream_mode)
+            .field("prompt_cache_ttl", &self.prompt_cache_ttl)
+            .field("prune_models", &self.prune_models)
+            .field("allow_loopback", &self.allow_loopback)
+            .field(
+                "predictive_rate_limit_enabled",
+                &self.predictive_rate_limit_enabled,
+            )
+            .field("sanitize_errors", &self.sanitize_errors)
+            .finish()
+    }
 }
 
 fn default_prompt_cache_ttl() -> Box<str> {

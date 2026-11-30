@@ -122,7 +122,16 @@ pub(crate) fn should_inject_thought_signatures(model: &str) -> bool {
         || m.contains("deepseek")
 }
 
+#[cfg(test)]
 pub(crate) fn inject_sentinel_thought_signatures(contents: &mut serde_json::Value, model: &str) {
+    inject_sentinel_thought_signatures_scoped(contents, model, "");
+}
+
+pub(crate) fn inject_sentinel_thought_signatures_scoped(
+    contents: &mut serde_json::Value,
+    model: &str,
+    scope: &str,
+) {
     let is_thinking_enabled = should_inject_thought_signatures(model);
     let is_claude = model.to_ascii_lowercase().contains("claude");
     let Some(arr) = contents.as_array_mut() else {
@@ -218,6 +227,7 @@ pub(crate) fn inject_sentinel_thought_signatures(contents: &mut serde_json::Valu
         crate::adapters::thought_signature_cache::backfill_function_call_thought_signatures(
             &mut other_parts,
             true,
+            scope,
         );
 
         let turn_real_sig = other_parts.iter().find_map(|p| {

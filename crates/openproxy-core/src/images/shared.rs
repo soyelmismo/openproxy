@@ -65,6 +65,7 @@ pub(crate) async fn collect_and_parse_image_response(
         Err(e) => {
             let err = CoreError::UpstreamConnection(format!("read body: {e:?}"));
             crate::guarded_unary_target!(record_failure: attempt.circuit_breaker, target);
+            let sanitized = openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"));
             openproxy_types::emit_stage_event!(
                 request_id: attempt.request_id,
                 trace_id: attempt.trace_id,
@@ -73,14 +74,14 @@ pub(crate) async fn collect_and_parse_image_response(
                 provider_id: target.provider.as_str(),
                 upstream_model_id: target.upstream_model.clone(),
                 status_code: status_code,
-                error: format!("{err:?}"),
+                error: sanitized.clone(),
                 endpoint_kind: EndpointKind::Image,
             );
             tracing::warn!(
-                "{} body read failed: provider={}, error={:?}",
+                "{} body read failed: provider={}, error={}",
                 attempt.log_prefix,
                 target.provider,
-                err
+                sanitized
             );
             return Err(err);
         }
@@ -89,6 +90,7 @@ pub(crate) async fn collect_and_parse_image_response(
     if status_code >= 400 {
         crate::guarded_unary_target!(record_failure: attempt.circuit_breaker, target);
         let err_text = String::from_utf8_lossy(&body_bytes);
+        let sanitized_err = openproxy_types::redaction::sanitize_error_message(&err_text);
         openproxy_types::emit_stage_event!(
             request_id: attempt.request_id,
             trace_id: attempt.trace_id,
@@ -97,7 +99,7 @@ pub(crate) async fn collect_and_parse_image_response(
             provider_id: target.provider.as_str(),
             upstream_model_id: target.upstream_model.clone(),
             status_code: status_code,
-            error: err_text.to_string(),
+            error: sanitized_err.clone(),
             endpoint_kind: EndpointKind::Image,
         );
         tracing::warn!(
@@ -105,7 +107,7 @@ pub(crate) async fn collect_and_parse_image_response(
             attempt.log_prefix,
             target.provider,
             status_code,
-            err_text
+            sanitized_err
         );
         return Err(map_upstream_status_error(
             status_code,
@@ -141,6 +143,8 @@ pub(crate) async fn collect_and_parse_image_response(
                         attempt.horde_err_prefix
                     ));
                     crate::guarded_unary_target!(record_failure: attempt.circuit_breaker, target);
+                    let sanitized =
+                        openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"));
                     openproxy_types::emit_stage_event!(
                         request_id: attempt.request_id,
                         trace_id: attempt.trace_id,
@@ -149,10 +153,10 @@ pub(crate) async fn collect_and_parse_image_response(
                         provider_id: target.provider.as_str(),
                         upstream_model_id: target.upstream_model.clone(),
                         status_code: 504,
-                        error: format!("{err:?}"),
+                        error: sanitized.clone(),
                         endpoint_kind: EndpointKind::Image,
                     );
-                    tracing::warn!("{} polling failed: {err:?}", attempt.horde_err_prefix);
+                    tracing::warn!("{} polling failed: {sanitized}", attempt.horde_err_prefix);
                     return Err(err);
                 }
             }
@@ -351,6 +355,8 @@ where
             Ok(res) => res,
             Err(e) => {
                 crate::guarded_unary_target!(record_failure: deps.circuit_breaker, target);
+                let sanitized =
+                    openproxy_types::redaction::sanitize_error_message(&format!("{e:?}"));
                 openproxy_types::emit_stage_event!(
                     request_id: request_id,
                     trace_id: trace_id,
@@ -359,14 +365,14 @@ where
                     provider_id: target.provider.as_str(),
                     upstream_model_id: target.upstream_model.clone(),
                     status_code: 503,
-                    error: format!("{e:?}"),
+                    error: sanitized.clone(),
                     endpoint_kind: EndpointKind::Image,
                 );
                 tracing::warn!(
-                    "{} failed (connection error): provider={}, error={:?}",
+                    "{} failed (connection error): provider={}, error={}",
                     cfg.log_prefix,
                     target.provider,
-                    e
+                    sanitized
                 );
                 last_error = Some(e);
                 continue;

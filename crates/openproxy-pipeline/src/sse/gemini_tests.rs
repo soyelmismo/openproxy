@@ -602,11 +602,11 @@ fn gemini_thought_signature_propagates_from_thought_part_cross_chunk_and_caches(
     let data = &chunk2.payload;
     let tc = &data["choices"][0]["delta"]["tool_calls"][0];
     assert_eq!(tc["thought_signature"], "sig_cross_chunk_99");
-    assert_eq!(
-        openproxy_adapters::adapters::thought_signature_cache::get_cached_thought_signature(
+    assert!(
+        openproxy_adapters::adapters::thought_signature_cache::get_cached_thought_signature_scoped(
+            "",
             "call_cross_99"
         )
-        .as_deref(),
-        Some("sig_cross_chunk_99")
+        .is_none()
     );
 }

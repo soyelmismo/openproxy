@@ -252,6 +252,8 @@ pub struct OpenAIToAnthropicSseStream<S> {
     output_tokens: u32,
     pending_finish_reason: Option<String>,
     in_error_event: bool,
+    current_tool_id: Option<String>,
+    current_tool_index: Option<u32>,
 }
 
 impl<S> OpenAIToAnthropicSseStream<S> {
@@ -271,6 +273,8 @@ impl<S> OpenAIToAnthropicSseStream<S> {
             output_tokens: 0,
             pending_finish_reason: None,
             in_error_event: false,
+            current_tool_id: None,
+            current_tool_index: None,
         }
     }
 
@@ -362,19 +366,41 @@ impl<S> OpenAIToAnthropicSseStream<S> {
     }
 
     fn handle_tool_call_item(&mut self, tc: &OpenAIToolCallProbe<'_>, out: &mut BytesMut) {
-        if let Some(id) = &tc.id {
-            let name = tc
-                .function
-                .as_ref()
-                .and_then(|f| f.name.as_deref())
-                .unwrap_or_default();
-            self.transition_tool_block(id, name, out);
+        let non_empty_id = tc.id.as_deref().filter(|id| !id.is_empty());
+        let index_changed = tc.index.is_some() && tc.index != self.current_tool_index;
+        let id_changed = non_empty_id.is_some() && non_empty_id != self.current_tool_id.as_deref();
+        let name = tc
+            .function
+            .as_ref()
+            .and_then(|f| f.name.as_deref())
+            .unwrap_or_default();
+
+        if !self.in_tool_block && (non_empty_id.is_some() || !name.is_empty() || tc.index.is_some())
+            || (self.in_tool_block && (index_changed || id_changed))
+        {
+            let synthetic_id;
+            let effective_id = match non_empty_id {
+                Some(id) => id,
+                None => {
+                    synthetic_id = format!("toolu_{}_{}", self.message_id, self.block_index);
+                    &synthetic_id
+                }
+            };
+            self.transition_tool_block(effective_id, name, out);
+            self.current_tool_id = Some(effective_id.to_string());
+            self.current_tool_index = tc.index;
         }
 
         if let Some(func) = &tc.function
             && let Some(args) = &func.arguments
             && !args.is_empty()
         {
+            if !self.in_tool_block {
+                let synthetic_id = format!("toolu_{}_{}", self.message_id, self.block_index);
+                self.transition_tool_block(&synthetic_id, name, out);
+                self.current_tool_id = Some(synthetic_id);
+                self.current_tool_index = tc.index;
+            }
             self.append_tool_call_arguments_delta(args, out);
         }
     }
@@ -613,6 +639,8 @@ pub struct OpenAIDeltaProbe<'a> {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenAIToolCallProbe<'a> {
+    #[serde(default)]
+    pub index: Option<u32>,
     #[serde(borrow)]
     pub id: Option<std::borrow::Cow<'a, str>>,
     #[serde(borrow)]

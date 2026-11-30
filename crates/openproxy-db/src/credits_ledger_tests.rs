@@ -155,7 +155,7 @@ fn record_spend_saturates_large_lot_sum_without_overflow() {
 }
 
 #[test]
-fn expired_lots_are_excluded_and_insufficient_credits_rolls_back_savepoint() {
+fn expired_lots_are_excluded_and_last_draw_caps_at_live_balance() {
     let conn = db();
     // Seed one expired lot (500 units in the past) and two active lots (30 + 40 = 70 units).
     conn.execute_batch(
@@ -169,13 +169,21 @@ fn expired_lots_are_excluded_and_insufficient_credits_rolls_back_savepoint() {
     // Balance must ignore the expired 500-unit lot.
     assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 70);
 
-    // Attempting to spend 80 (> 70 live, even though 570 raw) must fail with
-    // InsufficientCredits and roll back the savepoint without mutating any lot.
-    let err = crate::credits_ledger::record_spend(&conn, 1, 80).unwrap_err();
-    assert!(matches!(
-        err,
-        openproxy_types::CoreError::InsufficientCredits { .. }
-    ));
+    // A spend of 50 drains the finite live lot (30) + 20 from the non-expiring lot,
+    // never touching the expired 500-unit lot.
+    assert_eq!(
+        crate::credits_ledger::record_spend(&conn, 1, 50).unwrap(),
+        50
+    );
+    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 20);
+
+    // Under LAST-DRAW semantics, spending 80 (> 20 remaining live, even though 520 raw)
+    // charges only the live remainder (20) and leaves the expired 500-unit lot untouched.
+    assert_eq!(
+        crate::credits_ledger::record_spend(&conn, 1, 80).unwrap(),
+        20
+    );
+    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 0);
 
     let lots: Vec<(i64, String)> = conn
         .prepare("SELECT remaining_units, status FROM credit_transactions WHERE kind = 'grant' ORDER BY id")
@@ -188,17 +196,9 @@ fn expired_lots_are_excluded_and_insufficient_credits_rolls_back_savepoint() {
         lots,
         vec![
             (500, "active".to_string()),
-            (30, "active".to_string()),
-            (40, "active".to_string()),
+            (0, "exhausted".to_string()),
+            (0, "exhausted".to_string()),
         ],
-        "failed spend must roll back savepoint leaving all lots untouched"
+        "expired lot must remain untouched while active lots exhaust to zero"
     );
-
-    // A valid spend of 50 drains the finite live lot (30) + 20 from the non-expiring lot,
-    // never touching the expired 500-unit lot.
-    assert_eq!(
-        crate::credits_ledger::record_spend(&conn, 1, 50).unwrap(),
-        50
-    );
-    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 20);
 }

@@ -35,9 +35,19 @@ pub fn is_real_signature(sig: &str) -> bool {
 /// [`is_real_signature`] and only absent fields receive the sentinel; when
 /// `false`, [`is_real_thought_signature`] is used and blank strings also receive
 /// the sentinel.
+/// Derives a tenant/account isolation scope for [`THOUGHT_SIGNATURE_CACHE`].
+pub fn scope_for_target(resolved_target: &openproxy_types::context::ResolvedTarget) -> String {
+    format!(
+        "{}:{}",
+        resolved_target.target.provider_id,
+        resolved_target.target.account_id.map_or(0, |id| id.0)
+    )
+}
+
 pub fn backfill_function_call_thought_signatures(
     parts: &mut [serde_json::Value],
     strict_len: bool,
+    scope: &str,
 ) {
     let real_check = if strict_len {
         is_real_signature
@@ -61,7 +71,7 @@ pub fn backfill_function_call_thought_signatures(
             .or_else(|| part.get("function_call"))
             .and_then(|fc| fc.get("id"))
             .and_then(|id| id.as_str());
-        if let Some(cached) = fc_id.and_then(get_cached_thought_signature) {
+        if let Some(cached) = fc_id.and_then(|id| get_cached_thought_signature_scoped(scope, id)) {
             part["thoughtSignature"] = serde_json::json!(cached);
         } else {
             let needs_sentinel = if strict_len {
@@ -78,15 +88,11 @@ pub fn backfill_function_call_thought_signatures(
     }
 }
 
-pub fn cache_thought_signature(call_id: &str, signature: &str) {
-    cache_thought_signature_scoped("", call_id, signature);
-}
-
 pub fn cache_thought_signature_scoped(scope: &str, call_id: &str, signature: &str) {
     let scope = scope.trim();
     let id = call_id.trim();
     let sig = signature.trim();
-    if id.is_empty() || !is_real_thought_signature(sig) {
+    if scope.is_empty() || id.is_empty() || !is_real_thought_signature(sig) {
         return;
     }
 
@@ -115,14 +121,10 @@ pub fn cache_thought_signature_scoped(scope: &str, call_id: &str, signature: &st
     );
 }
 
-pub fn get_cached_thought_signature(call_id: &str) -> Option<String> {
-    get_cached_thought_signature_scoped("", call_id)
-}
-
 pub fn get_cached_thought_signature_scoped(scope: &str, call_id: &str) -> Option<String> {
     let scope = scope.trim();
     let id = call_id.trim();
-    if id.is_empty() {
+    if scope.is_empty() || id.is_empty() {
         return None;
     }
     let key = (scope.to_string(), id.to_string());
@@ -143,13 +145,17 @@ mod tests {
 
     #[test]
     fn roundtrip_real_signature_and_reject_sentinel() {
+        let scope = "gemini:1";
         let id = "call_test_sig_cache_1";
-        cache_thought_signature(id, "skip_thought_signature_validator");
-        assert!(get_cached_thought_signature(id).is_none());
+        cache_thought_signature_scoped("", id, "real_sig_abc123");
+        assert!(get_cached_thought_signature_scoped("", id).is_none());
 
-        cache_thought_signature(id, "real_sig_abc123");
+        cache_thought_signature_scoped(scope, id, "skip_thought_signature_validator");
+        assert!(get_cached_thought_signature_scoped(scope, id).is_none());
+
+        cache_thought_signature_scoped(scope, id, "real_sig_abc123");
         assert_eq!(
-            get_cached_thought_signature(id).as_deref(),
+            get_cached_thought_signature_scoped(scope, id).as_deref(),
             Some("real_sig_abc123")
         );
     }
@@ -157,11 +163,12 @@ mod tests {
     #[test]
     fn eviction_removes_oldest_entries_and_preserves_newest() {
         let now = Instant::now();
+        let scope = "gemini:evict_test";
         // Insert an old entry and a brand-new entry directly to test oldest-first eviction
         let old_key = "call_evict_test_oldest";
         let new_key = "call_evict_test_newest";
         THOUGHT_SIGNATURE_CACHE.insert(
-            (String::new(), old_key.to_string()),
+            (scope.to_string(), old_key.to_string()),
             CachedSignature {
                 signature: "old_sig_value_12345".to_string(),
                 inserted_at: now.checked_sub(Duration::from_secs(1800)).unwrap_or(now),
@@ -172,7 +179,7 @@ mod tests {
         let current_len = THOUGHT_SIGNATURE_CACHE.len();
         let needed = MAX_CACHE_ENTRIES.saturating_sub(current_len);
         for i in 0..needed {
-            let k = (String::new(), format!("call_evict_filler_{i}"));
+            let k = (scope.to_string(), format!("call_evict_filler_{i}"));
             THOUGHT_SIGNATURE_CACHE.insert(
                 k.clone(),
                 CachedSignature {
@@ -184,20 +191,20 @@ mod tests {
         }
 
         // Inserting a new signature at capacity triggers oldest-first eviction
-        cache_thought_signature(new_key, "newest_sig_value_99999");
+        cache_thought_signature_scoped(scope, new_key, "newest_sig_value_99999");
 
         assert!(
-            get_cached_thought_signature(old_key).is_none(),
+            get_cached_thought_signature_scoped(scope, old_key).is_none(),
             "oldest entry must be evicted first"
         );
         assert_eq!(
-            get_cached_thought_signature(new_key).as_deref(),
+            get_cached_thought_signature_scoped(scope, new_key).as_deref(),
             Some("newest_sig_value_99999"),
             "newly inserted entry must be preserved"
         );
 
         // Cleanup test entries
-        THOUGHT_SIGNATURE_CACHE.remove(&(String::new(), new_key.to_string()));
+        THOUGHT_SIGNATURE_CACHE.remove(&(scope.to_string(), new_key.to_string()));
         for k in temp_keys {
             THOUGHT_SIGNATURE_CACHE.remove(&k);
         }

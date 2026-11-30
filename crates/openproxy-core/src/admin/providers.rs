@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Inputs for [`create_provider`]. `auth_type` and `format` arrive as wire strings
 /// (e.g. `"bearer"`, `"openai"`) and are parsed into typed enums at the boundary.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CreateProviderInput {
     pub id: String,
     pub name: String,
@@ -27,6 +27,26 @@ pub struct CreateProviderInput {
     /// 127.0.0.1). There is no process-wide environment knob anymore.
     #[serde(default)]
     pub allow_loopback: Option<bool>,
+}
+
+impl std::fmt::Debug for CreateProviderInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateProviderInput")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("auth_type", &self.auth_type)
+            .field("format", &self.format)
+            .field(
+                "extra_headers_json",
+                &self.extra_headers_json.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("rate_limit_scope", &self.rate_limit_scope)
+            .field("stream_mode", &self.stream_mode)
+            .field("prompt_cache_ttl", &self.prompt_cache_ttl)
+            .field("allow_loopback", &self.allow_loopback)
+            .finish()
+    }
 }
 
 impl Validatable for CreateProviderInput {
@@ -131,7 +151,7 @@ pub fn set_provider_active(conn: &Connection, id: &ProviderId, active: bool) -> 
 /// sets the literal. The custom deserializer is what makes this work over JSON,
 /// where the default `Option<Option<T>>` impl would fold `null` and absent into
 /// the same `None` and lose the "clear" semantic.
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Clone, Serialize, Default)]
 pub struct UpdateProviderInput {
     pub name: Option<String>,
     pub base_url: Option<String>,
@@ -163,6 +183,40 @@ pub struct UpdateProviderInput {
     /// absent = leave the column alone. `false` sends raw upstream errors to
     /// the client; `true` reduces any 4xx/5xx to a generic class.
     pub sanitize_errors: Option<bool>,
+}
+
+impl std::fmt::Debug for UpdateProviderInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateProviderInput")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("format", &self.format)
+            .field(
+                "extra_headers_json",
+                &self
+                    .extra_headers_json
+                    .as_ref()
+                    .map(|inner| inner.as_ref().map(|_| "[REDACTED]")),
+            )
+            .field("auto_activate_keyword", &self.auto_activate_keyword)
+            .field("use_proxies", &self.use_proxies)
+            .field("proxy_rotation_errors", &self.proxy_rotation_errors)
+            .field("proxy_rotation_mode", &self.proxy_rotation_mode)
+            .field("rate_limit_scope", &self.rate_limit_scope)
+            .field("notif_keyword_only", &self.notif_keyword_only)
+            .field("direct_first", &self.direct_first)
+            .field("current_proxy_id", &self.current_proxy_id)
+            .field("stream_mode", &self.stream_mode)
+            .field("prune_models", &self.prune_models)
+            .field("prompt_cache_ttl", &self.prompt_cache_ttl)
+            .field("allow_loopback", &self.allow_loopback)
+            .field(
+                "predictive_rate_limit_enabled",
+                &self.predictive_rate_limit_enabled,
+            )
+            .field("sanitize_errors", &self.sanitize_errors)
+            .finish()
+    }
 }
 
 impl Validatable for UpdateProviderInput {

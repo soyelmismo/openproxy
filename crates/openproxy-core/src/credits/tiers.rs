@@ -405,8 +405,6 @@ fn delete_tier(conn: &Connection, id: i64) -> openproxy_types::Result<()> {
 
 mod shaping;
 pub(crate) use shaping::partition_names;
-#[cfg(test)]
-pub(crate) use shaping::resolve_combo_ids;
 pub use shaping::{
     apply_to_key, apply_to_key_forced, propagate_tier_to_keys, set_key_tier, tier_own_config,
 };

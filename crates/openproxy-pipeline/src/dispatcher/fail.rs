@@ -177,7 +177,11 @@ impl UpstreamDispatcher {
             )
             .await;
 
-        let body = if let Some(ref purl) = dctx.proxy_url {
+        let redacted_proxy = dctx
+            .proxy_url
+            .as_deref()
+            .map(openproxy_types::redaction::redact_secrets);
+        let body = if let Some(ref purl) = redacted_proxy {
             if body.contains(purl) {
                 body
             } else {
@@ -188,7 +192,7 @@ impl UpstreamDispatcher {
         };
 
         if is_proxy_rotated {
-            let old_proxy = dctx.proxy_url.as_deref().unwrap_or("direct IP");
+            let old_proxy = redacted_proxy.as_deref().unwrap_or("direct IP");
             self.broadcast_proxy_rotated_notification(
                 target.provider_id.as_ref(),
                 old_proxy,
@@ -263,6 +267,7 @@ impl UpstreamDispatcher {
         bad_proxy: &str,
         trigger_desc: &str,
     ) {
+        let bad_proxy = openproxy_types::redaction::redact_secrets(bad_proxy);
         let dedup_key = format!("proxy_failed:{provider_id_str}:{bad_proxy}");
         let payload = serde_json::json!({
             "code": "proxy_failed",
@@ -335,10 +340,13 @@ impl UpstreamDispatcher {
             } else {
                 "upstream status error"
             };
-            let old_proxy = dctx.proxy_url.as_deref().unwrap_or("direct IP");
+            let old_proxy = dctx
+                .proxy_url
+                .as_deref()
+                .map(openproxy_types::redaction::redact_secrets);
             self.broadcast_proxy_rotated_notification(
                 target.provider_id.as_ref(),
-                old_proxy,
+                old_proxy.as_deref().unwrap_or("direct IP"),
                 trigger_desc,
             )
             .await;
@@ -378,10 +386,11 @@ impl UpstreamDispatcher {
                 )
             }
         } else if let Some(ref purl) = dctx.proxy_url {
-            if body_str.contains(purl) {
+            let redacted = openproxy_types::redaction::redact_secrets(purl);
+            if body_str.contains(&redacted) {
                 body_str
             } else {
-                format!("{body_str} (via proxy {purl})")
+                format!("{body_str} (via proxy {redacted})")
             }
         } else {
             body_str

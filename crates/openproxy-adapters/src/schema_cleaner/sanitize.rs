@@ -365,29 +365,29 @@ pub fn fix_tool_call_args(args: &mut Value, schema: &Value) {
     {
         for (key, value) in args_obj.iter_mut() {
             if let Some(prop_schema) = properties.get(key) {
-                fix_single_arg_recursive(value, prop_schema);
+                fix_single_arg_recursive(value, prop_schema, 0);
             }
         }
     }
 }
 
-fn fix_object_arg(value: &mut Value, nested_props: &serde_json::Map<String, Value>) {
+fn fix_object_arg(value: &mut Value, nested_props: &serde_json::Map<String, Value>, depth: usize) {
     let Some(value_obj) = value.as_object_mut() else {
         return;
     };
     for (key, nested_value) in value_obj.iter_mut() {
         if let Some(nested_schema) = nested_props.get(key) {
-            fix_single_arg_recursive(nested_value, nested_schema);
+            fix_single_arg_recursive(nested_value, nested_schema, depth + 1);
         }
     }
 }
 
-fn fix_array_arg(value: &mut Value, items_schema: &Value) {
+fn fix_array_arg(value: &mut Value, items_schema: &Value, depth: usize) {
     let Some(arr) = value.as_array_mut() else {
         return;
     };
     for item in arr {
-        fix_single_arg_recursive(item, items_schema);
+        fix_single_arg_recursive(item, items_schema, depth + 1);
     }
 }
 
@@ -447,9 +447,12 @@ fn fix_scalar_arg(value: &mut Value, schema_type: &str) {
     }
 }
 
-fn fix_single_arg_recursive(value: &mut Value, schema: &Value) {
+fn fix_single_arg_recursive(value: &mut Value, schema: &Value, depth: usize) {
+    if depth > super::defs::MAX_RECURSION_DEPTH {
+        return;
+    }
     if let Some(nested_props) = schema.get("properties").and_then(|p| p.as_object()) {
-        fix_object_arg(value, nested_props);
+        fix_object_arg(value, nested_props, depth);
         return;
     }
 
@@ -460,7 +463,7 @@ fn fix_single_arg_recursive(value: &mut Value, schema: &Value) {
         .to_lowercase();
     if schema_type == "array" {
         if let Some(items_schema) = schema.get("items") {
-            fix_array_arg(value, items_schema);
+            fix_array_arg(value, items_schema, depth);
         }
         return;
     }

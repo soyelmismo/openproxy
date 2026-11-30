@@ -34,13 +34,20 @@ fn is_v6_private_or_reserved(v6: &std::net::Ipv6Addr) -> bool {
     if let Some(v4) = v6.to_ipv4() {
         return is_v4_private_or_reserved(v4);
     }
+    let s = v6.segments();
     v6.is_unspecified()
         || v6.is_loopback()
         || v6.is_unique_local()
         || v6.is_unicast_link_local()
-        || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 Unique Local
-        || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0xdb8) // 2001:db8::/32 Documentation
-        || (v6.segments()[0] & 0xff00) == 0xff00 // ff00::/8 Multicast
+        || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 Unique Local
+        || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 Deprecated Site-Local
+        || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 Documentation
+        || (s[0] == 0x2001 && s[1] == 0x0000) // 2001::/32 Teredo tunneling
+        || s[0] == 0x2002 // 2002::/16 6to4 tunneling
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // 64:ff9b::/96 NAT64 Well-Known
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // 64:ff9b:1::/48 NAT64 Local-Use
+        || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0) // ::ffff:0:0/96 SIIT IPv4-translated
+        || (s[0] & 0xff00) == 0xff00 // ff00::/8 Multicast
 }
 
 /// Returns `true` for private, reserved, loopback, and link-local IP

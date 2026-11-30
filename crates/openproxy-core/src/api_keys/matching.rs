@@ -119,11 +119,7 @@ impl ApiKey {
         if self.only_whitelisted {
             let model_gate = explicitly_allowed;
             let provider_gate =
-                is_provider_strictly_allowed(self.allowed_providers.as_deref(), provider_id)
-                    || is_provider_strictly_allowed(
-                        self.allowed_providers.as_deref(),
-                        prov_from_model,
-                    );
+                is_provider_strictly_allowed(self.allowed_providers.as_deref(), effective_prov);
             if !model_gate && !provider_gate {
                 return false;
             }
@@ -167,8 +163,7 @@ impl ApiKey {
             return false;
         }
 
-        is_provider_in_allowlist(self.allowed_providers.as_deref(), provider_id)
-            || is_provider_in_allowlist(self.allowed_providers.as_deref(), prov_from_model)
+        is_provider_in_allowlist(self.allowed_providers.as_deref(), effective_prov)
     }
 
     /// Returns whether the specified provider is explicitly blacklisted by this key.

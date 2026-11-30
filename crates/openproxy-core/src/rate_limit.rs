@@ -106,45 +106,43 @@ impl SlidingWindowRateLimiter {
 
 impl RateLimiter for SlidingWindowRateLimiter {
     fn check(&self, key: RateLimitKey) -> bool {
+        use dashmap::mapref::entry::Entry;
         let now = Instant::now();
         let max = self.config.max_requests;
         let window = self.config.window;
 
-        if let Some(mut entry) = self.windows.get_mut(&key) {
-            let (count, start) = entry.value_mut();
-            if now.duration_since(*start) >= window {
-                // Window expired — reset.
-                *count = 1;
-                *start = now;
-                return true;
-            } else if *count < max {
-                *count += 1;
-                return true;
-            }
-            return false;
-        }
-
-        if self.windows.len() >= self.config.max_capacity {
+        if !self.windows.contains_key(&key) && self.windows.len() >= self.config.max_capacity {
             self.cleanup();
-            // Security: previously this called `clear()`, which wiped the
-            // counters for ACTIVE windows too — a flood of unique spoofed
-            // keys would unblock keys that had already been throttled. We
-            // now drop only the entries with the LOWEST count (those have
-            // not tripped the rate limit and dropping them does not unblock
-            // anyone). Active throttles (count >= max) are preserved.
             if self.windows.len() >= self.config.max_capacity {
                 self.evict_lowest_count_windows(10_000);
-                // Last resort: if every entry is currently throttled, evict
-                // the oldest ones to keep the memory bound. The unblock
-                // window is short (closest to natural expiry).
                 if self.windows.len() >= self.config.max_capacity {
                     self.evict_oldest_throttled_windows(1_000);
                 }
             }
         }
 
-        self.windows.insert(key, (1, now));
-        true
+        match self.windows.entry(key) {
+            Entry::Occupied(mut o) => {
+                let (count, start) = o.get_mut();
+                if now.duration_since(*start) >= window {
+                    *count = 1;
+                    *start = now;
+                    true
+                } else if *count < max {
+                    *count += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            Entry::Vacant(v) => {
+                if max == 0 {
+                    return false;
+                }
+                v.insert((1, now));
+                true
+            }
+        }
     }
 
     fn cleanup(&self) {
@@ -206,7 +204,7 @@ impl Drop for InFlightGuard {
     fn drop(&mut self) {
         use dashmap::mapref::entry::Entry;
         self.global
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         match self.in_flight.entry(self.key) {
             Entry::Occupied(mut o) => {
                 if *o.get() <= 1 {
@@ -282,27 +280,30 @@ impl InFlightLimiter {
         let max = self.max_per_key.load(Ordering::Relaxed);
         let global_max = self.max_global.load(Ordering::Relaxed);
 
-        // Proxy-wide guard first: no key may push the process past this
-        // ceiling, however many keys are active.
-        if self.global.load(Ordering::Relaxed) >= global_max {
+        if max == 0 {
             return None;
         }
-        // Hard cap on distinct keys to bound memory under a spoofed-IP flood.
-        // Security: previously this called `clear()` on overflow, which would
-        // drop the in-flight counters for ALL keys, letting a key that had
-        // already saturated its cap grab another batch. We now drop only
-        // keys with zero in-flight requests (leaked entries from a panic
-        // before the guard ran its Drop) — active keys are preserved.
+        // Reserve the proxy-wide slot atomically via CAS so concurrent callers on
+        // distinct keys cannot slip past `global_max`.
+        if self
+            .global
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < global_max).then_some(cur + 1)
+            })
+            .is_err()
+        {
+            return None;
+        }
         if self.in_flight.len() >= 100_000 {
             self.in_flight.retain(|_, count| *count > 0);
         }
         match self.in_flight.entry(key) {
             Entry::Occupied(mut o) => {
                 if *o.get() >= max {
+                    self.global.fetch_sub(1, Ordering::AcqRel);
                     None
                 } else {
                     *o.get_mut() += 1;
-                    self.global.fetch_add(1, Ordering::Relaxed);
                     Some(InFlightGuard {
                         key,
                         in_flight: Arc::clone(&self.in_flight),
@@ -312,7 +313,6 @@ impl InFlightLimiter {
             }
             Entry::Vacant(v) => {
                 v.insert(1);
-                self.global.fetch_add(1, Ordering::Relaxed);
                 Some(InFlightGuard {
                     key,
                     in_flight: Arc::clone(&self.in_flight),

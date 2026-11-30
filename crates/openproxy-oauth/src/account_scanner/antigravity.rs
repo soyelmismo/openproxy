@@ -90,9 +90,11 @@ pub fn scan_antigravity_oauth_creds() -> Option<DiscoveredAccount> {
     // email activo de ~/.gemini/google_accounts.json
     let mut email = None;
     let accounts_path = home.join(".gemini").join("google_accounts.json");
-    if let Ok(acc_bytes) = std::fs::read(&accounts_path)
-        && let Ok(acc_v) = serde_json::from_slice::<serde_json::Value>(&acc_bytes)
-    {
+    if let Some(acc_v) = super::read_json_file_bounded(
+        &accounts_path,
+        super::MAX_CRED_FILE_BYTES,
+        "google_accounts.json",
+    ) {
         email = acc_v
             .get("active")
             .and_then(|e| e.as_str())
