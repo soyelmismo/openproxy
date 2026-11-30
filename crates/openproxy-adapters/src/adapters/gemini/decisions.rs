@@ -79,9 +79,9 @@ fn criteria(
                 .as_deref()
                 .and_then(Value::as_object)
                 .filter(|options| {
-                    (2..=255).contains(&options.len()) && options.values().all(Value::is_string)
+                    (1..=255).contains(&options.len()) && options.values().all(Value::is_string)
                 })
-                .ok_or_else(|| invalid("choice criteria must map 2 to 255 IDs to strings"))?;
+                .ok_or_else(|| invalid("choice criteria must map 1 to 255 IDs to strings"))?;
             let mut used = valid_ids(options.keys(), valid_option_id);
             let mut next = 0;
             let mut ids = BTreeMap::new();
@@ -100,6 +100,25 @@ fn criteria(
                 };
                 wire.insert(alias.clone(), description);
                 ids.insert(alias, id.clone());
+            }
+            if wire.len() == 1 {
+                let mut sentinel_idx = 0usize;
+                let sentinel = loop {
+                    let candidate = if sentinel_idx == 0 {
+                        "__none__".to_string()
+                    } else {
+                        format!("__none_{sentinel_idx}__")
+                    };
+                    if !wire.contains_key(&candidate) {
+                        break candidate;
+                    }
+                    sentinel_idx += 1;
+                };
+                wire.insert(
+                    sentinel.clone(),
+                    Value::String("None of the above options apply".to_string()),
+                );
+                ids.insert(sentinel.clone(), sentinel);
             }
             context.choice_ids.insert(name.to_owned(), ids);
             Ok(Some(Value::Object(wire)))

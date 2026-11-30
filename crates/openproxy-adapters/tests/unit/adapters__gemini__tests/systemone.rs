@@ -366,7 +366,7 @@ fn test_validates_documented_criteria_shapes_and_limits() {
         json!({"type": "choice"}),
         json!({"criteria": ["a", "b"]}),
         json!({"criteria": {"a": "", "b": []}}),
-        json!({"criteria": {"a": ""}}),
+        json!({"criteria": {}}),
         json!({"type": "score"}),
         json!({"type": "score", "criteria": {"0": "low", "1": "high"}}),
         json!({"type": "score", "criteria": ["low", ""]}),
@@ -378,14 +378,16 @@ fn test_validates_documented_criteria_shapes_and_limits() {
             Err(CoreError::Validation(_))
         ));
     }
-    for count in [1, 2, 255, 256] {
+    for count in [0, 1, 2, 255, 256] {
         let options: Vec<_> = (0..count).map(|i| format!("option_{i}")).collect();
-        for kind in ["score", "choice"] {
-            assert_eq!(
-                prepare_questions(json!({"q": {"type": kind, "options": options}})).is_ok(),
-                (2..=255).contains(&count)
-            );
-        }
+        assert_eq!(
+            prepare_questions(json!({"q": {"type": "score", "options": options}})).is_ok(),
+            (2..=255).contains(&count)
+        );
+        assert_eq!(
+            prepare_questions(json!({"q": {"type": "choice", "options": options}})).is_ok(),
+            (1..=255).contains(&count)
+        );
     }
     for count in [0, 1, 1000, 1001] {
         let questions = (0..count)
@@ -490,4 +492,53 @@ fn test_usage_prefers_official_input_total_including_zero() {
         json!({"answers": {}, "usage": {"total_input_tokens": 4294967296u64}}),
     );
     assert!(matches!(overflow, Err(CoreError::Parse(_))));
+}
+
+
+#[test]
+fn test_prepare_system_one_single_choice_pads_sentinel_and_restores() {
+    let adapter = GeminiAdapter::new();
+    let mut questions = std::collections::BTreeMap::new();
+    questions.insert(
+        "which_skill".to_string(),
+        openproxy_types::systemone::SystemOneQuestion {
+            question_type: openproxy_types::systemone::SystemOneQuestionType::Choice,
+            instructions: "Which specialized skill matches?".into(),
+            criteria: None,
+            options: Some(vec!["destructive-command-gate: Mandatory gate...".into()]),
+        },
+    );
+    let req = openproxy_types::systemone::SystemOneRequest {
+        state: serde_json::json!("Current User Query: show me private dns servers"),
+        model: None,
+        questions,
+    };
+
+    let prepared = adapter
+        .prepare_system_one_request(&req, "gemini-decision-1")
+        .expect("single-option choice should pad sentinel instead of failing validation");
+    let payload: Value = serde_json::from_slice(&prepared.body).expect("json");
+    let criteria = payload["questions"]["which_skill"]["criteria"]
+        .as_object()
+        .expect("criteria object");
+    assert_eq!(criteria.len(), 2);
+    assert!(criteria.contains_key("__none__"));
+
+    let mut resp = adapter
+        .translate_system_one_response(json!({
+            "answers": {
+                "which_skill": {
+                    "type": "choice",
+                    "choice": "__none__",
+                    "confidence": 0.99,
+                    "probabilities": {
+                        "destructive-command-gate: Mandatory gate...": 0.01,
+                        "__none__": 0.99
+                    }
+                }
+            }
+        }))
+        .expect("translate");
+    prepared.response_context.restore(&mut resp).expect("restore");
+    assert_eq!(resp.answers["which_skill"].choice.as_deref(), Some("__none__"));
 }
