@@ -210,8 +210,10 @@ impl_string_enum! {
     error: "rate_limit_scope"
 }
 
+pub const DEFAULT_PROXY_ROTATION_ERRORS: &str = "429,connect_error,timeout";
+
 fn default_proxy_rotation_errors() -> Box<str> {
-    "429,connect_error,timeout".into()
+    DEFAULT_PROXY_ROTATION_ERRORS.into()
 }
 
 fn default_true() -> bool {

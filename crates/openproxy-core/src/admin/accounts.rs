@@ -256,16 +256,6 @@ pub fn get_account_api_key(
     accounts::decrypt_api_key(conn, id, master_key)
 }
 
-/// Decrypt an account's API key. The caller drops the connection before any async
-/// work. This exists so the quota-refresh path need not repeat the boilerplate.
-pub fn decrypt_api_key_for_account(
-    conn: &Connection,
-    id: AccountId,
-    master_key: &MasterKey,
-) -> Result<String> {
-    accounts::decrypt_api_key(conn, id, master_key)
-}
-
 /// Stamp a quota snapshot onto an account row. See [`accounts::set_quota`] for the
 /// column-level semantics.
 pub fn persist_account_quota(conn: &Connection, id: AccountId, q: &AccountQuota) -> Result<()> {

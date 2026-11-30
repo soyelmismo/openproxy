@@ -10,7 +10,8 @@ use rusqlite::{Connection, params};
 
 use super::mapping::{
     combo_target_ids_select, combo_target_select, combo_target_with_model_select,
-    model_provider_id_select, model_upstream_id_select, row_to_target, row_to_target_with_model,
+    model_cooldown_join_sql, model_provider_id_select, model_upstream_id_select, row_to_target,
+    row_to_target_with_model,
 };
 use super::resolve::{compute_effective_context_window, compute_effective_max_output_tokens};
 
@@ -372,24 +373,17 @@ pub fn combo_in_chain(
 pub fn list_targets(conn: &Connection, combo_id: ComboId) -> Result<Vec<ComboTarget>> {
     crate::db_query_all!(
         conn,
-        combo_target_select!(
+        combo_target_select!(concat!(
             "LEFT JOIN target_cooldowns tc ON tc.combo_target_id = ct.id \
-             LEFT JOIN models m ON m.id = ct.model_row_id \
-             LEFT JOIN ( \
-                 SELECT ct2.model_row_id, MAX(tc2.cooldown_until) as model_cooldown_until \
-                 FROM target_cooldowns tc2 \
-                 INNER JOIN combo_targets ct2 ON ct2.id = tc2.combo_target_id \
-                 WHERE ct2.model_row_id IS NOT NULL \
-                   AND datetime(tc2.cooldown_until) > datetime('now') \
-                 GROUP BY ct2.model_row_id \
-             ) mc ON mc.model_row_id = ct.model_row_id \
-             WHERE ct.combo_id = ?1 AND p.active = 1 AND ct.active = 1 \
+             LEFT JOIN models m ON m.id = ct.model_row_id ",
+            model_cooldown_join_sql!(),
+            " WHERE ct.combo_id = ?1 AND p.active = 1 AND ct.active = 1 \
                  AND (ct.model_row_id IS NULL OR (m.id IS NOT NULL AND m.active = 1)) \
                  AND (tc.cooldown_until IS NULL OR datetime(tc.cooldown_until) <= datetime('now')) \
                  AND mc.model_cooldown_until IS NULL \
                  AND NOT (ct.model_row_id IS NULL AND ct.sub_combo_id IS NULL) \
              ORDER BY ct.priority_order ASC, ct.id ASC"
-        ),
+        )),
         params![combo_id.0],
         row_to_target,
         "list targets"
@@ -556,24 +550,17 @@ pub fn get_active_cooldown_target_ids(
     combo_id: ComboId,
 ) -> Result<std::collections::HashSet<ComboTargetId>> {
     let mut stmt = conn
-        .prepare_cached(
+        .prepare_cached(concat!(
             "SELECT ct.id \
              FROM combo_targets ct \
-             LEFT JOIN target_cooldowns tc ON tc.combo_target_id = ct.id \
-             LEFT JOIN ( \
-                 SELECT ct2.model_row_id, MAX(tc2.cooldown_until) as model_cooldown_until \
-                 FROM target_cooldowns tc2 \
-                 INNER JOIN combo_targets ct2 ON ct2.id = tc2.combo_target_id \
-                 WHERE ct2.model_row_id IS NOT NULL \
-                   AND datetime(tc2.cooldown_until) > datetime('now') \
-                 GROUP BY ct2.model_row_id \
-             ) mc ON mc.model_row_id = ct.model_row_id \
-             WHERE ct.combo_id = ?1 \
+             LEFT JOIN target_cooldowns tc ON tc.combo_target_id = ct.id ",
+            model_cooldown_join_sql!(),
+            " WHERE ct.combo_id = ?1 \
                AND ( \
                    (tc.cooldown_until IS NOT NULL AND datetime(tc.cooldown_until) > datetime('now')) \
                    OR mc.model_cooldown_until IS NOT NULL \
-               )",
-        )
+               )"
+        ))
         .map_err(crate::error::map_db_error)?;
 
     let rows = stmt

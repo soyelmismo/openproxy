@@ -289,6 +289,22 @@ pub fn merge_codex_models(
     base
 }
 
+async fn fetch_and_parse_codex_models(
+    upstream_client: &Arc<UpstreamClient>,
+    req: UpstreamRequest,
+) -> Option<Vec<DiscoveredModel>> {
+    let cancel = CancellationToken::new();
+    let resp = upstream_client
+        .call(req, TimeoutProfile::ModelDiscovery, cancel)
+        .await
+        .ok()?;
+    if !resp.status.is_success() {
+        return None;
+    }
+    let body = resp.collect().await.ok()?;
+    parse_codex_models_json(&body).ok()
+}
+
 pub async fn try_fetch_backend_models(
     upstream_client: &Arc<UpstreamClient>,
     api_key: &str,
@@ -298,23 +314,11 @@ pub async fn try_fetch_backend_models(
         current_codex_version()
     );
     let mut req = UpstreamRequest::get_json(&url);
-    if let Ok(v) = crate::antigravity_headers::build_bearer_header(api_key) {
+    if let Ok(v) = crate::upstream::bearer_header_value(api_key) {
         req.headers.insert(http::header::AUTHORIZATION, v);
     }
     apply_codex_spoofing_headers(&mut req);
-
-    let cancel = CancellationToken::new();
-    let resp = upstream_client
-        .call(req, TimeoutProfile::ModelDiscovery, cancel)
-        .await
-        .ok()?;
-
-    if !resp.status.is_success() {
-        return None;
-    }
-
-    let body = resp.collect().await.ok()?;
-    parse_codex_models_json(&body).ok()
+    fetch_and_parse_codex_models(upstream_client, req).await
 }
 
 pub async fn try_fetch_upstream_repo_models(
@@ -324,19 +328,7 @@ pub async fn try_fetch_upstream_repo_models(
     if let Ok(v) = http::HeaderValue::from_str(&current_codex_ua()) {
         req.headers.insert(http::header::USER_AGENT, v);
     }
-
-    let cancel = CancellationToken::new();
-    let resp = upstream_client
-        .call(req, TimeoutProfile::ModelDiscovery, cancel)
-        .await
-        .ok()?;
-
-    if !resp.status.is_success() {
-        return None;
-    }
-
-    let body = resp.collect().await.ok()?;
-    parse_codex_models_json(&body).ok()
+    fetch_and_parse_codex_models(upstream_client, req).await
 }
 
 pub async fn fetch_codex_models_pipeline(

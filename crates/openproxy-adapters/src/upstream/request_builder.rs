@@ -15,11 +15,16 @@ pub fn bearer_auth_header(token: &str) -> (String, String) {
     ("Authorization".into(), format_bearer(token))
 }
 
-/// Build an `http::HeaderValue` for a Bearer token.
+/// Build a sensitive `http::HeaderValue` for a Bearer token with a single allocation.
 pub fn bearer_header_value(
     token: &str,
 ) -> Result<http::HeaderValue, http::header::InvalidHeaderValue> {
-    http::HeaderValue::from_str(&format_bearer(token))
+    let mut buf = bytes::BytesMut::with_capacity(7 + token.len());
+    buf.extend_from_slice(b"Bearer ");
+    buf.extend_from_slice(token.as_bytes());
+    let mut value = http::HeaderValue::from_maybe_shared(buf.freeze())?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 impl UpstreamRequest {

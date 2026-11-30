@@ -59,10 +59,10 @@ pub fn admin_api_routes() -> axum::Router<AppState> {
         .route("/formats", axum::routing::get(get_formats))
         .route("/ws-ticket", axum::routing::post(usage_ws::issue_ws_ticket))
         .fallback(|| async {
-            (
+            crate::error::json_error_response(
                 axum::http::StatusCode::NOT_FOUND,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                r#"{"error":{"code":"not_found","message":"endpoint not found"}}"#,
+                "not_found",
+                "endpoint not found",
             )
         })
 }

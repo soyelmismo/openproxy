@@ -27,6 +27,20 @@ impl From<CoreError> for ApiError {
     }
 }
 
+/// Builds a JSON error response with the standard `{"error": {"code", "message"}}` envelope.
+pub(crate) fn json_error_response(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        })),
+    )
+        .into_response()
+}
+
 /// Maps a client-side JSON body parse failure to `400` with a message that
 /// keeps serde's type description but strips the exact `at line L column C`
 /// offsets: they fingerprint the parser internals without helping any

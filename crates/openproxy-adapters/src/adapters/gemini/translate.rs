@@ -321,39 +321,15 @@ pub fn translate_openai_tools_to_gemini(
 
 fn map_openai_tool_to_declaration(tool: &serde_json::Value) -> Option<GeminiFunctionDeclaration> {
     let obj = tool.as_object()?;
-
-    // Nested form (compat): {name, description, parameters}
-    if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-        let parameters = match obj.get("parameters") {
-            Some(p) if !p.is_object() => {
-                tracing::warn!(
-                    tool_name = name,
-                    param_type = ?p,
-                    "openai_to_gemini: tool `parameters` is not a JSON object; skipping tool to avoid Gemini 400"
-                );
-                return None;
-            }
-            Some(p) => {
-                let mut p = p.clone();
-                crate::schema_cleaner::clean_json_schema(&mut p);
-                Some(p)
-            }
-            None => None,
-        };
-        return Some(GeminiFunctionDeclaration {
-            name: name.to_string(),
-            description: obj
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(String::from),
-            parameters,
-        });
-    }
-
-    // Flat form: {type:"function", function:{name, description, parameters}}
-    let func = obj.get("function")?.as_object()?;
-    let name = func.get("name")?.as_str()?;
-    let parameters = match func.get("parameters") {
+    // Support both compat nested form `{name, description, parameters}` and
+    // standard OpenAI form `{type: "function", function: {name, description, parameters}}`.
+    let spec = if obj.get("name").and_then(|v| v.as_str()).is_some() {
+        obj
+    } else {
+        obj.get("function")?.as_object()?
+    };
+    let name = spec.get("name")?.as_str()?;
+    let parameters = match spec.get("parameters") {
         Some(p) if !p.is_object() => {
             tracing::warn!(
                 tool_name = name,
@@ -371,7 +347,7 @@ fn map_openai_tool_to_declaration(tool: &serde_json::Value) -> Option<GeminiFunc
     };
     Some(GeminiFunctionDeclaration {
         name: name.to_string(),
-        description: func
+        description: spec
             .get("description")
             .and_then(|v| v.as_str())
             .map(String::from),

@@ -20,7 +20,7 @@ import {
   setProviderUi,
   type ProviderDetailUiState,
 } from './shared.js';
-import { onShowCustomModelForm } from './custom-model.js';
+import { showCustomModelForm } from '../../components/model-custom-form.js';
 import {
   onToggleModel,
   onTestModel,
@@ -29,13 +29,13 @@ import {
   onChangeModelType,
   renderModelConfigDrawer,
 } from './models-row.js';
+import { onBulkToggleModels } from './models-bulk.js';
 import {
-  onBulkToggleModels,
-  onBulkEnableSelected,
-  onBulkDisableSelected,
-  onBulkTestSelected,
-  onBulkDeleteSelected,
-} from './models-bulk.js';
+  bulkEnableSelected,
+  bulkDisableSelected,
+  bulkTestSelected,
+  bulkDeleteSelected,
+} from '../../handlers/model-handlers/bulk.js';
 
 export function onClearModelSelection(): void {
   state.selectedModels.clear();
@@ -399,7 +399,7 @@ export function renderModelsSection(
         <div>
           <button @click=${() => onBulkToggleModels(provider.id, true)}>Enable all</button>
           <button @click=${() => onBulkToggleModels(provider.id, false)}>Disable all</button>
-          <button class="primary" @click=${() => onShowCustomModelForm(provider.id)}>${icons.plus()} Custom model</button>
+          <button class="primary" @click=${() => showCustomModelForm(provider.id)}>${icons.plus()} Custom model</button>
         </div>
       </div>
 
@@ -511,7 +511,7 @@ export function renderModelsSection(
                   label: 'Enable',
                   run: (picked) => {
                     state.selectedModels = new Set(picked.map((x) => x.row_id));
-                    void onBulkEnableSelected(provider.id);
+                    void bulkEnableSelected(provider.id);
                   },
                 },
                 {
@@ -519,7 +519,7 @@ export function renderModelsSection(
                   label: 'Disable',
                   run: (picked) => {
                     state.selectedModels = new Set(picked.map((x) => x.row_id));
-                    void onBulkDisableSelected(provider.id);
+                    void bulkDisableSelected(provider.id);
                   },
                 },
                 {
@@ -527,7 +527,7 @@ export function renderModelsSection(
                   label: 'Test',
                   run: (picked) => {
                     state.selectedModels = new Set(picked.map((x) => x.row_id));
-                    void onBulkTestSelected(provider.id);
+                    void bulkTestSelected(provider.id);
                   },
                 },
                 {
@@ -536,7 +536,7 @@ export function renderModelsSection(
                   danger: true,
                   run: (picked) => {
                     state.selectedModels = new Set(picked.map((x) => x.row_id));
-                    void onBulkDeleteSelected(provider.id);
+                    void bulkDeleteSelected(provider.id);
                   },
                 },
               ],

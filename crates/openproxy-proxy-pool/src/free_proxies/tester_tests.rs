@@ -15,22 +15,22 @@ async fn validate_probe_url_rejects_private_and_non_http_targets() {
         "http://[fd00::1]/trace",
         "http://0.0.0.0/trace",
     ] {
-        let err = validate_probe_url(bad).await.expect_err(bad);
+        let err = validate_public_http_url(bad).await.expect_err(bad);
         assert!(
             err.contains("private/reserved"),
             "{bad}: unexpected reason: {err}"
         );
     }
     // Scheme / shape.
-    assert!(validate_probe_url("").await.is_err());
+    assert!(validate_public_http_url("").await.is_err());
     assert!(
-        validate_probe_url("ftp://cloudflare.com/trace")
+        validate_public_http_url("ftp://cloudflare.com/trace")
             .await
             .is_err()
     );
-    assert!(validate_probe_url("not a url").await.is_err());
+    assert!(validate_public_http_url("not a url").await.is_err());
     // A public literal is fine.
-    validate_probe_url("https://1.1.1.1/cdn-cgi/trace")
+    validate_public_http_url("https://1.1.1.1/cdn-cgi/trace")
         .await
         .expect("public literal must pass");
 }
@@ -153,7 +153,7 @@ fn test_fetch_background_test_proxies_pagination_over_150_rows() {
         "Total inserted candidate rows must be 165 (>150)"
     );
 
-    let candidates = fetch_background_test_proxies(&conn);
+    let candidates = fetch_background_test_proxies_with_limit(&conn, CANDIDATE_BATCH_LIMIT);
     assert_eq!(
         candidates.len(),
         100,
@@ -319,7 +319,8 @@ async fn test_concurrent_writer_stress_from_tester_sync_and_runner() {
                 let pool_clone = std::sync::Arc::clone(&pool);
                 tokio::task::spawn_blocking(move || {
                     let r = pool_clone.reader();
-                    let candidates = fetch_background_test_proxies(&r);
+                    let candidates =
+                        fetch_background_test_proxies_with_limit(&r, CANDIDATE_BATCH_LIMIT);
                     assert!(candidates.len() <= CANDIDATE_BATCH_LIMIT);
                     let count: i64 = r
                         .query_row("SELECT COUNT(*) FROM free_proxies", [], |row| row.get(0))

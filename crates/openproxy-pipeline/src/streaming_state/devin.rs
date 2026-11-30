@@ -13,9 +13,7 @@ use crate::streaming::ChunkEvent;
 use openproxy_adapters::adapters::devin::wire;
 use openproxy_types::error::CoreError;
 
-/// Connect end-of-stream trailer flag (mask test: compressed trailers keep
-/// bit 0 set).
-const CONNECT_END_STREAM_MASK: u8 = 0x02;
+use crate::sse::devin::CONNECT_END_STREAM_MASK;
 
 impl ChunkProcessor<'_> {
     /// Handles one complete Devin frame (flag byte + protobuf payload).

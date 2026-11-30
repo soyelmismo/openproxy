@@ -74,9 +74,14 @@ pub use message::{
     PromptTokensDetails, TargetFormat, TargetFormatDescriptor, UsagePresence,
     extract_content_part_text, extract_content_text, map_stop_reason_to_finish_reason,
 };
+/// One USD expressed in micro-USDC ledger units (`1_000_000` units = `$1.00`).
+pub const UNITS_PER_USD: i64 = 1_000_000;
+/// Floating-point form of [`UNITS_PER_USD`] for USD/unit conversions.
+pub const UNITS_PER_USD_F64: f64 = 1_000_000.0;
+
 pub use providers::{
-    AuthType, DiscoveredModel, FormatsMetadata, NewProvider, Provider, ProviderFormat,
-    ProviderFormatDescriptor, ProviderMetadata, RateLimitScope,
+    AuthType, DEFAULT_PROXY_ROTATION_ERRORS, DiscoveredModel, FormatsMetadata, NewProvider,
+    Provider, ProviderFormat, ProviderFormatDescriptor, ProviderMetadata, RateLimitScope,
 };
 pub mod combos;
 pub mod pricing_schedule;

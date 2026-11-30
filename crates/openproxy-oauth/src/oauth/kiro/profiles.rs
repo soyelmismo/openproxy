@@ -1,6 +1,4 @@
-use openproxy_adapters::upstream::{
-    CancellationToken, TimeoutProfile, UpstreamClient, UpstreamRequest,
-};
+use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use openproxy_db::accounts::oauth::{
     decrypt_oauth_provider_specific, encrypt_oauth_provider_specific,
 };
@@ -109,16 +107,12 @@ pub(crate) async fn list_available_profiles(
     );
     req.is_streaming = false;
 
-    let cancel = CancellationToken::new();
-    let resp = upstream
-        .call(req, TimeoutProfile::OAuth, cancel)
-        .await
-        .map_err(|e| CoreError::UpstreamConnection(format!("kiro listAvailableProfiles: {e}")))?;
+    let (resp_status, body_bytes) =
+        crate::oauth::call_oauth(upstream, req, "kiro listAvailableProfiles").await?;
 
-    if !resp.status.is_success() {
-        let status = resp.status.as_u16();
-        let body_str =
-            String::from_utf8_lossy(&resp.collect().await.unwrap_or_default()).to_string();
+    if !resp_status.is_success() {
+        let status = resp_status.as_u16();
+        let body_str = String::from_utf8_lossy(&body_bytes).to_string();
         if status == 403
             || body_str.contains("Builder ID")
             || body_str.contains("AccessDeniedException")
@@ -136,10 +130,6 @@ pub(crate) async fn list_available_profiles(
             false,
         ));
     }
-
-    let body_bytes = resp.collect().await.map_err(|e| {
-        CoreError::UpstreamConnection(format!("kiro listAvailableProfiles read: {e}"))
-    })?;
 
     let value: serde_json::Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| CoreError::Parse(format!("kiro listAvailableProfiles parse: {e}")))?;

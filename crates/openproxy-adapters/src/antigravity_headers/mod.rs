@@ -327,23 +327,14 @@ pub fn inject_antigravity_headers(headers: &mut http::HeaderMap, project_id: Opt
     }
 }
 
-pub fn build_bearer_header(
-    token: &str,
-) -> std::result::Result<HeaderValue, http::header::InvalidHeaderValue> {
-    let mut buf = bytes::BytesMut::with_capacity(7 + token.len());
-    buf.extend_from_slice(b"Bearer ");
-    buf.extend_from_slice(token.as_bytes());
-    let mut value = http::HeaderValue::from_maybe_shared(buf.freeze())?;
-    value.set_sensitive(true);
-    Ok(value)
-}
-
 pub fn insert_bearer(
     req: &mut crate::upstream::UpstreamRequest,
     token: &str,
 ) -> std::result::Result<(), http::header::InvalidHeaderValue> {
-    req.headers
-        .insert(http::header::AUTHORIZATION, build_bearer_header(token)?);
+    req.headers.insert(
+        http::header::AUTHORIZATION,
+        crate::upstream::bearer_header_value(token)?,
+    );
     Ok(())
 }
 

@@ -196,7 +196,7 @@ fn apply_signed_headers(req: &mut UpstreamRequest, profile: &SignProfile, raw_to
     };
     let sign = crate::adapters::zai::autoclaw_auth_sign_with_key(&now, profile.app_key);
 
-    if let Ok(val) = crate::antigravity_headers::build_bearer_header(raw_token) {
+    if let Ok(val) = crate::upstream::bearer_header_value(raw_token) {
         req.headers.insert(http::header::AUTHORIZATION, val);
     }
     req.headers.insert(

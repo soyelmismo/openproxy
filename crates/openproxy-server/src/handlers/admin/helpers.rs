@@ -138,10 +138,6 @@ pub fn parse_target_weight(body: &Value) -> Result<Option<i32>, ApiError> {
     })
 }
 
-pub fn parse_target_active(body: &Value) -> Result<Option<bool>, ApiError> {
-    parse_optional_bool(body, "active")
-}
-
 pub struct ComboTargetUpdates<'a> {
     pub priority_order: Option<i32>,
     pub weight: Option<i32>,
@@ -175,7 +171,7 @@ impl ComboTargetUpdates<'_> {
 pub fn parse_combo_target_updates(body: &Value) -> Result<ComboTargetUpdates<'_>, ApiError> {
     let priority_order = parse_target_priority_order(body)?;
     let weight = parse_target_weight(body)?;
-    let active = parse_target_active(body)?;
+    let active = parse_optional_bool(body, "active")?;
     let cooldown_mode = parse_nullable_str(body, "cooldown_mode")?;
     let cooldown_base_secs = parse_nullable_u64(body, "cooldown_base_secs")?;
     let cooldown_max_secs = parse_nullable_u64(body, "cooldown_max_secs")?;

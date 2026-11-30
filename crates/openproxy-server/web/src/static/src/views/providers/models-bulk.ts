@@ -1,5 +1,6 @@
-// views/providers/models-bulk.ts — bulk handlers over `state.selectedModels`
-// and the full `state.models` array: toggle, test, delete, tag.
+// views/providers/models-bulk.ts — provider-wide bulk toggle & modality tagging.
+// Per-row selection bulk actions (enable, disable, test, delete) live in
+// `handlers/model-handlers/bulk.ts`.
 
 import { state } from '../../state/index.js';
 import { api } from '../../state/api.js';
@@ -7,8 +8,6 @@ import { requestUpdate } from '../../state/reactive.js';
 import { showToast } from '../../components/toast.js';
 import { showApiError } from '../../lib/ui-utils.js';
 import { showConfirm } from '../../lib/show-confirm.js';
-import type { Model } from '../../lib/types/api.js';
-
 
 export async function onBulkToggleModels(
   providerId: string,
@@ -49,148 +48,6 @@ export async function onBulkToggleModels(
     showApiError(err, 'Error');
   }
 }
-
-
-async function onBulkSetSelected(
-  providerId: string,
-  active: boolean,
-): Promise<void> {
-  const ids = Array.from(state.selectedModels).map((n) => Number(n));
-  if (ids.length === 0) return;
-  if (
-    !(await showConfirm({
-      title: active ? 'Enable models' : 'Disable models',
-      message: `${active ? 'Enable' : 'Disable'} ${ids.length} models?`,
-      confirmLabel: active ? 'Enable' : 'Disable',
-    }))
-  )
-    return;
-  try {
-    await Promise.all(
-      ids.map((rowId) =>
-        api('/models/' + rowId + '/toggle', {
-          method: 'POST',
-          body: JSON.stringify({ active }),
-        }).catch((err: unknown) => console.error('Failed toggle', rowId, err)),
-      ),
-    );
-    state.models = (await api(
-      '/models?provider_id=' + encodeURIComponent(providerId),
-    )) as Model[];
-    state.modelsComplete = false;
-    state.selectedModels.clear();
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error');
-  }
-}
-
-export function onBulkEnableSelected(providerId: string): Promise<void> {
-  return onBulkSetSelected(providerId, true);
-}
-
-export function onBulkDisableSelected(providerId: string): Promise<void> {
-  return onBulkSetSelected(providerId, false);
-}
-
-
-export async function onBulkTestSelected(providerId: string): Promise<void> {
-  void providerId;
-  const ids = Array.from(state.selectedModels).map((n) => Number(n));
-  if (ids.length === 0) return;
-  if (
-    !(await showConfirm({
-      title: 'Test models',
-      message: `Test ${ids.length} models sequentially?`,
-      confirmLabel: 'Test',
-    }))
-  )
-    return;
-  try {
-    for (const rowId of ids) {
-      const btn = document.getElementById(
-        `test-btn-${rowId}`,
-      ) as HTMLButtonElement | null;
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = 'Testing...';
-      }
-
-      const accountSelect = document.getElementById(
-        `test-account-${rowId}`,
-      ) as HTMLSelectElement | null;
-      const proxySelect = document.getElementById(
-        `test-proxy-${rowId}`,
-      ) as HTMLSelectElement | null;
-      const accountId =
-        accountSelect && accountSelect.value
-          ? parseInt(accountSelect.value, 10)
-          : null;
-      const proxyId =
-        proxySelect && proxySelect.value ? proxySelect.value : null;
-
-      const result = (await api(`/models/${rowId}/test`, {
-        method: 'POST',
-        body: JSON.stringify({ account_id: accountId, proxy_id: proxyId }),
-      })) as { status: number; elapsed_ms: number; row_id?: number };
-      const m = (state.models || []).find((x) => x.row_id === rowId);
-      if (m) {
-        m.last_test_status = result.status;
-        m.last_test_at = new Date().toISOString();
-      }
-      if (btn) {
-        if (result.status >= 200 && result.status < 300) {
-          btn.textContent = '✓';
-          btn.style.background = '#a6e3a1';
-        } else {
-          btn.textContent = '✗ ' + result.status;
-          btn.style.background = '#f38ba8';
-        }
-        setTimeout(() => {
-          btn.textContent = 'Test';
-          btn.style.background = '';
-          btn.disabled = false;
-        }, 1500);
-      }
-    }
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error');
-  }
-}
-
-
-export async function onBulkDeleteSelected(providerId: string): Promise<void> {
-  const ids = Array.from(state.selectedModels).map((n) => Number(n));
-  if (ids.length === 0) return;
-  if (
-    !(await showConfirm({
-      title: 'Delete models',
-      message: `Delete ${ids.length} models? This cannot be undone.`,
-      danger: true,
-      confirmLabel: 'Delete',
-    }))
-  )
-    return;
-  try {
-    await Promise.all(
-      ids.map((rowId) =>
-        api('/models/' + rowId, { method: 'DELETE' }).catch((err: unknown) =>
-          console.error('Failed delete', rowId, err),
-        ),
-      ),
-    );
-    state.models = (await api(
-      '/models?provider_id=' + encodeURIComponent(providerId),
-    )) as Model[];
-    state.modelsComplete = false;
-    state.selectedModels.clear();
-    requestUpdate();
-  } catch (err: unknown) {
-    showApiError(err, 'Error');
-  }
-}
-
 
 export async function onBulkSetModalitySelected(newType: string): Promise<void> {
   const ids = Array.from(state.selectedModels).map((n) => Number(n));

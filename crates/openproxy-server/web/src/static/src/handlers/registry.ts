@@ -53,7 +53,7 @@ import {
   toggleProviderActive, renameProviderPrompt, editProviderEndpointPrompt, bulkToggleModels,
   setHealth, refreshAccountQuota, refreshAllQuotas,
 } from "./provider-handlers/index.js";
-import { exportConfig } from "./config-handlers.js";
+import { downloadBackup } from "../views/config/backup.js";
 import { exportLogsCSV } from "./log-handlers.js";
 import {
   openModelPickerModal, closeModelPickerModal, clearModelPicker,
@@ -202,7 +202,7 @@ export const HANDLERS = {
         : "OFF — idle chunk timeouts return error immediately (default)";
     }
   },
-  exportConfig,
+  exportConfig: downloadBackup,
 
   // Logs
   logsPrevPage,

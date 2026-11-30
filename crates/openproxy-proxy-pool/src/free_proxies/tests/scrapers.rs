@@ -556,8 +556,10 @@ async fn dispatch_protocol_scraper(
     url: &str,
 ) -> crate::error::Result<Vec<ScrapedProxy>> {
     match source {
-        "proxyscrape_cdn" => sync_proxyscrape_cdn(url).await,
-        "clearproxy" => sync_clearproxy(url).await,
+        "proxyscrape_cdn" => {
+            fetch_protocol_proxies(url, "proxyscrape_cdn", "ProxyScrape CDN").await
+        }
+        "clearproxy" => fetch_protocol_proxies(url, "clearproxy", "ClearProxy").await,
         _ => unreachable!(),
     }
 }

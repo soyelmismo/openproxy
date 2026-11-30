@@ -11,7 +11,7 @@ use openproxy_types::UpdateField;
 
 pub use super::helpers::{
     ComboTargetUpdates, parse_combo_target_updates, parse_nullable_str, parse_nullable_u64,
-    parse_target_active, parse_target_priority_order, parse_target_weight,
+    parse_target_priority_order, parse_target_weight,
 };
 
 pub async fn list_combo_targets(

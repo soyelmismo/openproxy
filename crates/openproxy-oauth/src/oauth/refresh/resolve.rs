@@ -136,18 +136,7 @@ pub fn refresh_lead_seconds(provider_id: &str) -> u64 {
     900 // 15 minutes default
 }
 
-/// Returns the refresh lead time in seconds for a given provider.
+/// Returns whether the account's recorded `expires_at` is within the provider's refresh lead window.
 pub fn oauth_expires_soon(account: &crate::accounts::Account, provider_id: &str) -> bool {
-    let Some(expires_at) = &account.expires_at else {
-        return false;
-    };
-
-    let Ok(expires_at) = openproxy_types::timestamp::parse_timestamp(expires_at) else {
-        return false;
-    };
-    let expires_at = expires_at.with_timezone(&chrono::Utc);
-    let lead = refresh_lead_seconds(provider_id);
-    let threshold = chrono::Utc::now() + chrono::Duration::seconds(lead as i64);
-
-    expires_at <= threshold
+    pipeline_token_needs_refresh(account.expires_at.as_deref(), None, provider_id)
 }

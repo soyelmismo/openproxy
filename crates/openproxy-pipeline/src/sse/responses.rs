@@ -18,6 +18,59 @@ pub struct ResponsesSseState {
     pub usage_presence: openproxy_types::UsagePresence,
 }
 
+fn extract_function_call_ids(item: &serde_json::Value) -> (&str, &str) {
+    let item_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let call_id = item
+        .get("call_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if item_id.is_empty() {
+            "call_xyz"
+        } else {
+            item_id
+        });
+    (item_id, call_id)
+}
+
+fn reconcile_tool_call_arguments(
+    tool_calls: &mut [serde_json::Value],
+    item_id: &str,
+    call_id: &str,
+    authoritative_args: &str,
+    chunk_id: &str,
+    created: u64,
+    model_name: &str,
+) -> Option<UpstreamSseChunk> {
+    let index = find_tool_call_index(tool_calls, item_id, call_id)?;
+    let tc = tool_calls.get_mut(index)?;
+    let func = tc.get_mut("function").and_then(|v| v.as_object_mut())?;
+    let args = func.get_mut("arguments")?;
+    let current_args = args.as_str()?;
+
+    let missing_delta = if authoritative_args.len() > current_args.len()
+        && authoritative_args.starts_with(current_args)
+    {
+        authoritative_args.get(current_args.len()..).unwrap_or("")
+    } else if current_args.is_empty() && !authoritative_args.is_empty() {
+        authoritative_args
+    } else {
+        ""
+    };
+
+    *args = serde_json::Value::String(authoritative_args.to_string());
+
+    if missing_delta.is_empty() {
+        None
+    } else {
+        Some(super::make_tool_call_delta(
+            chunk_id,
+            created,
+            model_name,
+            index as u32,
+            missing_delta,
+        ))
+    }
+}
+
 fn find_tool_call_index(tool_calls: &[Value], item_id: &str, call_id: &str) -> Option<usize> {
     for (i, tc) in tool_calls.iter().enumerate().rev() {
         if !item_id.is_empty() && tc.get("item_id").and_then(Value::as_str) == Some(item_id) {
@@ -106,15 +159,7 @@ pub fn parse_responses_sse_stream_line(
     {
         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if item_type == "function_call" {
-            let item_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let call_id =
-                item.get("call_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(if item_id.is_empty() {
-                        "call_xyz"
-                    } else {
-                        item_id
-                    });
+            let (item_id, call_id) = extract_function_call_ids(item);
             let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
 
             let existing_idx = find_tool_call_index(&state.tool_calls, item_id, call_id);
@@ -206,36 +251,15 @@ pub fn parse_responses_sse_stream_line(
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        if let Some(index) = find_tool_call_index(&state.tool_calls, item_id, call_id)
-            && let Some(tc) = state.tool_calls.get_mut(index)
-            && let Some(func) = tc.get_mut("function").and_then(|v| v.as_object_mut())
-            && let Some(args) = func.get_mut("arguments")
-            && let Some(current_args) = args.as_str()
-        {
-            let missing_delta = if authoritative_args.len() > current_args.len()
-                && authoritative_args.starts_with(current_args)
-            {
-                authoritative_args.get(current_args.len()..).unwrap_or("")
-            } else if current_args.is_empty() && !authoritative_args.is_empty() {
-                authoritative_args
-            } else {
-                ""
-            };
-
-            *args = serde_json::Value::String(authoritative_args.to_string());
-
-            if !missing_delta.is_empty() {
-                let chunk = super::make_tool_call_delta(
-                    chunk_id,
-                    created,
-                    model_name,
-                    index as u32,
-                    missing_delta,
-                );
-                return Ok(Some(chunk));
-            }
-        }
-        return Ok(None);
+        return Ok(reconcile_tool_call_arguments(
+            &mut state.tool_calls,
+            item_id,
+            call_id,
+            authoritative_args,
+            chunk_id,
+            created,
+            model_name,
+        ));
     }
 
     if event_type == "response.output_item.done"
@@ -243,46 +267,18 @@ pub fn parse_responses_sse_stream_line(
     {
         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if item_type == "function_call" {
-            let item_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let call_id =
-                item.get("call_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(if item_id.is_empty() {
-                        "call_xyz"
-                    } else {
-                        item_id
-                    });
+            let (item_id, call_id) = extract_function_call_ids(item);
             let authoritative_args = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
 
-            if let Some(index) = find_tool_call_index(&state.tool_calls, item_id, call_id)
-                && let Some(tc) = state.tool_calls.get_mut(index)
-                && let Some(func) = tc.get_mut("function").and_then(|v| v.as_object_mut())
-                && let Some(args) = func.get_mut("arguments")
-                && let Some(current_args) = args.as_str()
-            {
-                let missing_delta = if authoritative_args.len() > current_args.len()
-                    && authoritative_args.starts_with(current_args)
-                {
-                    authoritative_args.get(current_args.len()..).unwrap_or("")
-                } else if current_args.is_empty() && !authoritative_args.is_empty() {
-                    authoritative_args
-                } else {
-                    ""
-                };
-
-                *args = serde_json::Value::String(authoritative_args.to_string());
-
-                if !missing_delta.is_empty() {
-                    let chunk = super::make_tool_call_delta(
-                        chunk_id,
-                        created,
-                        model_name,
-                        index as u32,
-                        missing_delta,
-                    );
-                    return Ok(Some(chunk));
-                }
-            }
+            return Ok(reconcile_tool_call_arguments(
+                &mut state.tool_calls,
+                item_id,
+                call_id,
+                authoritative_args,
+                chunk_id,
+                created,
+                model_name,
+            ));
         }
         return Ok(None);
     }

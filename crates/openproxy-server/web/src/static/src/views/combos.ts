@@ -5,7 +5,7 @@ import { api } from "../state/api.js";
 import { requestUpdate } from "../state/reactive.js";
 import { createView } from "../lib/view-utils.js";
 import { showToast } from "../components/toast.js";
-import { testAllTargets } from "../handlers/combo-handlers.js";
+import { testAllTargets, priorityModeOf, cooldownModeOf } from "../handlers/combo-handlers.js";
 import { showAddTarget } from "../handlers/combo-target-handlers/index.js";
 import { icons } from "../lib/icons.js";
 import { t } from "../i18n/index.js";
@@ -24,8 +24,6 @@ import {
 
 import {
   PARAM_TOOLTIPS,
-  priorityModeOf,
-  cooldownModeOf,
   formatTokens,
   renderPricingBar,
   renderPricingSchedulePanel,

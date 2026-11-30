@@ -35,8 +35,7 @@ pub const ZAI_REDIRECT_URI: &str =
 /// client, which renews on the very rejection this provider used to swallow:
 /// HTTP 200 carrying `code: 410000` ("Please log in to continue").
 pub const ZAI_AUTOCLAW_REFRESH_URL: &str = "https://autoglm-api.autoglm.ai/userapi/v1/refresh";
-const AUTOCLAW_APP_ID: &str = "100003";
-const AUTOCLAW_APP_KEY: &str = "38d2391985e2369a5fb8227d8e6cd5e5";
+use openproxy_adapters::adapters::zai::{AUTOCLAW_APP_ID, AUTOCLAW_APP_KEY};
 const AUTOCLAW_APP_VERSION: &str = "2.0.3";
 /// Device identity for the renewal call.
 ///
@@ -358,76 +357,76 @@ impl OAuthProvider for ZaiOAuthProvider {
     ) -> Result<()> {
         let read_master_key = master_key.clone();
 
-        crate::oauth::util::with_writer_timeout(
-            db_pool,
-            crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
-            "zai post_exchange",
-            move |conn| {
-                let meta_raw: Option<String> = conn
-                    .query_row(
-                        "SELECT oauth_provider_specific FROM accounts WHERE id = ?1",
-                        rusqlite::params![account_id.0],
-                        |row| row.get(0),
-                    )
-                    .ok()
-                    .flatten();
-
-                // The blob is stored encrypted by store_oauth_tokens, so decrypt
-                // before parsing. The fallback keeps blobs written by older paths
-                // (plain JSON) working.
-                let meta = meta_raw
-                    .as_deref()
-                    .and_then(|raw| {
-                        openproxy_db::accounts::decrypt_oauth_provider_specific(
-                            Some(raw),
-                            &read_master_key,
+        db_pool
+            .spawn_write_with_timeout(
+                crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
+                "zai post_exchange",
+                move |conn| {
+                    let meta_raw: Option<String> = conn
+                        .query_row(
+                            "SELECT oauth_provider_specific FROM accounts WHERE id = ?1",
+                            rusqlite::params![account_id.0],
+                            |row| row.get(0),
                         )
-                    })
-                    .and_then(|plain| serde_json::from_str::<ZaiAccountMeta>(&plain).ok());
+                        .ok()
+                        .flatten();
 
-                if let Some(meta) = meta {
-                    // The email is the label users recognize. A credential blob may
-                    // only carry a numeric user id or a display name, so only treat
-                    // an email-looking value as one.
-                    let email = meta
-                        .email
-                        .clone()
-                        .filter(|e| e.contains('@') && !e.trim().is_empty());
+                    // The blob is stored encrypted by store_oauth_tokens, so decrypt
+                    // before parsing. The fallback keeps blobs written by older paths
+                    // (plain JSON) working.
+                    let meta = meta_raw
+                        .as_deref()
+                        .and_then(|raw| {
+                            openproxy_db::accounts::decrypt_oauth_provider_specific(
+                                Some(raw),
+                                &read_master_key,
+                            )
+                        })
+                        .and_then(|plain| serde_json::from_str::<ZaiAccountMeta>(&plain).ok());
 
-                    if let Some(ident) = meta
-                        .name
-                        .or(meta.email)
-                        .or(meta.user_id)
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        let label = format!("Z.ai ({ident})");
-                        let _ = conn.execute(
+                    if let Some(meta) = meta {
+                        // The email is the label users recognize. A credential blob may
+                        // only carry a numeric user id or a display name, so only treat
+                        // an email-looking value as one.
+                        let email = meta
+                            .email
+                            .clone()
+                            .filter(|e| e.contains('@') && !e.trim().is_empty());
+
+                        if let Some(ident) = meta
+                            .name
+                            .or(meta.email)
+                            .or(meta.user_id)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let label = format!("Z.ai ({ident})");
+                            let _ = conn.execute(
                         "UPDATE accounts SET label = COALESCE(NULLIF(label, ''), ?1) WHERE id = ?2",
                         rusqlite::params![label, account_id.0],
                     );
-                    }
+                        }
 
-                    if let Some(email) = email {
-                        // Backfill the email column, and replace labels generated by
-                        // older zai logins ("AutoClaw (...)" / "Z.ai (...)") with the
-                        // address itself. Hand-written labels are left alone.
-                        let _ = conn.execute(
-                            "UPDATE accounts SET \
+                        if let Some(email) = email {
+                            // Backfill the email column, and replace labels generated by
+                            // older zai logins ("AutoClaw (...)" / "Z.ai (...)") with the
+                            // address itself. Hand-written labels are left alone.
+                            let _ = conn.execute(
+                                "UPDATE accounts SET \
                              email = COALESCE(NULLIF(email, ''), ?1), \
                              label = CASE \
                                  WHEN label IS NULL OR TRIM(label) = '' \
                                       OR label LIKE 'AutoClaw (%' OR label LIKE 'Z.ai (%' \
                                  THEN ?1 ELSE label END \
                          WHERE id = ?2",
-                            rusqlite::params![email, account_id.0],
-                        );
+                                rusqlite::params![email, account_id.0],
+                            );
+                        }
                     }
-                }
 
-                Ok(())
-            },
-        )
-        .await?;
+                    Ok(())
+                },
+            )
+            .await?;
 
         Ok(())
     }

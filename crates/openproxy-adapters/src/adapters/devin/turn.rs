@@ -468,18 +468,6 @@ pub fn map_openai_turn(messages: &[OpenAIMessage]) -> Result<DevinTurn, CoreErro
                     }
                 }
             }
-            "user" => {
-                let acc = extract_content(msg.content.as_ref(), false);
-                let text = inject_image_headers(join_nonempty(&acc.texts, "\n"), &acc.images);
-                turn.prompts.push(DevinPrompt {
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                    source: DEVIN_SOURCE_USER,
-                    content: text,
-                    images: acc.images,
-                    dropped_part: acc.dropped,
-                    ..DevinPrompt::default()
-                });
-            }
             "assistant" => {
                 let mut acc = extract_content(msg.content.as_ref(), true);
                 let (extra_sig, extra_sig_type) = assistant_extras(msg, &mut acc);
@@ -590,7 +578,7 @@ pub fn map_openai_turn(messages: &[OpenAIMessage]) -> Result<DevinTurn, CoreErro
                     }),
                 }
             }
-            // Unknown roles degrade to user turns so content is never lost.
+            // User turns and unknown roles (which degrade to user turns so content is never lost).
             _ => {
                 let acc = extract_content(msg.content.as_ref(), false);
                 let text = inject_image_headers(join_nonempty(&acc.texts, "\n"), &acc.images);

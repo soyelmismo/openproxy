@@ -10,7 +10,7 @@ pub(super) fn check_client_cancellation(
     target: &crate::context::ResolvedTarget,
 ) -> Option<PipelineResult> {
     let mut rx = tokio::sync::watch::Receiver::clone(&ctx.req.client_disconnected);
-    let reason = crate::Pipeline::is_client_disconnected(&mut rx)?;
+    let reason = crate::dispatcher::fail::is_client_disconnected(&mut rx)?;
     if reason != openproxy_types::CancelReason::ClientDisconnected {
         return None;
     }
@@ -172,25 +172,6 @@ pub(crate) fn is_max_request_timeout(err: &CoreError) -> bool {
         } => body.contains("total") || body.contains("timeout"),
         _ => false,
     }
-}
-
-fn error_matches_part(err: &CoreError, part: &str) -> bool {
-    match err {
-        CoreError::RateLimited { .. } => matches!(part, "429" | "rate_limited"),
-        CoreError::UpstreamError { status, .. } => part.parse::<u16>().is_ok_and(|s| s == *status),
-        CoreError::UpstreamConnection(_) | CoreError::UpstreamTimeout { .. } => {
-            matches!(part, "connect_error" | "timeout")
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn matches_proxy_rotation_errors(err: &CoreError, rotation_errors_csv: &str) -> bool {
-    err.is_proxy_rotated()
-        || rotation_errors_csv
-            .split(',')
-            .map(str::trim)
-            .any(|part| error_matches_part(err, part))
 }
 
 pub(super) fn should_skip_preventive_target(

@@ -58,7 +58,7 @@ pub async fn send_zai_activity_event(
     let mut req = UpstreamRequest::post_json(ZAI_EVENT_REPORT_URL, bytes::Bytes::from(body_bytes));
     req.proxy = proxy_url.map(ToString::to_string);
 
-    if let Ok(val) = crate::antigravity_headers::build_bearer_header(tok) {
+    if let Ok(val) = crate::upstream::bearer_header_value(tok) {
         req.headers.insert(http::header::AUTHORIZATION, val);
     }
     req.headers.insert(

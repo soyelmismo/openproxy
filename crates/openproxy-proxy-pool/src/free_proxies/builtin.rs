@@ -6,8 +6,8 @@ use super::models::{
     VPSLAB_URL,
 };
 use super::scrapers::{
-    sync_clearproxy, sync_geonode, sync_github_lists, sync_gproxynet, sync_proxifly, sync_proxmint,
-    sync_proxyscrape_cdn, sync_public_proxy_text, sync_vakhov,
+    fetch_protocol_proxies, sync_geonode, sync_github_lists, sync_gproxynet, sync_proxifly,
+    sync_proxmint, sync_public_proxy_text, sync_vakhov,
 };
 
 pub struct BuiltinProxySourceDef {
@@ -71,7 +71,9 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
         scraped_sources: &["proxyscrape_cdn"],
         sync_fn: |url| {
             let u = url.to_string();
-            Box::pin(async move { sync_proxyscrape_cdn(&u).await })
+            Box::pin(async move {
+                fetch_protocol_proxies(&u, "proxyscrape_cdn", "ProxyScrape CDN").await
+            })
         },
     },
     BuiltinProxySourceDef {
@@ -123,7 +125,7 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
         scraped_sources: &["clearproxy"],
         sync_fn: |url| {
             let u = url.to_string();
-            Box::pin(async move { sync_clearproxy(&u).await })
+            Box::pin(async move { fetch_protocol_proxies(&u, "clearproxy", "ClearProxy").await })
         },
     },
     BuiltinProxySourceDef {

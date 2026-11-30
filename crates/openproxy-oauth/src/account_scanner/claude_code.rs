@@ -115,7 +115,7 @@ pub fn scan_claude_code_cli() -> Option<DiscoveredAccount> {
     }
 
     if email.is_none()
-        && let Some(claims) = crate::oauth::decode_jwt_payload(&access_token)
+        && let Some(claims) = openproxy_adapters::jwt::payload_json(&access_token)
     {
         email = claims
             .get("email")
@@ -124,11 +124,35 @@ pub fn scan_claude_code_cli() -> Option<DiscoveredAccount> {
             .map(str::to_string);
     }
 
+    Some(build_claude_code_account(
+        access_token,
+        refresh_token,
+        email,
+        "claude-code",
+        creds_path,
+        (account_uuid, org_uuid),
+        expires_at,
+    ))
+}
+
+/// Discovers accounts stored in Claude-Swap (cswap) backup directories:
+/// - `~/.claude-swap-backup/`
+/// - `~/.local/share/claude-swap/`
+/// - `~/.config/claude-swap/backups/`
+fn build_claude_code_account(
+    access_token: String,
+    refresh_token: Option<String>,
+    email: Option<String>,
+    fallback_label: &str,
+    source_path: std::path::PathBuf,
+    uuids: (Option<String>, Option<String>),
+    expires_at: Option<String>,
+) -> DiscoveredAccount {
+    let (account_uuid, org_uuid) = uuids;
     let label = match email.as_deref() {
         Some(e) => format!("claude-code@{e}"),
-        None => "claude-code".to_string(),
+        None => fallback_label.to_string(),
     };
-
     let oauth_provider_specific = if account_uuid.is_some() || org_uuid.is_some() {
         Some(
             serde_json::json!({
@@ -140,23 +164,18 @@ pub fn scan_claude_code_cli() -> Option<DiscoveredAccount> {
     } else {
         None
     };
-
-    Some(DiscoveredAccount {
+    DiscoveredAccount {
         provider_id: "claude-code".to_string(),
         label,
         access_token,
         refresh_token,
         email,
-        source_path: creds_path,
+        source_path,
         oauth_provider_specific,
         expires_at,
-    })
+    }
 }
 
-/// Discovers accounts stored in Claude-Swap (cswap) backup directories:
-/// - `~/.claude-swap-backup/`
-/// - `~/.local/share/claude-swap/`
-/// - `~/.config/claude-swap/backups/`
 pub fn scan_claude_swap_backups() -> Vec<DiscoveredAccount> {
     let mut discovered = Vec::new();
     let Some(home) = home_dir() else {
@@ -238,7 +257,7 @@ pub fn scan_claude_swap_backups() -> Vec<DiscoveredAccount> {
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
                 .or_else(|| {
-                    crate::oauth::decode_jwt_payload(&access_token).and_then(|claims| {
+                    openproxy_adapters::jwt::payload_json(&access_token).and_then(|claims| {
                         claims
                             .get("email")
                             .and_then(|e| e.as_str())
@@ -250,11 +269,6 @@ pub fn scan_claude_swap_backups() -> Vec<DiscoveredAccount> {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("backup");
-
-            let label = match email.as_deref() {
-                Some(e) => format!("claude-code@{e}"),
-                None => format!("claude-swap@{stem}"),
-            };
 
             let account_uuid = val
                 .get("oauthAccount")
@@ -273,28 +287,16 @@ pub fn scan_claude_swap_backups() -> Vec<DiscoveredAccount> {
                 .and_then(|s| s.as_str())
                 .map(str::to_string);
 
-            let oauth_provider_specific = if account_uuid.is_some() || org_uuid.is_some() {
-                Some(
-                    serde_json::json!({
-                        "account_uuid": account_uuid,
-                        "organization_uuid": org_uuid,
-                    })
-                    .to_string(),
-                )
-            } else {
-                None
-            };
-
-            discovered.push(DiscoveredAccount {
-                provider_id: "claude-code".to_string(),
-                label,
+            let fallback_label = format!("claude-swap@{stem}");
+            discovered.push(build_claude_code_account(
                 access_token,
                 refresh_token,
                 email,
-                source_path: path,
-                oauth_provider_specific,
+                &fallback_label,
+                path,
+                (account_uuid, org_uuid),
                 expires_at,
-            });
+            ));
         }
     }
 

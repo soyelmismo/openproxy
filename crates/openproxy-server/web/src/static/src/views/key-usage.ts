@@ -6,6 +6,7 @@
 // `requestUpdate()` drives lit-html's diffing.
 
 import { html, type TemplateResult } from 'lit-html';
+import { formatCost, formatMs } from "../lib/format.js";
 import { unsafeHTML } from 'lit-html/directives/unsafe-html.js';
 import { api } from "../state/api.js";
 import { createView } from "../lib/view-utils.js";
@@ -34,14 +35,7 @@ let loadError: string | null = null;
 
 // Formatting matches the analytics dashboard: cost at 4dp, latency in
 // ms with a `—` fallback for nulls, error rate as a percentage at 1dp.
-function fmtCost(v: number): string {
-  return `$${v.toFixed(4)}`;
-}
 
-function fmtMs(v: number | null | undefined): string {
-  if (v == null) return "—";
-  return `${v.toFixed(0)} ms`;
-}
 
 function fmtPct(num: number, denom: number): string {
   if (!denom) return "0.0%";
@@ -100,9 +94,9 @@ function renderKeyUsage(): TemplateResult {
 
   const kpiRow = html`<div class="home-kpi-row">
     ${renderKpiTile("Total requests", String(unique))}
-    ${renderKpiTile("Total cost", fmtCost(cost))}
+    ${renderKpiTile("Total cost", formatCost(cost))}
     ${renderKpiTile("Error rate", `${errorRatePct.toFixed(1)}%`, errorRatePct > 5 ? "kpi-trend-down" : "")}
-    ${renderKpiTile("Avg latency", fmtMs(avgLatency))}
+    ${renderKpiTile("Avg latency", formatMs(avgLatency, true))}
   </div>`;
 
   return html`
@@ -134,7 +128,7 @@ function renderKeyUsage(): TemplateResult {
         </div>
         <div class="key-usage-dense-item">
           <span class="dense-label">Total cost (USD)</span>
-          <span class="dense-value">${fmtCost(cost)}</span>
+          <span class="dense-value">${formatCost(cost)}</span>
         </div>
         <div class="key-usage-dense-item">
           <span class="dense-label">Prompt tokens</span>
@@ -146,11 +140,11 @@ function renderKeyUsage(): TemplateResult {
         </div>
         <div class="key-usage-dense-item">
           <span class="dense-label">Avg TTFT</span>
-          <span class="dense-value">${fmtMs(avgTtft)}</span>
+          <span class="dense-value">${formatMs(avgTtft, true)}</span>
         </div>
         <div class="key-usage-dense-item">
           <span class="dense-label">Avg total latency</span>
-          <span class="dense-value">${fmtMs(avgLatency)}</span>
+          <span class="dense-value">${formatMs(avgLatency, true)}</span>
         </div>
         <div class="key-usage-dense-item">
           <span class="dense-label">Last used</span>

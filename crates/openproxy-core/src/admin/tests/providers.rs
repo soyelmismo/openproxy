@@ -244,12 +244,12 @@ fn delete_provider_rejects_builtin() {
     crate::seed::seed_builtin_providers(&conn).expect("seed builtins");
 
     for builtin_id in crate::seed::builtin_provider_ids() {
-        let id = ProviderId::new(&builtin_id);
+        let id = ProviderId::new(builtin_id);
         let err = delete_provider(&conn, &id).expect_err("built-in delete must fail");
         let CoreError::Validation(msg) = err else {
             panic!("expected Validation, got {err:?}");
         };
-        assert!(msg.contains("built-in") && msg.contains(&builtin_id));
+        assert!(msg.contains("built-in") && msg.contains(builtin_id));
         assert!(crate::providers::get(&conn, &id).expect("get").is_some());
     }
 }

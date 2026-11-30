@@ -4,9 +4,7 @@
 
 use std::sync::Arc;
 
-use openproxy_adapters::upstream::{
-    CancellationToken, TimeoutProfile, UpstreamClient, UpstreamRequest,
-};
+use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use openproxy_db::DbPool;
 
 use crate::error::{CoreError, Result};
@@ -34,10 +32,8 @@ pub(crate) async fn fetch_user_email(
         return None;
     }
     req.is_streaming = false;
-    let cancel = CancellationToken::new();
-    match upstream.call(req, TimeoutProfile::OAuth, cancel).await {
-        Ok(resp) if resp.status.is_success() => {
-            let body = resp.collect().await.unwrap_or_default();
+    match crate::oauth::call_oauth(upstream, req, "antigravity userinfo").await {
+        Ok((status, body)) if status.is_success() => {
             serde_json::from_slice::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| v.get("email").and_then(|e| e.as_str()).map(String::from))
@@ -129,31 +125,31 @@ pub(crate) async fn persist_post_exchange_meta(
     };
     let meta_json = serde_json::to_string(&meta)
         .map_err(|e| CoreError::Internal(format!("antigravity meta serialize: {e}")))?;
-    crate::oauth::util::with_writer_timeout(
-        db_pool,
-        crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
-        "antigravity post_exchange",
-        move |conn| {
-            if let Some(ref email) = email {
-                conn.execute(
-                    "UPDATE accounts SET oauth_provider_specific = ?1, email = ?2, \
+    db_pool
+        .spawn_write_with_timeout(
+            crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
+            "antigravity post_exchange",
+            move |conn| {
+                if let Some(ref email) = email {
+                    conn.execute(
+                        "UPDATE accounts SET oauth_provider_specific = ?1, email = ?2, \
                      label = COALESCE(NULLIF(label, ''), ?2) WHERE id = ?3",
-                    rusqlite::params![meta_json, email, account_id.0],
-                )
-                .map_err(openproxy_db::error::map_db_error_ctx(
-                    "antigravity post_exchange update meta + email for account",
-                ))?;
-            } else {
-                conn.execute(
-                    "UPDATE accounts SET oauth_provider_specific = ?1 WHERE id = ?2",
-                    rusqlite::params![meta_json, account_id.0],
-                )
-                .map_err(openproxy_db::error::map_db_error_ctx(
-                    "antigravity post_exchange update meta for account",
-                ))?;
-            }
-            Ok(())
-        },
-    )
-    .await
+                        rusqlite::params![meta_json, email, account_id.0],
+                    )
+                    .map_err(openproxy_db::error::map_db_error_ctx(
+                        "antigravity post_exchange update meta + email for account",
+                    ))?;
+                } else {
+                    conn.execute(
+                        "UPDATE accounts SET oauth_provider_specific = ?1 WHERE id = ?2",
+                        rusqlite::params![meta_json, account_id.0],
+                    )
+                    .map_err(openproxy_db::error::map_db_error_ctx(
+                        "antigravity post_exchange update meta for account",
+                    ))?;
+                }
+                Ok(())
+            },
+        )
+        .await
 }

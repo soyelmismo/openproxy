@@ -42,14 +42,6 @@ fn enrich_scalar_column(conn: &Connection, column: ScalarColumn) -> Result<usize
         .map_err(openproxy_db::error::map_db_error)
 }
 
-fn enrich_context_length(conn: &Connection) -> Result<usize> {
-    enrich_scalar_column(conn, ScalarColumn::ContextLength)
-}
-
-fn enrich_max_output_tokens(conn: &Connection) -> Result<usize> {
-    enrich_scalar_column(conn, ScalarColumn::MaxOutputTokens)
-}
-
 fn enrich_capabilities(conn: &Connection) -> Result<usize> {
     // 'video' is not a dedicated models.dev flag: it is translated from the
     // synced modality lists (`modalities_input`/`modalities_output`), which
@@ -221,8 +213,8 @@ fn enrich_routing_format(conn: &Connection) -> Result<usize> {
 /// `capabilities_json`, and routing formats from the `model_capabilities_sync` table.
 pub fn enrich_models_from_sync(conn: &Connection) -> Result<usize> {
     backfill_model_id_normalized(conn)?;
-    let ctx = enrich_context_length(conn)?;
-    let tok = enrich_max_output_tokens(conn)?;
+    let ctx = enrich_scalar_column(conn, ScalarColumn::ContextLength)?;
+    let tok = enrich_scalar_column(conn, ScalarColumn::MaxOutputTokens)?;
     let cap = enrich_capabilities(conn)?;
     let meta = enrich_metadata(conn)?;
     let routing = enrich_routing_format(conn)?;

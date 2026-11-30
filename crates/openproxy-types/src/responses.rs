@@ -215,43 +215,11 @@ impl ResponsesInputItem {
                 extra,
                 ..
             } => {
-                if let Some(content) = content {
-                    if let Some(s) = content.as_str()
-                        && !s.is_empty()
-                    {
-                        return Some(s.to_string());
-                    } else if let Some(arr) = content.as_array() {
-                        let mut text = String::new();
-                        for item in arr {
-                            if let Some(s) = item.get("text").and_then(Value::as_str) {
-                                text.push_str(s);
-                            } else if let Some(s) = item.as_str() {
-                                text.push_str(s);
-                            }
-                        }
-                        if !text.is_empty() {
-                            return Some(text);
-                        }
-                    }
+                if let Some(text) = content.as_ref().and_then(extract_json_text) {
+                    return Some(text);
                 }
-                if let Some(summary) = summary {
-                    if let Some(s) = summary.as_str()
-                        && !s.is_empty()
-                    {
-                        return Some(s.to_string());
-                    } else if let Some(arr) = summary.as_array() {
-                        let mut text = String::new();
-                        for item in arr {
-                            if let Some(s) = item.get("text").and_then(Value::as_str) {
-                                text.push_str(s);
-                            } else if let Some(s) = item.as_str() {
-                                text.push_str(s);
-                            }
-                        }
-                        if !text.is_empty() {
-                            return Some(text);
-                        }
-                    }
+                if let Some(text) = summary.as_ref().and_then(extract_json_text) {
+                    return Some(text);
                 }
                 if let Some(s) = extra.get("text").and_then(Value::as_str)
                     && !s.is_empty()
@@ -268,6 +236,28 @@ impl ResponsesInputItem {
             _ => None,
         }
     }
+}
+
+fn extract_json_text(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.as_str()
+        && !s.is_empty()
+    {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = val.as_array() {
+        let mut text = String::new();
+        for item in arr {
+            if let Some(s) = item.get("text").and_then(Value::as_str) {
+                text.push_str(s);
+            } else if let Some(s) = item.as_str() {
+                text.push_str(s);
+            }
+        }
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
 }
 
 pub fn deserialize_responses_input<'de, D>(

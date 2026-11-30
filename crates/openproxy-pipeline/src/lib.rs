@@ -59,7 +59,6 @@ pub mod test_utils;
 pub mod think_extractor;
 pub mod timeouts;
 pub mod translation;
-pub mod upstream_dispatcher;
 pub mod usage_tracker;
 pub mod worker;
 

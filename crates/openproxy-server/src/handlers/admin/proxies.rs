@@ -236,7 +236,7 @@ pub async fn update_proxy_test_url(
     // a restored backup can carry a planted `app_config`, RE-VALIDATED at
     // every use by the tester. Both paths share this validator so they can
     // never drift apart.
-    openproxy_core::free_proxies::validate_probe_url(url)
+    openproxy_core::free_proxies::validate_public_http_url(url)
         .await
         .map_err(|reason| ApiError(CoreError::Validation(reason)))?;
 

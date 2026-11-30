@@ -1,7 +1,6 @@
 pub const CLAUDE_AGENT_SDK_IDENTITY: &str =
     "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
-pub const CLAUDE_CODE_CLI_IDENTITY: &str =
-    "You are Claude Code, Anthropic's official CLI for Claude.";
+pub use openproxy_adapters::adapters::claude_code::cloaking::CLAUDE_CODE_CLI_IDENTITY;
 
 /// Normalize the standalone identity block injected by Claude Agent SDK
 /// clients.

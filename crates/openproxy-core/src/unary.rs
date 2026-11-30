@@ -616,5 +616,148 @@ pub fn map_upstream_status_error(
     }
 }
 
+pub(crate) struct UnaryRunConfig<'a> {
+    pub model_name: &'a str,
+    pub fallback_model_label: &'a str,
+    pub endpoint_kind: EndpointKind,
+    pub api_key_id: Option<ApiKeyId>,
+}
+
+pub(crate) struct AuthorizedUnaryAttempt {
+    pub target: UnaryTarget,
+    pub adapter: ProviderAdapterEnum,
+    pub bound: Option<BudgetQuote>,
+    pub attempt: usize,
+}
+
+/// Shared target-iteration runner for unary endpoints (audio, embeddings, images).
+///
+/// Centralizes prepaid credit admission, routing/target resolution, circuit-breaker
+/// & cooldown gating, adapter lookup, per-target credit authorization (continuing to
+/// the next target on failure), and final fallback error reporting.
+pub(crate) struct UnaryTargetRunner<'a> {
+    deps: UnaryDeps<'a>,
+    targets: Vec<UnaryTarget>,
+    index: usize,
+    started: Instant,
+    pub(crate) credit: UnaryCreditLease,
+    last_error: Option<CoreError>,
+}
+
+impl<'a> UnaryTargetRunner<'a> {
+    pub(crate) fn from_targets(
+        deps: UnaryDeps<'a>,
+        targets: Vec<UnaryTarget>,
+        started: Instant,
+        credit: UnaryCreditLease,
+    ) -> Self {
+        Self {
+            deps,
+            targets,
+            index: 0,
+            started,
+            credit,
+            last_error: None,
+        }
+    }
+
+    pub(crate) async fn admit_and_resolve(
+        deps: UnaryDeps<'a>,
+        cfg: UnaryRunConfig<'_>,
+    ) -> Result<Self> {
+        let started = Instant::now();
+        let credit = UnaryCreditLease::admit(deps.db_pool, cfg.api_key_id).await?;
+        let routing_plan = routing::resolve_routing(deps.db_pool, cfg.model_name).await?;
+        let targets = resolve_unary_targets_async(
+            deps.db_pool,
+            routing_plan,
+            cfg.fallback_model_label,
+            cfg.endpoint_kind,
+            cfg.api_key_id,
+            started,
+        )
+        .await?;
+        Ok(Self::from_targets(deps, targets, started, credit))
+    }
+
+    pub(crate) fn started(&self) -> Instant {
+        self.started
+    }
+
+    pub(crate) fn targets(&self) -> &[UnaryTarget] {
+        &self.targets
+    }
+
+    pub(crate) fn record_error(&mut self, err: CoreError) {
+        self.last_error = Some(err);
+    }
+
+    pub(crate) fn into_error(self) -> CoreError {
+        self.last_error
+            .unwrap_or_else(|| CoreError::Internal("No valid targets found".into()))
+    }
+
+    pub(crate) async fn next_authorized<'c, C, H>(
+        &mut self,
+        charge_for: C,
+        host_local_for: H,
+    ) -> Option<AuthorizedUnaryAttempt>
+    where
+        C: Fn(&UnaryTarget) -> UnaryCharge<'c>,
+        H: Fn(&UnaryTarget) -> Option<HostLocal>,
+    {
+        while self.index < self.targets.len() {
+            let target = self.targets[self.index].clone();
+            self.index += 1;
+            let attempt = self.index;
+
+            crate::guarded_unary_target!(
+                check_async: self.deps.db_pool,
+                self.deps.circuit_breaker,
+                target
+            );
+
+            let Some(adapter) = self
+                .deps
+                .adapters
+                .iter()
+                .find(|a| a.id() == &target.provider)
+                .cloned()
+            else {
+                self.last_error = Some(CoreError::Internal(format!(
+                    "no adapter registered for provider '{}'",
+                    target.provider
+                )));
+                continue;
+            };
+
+            let bound = match self
+                .credit
+                .authorize_dispatch(
+                    self.deps.db_pool,
+                    &target,
+                    charge_for(&target),
+                    host_local_for(&target),
+                )
+                .await
+            {
+                Ok(bound) => bound,
+                Err(error) => {
+                    self.last_error = Some(error);
+                    continue;
+                }
+            };
+
+            return Some(AuthorizedUnaryAttempt {
+                target,
+                adapter,
+                bound,
+                attempt,
+            });
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests;

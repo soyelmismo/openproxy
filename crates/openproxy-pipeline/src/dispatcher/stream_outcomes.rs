@@ -408,30 +408,6 @@ impl UpstreamDispatcher {
             crate::dispatcher::translation::discount_client_prefix(usage, prefix_tokens);
         }
 
-        let observed = usage_fill.observed;
-        let prompt_tokens = observed
-            .and_then(|o| o.prompt)
-            .or_else(|| recording_usage.as_ref().map(|u| u.prompt_tokens))
-            .or_else(|| usage.as_ref().map(|u| u.prompt_tokens));
-        let completion_tokens = observed
-            .and_then(|o| o.completion)
-            .or_else(|| recording_usage.as_ref().map(|u| u.completion_tokens))
-            .or_else(|| usage.as_ref().map(|u| u.completion_tokens));
-        let cached_tokens = observed
-            .and_then(|o| o.cached)
-            .or_else(|| {
-                recording_usage
-                    .as_ref()
-                    .and_then(|u| u.prompt_tokens_details.as_ref())
-                    .and_then(|d| d.cached_tokens)
-            })
-            .or_else(|| {
-                usage
-                    .as_ref()
-                    .and_then(|u| u.prompt_tokens_details.as_ref())
-                    .and_then(|d| d.cached_tokens)
-            });
-
         let is_client_response = !matches!(
             params.req.stream_sink.as_ref(),
             Some(crate::race_sink::StreamSink::Discard)
@@ -465,45 +441,33 @@ impl UpstreamDispatcher {
             .unwrap_or(args.chunk_id);
         self.record_claude_message_thread(&params.req, params.target, message_id_to_record);
 
-        let usage_tuple = match crate::usage_tracker::UsageRecordBuilder::new(
-            &self.tracker,
-            params.req,
-            params.combo,
-            params.target,
-        )
-        .proxy_url(dctx.proxy_url.clone())
-        .proxy_status(dctx.proxy_status.clone())
-        .model_opt(Some(params.model))
-        .err_opt(None)
-        .connect_ms_opt(Some(args.connect_and_send_ms))
-        .ttft_ms_opt(ttft_ms)
-        .chunk_gap_ms_opt(chunk_gap_telemetry.0, chunk_gap_telemetry.1)
-        .total_ms(total_ms)
-        .status_code(args.status_code)
-        .attempt(params.attempt)
-        .race_size(params.race_size)
-        .trace_id(params.trace_id)
-        .prompt_tokens_opt(prompt_tokens)
-        .completion_tokens_opt(completion_tokens)
-        .cached_tokens(cached_tokens)
-        .response_body_json(recorded_response_body)
-        .redact_logs(self.config.pii_config.pii_redact_logs)
-        .request_headers(None)
-        .response_headers(None)
-        .is_streaming(true)
-        .stream_complete(done_sent)
-        .client_response(is_client_response)
-        .usage_estimated(usage_fill.estimated)
-        .stop_reason(effective_stop_reason)
-        .record()
-        .await
-        {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::warn!(error = %e, "UsageRecordBuilder failed; non-fatal");
-                None
-            }
-        };
+        let usage_tuple = self
+            .record_success_usage(SuccessUsageRecordArgs {
+                req: params.req,
+                combo: params.combo,
+                target: params.target,
+                model: params.model,
+                dctx,
+                connect_and_send_ms: args.connect_and_send_ms,
+                ttft_ms,
+                chunk_gap_ms: Some(chunk_gap_telemetry),
+                total_ms,
+                status_code: args.status_code,
+                attempt: params.attempt,
+                race_size: params.race_size,
+                trace_id: params.trace_id,
+                usage_fill,
+                primary_usage: recording_usage.as_ref(),
+                fallback_usage: usage.as_ref(),
+                response_body_json: recorded_response_body,
+                request_headers: None,
+                response_headers: None,
+                is_streaming: true,
+                stream_complete: done_sent,
+                client_response: is_client_response,
+                stop_reason: effective_stop_reason,
+            })
+            .await;
 
         PipelineResult {
             status_code: args.status_code,
@@ -513,4 +477,103 @@ impl UpstreamDispatcher {
             usage_tuple,
         }
     }
+
+    pub(super) async fn record_success_usage(
+        &self,
+        args: SuccessUsageRecordArgs<'_>,
+    ) -> Option<(
+        openproxy_types::RequestId,
+        u8,
+        openproxy_types::ComboTargetId,
+    )> {
+        let observed = args.usage_fill.observed;
+        let prompt_tokens = observed
+            .and_then(|o| o.prompt)
+            .or_else(|| args.primary_usage.map(|u| u.prompt_tokens))
+            .or_else(|| args.fallback_usage.map(|u| u.prompt_tokens));
+        let completion_tokens = observed
+            .and_then(|o| o.completion)
+            .or_else(|| args.primary_usage.map(|u| u.completion_tokens))
+            .or_else(|| args.fallback_usage.map(|u| u.completion_tokens));
+        let cached_tokens = observed
+            .and_then(|o| o.cached)
+            .or_else(|| {
+                args.primary_usage
+                    .and_then(|u| u.prompt_tokens_details.as_ref())
+                    .and_then(|d| d.cached_tokens)
+            })
+            .or_else(|| {
+                args.fallback_usage
+                    .and_then(|u| u.prompt_tokens_details.as_ref())
+                    .and_then(|d| d.cached_tokens)
+            });
+
+        let mut builder = crate::usage_tracker::UsageRecordBuilder::new(
+            &self.tracker,
+            args.req,
+            args.combo,
+            args.target,
+        )
+        .proxy_url(args.dctx.proxy_url.clone())
+        .proxy_status(args.dctx.proxy_status.clone())
+        .model_opt(Some(args.model))
+        .err_opt(None)
+        .connect_ms_opt(Some(args.connect_and_send_ms))
+        .ttft_ms_opt(args.ttft_ms)
+        .total_ms(args.total_ms)
+        .status_code(args.status_code)
+        .attempt(args.attempt)
+        .race_size(args.race_size)
+        .trace_id(args.trace_id)
+        .prompt_tokens_opt(prompt_tokens)
+        .completion_tokens_opt(completion_tokens)
+        .cached_tokens(cached_tokens)
+        .response_body_json(args.response_body_json)
+        .redact_logs(self.config.pii_config.pii_redact_logs)
+        .request_headers(args.request_headers)
+        .response_headers(args.response_headers)
+        .is_streaming(args.is_streaming)
+        .stream_complete(args.stream_complete)
+        .client_response(args.client_response)
+        .usage_estimated(args.usage_fill.estimated)
+        .stop_reason(args.stop_reason);
+
+        if let Some((avg_gap, max_gap)) = args.chunk_gap_ms {
+            builder = builder.chunk_gap_ms_opt(avg_gap, max_gap);
+        }
+
+        match builder.record().await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(error = %e, "UsageRecordBuilder failed; non-fatal");
+                None
+            }
+        }
+    }
+}
+
+pub(super) struct SuccessUsageRecordArgs<'a> {
+    pub req: crate::PipelineRequest,
+    pub combo: &'a openproxy_types::Combo,
+    pub target: &'a openproxy_types::ComboTarget,
+    pub model: &'a openproxy_types::Model,
+    pub dctx: &'a DispatchContext<'a>,
+    pub connect_and_send_ms: u64,
+    pub ttft_ms: Option<u64>,
+    pub chunk_gap_ms: Option<(Option<u64>, Option<u64>)>,
+    pub total_ms: u64,
+    pub status_code: u16,
+    pub attempt: u8,
+    pub race_size: u8,
+    pub trace_id: String,
+    pub usage_fill: super::translation::UsageFill,
+    pub primary_usage: Option<&'a crate::translation::OpenAIUsage>,
+    pub fallback_usage: Option<&'a crate::translation::OpenAIUsage>,
+    pub response_body_json: Option<serde_json::Value>,
+    pub request_headers: Option<std::collections::BTreeMap<String, String>>,
+    pub response_headers: Option<std::collections::BTreeMap<String, String>>,
+    pub is_streaming: bool,
+    pub stream_complete: bool,
+    pub client_response: bool,
+    pub stop_reason: Option<String>,
 }

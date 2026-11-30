@@ -483,7 +483,7 @@ fn kilocode_uses_exact_kilo_catalog_rate_only_for_its_own_routes() {
          VALUES (1, 'r', 't', 'kilocode', 'kilo-auto/free', 100, 50, 200, 1, NULL);",
     )
     .unwrap();
-    super::super::backfill::recompute_costs(&conn).unwrap();
+    openproxy_db::cost::backfill_usage_pricing(&conn).unwrap();
     let cost: Option<f64> = conn
         .query_row("SELECT cost_usd FROM usage WHERE id = 1", [], |r| r.get(0))
         .unwrap();
@@ -501,7 +501,10 @@ fn recompute_missing_alias_uses_cache_and_leaves_existing_amounts() {
                 (2, 'r2', 't2', 'reseller', 'gemini-25-pro-sonar', 200, 10, 1000, 100, 800, 9.0),
                 (3, 'r3', 't3', 'reseller', 'unknown-model:free', 200, 10, 1000, 100, 800, NULL);",
     ).unwrap();
-    assert_eq!(recompute_costs(&conn).unwrap(), 1);
+    assert_eq!(
+        openproxy_db::cost::backfill_usage_pricing(&conn).unwrap(),
+        1
+    );
     let cost = |id: i64| {
         conn.query_row("SELECT cost_usd FROM usage WHERE id = ?1", [id], |r| {
             r.get::<_, Option<f64>>(0)
@@ -511,5 +514,8 @@ fn recompute_missing_alias_uses_cache_and_leaves_existing_amounts() {
     assert!((cost(1).unwrap() - 0.00145).abs() < 1e-12);
     assert_eq!(cost(2), Some(9.0));
     assert_eq!(cost(3), None);
-    assert_eq!(recompute_costs(&conn).unwrap(), 0);
+    assert_eq!(
+        openproxy_db::cost::backfill_usage_pricing(&conn).unwrap(),
+        0
+    );
 }

@@ -14,17 +14,6 @@ pub use crate::accounts::{
     list_expiring_oauth_accounts, store_oauth_tokens,
 };
 
-pub(crate) fn decode_jwt_payload(jwt: &str) -> Option<serde_json::Value> {
-    use base64::Engine;
-    let (_, rest) = jwt.split_once('.')?;
-    let payload = rest.split_once('.').map_or(rest, |(p, _)| p);
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
-        .ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
 pub(crate) fn map_upstream_err(
     e: openproxy_adapters::upstream::UpstreamError,
     ctx: &str,

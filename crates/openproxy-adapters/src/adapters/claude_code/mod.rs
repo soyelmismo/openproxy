@@ -7,7 +7,8 @@ use crate::spoofer::claude_code_profile::ClaudeCodeProfile;
 
 pub const CLAUDE_CODE_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 pub const CLAUDE_CODE_USAGE_PATH: &str = "/api/oauth/usage";
-pub const CLAUDE_CODE_ANTHROPIC_VERSION: &str = "2023-06-01";
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+pub const CLAUDE_CODE_ANTHROPIC_VERSION: &str = ANTHROPIC_VERSION;
 pub const CLAUDE_CODE_BETA_HEADER: &str =
     "oauth-2025-04-20,claude-code-20250219,interleaved-thinking-2025-05-14";
 pub const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.293 (external, cli)";

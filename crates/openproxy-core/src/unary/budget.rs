@@ -58,7 +58,7 @@ use super::UnaryTarget;
 
 /// Micro-USDC units in one USD: the ledger's own unit
 /// (`openproxy_db::credits_ledger`).
-pub const UNITS_PER_USD: i64 = 1_000_000;
+pub use openproxy_types::UNITS_PER_USD;
 
 /// Framing overhead billed per input item on top of its raw payload.
 const ITEM_FRAMING_TOKENS: u32 = 8;

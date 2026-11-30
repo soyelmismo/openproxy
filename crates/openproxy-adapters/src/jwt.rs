@@ -22,7 +22,7 @@ use base64::Engine as _;
 /// Accepts both unpadded and padded base64url, since portals differ. Returns
 /// `None` for anything that is not a three-segment JWT with a JSON payload, so
 /// opaque tokens fall through to their declared `expires_in` instead of erroring.
-fn payload_json(token: &str) -> Option<serde_json::Value> {
+pub fn payload_json(token: &str) -> Option<serde_json::Value> {
     let payload = token.split('.').nth(1)?;
     if payload.is_empty() {
         return None;

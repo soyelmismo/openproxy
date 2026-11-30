@@ -33,7 +33,7 @@ fn default_weight() -> i32 {
 }
 
 fn default_proxy_rotation_errors_str() -> String {
-    "403,429".into()
+    crate::providers::DEFAULT_PROXY_ROTATION_ERRORS.into()
 }
 
 fn default_proxy_rotation_mode_str() -> String {
@@ -523,7 +523,10 @@ mod tests {
         let provider: BackupProvider = serde_json::from_str(json).expect("should deserialize");
         assert_eq!(provider.id.as_str(), "openai");
         assert!(provider.active);
-        assert_eq!(provider.proxy_rotation_errors, "403,429");
+        assert_eq!(
+            provider.proxy_rotation_errors,
+            crate::providers::DEFAULT_PROXY_ROTATION_ERRORS
+        );
         assert_eq!(provider.proxy_rotation_mode, "global");
     }
 

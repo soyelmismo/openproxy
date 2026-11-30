@@ -77,7 +77,7 @@ pub fn extract_email_from_token(token: &TokenResponse) -> Option<String> {
     };
 
     if let Some(ref id_jwt) = token.id_token
-        && let Some(claims) = super::decode_jwt_payload(id_jwt)
+        && let Some(claims) = openproxy_adapters::jwt::payload_json(id_jwt)
         && let Some(val) = extract(&claims)
     {
         return Some(val);
@@ -89,7 +89,7 @@ pub fn extract_email_from_token(token: &TokenResponse) -> Option<String> {
         .unwrap_or(&token.access_token)
         .strip_prefix("workos:")
         .unwrap_or(&token.access_token);
-    let claims = super::decode_jwt_payload(jwt)?;
+    let claims = openproxy_adapters::jwt::payload_json(jwt)?;
     extract(&claims)
 }
 
@@ -161,31 +161,6 @@ pub async fn decrypt_access_token_async(
     db_pool
         .spawn_read(move |conn| crate::accounts::decrypt_access_token(conn, account_id, &key))
         .await
-}
-
-/// Run a synchronous SQLite write closure on the blocking pool, acquiring the
-/// shared writer connection with a bounded timeout.
-pub async fn with_writer_timeout<F, T>(
-    db_pool: &std::sync::Arc<openproxy_db::DbPool>,
-    timeout: std::time::Duration,
-    context: &'static str,
-    f: F,
-) -> Result<T>
-where
-    F: FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
-    T: Send + 'static,
-{
-    let pool = std::sync::Arc::clone(db_pool);
-    tokio::task::spawn_blocking(move || {
-        let conn = pool.try_writer_for(timeout).ok_or_else(|| {
-            CoreError::Internal(format!(
-                "{context}: writer lock not acquired within {timeout:?}"
-            ))
-        })?;
-        f(&conn)
-    })
-    .await
-    .map_err(|e| CoreError::Internal(format!("{context} join error: {e}")))?
 }
 
 /// Build an `UpstreamRequest` POSTing `application/x-www-form-urlencoded` params.

@@ -320,7 +320,7 @@ pub async fn recompute_usage_costs(
     }
     let updated = s
         .db_pool()
-        .spawn_write(|w| openproxy_core::models_dev_sync::recompute_costs(w))
+        .spawn_write(|w| openproxy_db::cost::backfill_usage_pricing(w))
         .await?;
     Ok(Json(serde_json::json!({
         "message": format!("re-priced {} usage rows", updated),

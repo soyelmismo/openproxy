@@ -124,7 +124,7 @@ pub(crate) fn build_zai_get_request(
     req.proxy = proxy_url.map(ToString::to_string);
     let clean_token = token.trim();
     let raw_token = clean_token.strip_prefix("Bearer ").unwrap_or(clean_token);
-    if let Ok(val) = crate::antigravity_headers::build_bearer_header(raw_token) {
+    if let Ok(val) = crate::upstream::bearer_header_value(raw_token) {
         req.headers.insert(http::header::AUTHORIZATION, val.clone());
         req.headers
             .insert(http::HeaderName::from_static("x-authorization"), val);

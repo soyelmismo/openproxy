@@ -323,7 +323,7 @@ macro_rules! map_row_fields {
 
 #[macro_export]
 macro_rules! def_table_select {
-    ($macro_name:ident, $table:literal, $cols:literal $(,)?) => {
+    ($macro_name:ident, $table:expr, $cols:expr $(,)?) => {
         #[allow(unused_macros)]
         macro_rules! $macro_name {
             ($tail:expr) => {

@@ -49,6 +49,28 @@ pub(super) fn messages_url(base: &str) -> String {
 /// An unavailable Starter snapshot cannot establish that spending paid quota
 /// is necessary. Do not silently turn authentication/transport errors into
 /// a billable fallback, even when the independent paid pool is available.
+fn find_autoclaw_lkg_source(
+    pools: &[QuotaPool],
+    model: &str,
+    now_secs: u64,
+) -> Option<QuotaSource> {
+    let source = pools
+        .iter()
+        .find(|p| {
+            p.source == QuotaSource::AutoclawStarter
+                && p.matches_model(model)
+                && p.within_validity_window(now_secs)
+                && p.remaining.is_some_and(|r| r > 0)
+                && !p.has_known_exhaustion()
+        })
+        .map(|p| p.source)?;
+    tracing::warn!(
+        model,
+        "AutoClaw balance endpoint was ambiguous, but using positive last-known-good balance"
+    );
+    Some(source)
+}
+
 pub fn select_zai_inference_source(
     pools: &[QuotaPool],
     model: &str,
@@ -85,21 +107,7 @@ pub fn select_zai_inference_source(
             // surfaces as a structured upstream error and is recorded by
             // record_zai_route_failure. ZCode Starter keeps strict fail-closed
             // behavior to prevent unverified fallback into paid billing.
-            if let Some(source) = pools
-                .iter()
-                .find(|p| {
-                    p.source == QuotaSource::AutoclawStarter
-                        && p.matches_model(model)
-                        && p.within_validity_window(now_secs)
-                        && p.remaining.is_some_and(|r| r > 0)
-                        && !p.has_known_exhaustion()
-                })
-                .map(|p| p.source)
-            {
-                tracing::warn!(
-                    model,
-                    "AutoClaw balance endpoint was ambiguous, but using positive last-known-good balance"
-                );
+            if let Some(source) = find_autoclaw_lkg_source(pools, model, now_secs) {
                 return Ok(source);
             }
             return Err(CoreError::ServiceUnavailable(
@@ -111,21 +119,7 @@ pub fn select_zai_inference_source(
 
     // Paid fallback is not available/usable. If AutoClaw promotional balance was verified
     // positive for this model, last-known-good allows inference even if the balance refresh was flaky.
-    if let Some(source) = pools
-        .iter()
-        .find(|p| {
-            p.source == QuotaSource::AutoclawStarter
-                && p.matches_model(model)
-                && p.within_validity_window(now_secs)
-                && p.remaining.is_some_and(|r| r > 0)
-                && !p.has_known_exhaustion()
-        })
-        .map(|p| p.source)
-    {
-        tracing::warn!(
-            model,
-            "AutoClaw balance endpoint was ambiguous, but using positive last-known-good balance"
-        );
+    if let Some(source) = find_autoclaw_lkg_source(pools, model, now_secs) {
         return Ok(source);
     }
 

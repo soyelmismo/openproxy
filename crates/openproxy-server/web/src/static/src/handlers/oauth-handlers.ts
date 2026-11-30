@@ -15,6 +15,11 @@ import { showToast } from "../components/toast.js";
 import { subscribeOAuthCode } from "./oauth-code-listener.js";
 import { safeOAuthUrl } from "../lib/url.js";
 import { parseOAuthManualCallback } from "../lib/oauth-callback.js";
+import {
+  startDeviceCodePoller,
+  type DeviceCodePollerHandle,
+  type DeviceCodeStartResponse,
+} from "./oauth-device-poller.js";
 
 interface AuthData {
   authorization_url: string;
@@ -26,7 +31,7 @@ interface AuthData {
 
 interface OAuthLoginShape {
   _currentAuth: AuthData | null;
-  _devicePollInterval?: ReturnType<typeof setInterval> | null;
+  _devicePoller?: DeviceCodePollerHandle | null;
   startPKCE(provider: string): Promise<void>;
   pkcePopup(provider: string, authData: AuthData): Promise<void>;
   showManualPasteForm(provider: string, authData: AuthData): void;
@@ -37,7 +42,7 @@ interface OAuthLoginShape {
 
 export const OAuthLogin: OAuthLoginShape = {
   _currentAuth: null,
-  _devicePollInterval: null,
+  _devicePoller: null,
   async startPKCE(provider: string): Promise<void> {
     try {
       const resp = (await api(`/oauth/${provider}/authorize`)) as { error?: string; authorization_url?: string } & AuthData;
@@ -140,18 +145,12 @@ export const OAuthLogin: OAuthLoginShape = {
     requestUpdate();
   },
   async startDeviceCode(provider: string): Promise<void> {
-    if (this._devicePollInterval) {
-      clearInterval(this._devicePollInterval);
-      this._devicePollInterval = null;
-    }
+    this._devicePoller?.stop();
+    this._devicePoller = null;
     try {
-      const resp = (await api(`/oauth/${provider}/device-code`, { method: "POST" })) as {
-        error?: string;
-        device_code?: string;
-        verification_uri?: string;
-        verification_uri_complete?: string;
-        user_code?: string;
-      };
+      const resp = (await api(`/oauth/${encodeURIComponent(provider)}/device-code`, {
+        method: "POST",
+      })) as DeviceCodeStartResponse;
       if (resp.error) throw new Error(resp.error);
       const deviceInfo = document.getElementById("oauth-device-info");
       if (deviceInfo) {
@@ -174,38 +173,30 @@ export const OAuthLogin: OAuthLoginShape = {
         `, deviceInfo);
         deviceInfo.style.display = "block";
       }
-      this._devicePollInterval = setInterval(async () => {
-        try {
-          const pollResp = (await api(`/oauth/${provider}/device-poll`, { method: "POST", body: JSON.stringify({ device_code: resp.device_code }) })) as { status?: string };
-          if (pollResp.status === "complete" || pollResp.status === "ok") {
-            if (this._devicePollInterval) {
-              clearInterval(this._devicePollInterval);
-              this._devicePollInterval = null;
-            }
-            if (deviceInfo) deviceInfo.style.display = "none";
-            showToast(`Logged in with ${provider}`, "success");
-            state.accounts = await api("/accounts") as typeof state.accounts;
-            requestUpdate();
-          } else if (pollResp.status === "expired") {
-            if (this._devicePollInterval) {
-              clearInterval(this._devicePollInterval);
-              this._devicePollInterval = null;
-            }
-            if (deviceInfo) deviceInfo.style.display = "none";
-            showToast("Device code expired", "error");
-          }
-        } catch { /* swallow, keep polling */ }
-      }, 5000);
+      this._devicePoller = startDeviceCodePoller({
+        providerId: provider,
+        deviceCode: resp.device_code,
+        onComplete: async () => {
+          this._devicePoller = null;
+          if (deviceInfo) deviceInfo.style.display = "none";
+          showToast(`Logged in with ${provider}`, "success");
+          state.accounts = await api("/accounts") as typeof state.accounts;
+          requestUpdate();
+        },
+        onExpired: () => {
+          this._devicePoller = null;
+          if (deviceInfo) deviceInfo.style.display = "none";
+          showToast("Device code expired", "error");
+        },
+      });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(`Device code failed: ${msg}`, "error");
     }
   },
   cancelOAuth(): void {
-    if (this._devicePollInterval) {
-      clearInterval(this._devicePollInterval);
-      this._devicePollInterval = null;
-    }
+    this._devicePoller?.stop();
+    this._devicePoller = null;
     this._currentAuth = null;
     const deviceInfo = document.getElementById("oauth-device-info");
     if (deviceInfo) deviceInfo.style.display = "none";

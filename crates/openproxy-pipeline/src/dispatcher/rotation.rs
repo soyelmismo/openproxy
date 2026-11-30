@@ -49,6 +49,28 @@ pub(super) fn find_bad_proxy_id(
     }
 }
 
+fn csv_matches_rotation_part(rotation_errors_csv: &str, pred: impl FnMut(&str) -> bool) -> bool {
+    rotation_errors_csv.split(',').map(str::trim).any(pred)
+}
+
+pub(crate) fn matches_proxy_rotation_errors(
+    err: &openproxy_types::error::CoreError,
+    rotation_errors_csv: &str,
+) -> bool {
+    use openproxy_types::error::CoreError;
+    err.is_proxy_rotated()
+        || csv_matches_rotation_part(rotation_errors_csv, |part| match err {
+            CoreError::RateLimited { .. } => matches!(part, "429" | "rate_limited"),
+            CoreError::UpstreamError { status, .. } => {
+                part.parse::<u16>().is_ok_and(|s| s == *status)
+            }
+            CoreError::UpstreamConnection(_) | CoreError::UpstreamTimeout { .. } => {
+                matches!(part, "connect_error" | "timeout")
+            }
+            _ => false,
+        })
+}
+
 pub(super) fn should_rotate_proxy(
     provider: &openproxy_types::providers::Provider,
     trigger: ProxyRotationTrigger,
@@ -57,17 +79,28 @@ pub(super) fn should_rotate_proxy(
         ProxyRotationTrigger::RateLimited => true,
         ProxyRotationTrigger::Status(sc) => {
             let sc_str = sc.to_string();
-            provider
-                .proxy_rotation_errors
-                .split(',')
-                .map(str::trim)
-                .any(|e| e == sc_str)
+            csv_matches_rotation_part(&provider.proxy_rotation_errors, |e| e == sc_str)
         }
-        ProxyRotationTrigger::ConnectError => provider
-            .proxy_rotation_errors
-            .split(',')
-            .map(str::trim)
-            .any(|e| e == "connect_error" || e == "timeout"),
+        ProxyRotationTrigger::ConnectError => {
+            csv_matches_rotation_part(&provider.proxy_rotation_errors, |e| {
+                matches!(e, "connect_error" | "timeout")
+            })
+        }
+    }
+}
+
+fn clear_assigned_proxy(
+    conn: &rusqlite::Connection,
+    provider_id: &openproxy_types::ids::ProviderId,
+    account_id: Option<openproxy_types::ids::AccountId>,
+    is_per_account: bool,
+) {
+    if is_per_account {
+        if let Some(acc_id) = account_id {
+            let _ = openproxy_db::accounts::clear_current_proxy_id(conn, acc_id);
+        }
+    } else {
+        let _ = openproxy_db::providers::update_current_proxy(conn, provider_id, None);
     }
 }
 
@@ -113,29 +146,22 @@ pub(super) fn apply_proxy_rotation(args: ProxyRotationArgs<'_>) -> bool {
         match assigned {
             Ok(Some(_)) => true,
             _ => {
-                if args.is_per_account {
-                    if let Some(acc_id) = args.account_id {
-                        let _ = openproxy_db::accounts::clear_current_proxy_id(args.conn, acc_id);
-                    }
-                } else {
-                    let _ = openproxy_db::providers::update_current_proxy(
-                        args.conn,
-                        args.provider_id,
-                        None,
-                    );
-                }
+                clear_assigned_proxy(
+                    args.conn,
+                    args.provider_id,
+                    args.account_id,
+                    args.is_per_account,
+                );
                 false
             }
         }
     } else {
-        if args.is_per_account {
-            if let Some(acc_id) = args.account_id {
-                let _ = openproxy_db::accounts::clear_current_proxy_id(args.conn, acc_id);
-            }
-        } else {
-            let _ =
-                openproxy_db::providers::update_current_proxy(args.conn, args.provider_id, None);
-        }
+        clear_assigned_proxy(
+            args.conn,
+            args.provider_id,
+            args.account_id,
+            args.is_per_account,
+        );
 
         openproxy_db::free_proxies::get_candidate_proxies_for_provider(
             args.conn,

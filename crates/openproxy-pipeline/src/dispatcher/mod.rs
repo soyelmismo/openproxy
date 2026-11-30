@@ -22,11 +22,8 @@ pub(super) mod translation;
 pub mod types;
 pub(super) mod unary;
 
-pub(crate) use rotation::ProxyRotationTrigger;
-pub(crate) use types::{
-    DispatchContext, DispatchParams, NonStreamingSuccessArgs, StreamDispatchParams,
-    StreamFailureContext, StreamingNon2xxArgs, StreamingSuccessArgs,
-};
+pub(crate) use rotation::matches_proxy_rotation_errors;
+pub(crate) use types::{DispatchParams, StreamFailureContext};
 
 #[derive(Clone)]
 pub struct UpstreamDispatcher {

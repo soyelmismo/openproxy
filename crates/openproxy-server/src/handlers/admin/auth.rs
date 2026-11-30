@@ -181,15 +181,22 @@ fn extract_bearer_token(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
     Ok(Some(raw))
 }
 
-/// Authenticate an admin REST request from its headers.
-///
-/// Returns the resolved identity; `key` is `None` only under the
-/// debug-build dev bypass.
-pub(crate) async fn authenticate_admin(
+enum PeerAuthResolution {
+    #[cfg(feature = "dev-auth-bypass")]
+    Bypassed(AdminIdentity),
+    #[cfg(feature = "dev-auth-bypass")]
+    Rejected(ApiError),
+    RequireAuth {
+        remote_addr: Option<SocketAddr>,
+        client_ip: Option<IpAddr>,
+    },
+}
+
+fn resolve_admin_peer_or_bypass(
     state: &AppState,
     headers: &HeaderMap,
     remote_addr: Option<&SocketAddr>,
-) -> Result<AdminIdentity, ApiError> {
+) -> PeerAuthResolution {
     let client_ip = crate::client_ip::resolve_client_ip(
         headers,
         remote_addr,
@@ -201,13 +208,44 @@ pub(crate) async fn authenticate_admin(
         .or_else(|| remote_addr.copied());
 
     #[cfg(feature = "dev-auth-bypass")]
-    if check_dev_auth_bypass(headers, remote_addr)? {
-        return Ok(AdminIdentity {
-            key: None,
-            remote_addr: effective_remote_addr,
-            client_ip,
-        });
+    match check_dev_auth_bypass(headers, remote_addr) {
+        Ok(true) => {
+            return PeerAuthResolution::Bypassed(AdminIdentity {
+                key: None,
+                remote_addr: effective_remote_addr,
+                client_ip,
+            });
+        }
+        Ok(false) => {}
+        Err(e) => return PeerAuthResolution::Rejected(e),
     }
+
+    PeerAuthResolution::RequireAuth {
+        remote_addr: effective_remote_addr,
+        client_ip,
+    }
+}
+
+/// Authenticate an admin REST request from its headers.
+///
+/// Returns the resolved identity; `key` is `None` only under the
+/// debug-build dev bypass.
+pub(crate) async fn authenticate_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+    remote_addr: Option<&SocketAddr>,
+) -> Result<AdminIdentity, ApiError> {
+    let (effective_remote_addr, client_ip) =
+        match resolve_admin_peer_or_bypass(state, headers, remote_addr) {
+            #[cfg(feature = "dev-auth-bypass")]
+            PeerAuthResolution::Bypassed(id) => return Ok(id),
+            #[cfg(feature = "dev-auth-bypass")]
+            PeerAuthResolution::Rejected(e) => return Err(e),
+            PeerAuthResolution::RequireAuth {
+                remote_addr,
+                client_ip,
+            } => (remote_addr, client_ip),
+        };
 
     let token = extract_bearer_token(headers)?
         .ok_or_else(|| ApiError(CoreError::Auth("missing authorization header".into())))?;
@@ -263,24 +301,17 @@ pub(crate) async fn authenticate_admin_ws(
     ticket: Option<&str>,
     remote_addr: Option<&SocketAddr>,
 ) -> Result<AdminIdentity, ApiError> {
-    let client_ip = crate::client_ip::resolve_client_ip(
-        headers,
-        remote_addr,
-        &state.config().server.trusted_proxies,
-    );
-    let effective_remote_addr = client_ip
-        .zip(remote_addr)
-        .map(|(ip, peer)| SocketAddr::new(ip, peer.port()))
-        .or_else(|| remote_addr.copied());
-
-    #[cfg(feature = "dev-auth-bypass")]
-    if check_dev_auth_bypass(headers, remote_addr)? {
-        return Ok(AdminIdentity {
-            key: None,
-            remote_addr: effective_remote_addr,
-            client_ip,
-        });
-    }
+    let (effective_remote_addr, client_ip) =
+        match resolve_admin_peer_or_bypass(state, headers, remote_addr) {
+            #[cfg(feature = "dev-auth-bypass")]
+            PeerAuthResolution::Bypassed(id) => return Ok(id),
+            #[cfg(feature = "dev-auth-bypass")]
+            PeerAuthResolution::Rejected(e) => return Err(e),
+            PeerAuthResolution::RequireAuth {
+                remote_addr,
+                client_ip,
+            } => (remote_addr, client_ip),
+        };
 
     let key = match (extract_bearer_token(headers)?, ticket) {
         (Some(token), _) => {
@@ -398,16 +429,11 @@ pub async fn admin_auth_middleware(
                         method = %method,
                         "forbidden admin access: key lacks manage scope"
                     );
-                    return (
+                    return crate::error::json_error_response(
                         axum::http::StatusCode::FORBIDDEN,
-                        axum::Json(serde_json::json!({
-                            "error": {
-                                "code": "forbidden",
-                                "message": "forbidden: api key lacks manage scope"
-                            }
-                        })),
-                    )
-                        .into_response();
+                        "forbidden",
+                        "forbidden: api key lacks manage scope",
+                    );
                 }
             }
 

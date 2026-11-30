@@ -244,7 +244,7 @@ impl OAuthProvider for CodexOAuthProvider {
         let claims = token
             .id_token
             .as_deref()
-            .and_then(super::decode_jwt_payload)?;
+            .and_then(openproxy_adapters::jwt::payload_json)?;
         let workspace_id = extract_workspace_id(&claims)?;
         serde_json::to_string(&CodexProviderMeta {
             workspace_id: Some(workspace_id),

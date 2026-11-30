@@ -268,12 +268,6 @@ pub fn record_system(
     insert_and_broadcast(conn, KIND_SYSTEM, &payload, Some(code), provider_id)
 }
 
-/// Gate for the batch insert path (`models::sync::upsert_many`). `false` means
-/// the caller skips the INSERT entirely: no rows, no broadcast.
-pub fn insert_many_enabled() -> bool {
-    is_enabled()
-}
-
 /// [`insert_many`] plus the global gate: returns an empty result when
 /// notifications are disabled. Transactional callers use this so the gate does
 /// not have to live in the DAO-level `insert_many`.

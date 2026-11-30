@@ -87,7 +87,7 @@ pub(crate) fn kiro_frame_to_chunk(
             } else {
                 "stop"
             };
-            Some(kiro_done_chunk(
+            Some(super::make_finish_chunk(
                 chunk_id,
                 created,
                 model_name,
@@ -99,36 +99,6 @@ pub(crate) fn kiro_frame_to_chunk(
             None
         }
         _ => None,
-    }
-}
-
-pub(crate) fn kiro_done_chunk(
-    chunk_id: &str,
-    created: u64,
-    model_name: &str,
-    finish_reason: &str,
-) -> UpstreamSseChunk {
-    let payload = serde_json::json!({
-        "id": chunk_id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model_name,
-        "choices": [{
-            "index": 0,
-            "delta": {},
-            "finish_reason": finish_reason,
-        }]
-    });
-    UpstreamSseChunk {
-        raw_payload: None,
-        payload,
-        done: true,
-        usage: None,
-        usage_presence: openproxy_types::UsagePresence::none(),
-        stop_reason: Some(finish_reason.to_string()),
-        delta_reasoning: None,
-        delta_tool_calls: Vec::new(),
-        has_content: false,
     }
 }
 

@@ -15,9 +15,7 @@ use std::sync::Arc;
 use crate::error::{CoreError, Result};
 use crate::ids::AccountId;
 use crate::oauth::{DeviceAuthorizationResponse, OAuthFlow, OAuthProvider, TokenResponse};
-use openproxy_adapters::upstream::{
-    CancellationToken, TimeoutProfile, UpstreamClient, UpstreamRequest,
-};
+use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use openproxy_db::secrets::MasterKey;
 
 #[derive(Clone)]
@@ -229,44 +227,39 @@ impl OAuthProvider for KiroOAuthProvider {
                 })?;
                 let retry_req =
                     UpstreamRequest::post_json(&token_url, bytes::Bytes::from(retry_body_bytes));
-                let retry_cancel = CancellationToken::new();
-                if let Ok(retry_resp) = upstream_client
-                    .call(retry_req, TimeoutProfile::OAuth, retry_cancel)
-                    .await
+                if let Ok((retry_status, retry_bytes)) =
+                    crate::oauth::call_oauth(upstream_client, retry_req, "kiro token refresh retry")
+                        .await
+                    && retry_status.is_success()
                 {
-                    let retry_status = retry_resp.status;
-                    if let Ok(retry_bytes) = retry_resp.collect().await
-                        && retry_status.is_success()
-                    {
-                        let mut updated_meta = meta.clone();
-                        updated_meta.client_id = new_cid;
-                        updated_meta.client_secret = new_csec;
-                        match master_key.cloned().or_else(profiles::master_key) {
-                            Some(mk) => {
-                                let write_account = account_id;
-                                let write_meta = updated_meta.clone();
-                                db.with_conn_async(move |conn| {
-                                    profiles::store_kiro_provider_specific(
-                                        conn,
-                                        write_account,
-                                        &write_meta,
-                                        Some(&mk),
-                                    )
-                                    .map_err(openproxy_db::error::map_db_error)
-                                })
-                                .await?;
-                            }
-                            None => {
-                                // Refuse to downgrade the sealed blob to
-                                // plaintext; the next refresh re-registers.
-                                tracing::warn!(
-                                    account = account_id.0,
-                                    "kiro client re-registration: meta write skipped, no master key"
-                                );
-                            }
+                    let mut updated_meta = meta.clone();
+                    updated_meta.client_id = new_cid;
+                    updated_meta.client_secret = new_csec;
+                    match master_key.cloned().or_else(profiles::master_key) {
+                        Some(mk) => {
+                            let write_account = account_id;
+                            let write_meta = updated_meta.clone();
+                            db.with_conn_async(move |conn| {
+                                profiles::store_kiro_provider_specific(
+                                    conn,
+                                    write_account,
+                                    &write_meta,
+                                    Some(&mk),
+                                )
+                                .map_err(openproxy_db::error::map_db_error)
+                            })
+                            .await?;
                         }
-                        success_body = Some(retry_bytes);
+                        None => {
+                            // Refuse to downgrade the sealed blob to
+                            // plaintext; the next refresh re-registers.
+                            tracing::warn!(
+                                account = account_id.0,
+                                "kiro client re-registration: meta write skipped, no master key"
+                            );
+                        }
                     }
+                    success_body = Some(retry_bytes);
                 }
             }
         }
@@ -382,16 +375,21 @@ impl OAuthProvider for KiroOAuthProvider {
         }
 
         let master_key = master_key.clone();
-        crate::oauth::util::with_writer_timeout(
-            db_pool,
-            crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
-            "kiro post_exchange",
-            move |conn| {
-                profiles::store_kiro_provider_specific(conn, account_id, &meta, Some(&master_key))?;
-                Ok(())
-            },
-        )
-        .await?;
+        db_pool
+            .spawn_write_with_timeout(
+                crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
+                "kiro post_exchange",
+                move |conn| {
+                    profiles::store_kiro_provider_specific(
+                        conn,
+                        account_id,
+                        &meta,
+                        Some(&master_key),
+                    )?;
+                    Ok(())
+                },
+            )
+            .await?;
 
         Ok(())
     }

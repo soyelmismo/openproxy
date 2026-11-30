@@ -2,7 +2,7 @@
 
 use super::crud::get_proxy;
 use super::models::{FreeProxy, SHARED_PROXY_CLIENT};
-use super::{validate_public_http_url, with_reader_timeout, with_writer_timeout};
+use super::validate_public_http_url;
 use futures::StreamExt;
 use openproxy_adapters::upstream::{
     ResolvedTimeouts, TimeoutProfile, UpstreamError, UpstreamRequest,
@@ -12,24 +12,9 @@ use openproxy_types::proxy_endpoint::{canonical_host, canonical_scheme, valid_au
 use rusqlite::Connection;
 use std::sync::Arc;
 
-/// Validate a proxy probe target URL (audit H-2).
-///
-/// The probe is sent THROUGH third-party proxies, so a probe target that
-/// points at private/reserved space turns the whole free-proxy fleet into a
-/// blind internal scanner. The save path (the admin handler) validates, but
-/// `app_config` is restorable from a backup bundle — so the value is
-/// validated again at EVERY use (defense in depth: a planted or
-/// directly-DB-written URL never reaches the probe).
-///
-/// Checks: non-empty, http(s) scheme, host present, and the host is (or
-/// resolves ONLY to) a public address.
-pub async fn validate_probe_url(url: &str) -> std::result::Result<(), String> {
-    validate_public_http_url(url).await
-}
-
 /// Validate a loaded probe target, mapping rejection to `None`.
 async fn validated_probe_target(raw: &str) -> Option<String> {
-    match validate_probe_url(raw).await {
+    match validate_public_http_url(raw).await {
         Ok(()) => Some(raw.to_string()),
         Err(reason) => {
             tracing::warn!(
@@ -219,8 +204,8 @@ pub async fn test_single_proxy(db_pool: Arc<DbPool>, id: &str) -> crate::error::
     let id_owned = id.to_string();
 
     let id_for_read = id_owned.clone();
-    let (raw_test_url, type_host_port_user_pass) =
-        with_reader_timeout(&db_pool, LOCK_TIMEOUT, "test_single_proxy", move |r| {
+    let (raw_test_url, type_host_port_user_pass) = db_pool
+        .spawn_read_with_timeout(LOCK_TIMEOUT, "test_single_proxy", move |r| {
             let test_url = openproxy_db::app_config::load_proxy_test_url(r)
                 .unwrap_or_else(|_| openproxy_db::app_config::PROXY_TEST_URL_DEFAULT.to_string());
             let type_host_port_user_pass = fetch_proxy_test_target(r, &id_for_read)?;
@@ -244,31 +229,28 @@ pub async fn test_single_proxy(db_pool: Arc<DbPool>, id: &str) -> crate::error::
     }
 
     let id = id_owned;
-    let p = with_writer_timeout(&db_pool, LOCK_TIMEOUT, "test_single_proxy", move |w| {
-        let mut stmt = w
-            .prepare_cached(UPDATE_PROBE)
-            .map_err(openproxy_db::error::map_db_error)?;
-        apply_proxy_test_result(
-            &mut stmt,
-            &candidate,
-            &test_res,
-            &chrono::Utc::now().to_rfc3339(),
-        )?;
-        get_proxy(w, &id)?.ok_or_else(|| crate::error::CoreError::NotFound {
-            what: "proxy".to_string(),
-            id,
+    let p = db_pool
+        .spawn_write_with_timeout(LOCK_TIMEOUT, "test_single_proxy", move |w| {
+            let mut stmt = w
+                .prepare_cached(UPDATE_PROBE)
+                .map_err(openproxy_db::error::map_db_error)?;
+            apply_proxy_test_result(
+                &mut stmt,
+                &candidate,
+                &test_res,
+                &chrono::Utc::now().to_rfc3339(),
+            )?;
+            get_proxy(w, &id)?.ok_or_else(|| crate::error::CoreError::NotFound {
+                what: "proxy".to_string(),
+                id,
+            })
         })
-    })
-    .await?;
+        .await?;
 
     Ok(p)
 }
 
 pub const CANDIDATE_BATCH_LIMIT: usize = 100;
-
-fn fetch_background_test_proxies(conn: &Connection) -> Vec<ProxyTestCandidate> {
-    fetch_background_test_proxies_with_limit(conn, CANDIDATE_BATCH_LIMIT)
-}
 
 pub(crate) fn fetch_background_test_proxies_with_limit(
     conn: &Connection,
@@ -366,37 +348,40 @@ pub async fn test_all_proxies(db_pool: Arc<DbPool>) {
     const CONCURRENT_PROBES: usize = 60;
     const MAX_BATCHES: usize = 30;
 
-    let raw_test_url =
-        match with_reader_timeout(&db_pool, READER_LOCK_TIMEOUT, "test_all_proxies", |r| {
+    let raw_test_url = match db_pool
+        .spawn_read_with_timeout(READER_LOCK_TIMEOUT, "test_all_proxies", |r| {
             Ok(openproxy_db::app_config::load_proxy_test_url(r)
                 .unwrap_or_else(|_| openproxy_db::app_config::PROXY_TEST_URL_DEFAULT.to_string()))
         })
         .await
-        {
-            Ok(url) => url,
-            Err(e) => {
-                tracing::error!("test_all_proxies: load test_url failed: {e}");
-                return;
-            }
-        };
+    {
+        Ok(url) => url,
+        Err(e) => {
+            tracing::error!("test_all_proxies: load test_url failed: {e}");
+            return;
+        }
+    };
 
     let mut targets = None;
     let mut checked = 0;
     let mut failures = std::collections::BTreeMap::new();
     let started = std::time::Instant::now();
     for _ in 0..MAX_BATCHES {
-        let proxies =
-            match with_reader_timeout(&db_pool, READER_LOCK_TIMEOUT, "test_all_proxies", |r| {
-                Ok(fetch_background_test_proxies(r))
+        let proxies = match db_pool
+            .spawn_read_with_timeout(READER_LOCK_TIMEOUT, "test_all_proxies", |r| {
+                Ok(fetch_background_test_proxies_with_limit(
+                    r,
+                    CANDIDATE_BATCH_LIMIT,
+                ))
             })
             .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::error!("test_all_proxies: candidate fetch failed: {e}");
-                    break;
-                }
-            };
+        {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("test_all_proxies: candidate fetch failed: {e}");
+                break;
+            }
+        };
 
         if proxies.is_empty() {
             break;
@@ -424,13 +409,11 @@ pub async fn test_all_proxies(db_pool: Arc<DbPool>) {
                 *failures.entry(reason.label()).or_insert(0u32) += 1;
             }
         }
-        if let Err(e) = with_writer_timeout(
-            &db_pool,
-            READER_LOCK_TIMEOUT,
-            "test_all_proxies",
-            move |w| execute_proxy_batch_update(w, &batch),
-        )
-        .await
+        if let Err(e) = db_pool
+            .spawn_write_with_timeout(READER_LOCK_TIMEOUT, "test_all_proxies", move |w| {
+                execute_proxy_batch_update(w, &batch)
+            })
+            .await
         {
             tracing::error!(error = %e, "Proxy validation batch write failed");
             break;

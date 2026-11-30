@@ -316,25 +316,27 @@ async fn finalize_and_dispatch(args: TargetDispatchArgs<'_>) -> Result<PipelineR
     )
     .await?;
 
-    Ok(Box::pin(args.pipeline.dispatcher.dispatch_upstream(
-        crate::upstream_dispatcher::DispatchParams {
-            target,
-            combo: args.combo,
-            req: args.req.clone(),
-            model,
-            target_format: args.target_format,
-            url: &url,
-            headers: &headers,
-            body_bytes,
-            resolved_timeouts: args.resolved_timeouts,
-            started: args.started,
-            attempt: args.attempt,
-            race_size: args.race_size,
-            trace_id: args.trace_id,
-            is_streaming: args.is_streaming,
-            allow_loopback: args.adapter.config().allow_loopback,
-        },
-    ))
+    Ok(Box::pin(
+        args.pipeline
+            .dispatcher
+            .dispatch_upstream(crate::dispatcher::DispatchParams {
+                target,
+                combo: args.combo,
+                req: args.req.clone(),
+                model,
+                target_format: args.target_format,
+                url: &url,
+                headers: &headers,
+                body_bytes,
+                resolved_timeouts: args.resolved_timeouts,
+                started: args.started,
+                attempt: args.attempt,
+                race_size: args.race_size,
+                trace_id: args.trace_id,
+                is_streaming: args.is_streaming,
+                allow_loopback: args.adapter.config().allow_loopback,
+            }),
+    )
     .await)
 }
 

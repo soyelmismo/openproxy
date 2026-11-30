@@ -10,7 +10,6 @@ use openproxy_types::{TargetFormat, error::CoreError};
 use super::prefix::{
     prepare_messages_for_formatting, resolve_system_prefix_for_target, with_system_prefix,
 };
-use super::resolve_target_format;
 
 #[derive(Clone, Copy)]
 pub struct FormattingStage;
@@ -51,7 +50,12 @@ impl PipelineStage for FormattingStage {
             None
         };
         let target_format = zai_route.as_ref().map_or_else(
-            || resolve_target_format(&adapter, current.model.target_format),
+            || {
+                openproxy_adapters::adapters::resolve_target_format(
+                    adapter.format(),
+                    current.model.target_format,
+                )
+            },
             |prepared| prepared.route.format,
         );
         let model_streaming = current.model.capabilities().and_then(|c| c.streaming);

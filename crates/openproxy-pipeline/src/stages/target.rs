@@ -318,13 +318,6 @@ impl PipelineStage for TimeoutResolutionStage {
     }
 }
 
-pub(super) fn resolve_target_format(
-    adapter: &openproxy_adapters::adapters::ProviderAdapterEnum,
-    model_format: openproxy_types::TargetFormat,
-) -> openproxy_types::TargetFormat {
-    openproxy_adapters::adapters::resolve_target_format(adapter.format(), model_format)
-}
-
 pub(crate) mod dispatch;
 pub(crate) mod formatting;
 pub(crate) mod prefix;

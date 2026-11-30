@@ -54,7 +54,7 @@ pub async fn refresh_single_account_quota(
                 let t = accounts::decrypt_access_token(&r, account_id, &master_key)?;
                 (String::new(), Some(t))
             } else {
-                let k = admin::decrypt_api_key_for_account(&r, account_id, &master_key)?;
+                let k = accounts::decrypt_api_key(&r, account_id, &master_key)?;
                 (k, None)
             };
             Ok(Some((provider_str, k, token, provider_specific)))

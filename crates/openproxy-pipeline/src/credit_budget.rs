@@ -50,7 +50,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One USD is one million credit units, matching the credits ledger.
-pub const UNITS_PER_USD: f64 = 1_000_000.0;
+pub use openproxy_types::UNITS_PER_USD_F64 as UNITS_PER_USD;
 
 /// Attempt number of the single admission the gate performs per client
 /// request. The dispatcher may retry upstream targets, but those retries share

@@ -362,26 +362,11 @@ where
     .map_err(crate::error::map_db_error_ctx("batch read_provider_meta"))?;
 
     for (id, raw) in rows {
-        let Some(raw) = raw.filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let plaintext = match master_key {
-            Some(mk) => decrypt_oauth_provider_specific(Some(&raw), mk),
-            None => Some(raw),
-        };
-        let Some(plaintext) = plaintext else {
-            continue;
-        };
-        let value: T = match serde_json::from_str::<T>(&plaintext) {
-            Ok(v) => v,
-            Err(_) if master_key.is_some() => continue,
-            Err(e) => {
-                return Err(CoreError::Parse(format!(
-                    "read_provider_meta_batch deserialize for account {id}: {e}"
-                )));
-            }
-        };
-        out.insert(id, value);
+        if let Some(value) =
+            decode_provider_meta::<T>(raw, master_key, "read_provider_meta_batch", id)?
+        {
+            out.insert(id, value);
+        }
     }
     Ok(out)
 }
@@ -622,12 +607,18 @@ where
             )
         })?;
 
-    let Some(raw) = raw.flatten() else {
+    decode_provider_meta(raw.flatten(), master_key, "read_provider_meta", account_id)
+}
+
+fn decode_provider_meta<T: serde::de::DeserializeOwned>(
+    raw: Option<String>,
+    master_key: Option<&MasterKey>,
+    op_name: &str,
+    account_id: i64,
+) -> Result<Option<T>> {
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if raw.is_empty() {
-        return Ok(None);
-    }
     let plaintext = match master_key {
         Some(mk) => decrypt_oauth_provider_specific(Some(&raw), mk),
         None => Some(raw),
@@ -639,7 +630,7 @@ where
         Ok(v) => Ok(Some(v)),
         Err(_) if master_key.is_some() => Ok(None),
         Err(e) => Err(CoreError::Parse(format!(
-            "read_provider_meta deserialize for account {account_id}: {e}"
+            "{op_name} deserialize for account {account_id}: {e}"
         ))),
     }
 }

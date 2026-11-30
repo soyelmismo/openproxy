@@ -10,51 +10,97 @@ const TOKEN_BACKFILL_COST_EXPR: &str = "((COALESCE(?1, 0.0) * MAX(0, COALESCE(pr
      + COALESCE(?3, ?1, 0.0) * CASE WHEN status_code = 499 THEN 0 ELSE MAX(0, MIN(COALESCE(prompt_tokens, 0), COALESCE(cached_tokens, 0))) END) / 1000000.0) \
      + (COALESCE(?2, 0.0) * COALESCE(completion_tokens, 0) / 1000000.0)";
 
+const PRICED_COMBO_COND: &str = "(pricing_input_per_1m IS NOT NULL \
+     AND pricing_output_per_1m IS NOT NULL) OR pricing_schedule IS NOT NULL";
+
+// Rows that ran through a priced combo are billed by the combo pass; the
+// model fallback must never overwrite them with the target model's rate.
+const NOT_A_PRICED_COMBO: &str = "AND (combo_id IS NULL OR combo_id NOT IN \
+     (SELECT id FROM combos WHERE (pricing_input_per_1m IS NOT NULL \
+        AND pricing_output_per_1m IS NOT NULL) OR pricing_schedule IS NOT NULL))";
+
+enum BackfillScope<'a> {
+    Model {
+        provider_id: &'a str,
+        upstream_model_id: &'a str,
+    },
+    Combo(i64),
+}
+
+fn execute_priced_usage_update(
+    conn: &Connection,
+    scope: BackfillScope<'_>,
+    price: pricing::Price,
+) -> openproxy_types::Result<usize> {
+    let is_audio = price.kind == pricing::PriceKind::Audio;
+    let (set_expr, metric_cond, base_params): (&str, &str, Vec<rusqlite::types::Value>) =
+        if is_audio {
+            let per_hour = price.audio_per_hour.unwrap_or(price.input_per_1m);
+            (
+                "(?1 * audio_ms / 3600000.0)",
+                "audio_ms > 0",
+                vec![rusqlite::types::Value::Real(per_hour)],
+            )
+        } else {
+            (
+                TOKEN_BACKFILL_COST_EXPR,
+                "(prompt_tokens > 0 OR completion_tokens > 0)",
+                vec![
+                    rusqlite::types::Value::Real(price.input_per_1m),
+                    rusqlite::types::Value::Real(price.output_per_1m),
+                    price
+                        .cached_per_1m
+                        .map_or(rusqlite::types::Value::Null, rusqlite::types::Value::Real),
+                ],
+            )
+        };
+    let next_idx = base_params.len() + 1;
+    let mut all_params = base_params;
+    let (scope_where, extra_guard) = match scope {
+        BackfillScope::Model {
+            provider_id,
+            upstream_model_id,
+        } => {
+            all_params.push(rusqlite::types::Value::Text(provider_id.to_string()));
+            all_params.push(rusqlite::types::Value::Text(upstream_model_id.to_string()));
+            (
+                format!(
+                    "provider_id = ?{next_idx} AND upstream_model_id = ?{}",
+                    next_idx + 1
+                ),
+                NOT_A_PRICED_COMBO,
+            )
+        }
+        BackfillScope::Combo(combo_id) => {
+            all_params.push(rusqlite::types::Value::Integer(combo_id));
+            (format!("combo_id = ?{next_idx}"), "")
+        }
+    };
+    let sql = format!(
+        "UPDATE usage SET cost_usd = {set_expr} \
+         WHERE {scope_where} AND {metric_cond} \
+           AND (cost_usd = 0.0 OR cost_usd IS NULL) \
+           {BILLABLE_STATUS_SQL} {extra_guard}"
+    );
+    conn.execute(&sql, rusqlite::params_from_iter(all_params))
+        .map_err(crate::error::map_db_error)
+}
+
 fn update_backfill_price(
     conn: &Connection,
     provider_id: &str,
     upstream_model_id: &str,
     price: Option<pricing::Price>,
 ) -> openproxy_types::Result<usize> {
-    use pricing::PriceKind;
-    // Rows that ran through a priced combo are billed by the combo pass; the
-    // model fallback must never overwrite them with the target model's rate.
-    const NOT_A_PRICED_COMBO: &str = "AND (combo_id IS NULL OR combo_id NOT IN \
-         (SELECT id FROM combos WHERE (pricing_input_per_1m IS NOT NULL \
-            AND pricing_output_per_1m IS NOT NULL) OR pricing_schedule IS NOT NULL))";
     match price {
-        Some(p) if p.kind == PriceKind::Audio => {
-            let per_hour = p.audio_per_hour.unwrap_or(p.input_per_1m);
-            conn.execute(
-                &format!(
-                    "UPDATE usage \
-                     SET cost_usd = (?1 * audio_ms / 3600000.0) \
-                     WHERE provider_id = ?2 AND upstream_model_id = ?3 \
-                       AND audio_ms > 0 AND (cost_usd = 0.0 OR cost_usd IS NULL) \
-                       {BILLABLE_STATUS_SQL} {NOT_A_PRICED_COMBO}"
-                ),
-                params![per_hour, provider_id, upstream_model_id],
-            )
-            .map_err(crate::error::map_db_error)
-        }
-        Some(p) => conn
-            .execute(
-                &format!(
-                    "UPDATE usage \
-                     SET cost_usd = {TOKEN_BACKFILL_COST_EXPR} \
-                     WHERE provider_id = ?4 AND upstream_model_id = ?5 \
-                       AND (prompt_tokens > 0 OR completion_tokens > 0) AND (cost_usd = 0.0 OR cost_usd IS NULL) \
-                       {BILLABLE_STATUS_SQL} {NOT_A_PRICED_COMBO}"
-                ),
-                params![
-                    p.input_per_1m,
-                    p.output_per_1m,
-                    p.cached_per_1m,
-                    provider_id,
-                    upstream_model_id
-                ],
-            )
-            .map_err(crate::error::map_db_error),
+        Some(p) => execute_priced_usage_update(
+            conn,
+            BackfillScope::Model {
+                provider_id,
+                upstream_model_id,
+            },
+            p,
+        ),
         None => conn
             .execute(
                 &format!(
@@ -76,34 +122,7 @@ fn update_backfill_combo_price(
     combo_id: i64,
     price: pricing::Price,
 ) -> openproxy_types::Result<usize> {
-    if price.kind == pricing::PriceKind::Audio {
-        let per_hour = price.audio_per_hour.unwrap_or(price.input_per_1m);
-        return conn
-            .execute(
-                &format!(
-                    "UPDATE usage SET cost_usd = (?1 * audio_ms / 3600000.0) \
-                     WHERE combo_id = ?2 AND audio_ms > 0 \
-                       AND (cost_usd = 0.0 OR cost_usd IS NULL) {BILLABLE_STATUS_SQL}"
-                ),
-                params![per_hour, combo_id],
-            )
-            .map_err(crate::error::map_db_error);
-    }
-    conn.execute(
-        &format!(
-            "UPDATE usage \
-             SET cost_usd = {TOKEN_BACKFILL_COST_EXPR} \
-             WHERE combo_id = ?4 AND (prompt_tokens > 0 OR completion_tokens > 0) \
-               AND (cost_usd = 0.0 OR cost_usd IS NULL) {BILLABLE_STATUS_SQL}"
-        ),
-        params![
-            price.input_per_1m,
-            price.output_per_1m,
-            price.cached_per_1m,
-            combo_id
-        ],
-    )
-    .map_err(crate::error::map_db_error)
+    execute_priced_usage_update(conn, BackfillScope::Combo(combo_id), price)
 }
 
 type ScheduledUsageRow = (
@@ -175,13 +194,11 @@ fn backfill_scheduled_combo(conn: &Connection, combo_id: i64) -> openproxy_types
 pub fn backfill_usage_pricing(conn: &Connection) -> openproxy_types::Result<usize> {
     let combo_prices: Vec<(i64, Option<pricing::Price>, bool)> = {
         let mut stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT id, pricing_input_per_1m, pricing_output_per_1m, pricing_cached_per_1m, pricing_schedule \
                  FROM combos \
-                 WHERE (pricing_input_per_1m IS NOT NULL \
-                        AND pricing_output_per_1m IS NOT NULL) \
-                    OR pricing_schedule IS NOT NULL",
-            )
+                 WHERE {PRICED_COMBO_COND}"
+            ))
             .map_err(crate::error::map_db_error)?;
         let rows = stmt
             .query_map([], |r| {
@@ -219,9 +236,7 @@ pub fn backfill_usage_pricing(conn: &Connection) -> openproxy_types::Result<usiz
              WHERE (prompt_tokens > 0 OR completion_tokens > 0 OR audio_ms > 0) \
                AND (cost_usd = 0.0 OR cost_usd IS NULL) \
                {BILLABLE_STATUS_SQL} \
-               AND (combo_id IS NULL OR combo_id NOT IN \
-                    (SELECT id FROM combos WHERE (pricing_input_per_1m IS NOT NULL \
-                       AND pricing_output_per_1m IS NOT NULL) OR pricing_schedule IS NOT NULL))"
+               {NOT_A_PRICED_COMBO}"
         ))
         .map_err(crate::error::map_db_error)?;
 

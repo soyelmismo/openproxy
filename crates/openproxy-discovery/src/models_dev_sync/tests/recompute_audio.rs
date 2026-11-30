@@ -5,7 +5,6 @@
 //! `prompt_tokens > 0`, so an audio row with a known duration and zero cost was
 //! silently skipped and stayed at $0.00 forever.
 
-use crate::models_dev_sync::backfill::recompute_costs;
 use rusqlite::Connection;
 
 fn seed_usage(conn: &Connection, id: i64, model: &str, audio_ms: Option<i64>, cost: f64) {
@@ -31,7 +30,7 @@ fn recompute_prices_audio_row_from_duration() {
     // 4 s of whisper-large-v3-turbo at $0.04/h.
     seed_usage(&conn, 1, "whisper-large-v3-turbo", Some(4_000), 0.0);
 
-    let updated = recompute_costs(&conn).unwrap();
+    let updated = openproxy_db::cost::backfill_usage_pricing(&conn).unwrap();
     assert_eq!(updated, 1, "the audio row must be re-priced");
 
     let cost: f64 = conn
@@ -51,7 +50,7 @@ fn recompute_skips_audio_row_without_duration() {
     // given a fabricated cost.
     seed_usage(&conn, 1, "whisper-large-v3", None, 0.0);
 
-    let updated = recompute_costs(&conn).unwrap();
+    let updated = openproxy_db::cost::backfill_usage_pricing(&conn).unwrap();
     assert_eq!(updated, 0);
 
     let cost: f64 = conn
@@ -82,7 +81,7 @@ fn recompute_uses_model_rate_not_provider() {
     )
     .unwrap();
 
-    let updated = recompute_costs(&conn).unwrap();
+    let updated = openproxy_db::cost::backfill_usage_pricing(&conn).unwrap();
     assert_eq!(updated, 2);
 
     let c1: f64 = conn

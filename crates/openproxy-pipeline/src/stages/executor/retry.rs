@@ -2,7 +2,7 @@ use super::TargetStepResult;
 use super::execute_single_target;
 use super::helpers::{
     check_client_cancellation, finalize_target_result, is_max_request_timeout,
-    matches_proxy_rotation_errors, resolve_target_proxy_mode,
+    resolve_target_proxy_mode,
 };
 use super::race::try_trigger_incremental_race_fallback;
 use crate::PipelineResult;
@@ -44,7 +44,7 @@ impl TargetRetryState {
     }
 
     pub(super) fn track_failure(&mut self, err: &CoreError) {
-        if matches_proxy_rotation_errors(err, &self.proxy_rotation_errors) {
+        if crate::dispatcher::matches_proxy_rotation_errors(err, &self.proxy_rotation_errors) {
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         } else {
             self.consecutive_failures = 0;

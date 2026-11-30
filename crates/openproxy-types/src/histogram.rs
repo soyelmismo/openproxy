@@ -116,21 +116,9 @@ impl Log2Histogram {
         self.max.unwrap_or(0)
     }
 
-    /// Alias for [`Self::percentile_upper_bound`].
-    #[inline]
-    pub fn quantile_upper_bound(&self, p: f64) -> u64 {
-        self.percentile_upper_bound(p)
-    }
-
     /// Resets all counters and buckets to zero.
     pub fn reset(&mut self) {
         *self = Self::new();
-    }
-
-    /// Alias for [`Self::reset`].
-    #[inline]
-    pub fn clear(&mut self) {
-        self.reset();
     }
 }
 
@@ -162,7 +150,6 @@ mod tests {
         assert_eq!(h.min(), Some(100));
         assert_eq!(h.max(), Some(500));
         assert!(h.percentile_upper_bound(0.95) >= 500);
-        assert_eq!(h.quantile_upper_bound(0.95), h.percentile_upper_bound(0.95));
 
         h.record(u64::MAX);
         assert_eq!(h.percentile_upper_bound(1.0), u64::MAX);

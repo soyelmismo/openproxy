@@ -269,10 +269,10 @@ impl OAuthProvider for EacOAuthProvider {
         _master_key: &MasterKey,
         _upstream: &Arc<UpstreamClient>,
     ) -> Result<()> {
-        crate::oauth::util::with_writer_timeout(
-            db_pool,
-            crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
-            "eac post_exchange",
+        db_pool
+            .spawn_write_with_timeout(
+                crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
+                "eac post_exchange",
             move |conn| {
                 let meta_raw: Option<String> = conn
                     .query_row(

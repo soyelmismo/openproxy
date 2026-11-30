@@ -307,7 +307,7 @@ pub fn generate_events(
 
     // gate off: write no notification rows inside this transaction and return no
     // events, so the caller broadcasts nothing
-    if !crate::notifications::insert_many_enabled() {
+    if !crate::notifications::is_enabled() {
         return Ok(events);
     }
 

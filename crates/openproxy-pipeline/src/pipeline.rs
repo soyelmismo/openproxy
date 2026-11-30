@@ -163,7 +163,7 @@ pub struct Pipeline {
     /// [`crate::credits_gate`]). Keys without ledger rows never allocate a lane.
     pub(crate) credits_gate: Arc<crate::credits_gate::CreditsAdmissionGate>,
     pub tracker: crate::usage_tracker::UsageTracker,
-    pub dispatcher: crate::upstream_dispatcher::UpstreamDispatcher,
+    pub dispatcher: crate::dispatcher::UpstreamDispatcher,
     pub(crate) repo: Arc<dyn crate::repository::PipelineRepository>,
 }
 
@@ -298,7 +298,7 @@ impl Pipeline {
             repo: Arc::clone(&repo),
             coordinator: None,
         };
-        let mut dispatcher = crate::upstream_dispatcher::UpstreamDispatcher::new(
+        let mut dispatcher = crate::dispatcher::UpstreamDispatcher::new(
             Arc::clone(&conn),
             config.clone(),
             tracker.clone(),

@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn test_histogram_recording_and_quantile() {
         let mut h = Histogram::new();
-        assert_eq!(h.quantile_upper_bound(0.95), 0);
+        assert_eq!(h.percentile_upper_bound(0.95), 0);
         h.record(10);
         h.record(20);
         h.record(100);
@@ -147,9 +147,9 @@ mod tests {
         assert_eq!(h.sum, 130);
         assert_eq!(h.min, Some(10));
         assert_eq!(h.max, Some(100));
-        assert!(h.quantile_upper_bound(0.95) >= 100);
+        assert!(h.percentile_upper_bound(0.95) >= 100);
         h.record(u64::MAX);
-        assert_eq!(h.quantile_upper_bound(1.0), u64::MAX);
+        assert_eq!(h.percentile_upper_bound(1.0), u64::MAX);
     }
 
     #[test]

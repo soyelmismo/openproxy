@@ -14,18 +14,10 @@ pub mod accounts {
 pub mod providers;
 
 pub mod seed {
+    pub use openproxy_adapters::adapters::{
+        builtin_provider_ids, is_builtin_provider as is_builtin,
+    };
     pub use openproxy_types::providers::VIRTUAL_COMBO_PROVIDER_ID;
-
-    pub fn builtin_provider_ids() -> Vec<String> {
-        openproxy_adapters::adapters::builtin_adapters()
-            .iter()
-            .map(|a| a.config().id.0.clone())
-            .collect()
-    }
-
-    pub fn is_builtin(id: &str) -> bool {
-        builtin_provider_ids().iter().any(|s| s == id)
-    }
 }
 
 pub mod admin {

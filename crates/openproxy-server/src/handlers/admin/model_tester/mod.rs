@@ -160,33 +160,13 @@ pub async fn run_test_for_model(
         );
         let headers = adapter.build_headers(&api_key, effective_target_format, &model.model_id);
 
-        let dummy_target = openproxy_types::context::ResolvedTarget {
-            target: openproxy_types::combos::ComboTarget {
-                id: openproxy_types::ids::ComboTargetId(0),
-                combo_id: openproxy_types::ids::ComboId(0),
-                provider_id: openproxy_types::ids::ProviderId::new(model.provider_id.as_str()),
-                account_id: _account_id_opt,
-                model_row_id: Some(model.row_id),
-                sub_combo_id: None,
-                priority_order: 0,
-                weight: 1,
-                active: true,
-                rate_limit_scope: openproxy_types::providers::RateLimitScope::Account,
-                cooldown_mode: None,
-                cooldown_base_secs: None,
-                cooldown_max_secs: None,
-                cooldown_factor: None,
-                thinking_effort: None,
-                description: None,
-                selected_accounts: None,
-                client_profile: None,
-                inherited_target_id: None,
-            },
-            model: model.clone(),
-            api_key: api_key.clone(),
-            api_key_label: Some(account_label.clone()),
+        let dummy_target = build_dummy_resolved_target(
+            &model,
+            _account_id_opt,
+            &api_key,
+            &account_label,
             custom_meta,
-        };
+        );
 
         let mut req = if let Some((content_type, body_bytes)) = multipart_opt {
             openproxy_adapters::upstream::UpstreamRequest::post_multipart(
@@ -490,33 +470,13 @@ pub async fn run_test_for_model(
             &api_key,
         );
 
-        let dummy_target = openproxy_types::context::ResolvedTarget {
-            target: openproxy_types::combos::ComboTarget {
-                id: openproxy_types::ids::ComboTargetId(0),
-                combo_id: openproxy_types::ids::ComboId(0),
-                provider_id: openproxy_types::ids::ProviderId::new(model.provider_id.as_str()),
-                account_id: _account_id_opt,
-                model_row_id: Some(model.row_id),
-                sub_combo_id: None,
-                priority_order: 0,
-                weight: 1,
-                active: true,
-                rate_limit_scope: openproxy_types::providers::RateLimitScope::Account,
-                cooldown_mode: None,
-                cooldown_base_secs: None,
-                cooldown_max_secs: None,
-                cooldown_factor: None,
-                thinking_effort: None,
-                description: None,
-                selected_accounts: None,
-                client_profile: None,
-                inherited_target_id: None,
-            },
-            model: model.clone(),
-            api_key: api_key.clone(),
-            api_key_label: Some(account_label.clone()),
+        let dummy_target = build_dummy_resolved_target(
+            &model,
+            _account_id_opt,
+            &api_key,
+            &account_label,
             custom_meta,
-        };
+        );
 
         let mut req_headers = std::collections::BTreeMap::new();
         req_headers.insert("user-agent".to_string(), "openproxy-tester".to_string());
@@ -674,4 +634,40 @@ pub async fn run_test_for_model(
         },
         debug_payload,
     )
+}
+
+fn build_dummy_resolved_target(
+    model: &openproxy_types::models::Model,
+    account_id: Option<openproxy_types::ids::AccountId>,
+    api_key: &str,
+    account_label: &str,
+    custom_meta: Option<openproxy_types::context::CustomProviderMeta>,
+) -> openproxy_types::context::ResolvedTarget {
+    openproxy_types::context::ResolvedTarget {
+        target: openproxy_types::combos::ComboTarget {
+            id: openproxy_types::ids::ComboTargetId(0),
+            combo_id: openproxy_types::ids::ComboId(0),
+            provider_id: openproxy_types::ids::ProviderId::new(model.provider_id.as_str()),
+            account_id,
+            model_row_id: Some(model.row_id),
+            sub_combo_id: None,
+            priority_order: 0,
+            weight: 1,
+            active: true,
+            rate_limit_scope: openproxy_types::providers::RateLimitScope::Account,
+            cooldown_mode: None,
+            cooldown_base_secs: None,
+            cooldown_max_secs: None,
+            cooldown_factor: None,
+            thinking_effort: None,
+            description: None,
+            selected_accounts: None,
+            client_profile: None,
+            inherited_target_id: None,
+        },
+        model: model.clone(),
+        api_key: api_key.to_string(),
+        api_key_label: Some(account_label.to_string()),
+        custom_meta,
+    }
 }

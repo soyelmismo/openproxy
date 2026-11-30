@@ -304,7 +304,7 @@ async fn client_result_error(
 ) -> CoreError {
     let status = err.http_status();
     if !crate::execution::should_mask_target_error(err, status) {
-        return err.clone_for_result();
+        return err.clone();
     }
     // Only upstream-origin errors are sanitized: openproxy-internal errors
     // (validation, routing, credits, dispatch bugs) carry no upstream payload,
@@ -317,13 +317,13 @@ async fn client_result_error(
             | CoreError::UpstreamConnection(_)
             | CoreError::MaskedUpstream { .. }
     ) {
-        return err.clone_for_result();
+        return err.clone();
     }
     // A hard-skip verdict (account/ validation rejected upstream) must survive
     // masking: the executor's target loop keys on it to stop trying sibling
     // targets, and a masked class would erase it.
     if err.is_hard_skip() {
-        return err.clone_for_result();
+        return err.clone();
     }
     // A phase timeout must survive masking too: the executor keys on the phase
     // to rotate to the next combo target on a TTFT cut (combo timeout
@@ -331,7 +331,7 @@ async fn client_result_error(
     // sees this value: `Pipeline::run` masks the final result afterwards, so
     // keeping the phase here only feeds the retry decision.
     if matches!(err, CoreError::UpstreamTimeout { .. }) {
-        return err.clone_for_result();
+        return err.clone();
     }
     // ZCode starter entitlement exhaustion must survive masking ONLY for Z.ai
     // so DispatchStage can recognize it and fall back to the paid Coding Plan
@@ -340,7 +340,7 @@ async fn client_result_error(
     if provider_id.as_str() == "zai"
         && openproxy_adapters::adapters::zai::is_zcode_entitlement_exhaustion(err)
     {
-        return err.clone_for_result();
+        return err.clone();
     }
     mask_provider_error_if_enabled(conn, combo_id, provider_id, err).await
 }
@@ -355,7 +355,7 @@ pub(crate) async fn mask_provider_error_if_enabled(
 ) -> CoreError {
     let status = err.http_status();
     if !crate::execution::should_mask_target_error(err, status) {
-        return err.clone_for_result();
+        return err.clone();
     }
     let provider_for_query = provider_id.clone();
     let sanitize_enabled = match tokio::task::spawn_blocking(move || {
@@ -374,7 +374,7 @@ pub(crate) async fn mask_provider_error_if_enabled(
         }
     };
     if !sanitize_enabled {
-        return err.clone_for_result();
+        return err.clone();
     }
     let retry_after_ms = match err {
         CoreError::RateLimited { retry_after_ms, .. } => Some(*retry_after_ms),

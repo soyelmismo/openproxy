@@ -524,26 +524,30 @@ impl<S> OpenAIToAnthropicSseStream<S> {
             return;
         }
         if payload == "[DONE]" {
-            if self.has_started && !self.has_finished {
-                self.scratch.clear();
-                let mut out = std::mem::take(&mut self.scratch);
-                let reason = self
-                    .pending_finish_reason
-                    .take()
-                    .unwrap_or_else(|| "stop".to_string());
-                self.handle_finish_reason(&reason, &mut out);
-                let frozen = out.split().freeze();
-                self.scratch = out;
-                if !frozen.is_empty() {
-                    self.out_queue.push_back(frozen);
-                }
-            }
+            self.emit_finish_if_needed();
         } else if !payload.is_empty()
             && let Ok(v) = serde_json::from_slice::<OpenAISseProbe<'_>>(payload.as_bytes())
         {
             self.scratch.clear();
             let mut out = std::mem::take(&mut self.scratch);
             self.process_openai_probe(v, &mut out);
+            let frozen = out.split().freeze();
+            self.scratch = out;
+            if !frozen.is_empty() {
+                self.out_queue.push_back(frozen);
+            }
+        }
+    }
+
+    fn emit_finish_if_needed(&mut self) {
+        if self.has_started && !self.has_finished {
+            self.scratch.clear();
+            let mut out = std::mem::take(&mut self.scratch);
+            let reason = self
+                .pending_finish_reason
+                .take()
+                .unwrap_or_else(|| "stop".to_string());
+            self.handle_finish_reason(&reason, &mut out);
             let frozen = out.split().freeze();
             self.scratch = out;
             if !frozen.is_empty() {
@@ -580,20 +584,7 @@ impl<S: Stream<Item = Bytes> + Unpin> Stream for OpenAIToAnthropicSseStream<S> {
                     if !this.parser.remaining_bytes().is_empty() {
                         this.process_incoming_chunk(Bytes::from_static(b"\n"));
                     }
-                    if this.has_started && !this.has_finished {
-                        this.scratch.clear();
-                        let mut out = std::mem::take(&mut this.scratch);
-                        let reason = this
-                            .pending_finish_reason
-                            .take()
-                            .unwrap_or_else(|| "stop".to_string());
-                        this.handle_finish_reason(&reason, &mut out);
-                        let frozen = out.split().freeze();
-                        this.scratch = out;
-                        if !frozen.is_empty() {
-                            this.out_queue.push_back(frozen);
-                        }
-                    }
+                    this.emit_finish_if_needed();
                     if let Some(out) = this.out_queue.pop_front() {
                         return Poll::Ready(Some(Ok(out)));
                     }

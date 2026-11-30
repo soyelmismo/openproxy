@@ -17,7 +17,7 @@ import {
   buildLatencyChart,
   observeResize,
 } from "../../components/uplot-chart/index.js";
-import { formatCompact, formatLatency } from "./kpis.js";
+import { formatCompact, formatLatency } from "../../lib/format.js";
 
 // Data preparation for uPlot
 

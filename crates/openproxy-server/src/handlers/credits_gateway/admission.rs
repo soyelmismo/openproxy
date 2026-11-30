@@ -1,6 +1,5 @@
 use super::{
-    AppState, CreditsConfig, HeaderValue, IntoResponse, Next, Request, Response, State, StatusCode,
-    header, json,
+    AppState, CreditsConfig, HeaderValue, Next, Request, Response, State, StatusCode, header,
 };
 
 /// Per-IP admission control for the checkout surface.
@@ -105,15 +104,17 @@ pub(super) async fn checkout_admission_middleware(
         (state.checkout_admission().check_poll(ip), 60)
     };
     if !allowed {
-        return (
+        let mut resp = crate::error::json_error_response(
             StatusCode::TOO_MANY_REQUESTS,
-            [
-                (header::RETRY_AFTER, HeaderValue::from_str(&retry_after_secs.to_string()).unwrap_or(HeaderValue::from_static("60"))),
-                (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
-            ],
-            json!({"error": {"code": "rate_limited", "message": "too many checkout requests from this origin; slow down and retry later"}}).to_string(),
-        )
-            .into_response();
+            "rate_limited",
+            "too many checkout requests from this origin; slow down and retry later",
+        );
+        resp.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after_secs.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("60")),
+        );
+        return resp;
     }
     next.run(req).await
 }

@@ -444,15 +444,7 @@ fn spawn_favicon_fetch_if_needed(s: &AppState, provider: &ProviderId) {
     }
 }
 
-pub(crate) async fn run_provider_refresh(
-    s: AppState,
-    provider_id_str: &str,
-    q: ProviderRefreshQuery,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    run_provider_refresh_with_favicon_mode(s, provider_id_str, q, false).await
-}
-
-async fn run_provider_refresh_with_favicon_mode(
+pub(crate) async fn run_provider_refresh_with_favicon_mode(
     s: AppState,
     provider_id_str: &str,
     q: ProviderRefreshQuery,
@@ -572,7 +564,7 @@ pub async fn refresh_provider_models(
     Path(provider_id): Path<String>,
     Query(q): Query<ProviderRefreshQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    run_provider_refresh(s, &provider_id, q).await
+    run_provider_refresh_with_favicon_mode(s, &provider_id, q, false).await
 }
 
 #[cfg(test)]

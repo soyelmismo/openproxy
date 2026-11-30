@@ -54,7 +54,7 @@ pub(crate) fn transaction<T>(
 }
 
 /// Micro-USDC units in one whole USD.
-pub const UNITS_PER_USD: i64 = 1_000_000;
+pub use openproxy_types::UNITS_PER_USD;
 
 /// Convert positive USD to exact ledger units with checked range and precision.
 /// Reject sub-micro amounts, overflow and prices that silently round to zero.

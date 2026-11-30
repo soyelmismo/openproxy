@@ -9,7 +9,10 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 #[test]
 fn test_build_bearer_header_table() {
     for bad in ["abc\r\nX: bad", "abc\nX: bad", "abc\0def", "abc\x7Fdef"] {
-        assert!(build_bearer_header(bad).is_err(), "should fail: {bad:?}");
+        assert!(
+            crate::upstream::bearer_header_value(bad).is_err(),
+            "should fail: {bad:?}"
+        );
     }
     let ok_cases = [
         ("", "Bearer "),
@@ -18,7 +21,7 @@ fn test_build_bearer_header_table() {
         ("!$*+", "Bearer !$*+"),
     ];
     for (tok, exp) in ok_cases {
-        let h = build_bearer_header(tok).unwrap();
+        let h = crate::upstream::bearer_header_value(tok).unwrap();
         assert_eq!(h.to_str().unwrap(), exp);
     }
     for (tok, exp_bytes) in [
@@ -26,19 +29,23 @@ fn test_build_bearer_header_table() {
         ("🔑", &b"Bearer \xF0\x9F\x94\x91"[..]),
         ("abc\u{00C0}def", &b"Bearer abc\xC3\x80def"[..]),
     ] {
-        let h = build_bearer_header(tok).unwrap();
+        let h = crate::upstream::bearer_header_value(tok).unwrap();
         assert_eq!(h.as_bytes(), exp_bytes);
         assert!(h.to_str().is_err());
     }
     let mut bytes = b"abc".to_vec();
     bytes.extend_from_slice(&[0xE2, 0x80, 0xAE]);
     bytes.extend_from_slice(b"def");
-    let h_rtl = build_bearer_header(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    let h_rtl = crate::upstream::bearer_header_value(std::str::from_utf8(&bytes).unwrap()).unwrap();
     assert!(h_rtl.as_bytes().windows(3).any(|w| w == [0xE2, 0x80, 0xAE]));
 
     let big = "a".repeat(1024 * 1024);
     assert_eq!(
-        build_bearer_header(&big).unwrap().to_str().unwrap().len(),
+        crate::upstream::bearer_header_value(&big)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .len(),
         7 + big.len()
     );
 }

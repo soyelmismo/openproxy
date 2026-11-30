@@ -9,10 +9,10 @@ use openproxy_db::DbPool;
 use openproxy_db::secrets::MasterKey;
 use openproxy_pipeline::circuit_breaker::CircuitBreakerRegistry;
 use openproxy_types::{
-    CoreError, EmbeddingRequest, EmbeddingResponse, EndpointKind, Result, ResultExt, ids::ApiKeyId,
+    EmbeddingRequest, EmbeddingResponse, EndpointKind, Result, ResultExt, ids::ApiKeyId,
 };
 
-use crate::routing::{self, RoutingPlan};
+use crate::routing::RoutingPlan;
 
 pub use crate::unary::{
     HostLocal, UnaryCharge, UnaryCreditLease, UnaryDeps, UnaryTarget as EmbeddingTargets,
@@ -180,7 +180,7 @@ async fn dispatch_single_embedding(
                 .map(|s| openproxy_adapters::embed_engine::EmbedInput::Text { text: s.clone() })
                 .collect(),
             _ => {
-                return Err(CoreError::Validation(
+                return Err(openproxy_types::CoreError::Validation(
                     "native embed engine accepts text input only".into(),
                 ));
             }
@@ -188,7 +188,9 @@ async fn dispatch_single_embedding(
         let dimensions = req.dimensions.unwrap_or(0) as usize;
         let vectors = openproxy_adapters::embed_engine::execute_embedding(inputs, task, dimensions)
             .await
-            .map_err(|e| CoreError::Internal(format!("embed_engine execution error: {e}")))?;
+            .map_err(|e| {
+                openproxy_types::CoreError::Internal(format!("embed_engine execution error: {e}"))
+            })?;
 
         crate::guarded_unary_target!(record_success: circuit_breaker, target);
         let data = vectors
@@ -282,80 +284,41 @@ pub async fn execute_embeddings(
     api_key_id: Option<ApiKeyId>,
     recording: bool,
 ) -> Result<EmbeddingResponse> {
-    let UnaryDeps {
-        db_pool,
-        adapters,
-        upstream_client,
-        circuit_breaker,
-        master_key,
-    } = deps;
-    let started = Instant::now();
-
-    // Take the key's turn before any dispatch; the lease is released only once
-    // this request's usage row (and its debit) is persisted.
-    let mut credit = UnaryCreditLease::admit(db_pool, api_key_id).await?;
-
-    let routing_plan = routing::resolve_routing(db_pool, &req.model).await?;
-
-    let targets = crate::unary::resolve_unary_targets_async(
-        db_pool,
-        routing_plan,
-        &req.model,
-        EndpointKind::Embedding,
-        api_key_id,
-        started,
+    let mut runner = crate::unary::UnaryTargetRunner::admit_and_resolve(
+        deps,
+        crate::unary::UnaryRunConfig {
+            model_name: &req.model,
+            fallback_model_label: &req.model,
+            endpoint_kind: EndpointKind::Embedding,
+            api_key_id,
+        },
     )
     .await?;
 
-    let mut last_error = None;
-    let mut attempt = 0;
-
-    for target in targets {
-        attempt += 1;
-
-        crate::guarded_unary_target!(check_async: db_pool, circuit_breaker, target);
-
-        let Some(adapter) = adapters.iter().find(|a| a.id() == &target.provider) else {
-            last_error = Some(CoreError::Internal(format!(
-                "no adapter registered for provider '{}'",
-                target.provider
-            )));
-            continue;
-        };
-
-        let bound = match credit
-            .authorize_dispatch(
-                db_pool,
-                &target,
-                UnaryCharge::Embeddings(&req),
-                HostLocal::confirm(&target, is_native_embedding_target(&target)),
-            )
-            .await
-        {
-            Ok(bound) => bound,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
-            }
-        };
-
+    while let Some(next) = runner
+        .next_authorized(
+            |_| UnaryCharge::Embeddings(&req),
+            |target| HostLocal::confirm(target, is_native_embedding_target(target)),
+        )
+        .await
+    {
         match dispatch_single_embedding(
-            db_pool,
-            upstream_client,
-            circuit_breaker,
-            master_key,
-            adapter,
-            &target,
+            deps.db_pool,
+            deps.upstream_client,
+            deps.circuit_breaker,
+            deps.master_key,
+            &next.adapter,
+            &next.target,
             &req,
         )
         .await
         {
             Ok((parsed_response, status_code)) => {
-                let total_ms = started.elapsed().as_millis() as u64;
+                let total_ms = runner.started().elapsed().as_millis() as u64;
                 let (request_body, response_body) =
                     crate::unary::serialize_recorded_bodies(recording, &req, &parsed_response);
                 let mut args = UnaryUsageArgs::from_target(
-                    &target,
+                    &next.target,
                     EndpointKind::Embedding,
                     status_code,
                     total_ms,
@@ -365,18 +328,20 @@ pub async fn execute_embeddings(
                 if parsed_response.usage.prompt_tokens > 0 {
                     args = args.with_tokens(Some(parsed_response.usage.prompt_tokens), None);
                 }
-                credit.settle_quoted(db_pool, &args, bound.as_ref()).await?;
-
-                tracing::info!("Embedding request succeeded after {attempt} attempts");
+                runner
+                    .credit
+                    .settle_quoted(deps.db_pool, &args, next.bound.as_ref())
+                    .await?;
+                tracing::info!(
+                    "Embedding request succeeded after {} attempts",
+                    next.attempt
+                );
                 return Ok(parsed_response);
             }
-            Err(e) => {
-                last_error = Some(e);
-            }
+            Err(e) => runner.record_error(e),
         }
     }
-
-    Err(last_error.unwrap_or_else(|| CoreError::Internal("No valid targets found".into())))
+    Err(runner.into_error())
 }
 
 #[cfg(test)]
@@ -401,7 +366,10 @@ mod tests {
             hint: None,
         };
         let res = resolve_embedding_targets(&pool, plan, "nonexistent-model", None, Instant::now());
-        assert!(matches!(res, Err(CoreError::ModelNotFound { .. })));
+        assert!(matches!(
+            res,
+            Err(openproxy_types::CoreError::ModelNotFound { .. })
+        ));
     }
 
     #[test]

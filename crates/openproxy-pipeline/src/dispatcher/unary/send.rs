@@ -169,20 +169,14 @@ impl UpstreamDispatcher {
                 .await;
         }
 
-        // Devin and Kiro endpoints emit stream envelopes (Connect-RPC protobuf
-        // or AWS EventStream binary). A unary client folds the whole body into
-        // an OpenAI response instead of parsing as JSON.
-        let is_kiro = params.target.provider_id.as_str() == "kiro";
-        let (response_body_raw, mut openai_response, usage_presence) = if is_kiro {
-            match openproxy_adapters::adapters::kiro::fold_kiro_body_to_openai_response(
+        let (response_body_raw, mut openai_response, usage_presence) =
+            match parse_unary_upstream_body(
+                params.target.provider_id.as_str(),
+                params.target_format,
                 &body_bytes,
-                &params.req.openai_request.model,
+                &params.req,
             ) {
-                Ok(resp) => {
-                    let presence = synthetic_usage_presence(&resp);
-                    let raw = serde_json::to_value(&resp).unwrap_or_default();
-                    (raw, resp, presence)
-                }
+                Ok(parsed) => parsed,
                 Err(err) => {
                     return self
                         .record_and_fail(
@@ -198,124 +192,7 @@ impl UpstreamDispatcher {
                         )
                         .await;
                 }
-            }
-        } else {
-            match params.target_format {
-                openproxy_types::TargetFormat::Devin => {
-                    match crate::sse::devin::fold_devin_body_to_openai_response(
-                        &body_bytes,
-                        &params.req.openai_request.model,
-                    ) {
-                        Ok(resp) => {
-                            let presence = synthetic_usage_presence(&resp);
-                            let raw = serde_json::to_value(&resp).unwrap_or_default();
-                            (raw, resp, presence)
-                        }
-                        Err(err) => {
-                            return self
-                                .record_and_fail(
-                                    params.req,
-                                    params.combo,
-                                    params.target,
-                                    dctx.fail_ctx_code(
-                                        &err,
-                                        Some(connect_and_send_ms),
-                                        Some(ttft_ms),
-                                        err.http_status(),
-                                    ),
-                                )
-                                .await;
-                        }
-                    }
-                }
-                _ => match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
-                    Ok(raw) => {
-                        let (resp, presence) = match translate_non_streaming_body_with_presence(
-                            params.target_format,
-                            &raw,
-                            &params.req,
-                        ) {
-                            Ok(r) => r,
-                            Err(err) => {
-                                return self
-                                    .record_and_fail(
-                                        params.req,
-                                        params.combo,
-                                        params.target,
-                                        dctx.fail_ctx_code(
-                                            &err,
-                                            Some(connect_and_send_ms),
-                                            Some(ttft_ms),
-                                            err.http_status(),
-                                        ),
-                                    )
-                                    .await;
-                            }
-                        };
-                        let think_extracted = extract_think_from_response(resp);
-                        let resp = extract_inline_tools_from_response(think_extracted);
-                        (raw, resp, presence)
-                    }
-                    Err(e) => {
-                        let body_str = String::from_utf8_lossy(&body_bytes);
-                        if params.target_format == openproxy_types::TargetFormat::CommandCodeGo
-                            || body_str.starts_with("data:")
-                            || body_str.starts_with("event:")
-                            || body_str.contains("\ndata:")
-                            || body_str.contains("\nevent:")
-                            || (body_str.trim_start().starts_with('{') && body_str.contains('\n'))
-                        {
-                            match crate::sse::parse_sse_stream_to_openai_response_with_presence(
-                                params.target_format,
-                                &body_str,
-                                &params.req.openai_request.model,
-                            ) {
-                                Ok((resp, presence)) => {
-                                    let raw = serde_json::to_value(&resp).unwrap_or_default();
-                                    let think_extracted = extract_think_from_response(resp);
-                                    (
-                                        raw,
-                                        extract_inline_tools_from_response(think_extracted),
-                                        presence,
-                                    )
-                                }
-                                Err(err) => {
-                                    return self
-                                        .record_and_fail(
-                                            params.req,
-                                            params.combo,
-                                            params.target,
-                                            dctx.fail_ctx_code(
-                                                &err,
-                                                Some(connect_and_send_ms),
-                                                Some(ttft_ms),
-                                                err.http_status(),
-                                            ),
-                                        )
-                                        .await;
-                                }
-                            }
-                        } else {
-                            let err =
-                                CoreError::Parse(format!("invalid json in upstream response: {e}"));
-                            return self
-                                .record_and_fail(
-                                    params.req,
-                                    params.combo,
-                                    params.target,
-                                    dctx.fail_ctx_code(
-                                        &err,
-                                        Some(connect_and_send_ms),
-                                        Some(ttft_ms),
-                                        err.http_status(),
-                                    ),
-                                )
-                                .await;
-                        }
-                    }
-                },
-            }
-        };
+            };
 
         for choice in &mut openai_response.choices {
             choice.message.extra.remove("raw_response_body");
@@ -483,6 +360,83 @@ pub(crate) fn map_unary_sink_error(
             CoreError::Internal("prepaid stream: delivered bytes could not be checkpointed".into()),
             500,
         ),
+    }
+}
+
+/// Parses and translates a non-streaming upstream body into `(raw_json, openai_response, usage_presence)`.
+///
+/// Devin and Kiro endpoints emit stream envelopes (Connect-RPC protobuf or AWS EventStream binary),
+/// so unary callers fold the whole body into an OpenAI response instead of parsing as JSON.
+fn parse_unary_upstream_body(
+    provider_id: &str,
+    target_format: openproxy_types::TargetFormat,
+    body_bytes: &[u8],
+    req: &crate::PipelineRequest,
+) -> Result<
+    (
+        serde_json::Value,
+        openproxy_types::OpenAIResponse,
+        openproxy_types::UsagePresence,
+    ),
+    CoreError,
+> {
+    let model = &req.openai_request.model;
+    let folded = if provider_id == "kiro" {
+        Some(
+            openproxy_adapters::adapters::kiro::fold_kiro_body_to_openai_response(
+                body_bytes, model,
+            )?,
+        )
+    } else if target_format == openproxy_types::TargetFormat::Devin {
+        Some(crate::sse::devin::fold_devin_body_to_openai_response(
+            body_bytes, model,
+        )?)
+    } else {
+        None
+    };
+
+    if let Some(resp) = folded {
+        let presence = synthetic_usage_presence(&resp);
+        let raw = serde_json::to_value(&resp).unwrap_or_default();
+        return Ok((raw, resp, presence));
+    }
+
+    match serde_json::from_slice::<serde_json::Value>(body_bytes) {
+        Ok(raw) => {
+            let (resp, presence) =
+                translate_non_streaming_body_with_presence(target_format, &raw, req)?;
+            let think_extracted = extract_think_from_response(resp);
+            let resp = extract_inline_tools_from_response(think_extracted);
+            Ok((raw, resp, presence))
+        }
+        Err(e) => {
+            let body_str = String::from_utf8_lossy(body_bytes);
+            if target_format == openproxy_types::TargetFormat::CommandCodeGo
+                || body_str.starts_with("data:")
+                || body_str.starts_with("event:")
+                || body_str.contains("\ndata:")
+                || body_str.contains("\nevent:")
+                || (body_str.trim_start().starts_with('{') && body_str.contains('\n'))
+            {
+                let (resp, presence) =
+                    crate::sse::parse_sse_stream_to_openai_response_with_presence(
+                        target_format,
+                        &body_str,
+                        model,
+                    )?;
+                let raw = serde_json::to_value(&resp).unwrap_or_default();
+                let think_extracted = extract_think_from_response(resp);
+                Ok((
+                    raw,
+                    extract_inline_tools_from_response(think_extracted),
+                    presence,
+                ))
+            } else {
+                Err(CoreError::Parse(format!(
+                    "invalid json in upstream response: {e}"
+                )))
+            }
+        }
     }
 }
 

@@ -57,7 +57,7 @@ async fn execute_proxy_worker(req: PipelineRequest, ctx: ProxyRaceContext) {
     }
 
     if let Some(e) = &result.error {
-        *ctx.last_err.lock() = Some(e.clone_for_result());
+        *ctx.last_err.lock() = Some(e.clone());
     }
 }
 

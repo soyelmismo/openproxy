@@ -1,3 +1,4 @@
+import { formatLatency } from "../../lib/format.js";
 import { copyWithToast } from "../../lib/clipboard.js";
 // views/combos/combos-list.ts — dense listing primitive for combos view.
 //
@@ -12,14 +13,13 @@ import { icons } from "../../lib/icons.js";
 import { t } from "../../i18n/index.js";
 import { PRIORITY_MODE_LABELS, PRIORITY_MODE_TOOLTIPS } from "../../lib/constants.js";
 import { formatTokens } from "./combo-settings-bars.js";
-import { showCreateCombo, cloneCombo, deleteCombo } from "../../handlers/combo-handlers.js";
+import { showCreateCombo, cloneCombo, deleteCombo, priorityModeOf } from "../../handlers/combo-handlers.js";
 import { showToast } from "../../components/toast.js";
 import { showConfirm } from "../../lib/show-confirm.js";
-import type { ByComboRow, Combo, PriorityMode } from "../../lib/types/api.js";
+import type { ByComboRow, Combo } from "../../lib/types/api.js";
 import { renderDataGrid, type GridColumn } from "../../components/data-grid.js";
 import { requestUpdate } from "../../state/reactive.js";
 
-const priorityModeOf = (c: Combo): PriorityMode => (c.priority_mode ?? "strict") as PriorityMode;
 
 
 /** Combo health snapshot, keyed by combo id. Loaded lazily alongside the
@@ -47,12 +47,7 @@ export function resetComboHealth(): void {
   comboHealthLoaded = false;
 }
 
-function fmtMs(ms: number | null | undefined): string {
-  if (ms == null || !Number.isFinite(ms)) return "—";
-  if (ms < 1_000) return `${Math.round(ms)}ms`;
-  if (ms < 60_000) return `${(ms / 1_000).toFixed(1)}s`;
-  return `${(ms / 60_000).toFixed(1)}m`;
-}
+
 
 function healthToneClass(successRatePct: number): string {
   return successRatePct >= 99 ? "good" : successRatePct >= 95 ? "warn" : "bad";
@@ -200,7 +195,7 @@ function getCombosColumns(): GridColumn<Combo>[] {
       render: (c) => {
         const h = comboHealth.get(c.id);
         if (!h) return html`<span class="dg-num muted">—</span>`;
-        return html`<span class="dg-num combo-time-ok" title="Average wait of a successful request">${fmtMs(h.avg_ok_ms)}</span>`;
+        return html`<span class="dg-num combo-time-ok" title="Average wait of a successful request">${formatLatency(h.avg_ok_ms, { minutes: true })}</span>`;
       },
     },
   ];

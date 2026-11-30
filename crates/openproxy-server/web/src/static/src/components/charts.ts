@@ -1,3 +1,4 @@
+import { formatCostAxis } from "../lib/format.js";
 //! Inline SVG daily-usage chart — no external library, keeps the bundle lean. Pure function
 //! returning an SVG string the caller injects with `innerHTML`.
 //!
@@ -94,7 +95,7 @@ export function dailyUsageChart(
       const val = maxCost * t / costTicks;
       const yp = yCost(val);
       costLabels.push(
-        `<text x="${w - padR + 6}" y="${yp + 3}" text-anchor="start" class="chart-axis-label">$${formatCost(val)}</text>`
+        `<text x="${w - padR + 6}" y="${yp + 3}" text-anchor="start" class="chart-axis-label">$${formatCostAxis(val)}</text>`
       );
     }
   }
@@ -132,9 +133,4 @@ function formatTick(n: number): string {
   return String(n);
 }
 
-function formatCost(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  if (n >= 1) return n.toFixed(2);
-  if (n > 0) return n.toFixed(3);
-  return "0";
-}
+

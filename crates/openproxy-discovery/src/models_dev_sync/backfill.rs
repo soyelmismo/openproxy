@@ -119,8 +119,3 @@ pub fn backfill_model_id_normalized(conn: &Connection) -> Result<usize> {
 
     Ok(total)
 }
-
-/// Recompute missing historical costs with the same cache and combo rules as recording.
-pub fn recompute_costs(conn: &Connection) -> Result<usize> {
-    openproxy_db::cost::backfill_usage_pricing(conn)
-}

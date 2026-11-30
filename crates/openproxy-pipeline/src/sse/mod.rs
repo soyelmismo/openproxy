@@ -209,45 +209,43 @@ pub(crate) fn make_tool_call_delta(
     }
 }
 
-fn check_finish_reason_non_null(payload: &str) -> bool {
-    let needle = b"\"finish_reason\"";
-    let bytes = payload.as_bytes();
-    let mut pos = 0usize;
-    while let Some(rel) = memchr::memmem::find(&bytes[pos..], needle) {
-        let mut i = pos + rel + needle.len();
-        pos = i;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b':' {
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            continue;
-        }
-        if bytes[i..].starts_with(b"null") {
-            let after = i + 4;
-            if after == bytes.len()
-                || matches!(
-                    bytes[after],
-                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
-                )
-            {
-                continue;
-            }
-        }
-        return true;
+/// OpenAI-shape terminal chunk carrying an empty delta and a `finish_reason`.
+#[inline]
+pub(crate) fn make_finish_chunk(
+    chunk_id: &str,
+    created: u64,
+    model_name: &str,
+    finish_reason: &str,
+) -> UpstreamSseChunk {
+    let payload = serde_json::json!({
+        "id": chunk_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_name,
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": finish_reason,
+        }]
+    });
+    UpstreamSseChunk {
+        raw_payload: None,
+        payload,
+        done: true,
+        usage: None,
+        usage_presence: openproxy_types::UsagePresence::none(),
+        stop_reason: Some(finish_reason.to_string()),
+        delta_reasoning: None,
+        delta_tool_calls: Vec::new(),
+        has_content: false,
     }
-    false
 }
 
-fn check_usage_present(payload: &str) -> bool {
-    let needle = b"\"usage\"";
-    let bytes = payload.as_bytes();
+fn find_json_key_value_start(
+    bytes: &[u8],
+    needle: &[u8],
+    mut check: impl FnMut(&[u8]) -> bool,
+) -> bool {
     let mut pos = 0usize;
     while let Some(rel) = memchr::memmem::find(&bytes[pos..], needle) {
         let mut i = pos + rel + needle.len();
@@ -262,11 +260,32 @@ fn check_usage_present(payload: &str) -> bool {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i < bytes.len() && bytes[i] == b'{' {
+        if i < bytes.len() && check(&bytes[i..]) {
             return true;
         }
     }
     false
+}
+
+fn check_finish_reason_non_null(payload: &str) -> bool {
+    find_json_key_value_start(payload.as_bytes(), b"\"finish_reason\"", |rest| {
+        if rest.starts_with(b"null") {
+            let after = 4;
+            if after == rest.len()
+                || matches!(
+                    rest[after],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+fn check_usage_present(payload: &str) -> bool {
+    find_json_key_value_start(payload.as_bytes(), b"\"usage\"", |rest| rest[0] == b'{')
 }
 
 pub fn sse_payload_needs_parse(payload: &str) -> bool {

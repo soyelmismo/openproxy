@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::matrix::{self, MiniMaxRegion};
-use openproxy_adapters::upstream::{CancellationToken, TimeoutProfile, UpstreamClient};
+use openproxy_adapters::upstream::UpstreamClient;
 
 /// User identity resolved from `/v1/api/user/info`.
 #[derive(Debug, Clone, Default)]
@@ -47,23 +47,13 @@ pub async fn resolve_user_identity(
         .map_or(0, |d| d.as_millis() as u64);
 
     let req = matrix::build_matrix_get_request(region, "/v1/api/user/info", token, "0", now_ms);
-    let resp = upstream
-        .call(req, TimeoutProfile::OAuth, CancellationToken::new())
-        .await
-        .ok();
-
-    let Some(resp) = resp else {
+    let Ok((status, bytes)) = crate::oauth::call_oauth(upstream, req, "minimax user info").await
+    else {
         return MiniMaxIdentity::default();
     };
-
-    if !resp.status.is_success() {
+    if !status.is_success() {
         return MiniMaxIdentity::default();
     }
-
-    let bytes = resp.collect().await.ok();
-    let Some(bytes) = bytes else {
-        return MiniMaxIdentity::default();
-    };
     let json: serde_json::Value = serde_json::from_slice(&bytes).ok().unwrap_or_default();
 
     let data = json.get("data").unwrap_or(&json);
@@ -134,13 +124,11 @@ pub async fn resolve_membership_info(
         now_ms,
     );
 
-    let resp = upstream
-        .call(req, TimeoutProfile::OAuth, CancellationToken::new())
+    let (status, bytes) = crate::oauth::call_oauth(upstream, req, "minimax user extra info")
         .await
         .ok()?;
 
-    let (mut op_group, mut tier, mut credit_balance, ws_id) = if resp.status.is_success() {
-        let bytes = resp.collect().await.ok()?;
+    let (mut op_group, mut tier, mut credit_balance, ws_id) = if status.is_success() {
         let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         let data = json.get("data").unwrap_or(&json);
         let workspaces = data
@@ -189,15 +177,9 @@ pub async fn resolve_membership_info(
         now_ms,
     );
 
-    if let Ok(c_resp) = upstream
-        .call(
-            commerce_req,
-            TimeoutProfile::OAuth,
-            CancellationToken::new(),
-        )
-        .await
-        && c_resp.status.is_success()
-        && let Ok(c_bytes) = c_resp.collect().await
+    if let Ok((c_status, c_bytes)) =
+        crate::oauth::call_oauth(upstream, commerce_req, "minimax commerce info").await
+        && c_status.is_success()
         && let Ok(c_json) = serde_json::from_slice::<serde_json::Value>(&c_bytes)
     {
         if op_group.is_none() {

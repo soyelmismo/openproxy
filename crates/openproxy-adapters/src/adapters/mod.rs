@@ -75,6 +75,22 @@ pub fn is_anonymous_fallback(provider_id: &str) -> bool {
         .is_some_and(|adapter| adapter.is_anonymous_fallback())
 }
 
+/// Canonical list of built-in provider IDs derived from [`builtin_adapters`].
+pub fn builtin_provider_ids() -> Vec<&'static str> {
+    static IDS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+        builtin_adapters()
+            .into_iter()
+            .map(|a| Box::leak(a.id().0.clone().into_boxed_str()) as &'static str)
+            .collect()
+    });
+    IDS.clone()
+}
+
+/// Returns `true` when `id` matches a built-in provider adapter.
+pub fn is_builtin_provider(id: &str) -> bool {
+    ProviderAdapterEnum::from_provider_id(id).is_some()
+}
+
 define_provider_adapter! {
     pub enum ProviderAdapterEnum {
         builtins {

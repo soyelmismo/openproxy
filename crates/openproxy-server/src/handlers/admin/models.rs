@@ -337,7 +337,13 @@ pub(crate) async fn run_refresh(
         ttl_seconds: q.ttl_seconds,
         account_id: q.account_id,
     };
-    super::providers::run_provider_refresh(s, provider_id.as_str(), provider_q).await
+    super::providers::run_provider_refresh_with_favicon_mode(
+        s,
+        provider_id.as_str(),
+        provider_q,
+        false,
+    )
+    .await
 }
 
 pub(crate) async fn resolve_adapter(

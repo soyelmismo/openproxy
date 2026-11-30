@@ -162,7 +162,7 @@ async fn execute_race_worker(mut req: PipelineRequest, ctx: RaceContext) {
         }
 
         if let Some(e) = &result.error {
-            *ctx.last_err.lock() = Some(e.clone_for_result());
+            *ctx.last_err.lock() = Some(e.clone());
             ctx.failed_targets
                 .lock()
                 .insert(TargetExecutionId::from_target(&target.target));

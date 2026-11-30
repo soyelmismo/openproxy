@@ -5,6 +5,31 @@ use super::{DiscoveredAccount, home_dir};
 /// `Some` si el token file del agy-cli existe, se parsea y trae `access_token`.
 /// Cualquier fallo (ausente, permisos, JSON inválido, sin access_token) → `None` con un `warn`
 /// log; el caller decide.
+fn build_antigravity_account(
+    access_token: String,
+    refresh_token: Option<String>,
+    email: Option<String>,
+    label_prefix: &str,
+    fallback_label: &str,
+    source_path: std::path::PathBuf,
+    expires_at: Option<String>,
+) -> DiscoveredAccount {
+    let label = match email.as_deref() {
+        Some(e) => format!("{label_prefix}@{e}"),
+        None => fallback_label.to_string(),
+    };
+    DiscoveredAccount {
+        provider_id: "antigravity".to_string(),
+        label,
+        access_token,
+        refresh_token,
+        email,
+        source_path,
+        oauth_provider_specific: None,
+        expires_at,
+    }
+}
+
 pub fn scan_antigravity_cli() -> Option<DiscoveredAccount> {
     let path = home_dir()?
         .join(".gemini")
@@ -46,21 +71,15 @@ pub fn scan_antigravity_cli() -> Option<DiscoveredAccount> {
         .and_then(|e| e.as_str())
         .map(str::to_string);
 
-    let label = match email.as_deref() {
-        Some(e) => format!("antigravity-cli@{e}"),
-        None => "antigravity-cli".to_string(),
-    };
-
-    Some(DiscoveredAccount {
-        provider_id: "antigravity".to_string(),
-        label,
+    Some(build_antigravity_account(
         access_token,
         refresh_token,
         email,
-        source_path: path,
-        oauth_provider_specific: None,
+        "antigravity-cli",
+        "antigravity-cli",
+        path,
         expires_at,
-    })
+    ))
 }
 
 /// Escanea `~/.gemini/oauth_creds.json`, sincronizado por Antigravity-Manager y la
@@ -105,7 +124,7 @@ pub fn scan_antigravity_oauth_creds() -> Option<DiscoveredAccount> {
     // fallback: claims del JWT id_token
     if email.is_none()
         && let Some(id_tok) = v.get("id_token").and_then(|s| s.as_str())
-        && let Some(claims) = crate::oauth::decode_jwt_payload(id_tok)
+        && let Some(claims) = openproxy_adapters::jwt::payload_json(id_tok)
     {
         email = claims
             .get("email")
@@ -113,11 +132,6 @@ pub fn scan_antigravity_oauth_creds() -> Option<DiscoveredAccount> {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
     }
-
-    let label = match email.as_deref() {
-        Some(e) => format!("antigravity@{e}"),
-        None => "antigravity-oauth".to_string(),
-    };
 
     let expires_at = v
         .get("expiry_date")
@@ -127,16 +141,15 @@ pub fn scan_antigravity_oauth_creds() -> Option<DiscoveredAccount> {
                 .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         });
 
-    Some(DiscoveredAccount {
-        provider_id: "antigravity".to_string(),
-        label,
+    Some(build_antigravity_account(
         access_token,
         refresh_token,
         email,
-        source_path: path,
-        oauth_provider_specific: None,
+        "antigravity",
+        "antigravity-oauth",
+        path,
         expires_at,
-    })
+    ))
 }
 
 #[derive(Debug, Clone, Default)]

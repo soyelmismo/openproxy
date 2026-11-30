@@ -130,7 +130,7 @@ impl StreamingState {
     pub(crate) async fn run_stream_loop(
         &mut self,
         ctx: &StreamContext<'_>,
-        dispatcher: &crate::upstream_dispatcher::UpstreamDispatcher,
+        dispatcher: &crate::dispatcher::UpstreamDispatcher,
         stream: &mut openproxy_adapters::upstream::UpstreamBodyStream,
     ) -> Result<ChunkResult, CoreError> {
         let sse_parser = std::mem::replace(&mut self.sse_parser, crate::sse::SseParser::new(0));
@@ -172,8 +172,8 @@ impl StreamingState {
     pub(crate) fn make_failure_context<'c>(
         &'c mut self,
         ctx: &'c StreamContext<'_>,
-    ) -> crate::upstream_dispatcher::StreamFailureContext<'c> {
-        crate::upstream_dispatcher::StreamFailureContext {
+    ) -> crate::dispatcher::StreamFailureContext<'c> {
+        crate::dispatcher::StreamFailureContext {
             proxy_url: ctx.proxy_url.clone(),
             proxy_status: ctx.proxy_status.clone(),
             req: ctx.req.to_owned(),

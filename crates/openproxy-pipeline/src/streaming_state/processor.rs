@@ -5,7 +5,7 @@ use openproxy_types::error::CoreError;
 
 pub(crate) struct ChunkProcessor<'a> {
     pub state: &'a mut StreamingState,
-    pub dispatcher: &'a crate::upstream_dispatcher::UpstreamDispatcher,
+    pub dispatcher: &'a crate::dispatcher::UpstreamDispatcher,
 }
 
 impl ChunkInterceptor for ChunkProcessor<'_> {

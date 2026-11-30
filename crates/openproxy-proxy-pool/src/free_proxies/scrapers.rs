@@ -218,7 +218,7 @@ struct ProtocolProxyItem {
     country_code: Option<String>,
 }
 
-async fn fetch_protocol_proxies(
+pub async fn fetch_protocol_proxies(
     url: &str,
     source: &str,
     label: &str,
@@ -240,10 +240,6 @@ async fn fetch_protocol_proxies(
         })
         .collect();
     Ok(list)
-}
-
-pub async fn sync_proxyscrape_cdn(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
-    fetch_protocol_proxies(url, "proxyscrape_cdn", "ProxyScrape CDN").await
 }
 
 pub(super) async fn sync_public_proxy_text(
@@ -346,10 +342,6 @@ pub async fn sync_geonode(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> 
         .take(MAX_PROXIES_PER_SOURCE)
         .collect();
     Ok(list)
-}
-
-pub async fn sync_clearproxy(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
-    fetch_protocol_proxies(url, "clearproxy", "ClearProxy").await
 }
 
 #[derive(serde::Deserialize)]

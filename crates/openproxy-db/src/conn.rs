@@ -460,6 +460,52 @@ impl DbPool {
         .map_err(|e| CoreError::Internal(format!("spawn_write join error: {e}")))?
     }
 
+    /// Execute a read-only closure on the blocking pool, acquiring a reader lock
+    /// with a bounded `timeout` via [`Self::try_reader_for`].
+    pub async fn spawn_read_with_timeout<T, F>(
+        self: &Arc<Self>,
+        timeout: std::time::Duration,
+        op: &'static str,
+        f: F,
+    ) -> openproxy_types::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> openproxy_types::Result<T> + Send + 'static,
+    {
+        let pool = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let guard = pool.try_reader_for(timeout).ok_or_else(|| {
+                CoreError::Internal(format!("{op}: timed out waiting for db reader lock"))
+            })?;
+            f(&guard)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("{op} join error: {e}")))?
+    }
+
+    /// Execute a write closure on the blocking pool, acquiring the writer lock
+    /// with a bounded `timeout` via [`Self::try_writer_for`].
+    pub async fn spawn_write_with_timeout<T, F>(
+        self: &Arc<Self>,
+        timeout: std::time::Duration,
+        op: &'static str,
+        f: F,
+    ) -> openproxy_types::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> openproxy_types::Result<T> + Send + 'static,
+    {
+        let pool = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = pool.try_writer_for(timeout).ok_or_else(|| {
+                CoreError::Internal(format!("{op}: timed out waiting for db writer lock"))
+            })?;
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("{op} join error: {e}")))?
+    }
+
     /// Number of reader handles in the pool.
     pub fn reader_count(&self) -> usize {
         self.readers.len()

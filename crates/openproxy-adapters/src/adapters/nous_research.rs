@@ -107,22 +107,14 @@ fn nous_sticky_key(oauth_token: Option<&str>, account_label: Option<&str>) -> Op
         .or_else(|| account_label.map(|l| l.to_string()))
 }
 
-/// Extracts a named claim from an unverified JWT payload.
-///
-/// Signature verification is the upstream TLS/auth layer's job; here we only need
-/// the attribution claims. Returns `None` for non-JWT or malformed tokens.
-pub fn jwt_claim_named(token: &str, claim: &str) -> Option<String> {
-    crate::jwt::claim_str(token, claim)
-}
-
 /// The Portal's user id for an OAuth token: `sub`, falling back to `email`.
 pub fn jwt_user(token: &str) -> Option<String> {
-    jwt_claim_named(token, "sub").or_else(|| jwt_claim_named(token, "email"))
+    crate::jwt::claim_str(token, "sub").or_else(|| crate::jwt::claim_str(token, "email"))
 }
 
 /// Convenience alias for the email claim, used to label OAuth accounts.
 pub fn jwt_email(token: &str) -> Option<String> {
-    jwt_claim_named(token, "email")
+    crate::jwt::claim_str(token, "email")
 }
 
 /// Deterministic stand-in identity for API-key accounts.
@@ -171,7 +163,7 @@ mod tests {
     fn jwt_sub_is_extracted_as_user_tag() {
         let token = make_jwt(&serde_json::json!({"sub": "cmot8lfvz0000jb065nisf0t1"}));
         assert_eq!(
-            jwt_claim_named(&token, "sub").as_deref(),
+            crate::jwt::claim_str(&token, "sub").as_deref(),
             Some("cmot8lfvz0000jb065nisf0t1")
         );
         let tag = nous_user_tag(Some(&token), "", Some("hermes"));
@@ -215,8 +207,8 @@ mod tests {
 
     #[test]
     fn malformed_token_yields_no_claim() {
-        assert_eq!(jwt_claim_named("not-a-jwt", "sub"), None);
-        assert_eq!(jwt_claim_named("", "sub"), None);
+        assert_eq!(crate::jwt::claim_str("not-a-jwt", "sub"), None);
+        assert_eq!(crate::jwt::claim_str("", "sub"), None);
         assert_eq!(jwt_user("not-a-jwt"), None);
     }
 

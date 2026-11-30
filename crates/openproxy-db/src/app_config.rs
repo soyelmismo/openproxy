@@ -50,7 +50,7 @@ pub const PII_REDACT_LOGS_KEY: &str = "pii_redact_logs";
 pub const PII_ENTITIES_KEY: &str = "pii_entities";
 
 /// Default value for `idle_chunk_retryable` (false = current behavior).
-pub const IDLE_CHUNK_RETRYABLE_DEFAULT: bool = openproxy_types::IDLE_CHUNK_RETRYABLE_DEFAULT;
+pub use openproxy_types::IDLE_CHUNK_RETRYABLE_DEFAULT;
 
 /// Key under which the per-key concurrent-request cap is stored.
 pub const MAX_CONCURRENT_PER_KEY_KEY: &str = "max_concurrent_per_key";
@@ -77,19 +77,23 @@ fn parse_config_json<T: serde::de::DeserializeOwned>(raw: &str, key: &str) -> Op
     }
 }
 
+fn load_raw_config_value(conn: &Connection, key: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM app_config WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(crate::error::map_db_error_ctx(format!(
+        "query app_config {key}"
+    )))
+}
+
 fn load_config_val<T: serde::de::DeserializeOwned>(
     conn: &Connection,
     key: &str,
 ) -> Result<Option<T>> {
-    let raw_opt: Option<String> = conn
-        .query_row(
-            "SELECT value FROM app_config WHERE key = ?1",
-            params![key],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(crate::error::map_db_error_ctx("query load_config_val"))?;
-
+    let raw_opt = load_raw_config_value(conn, key)?;
     Ok(raw_opt.and_then(|raw| parse_config_json(&raw, key)))
 }
 
@@ -238,64 +242,41 @@ pub fn save_pii_config_to_db(conn: &Connection, cfg: &PiiConfig, now_unix_secs: 
 }
 
 pub fn load_proxy_test_url(conn: &Connection) -> Result<String> {
-    let raw_opt: Option<String> = conn
-        .query_row(
-            "SELECT value FROM app_config WHERE key = ?1",
-            params![PROXY_TEST_URL_KEY],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(crate::error::map_db_error)?;
-
-    match raw_opt {
+    match load_raw_config_value(conn, PROXY_TEST_URL_KEY)? {
         Some(raw) => Ok(serde_json::from_str::<String>(&raw).unwrap_or(raw)),
         None => Ok(PROXY_TEST_URL_DEFAULT.to_string()),
     }
 }
 
 pub fn save_proxy_test_url(conn: &Connection, url: &str) -> Result<()> {
-    let raw = serde_json::to_string(url).map_err(crate::error::map_db_error)?;
     let now = chrono::Utc::now().timestamp();
-    conn.execute(
-        "INSERT INTO app_config (key, value, updated_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = ?3",
-        params![PROXY_TEST_URL_KEY, raw, now],
-    )
-    .map_err(crate::error::map_db_error)?;
-    Ok(())
+    save_config_val(conn, PROXY_TEST_URL_KEY, &url, now)
 }
+
+/// Key under which the `notifications_enabled` flag is stored.
+pub const NOTIFICATIONS_ENABLED_KEY: &str = "notifications_enabled";
 
 /// Default value for notifications_enabled flag.
 pub const NOTIFICATIONS_ENABLED_DEFAULT: bool = true;
 
 /// Load notifications_enabled flag. Defaults to true when the row is absent.
 pub fn load_notifications_enabled_from_db(conn: &Connection) -> Result<Option<bool>> {
-    let raw_opt: Option<String> = conn
-        .query_row(
-            "SELECT value FROM app_config WHERE key = 'notifications_enabled'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(crate::error::map_db_error)?;
-
-    match raw_opt {
-        Some(raw) => Ok(Some(serde_json::from_str::<bool>(&raw).unwrap_or(true))),
-        None => Ok(Some(true)),
+    match load_raw_config_value(conn, NOTIFICATIONS_ENABLED_KEY)? {
+        Some(raw) => Ok(Some(
+            serde_json::from_str::<bool>(&raw).unwrap_or(NOTIFICATIONS_ENABLED_DEFAULT),
+        )),
+        None => Ok(Some(NOTIFICATIONS_ENABLED_DEFAULT)),
     }
 }
 
 /// Save notifications_enabled flag.
-pub fn save_notifications_enabled_to_db(conn: &Connection, value: bool, _now: i64) -> Result<()> {
-    let raw = serde_json::to_string(&value).map_err(crate::error::map_db_error)?;
-    let now = chrono::Utc::now().timestamp();
-    conn.execute(
-        "INSERT INTO app_config (key, value, updated_at) VALUES ('notifications_enabled', ?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = ?1, updated_at = ?2",
-        params![raw, now],
-    )
-    .map_err(crate::error::map_db_error)?;
-    Ok(())
+pub fn save_notifications_enabled_to_db(conn: &Connection, value: bool, now: i64) -> Result<()> {
+    let updated_at = if now > 0 {
+        now
+    } else {
+        chrono::Utc::now().timestamp()
+    };
+    save_config_val(conn, NOTIFICATIONS_ENABLED_KEY, &value, updated_at)
 }
 
 #[cfg(test)]

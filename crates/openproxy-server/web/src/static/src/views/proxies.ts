@@ -21,20 +21,7 @@ import { t } from "../i18n/index.js";
 import { showConfirm } from "../lib/show-confirm.js";
 import { showToast } from "../components/toast.js";
 import { renderDataGrid, type GridColumn } from "../components/data-grid.js";
-
-interface FreeProxyRow {
-  id: string;
-  source: string;
-  host: string;
-  port: number;
-  type: string;
-  country_code: string | null;
-  status: string;
-  latency_ms: number | null;
-  last_validated: string | null;
-  created_at: string;
-  updated_at: string;
-}
+import type { FreeProxy } from "../lib/types/api.js";
 
 let filterSearch = "";
 let filterSource = "";
@@ -112,7 +99,7 @@ async function triggerSync(): Promise<void> {
   }
 }
 
-async function onBulkDeleteProxies(picked: FreeProxyRow[]): Promise<void> {
+async function onBulkDeleteProxies(picked: FreeProxy[]): Promise<void> {
   if (picked.length === 0) return;
   if (!(await showConfirm({
     title: t("proxies.bulk.delete_confirm_title", { n: picked.length }),
@@ -264,7 +251,7 @@ function renderFilterBar(search: string, protocol: string, source: string, statu
   `;
 }
 
-function formatProxyStatus(p: FreeProxyRow) {
+function formatProxyStatus(p: FreeProxy) {
   const isAlive = p.status === "alive";
   const isDead = p.status === "dead";
   const statusLabel = isAlive
@@ -274,7 +261,7 @@ function formatProxyStatus(p: FreeProxyRow) {
   return { statusLabel, dotClass };
 }
 
-function renderProxiesList(proxies: FreeProxyRow[], error: string | null, page: number, hasPrevPage: boolean, hasNextPage: boolean): TemplateResult {
+function renderProxiesList(proxies: FreeProxy[], error: string | null, page: number, hasPrevPage: boolean, hasNextPage: boolean): TemplateResult {
   if (error) {
     return html`<div class="banner banner-error">${error}</div>`;
   }
@@ -282,7 +269,7 @@ function renderProxiesList(proxies: FreeProxyRow[], error: string | null, page: 
     return html`<p class="empty">${t("common.empty")}</p>`;
   }
 
-  const columns: GridColumn<FreeProxyRow>[] = [
+  const columns: GridColumn<FreeProxy>[] = [
     {
       key: "host",
       label: t("proxies.table.col_host"),
@@ -349,7 +336,7 @@ function renderProxiesList(proxies: FreeProxyRow[], error: string | null, page: 
   ];
 
   return html`
-    ${renderDataGrid<FreeProxyRow>({
+    ${renderDataGrid<FreeProxy>({
       id: "proxies-grid",
       className: "proxies-table",
       columns,
@@ -403,7 +390,7 @@ function renderProxiesList(proxies: FreeProxyRow[], error: string | null, page: 
 }
 
 function renderProxies(): TemplateResult {
-  const proxies = (state.proxies as FreeProxyRow[]) || [];
+  const proxies = (state.proxies as FreeProxy[]) || [];
   const summary = state.proxySummary || {
     total: 0,
     alive: 0,

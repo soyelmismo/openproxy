@@ -54,11 +54,6 @@ impl OAuthProviderRegistry {
         guard.insert(name.to_string(), provider);
     }
 
-    /// [`Self::register_arc`] for a boxed provider.
-    pub fn register(&self, provider: OAuthProviderEnum) {
-        self.register_arc(provider);
-    }
-
     /// Provider registered under `name`, if any.
     pub fn get(&self, name: &str) -> Option<OAuthProviderEnum> {
         let guard = self.inner.lock();

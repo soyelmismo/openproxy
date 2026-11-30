@@ -259,7 +259,7 @@ where
     // Take the key's turn before resolving or dispatching: a second concurrent
     // image request for the same prepaid key must read its balance only after
     // this request's debit is persisted.
-    let mut credit = UnaryCreditLease::admit(deps.db_pool, cfg.api_key_id).await?;
+    let credit = UnaryCreditLease::admit(deps.db_pool, cfg.api_key_id).await?;
 
     let routing_plan = crate::routing::resolve_routing(deps.db_pool, cfg.model_name).await?;
 
@@ -273,59 +273,34 @@ where
     .await?;
 
     let request_id = RequestId::new();
-    let mut last_error = None;
-    let mut attempt = 0;
+    let mut runner = crate::unary::UnaryTargetRunner::from_targets(deps, targets, started, credit);
 
-    for target in &targets {
-        attempt += 1;
-        let trace_id = format!("{request_id}:{attempt}");
-        let has_alternatives = targets
+    while let Some(next) = runner
+        .next_authorized(
+            |_| UnaryCharge::Image {
+                images: cfg.requested_images,
+            },
+            |_| None,
+        )
+        .await
+    {
+        let target = &next.target;
+        let trace_id = format!("{request_id}:{}", next.attempt);
+        let has_alternatives = runner
+            .targets()
             .iter()
-            .skip(attempt)
+            .skip(next.attempt)
             .any(|t| t.provider.as_str() != "horde");
-
-        crate::guarded_unary_target!(check_async: deps.db_pool, deps.circuit_breaker, target);
-
-        let bound = match credit
-            .authorize_dispatch(
-                deps.db_pool,
-                target,
-                UnaryCharge::Image {
-                    images: cfg.requested_images,
-                },
-                None,
-            )
-            .await
-        {
-            Ok(bound) => bound,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
-            }
-        };
 
         openproxy_types::emit_stage_event!(
             request_id: request_id,
             trace_id: trace_id,
             stage: "attempt_started",
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            elapsed_ms: runner.started().elapsed().as_millis() as u64,
             provider_id: target.provider.as_str(),
             upstream_model_id: target.upstream_model.clone(),
             endpoint_kind: EndpointKind::Image,
         );
-
-        let Some(adapter) = deps
-            .adapters
-            .iter()
-            .find(|a| a.id() == &target.provider)
-            .cloned()
-        else {
-            last_error = Some(CoreError::Internal(format!(
-                "no adapter registered for provider '{}'",
-                target.provider
-            )));
-            continue;
-        };
 
         let api_key = match resolve_api_key_async(
             deps.db_pool,
@@ -337,15 +312,15 @@ where
         {
             Ok(k) => k,
             Err(e) => {
-                last_error = Some(e);
+                runner.record_error(e);
                 continue;
             }
         };
 
-        let effective_upstream_model = effective_horde_model(&targets, target);
+        let effective_upstream_model = effective_horde_model(runner.targets(), target);
 
         let (response, upstream_url) = match dispatch_target(ImageDispatchTarget {
-            adapter: adapter.clone(),
+            adapter: next.adapter.clone(),
             api_key: api_key.clone(),
             target: target.clone(),
             effective_upstream_model,
@@ -361,7 +336,7 @@ where
                     request_id: request_id,
                     trace_id: trace_id,
                     stage: "failed",
-                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    elapsed_ms: runner.started().elapsed().as_millis() as u64,
                     provider_id: target.provider.as_str(),
                     upstream_model_id: target.upstream_model.clone(),
                     status_code: 503,
@@ -374,7 +349,7 @@ where
                     target.provider,
                     sanitized
                 );
-                last_error = Some(e);
+                runner.record_error(e);
                 continue;
             }
         };
@@ -382,7 +357,7 @@ where
         let attempt_ctx = ImageAttemptContext {
             request_id,
             trace_id: &trace_id,
-            started,
+            started: runner.started(),
             target,
             circuit_breaker: deps.circuit_breaker,
             log_prefix: cfg.log_prefix,
@@ -390,7 +365,7 @@ where
         };
         let horde_args = HordePollArgs {
             upstream_client: deps.upstream_client,
-            adapter: &adapter,
+            adapter: &next.adapter,
             api_key: &api_key,
             response_format: cfg.response_format,
             has_alternatives,
@@ -399,15 +374,15 @@ where
             match collect_and_parse_image_response(response, &attempt_ctx, horde_args).await {
                 Ok(res) => res,
                 Err(err) => {
-                    last_error = Some(err);
+                    runner.record_error(err);
                     continue;
                 }
             };
 
-        let total_ms = started.elapsed().as_millis() as u64;
+        let total_ms = runner.started().elapsed().as_millis() as u64;
         let (request_body_json, response_body_json) = record_bodies(&parsed_response);
         settle_image_usage(
-            &mut credit,
+            &mut runner.credit,
             deps.db_pool,
             &parsed_response,
             SettleImageUsageArgs {
@@ -419,17 +394,18 @@ where
                 requested_images: cfg.requested_images,
                 request_body_json,
                 response_body_json,
-                bound: bound.as_ref(),
+                bound: next.bound.as_ref(),
             },
         )
         .await?;
 
         tracing::info!(
-            "{} succeeded after {attempt} attempts, url={upstream_url}",
-            cfg.success_label
+            "{} succeeded after {} attempts, url={upstream_url}",
+            cfg.success_label,
+            next.attempt
         );
         return Ok(parsed_response);
     }
 
-    Err(last_error.unwrap_or_else(|| CoreError::Internal("No valid targets found".into())))
+    Err(runner.into_error())
 }

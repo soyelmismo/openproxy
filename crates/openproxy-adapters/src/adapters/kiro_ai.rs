@@ -155,7 +155,7 @@ async fn try_fetch_models_from_endpoint(
     endpoint: &str,
 ) -> Option<Vec<DiscoveredModel>> {
     let mut req = UpstreamRequest::get_json(endpoint);
-    if let Ok(v) = crate::antigravity_headers::build_bearer_header(api_key) {
+    if let Ok(v) = crate::upstream::bearer_header_value(api_key) {
         req.headers.insert(http::header::AUTHORIZATION, v);
     }
 
@@ -424,7 +424,7 @@ async fn discover_kiro_profile_arn(
 ) -> Option<String> {
     let url = format!("{base_url}/");
     let mut req = UpstreamRequest::post_json(&url, bytes::Bytes::from(r#"{"maxResults":10}"#));
-    if let Ok(v) = crate::antigravity_headers::build_bearer_header(access_token) {
+    if let Ok(v) = crate::upstream::bearer_header_value(access_token) {
         req.headers.insert(http::header::AUTHORIZATION, v);
     }
     req.headers.insert(
@@ -487,7 +487,7 @@ fn build_kiro_usage_limits_request(
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("application/x-amz-json-1.0"),
     );
-    if let Ok(v) = crate::antigravity_headers::build_bearer_header(access_token) {
+    if let Ok(v) = crate::upstream::bearer_header_value(access_token) {
         req.headers.insert(http::header::AUTHORIZATION, v);
     }
     req.headers.insert(

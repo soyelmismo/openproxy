@@ -187,7 +187,7 @@ pub async fn execute_transcribe(
     // same prepaid key must read its balance only after this request's debit is
     // persisted; without the lease both would dispatch against one balance
     // (see `UnaryCreditLease`). Free keys get a no-op lease.
-    let mut credit = UnaryCreditLease::admit(db_pool, api_key_id).await?;
+    let credit = UnaryCreditLease::admit(db_pool, api_key_id).await?;
 
     // STT bills per hour of audio, so the duration is the request's price
     // driver — and it must be known *before* dispatch. Probing afterwards (as
@@ -196,8 +196,14 @@ pub async fn execute_transcribe(
     // the usage row.
     let audio_ms = crate::audio_duration::probe_duration_ms(&parsed_body.file_bytes);
 
+    let deps = crate::unary::UnaryDeps {
+        db_pool,
+        adapters,
+        upstream_client,
+        circuit_breaker,
+        master_key,
+    };
     let routing_plan = routing::resolve_routing(db_pool, &parsed_body.model_name).await?;
-
     let targets = crate::unary::resolve_unary_targets_async(
         db_pool,
         routing_plan,
@@ -208,66 +214,31 @@ pub async fn execute_transcribe(
     )
     .await?;
 
-    let mut last_error = None;
-    let mut attempt = 0;
-
-    for target in targets {
-        attempt += 1;
-
-        crate::guarded_unary_target!(check_async: db_pool, circuit_breaker, target);
-
-        let Some(adapter) = adapters
-            .iter()
-            .find(|a| a.id() == &target.provider)
-            .cloned()
-        else {
-            last_error = Some(CoreError::Internal(format!(
-                "no adapter registered for provider '{}'",
-                target.provider
-            )));
-            continue;
-        };
-
-        // Price the request before the audio leaves the proxy. For a prepaid
-        // key an unreadable container or an unpaid balance is refused here,
-        // while nothing has been sent upstream.
-        let bound = match credit
-            .authorize_dispatch(
-                db_pool,
-                &target,
-                UnaryCharge::Audio {
-                    duration_ms: audio_ms,
-                },
-                None,
-            )
-            .await
-        {
-            Ok(bound) => bound,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
-            }
-        };
-
+    let mut runner = crate::unary::UnaryTargetRunner::from_targets(deps, targets, started, credit);
+    while let Some(next) = runner
+        .next_authorized(
+            |_| UnaryCharge::Audio {
+                duration_ms: audio_ms,
+            },
+            |_| None,
+        )
+        .await
+    {
         match dispatch_single_transcribe(
             db_pool,
             upstream_client,
             circuit_breaker,
             master_key,
-            adapter,
-            &target,
+            next.adapter,
+            &next.target,
             &parsed_body,
         )
         .await
         {
             Ok(resp) => {
-                let total_ms = started.elapsed().as_millis() as u64;
-                // The duration probed before dispatch is this row's billable
-                // quantity (and the bound admission priced). A `None` here is
-                // a free-key request with an unreadable container: it still
-                // dispatches, and its row records no duration.
+                let total_ms = runner.started().elapsed().as_millis() as u64;
                 let mut args = UnaryUsageArgs::from_target(
-                    &target,
+                    &next.target,
                     EndpointKind::Audio,
                     resp.status_code,
                     total_ms,
@@ -276,20 +247,17 @@ pub async fn execute_transcribe(
                 if let Some(ms) = audio_ms {
                     args = args.with_audio_ms(Some(ms));
                 }
-                // The debit rides on this row, so the lane is released only
-                // once it is persisted; a failure is surfaced, not dropped.
-                credit.settle_quoted(db_pool, &args, bound.as_ref()).await?;
-
-                tracing::info!("Audio request succeeded after {} attempts", attempt);
+                runner
+                    .credit
+                    .settle_quoted(db_pool, &args, next.bound.as_ref())
+                    .await?;
+                tracing::info!("Audio request succeeded after {} attempts", next.attempt);
                 return Ok(resp);
             }
-            Err(e) => {
-                last_error = Some(e);
-            }
+            Err(e) => runner.record_error(e),
         }
     }
-
-    Err(last_error.unwrap_or_else(|| CoreError::Internal("No valid targets found".into())))
+    Err(runner.into_error())
 }
 
 async fn dispatch_single_speech(
@@ -370,69 +338,51 @@ pub async fn execute_speech(
     req: SpeechRequest,
     api_key_id: Option<ApiKeyId>,
 ) -> Result<AudioSpeechResponse> {
-    let started = Instant::now();
-    let mut credit = UnaryCreditLease::admit(db_pool, api_key_id).await?;
-    let routing_plan = routing::resolve_routing(db_pool, &req.model).await?;
-
-    let targets = crate::unary::resolve_unary_targets_async(
+    let deps = crate::unary::UnaryDeps {
         db_pool,
-        routing_plan,
-        &req.model,
-        openproxy_types::EndpointKind::Audio,
-        api_key_id,
-        started,
+        adapters,
+        upstream_client,
+        circuit_breaker,
+        master_key,
+    };
+    let estimated_ms = ((req.input.chars().count() as u64).saturating_mul(1_000) / 15).max(1_000);
+    let estimated_ms_u32 = u32::try_from(estimated_ms).unwrap_or(u32::MAX);
+    let mut runner = crate::unary::UnaryTargetRunner::admit_and_resolve(
+        deps,
+        crate::unary::UnaryRunConfig {
+            model_name: &req.model,
+            fallback_model_label: &req.model,
+            endpoint_kind: openproxy_types::EndpointKind::Audio,
+            api_key_id,
+        },
     )
     .await?;
 
-    let mut last_error = None;
-    let mut attempt = 0;
-
-    for target in targets {
-        attempt += 1;
-
-        crate::guarded_unary_target!(check_async: db_pool, circuit_breaker, target);
-
-        let Some(adapter) = adapters
-            .iter()
-            .find(|a| a.id() == &target.provider)
-            .cloned()
-        else {
-            last_error = Some(CoreError::Internal(format!(
-                "no adapter registered for provider '{}'",
-                target.provider
-            )));
-            continue;
-        };
-
-        let estimated_ms =
-            ((req.input.chars().count() as u64).saturating_mul(1_000) / 15).max(1_000);
-        let bound = credit
-            .authorize_dispatch(
-                db_pool,
-                &target,
-                crate::unary::UnaryCharge::Audio {
-                    duration_ms: Some(u32::try_from(estimated_ms).unwrap_or(u32::MAX)),
-                },
-                None,
-            )
-            .await?;
-
+    while let Some(next) = runner
+        .next_authorized(
+            |_| crate::unary::UnaryCharge::Audio {
+                duration_ms: Some(estimated_ms_u32),
+            },
+            |_| None,
+        )
+        .await
+    {
         match dispatch_single_speech(
             db_pool,
             upstream_client,
             circuit_breaker,
             master_key,
-            adapter,
-            &target,
+            next.adapter,
+            &next.target,
             &req,
         )
         .await
         {
             Ok(resp) => {
-                let total_ms = started.elapsed().as_millis() as u64;
+                let total_ms = runner.started().elapsed().as_millis() as u64;
                 let audio_ms = crate::audio_duration::probe_duration_ms(&resp.body_bytes);
                 let mut args = UnaryUsageArgs::from_target(
-                    &target,
+                    &next.target,
                     EndpointKind::Audio,
                     resp.status_code,
                     total_ms,
@@ -441,18 +391,17 @@ pub async fn execute_speech(
                 if let Some(ms) = audio_ms {
                     args = args.with_audio_ms(Some(ms));
                 }
-                credit.settle_quoted(db_pool, &args, bound.as_ref()).await?;
-
-                tracing::info!("Speech request succeeded after {} attempts", attempt);
+                runner
+                    .credit
+                    .settle_quoted(db_pool, &args, next.bound.as_ref())
+                    .await?;
+                tracing::info!("Speech request succeeded after {} attempts", next.attempt);
                 return Ok(resp);
             }
-            Err(e) => {
-                last_error = Some(e);
-            }
+            Err(e) => runner.record_error(e),
         }
     }
-
-    Err(last_error.unwrap_or_else(|| CoreError::Internal("No valid targets found".into())))
+    Err(runner.into_error())
 }
 
 /// Generate a clean synthetic 16kHz 16-bit mono PCM WAV buffer of a spoken "hello"

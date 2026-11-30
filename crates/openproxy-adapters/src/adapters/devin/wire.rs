@@ -91,70 +91,13 @@ pub fn device_fingerprint(seed: &str) -> String {
 // gzip container handling
 // ---------------------------------------------------------------------------
 
-const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
-const GZIP_CM_DEFLATE: u8 = 8;
-const GZIP_FHCRC: u8 = 0x02;
-const GZIP_FEXTRA: u8 = 0x04;
-const GZIP_FNAME: u8 = 0x08;
-const GZIP_FCOMMENT: u8 = 0x10;
-const GZIP_FIXED_HEADER_LEN: usize = 10;
-
 /// Decompress a gzip container: validate the header, skip optional fields and
 /// raw-inflate the body. The trailing CRC32+ISIZE trailer is left unread —
 /// `decompress_to_vec_with_limit` stops at the deflate stream end.
 pub fn gunzip(input: &[u8]) -> Result<Vec<u8>, DevinWireError> {
-    if input.len() < GZIP_FIXED_HEADER_LEN {
-        return Err(DevinWireError::Gzip("truncated header".into()));
-    }
-    if input[0..2] != GZIP_MAGIC {
-        return Err(DevinWireError::Gzip("bad magic".into()));
-    }
-    if input[2] != GZIP_CM_DEFLATE {
-        return Err(DevinWireError::Gzip(format!(
-            "unsupported compression method {}",
-            input[2]
-        )));
-    }
-    let flags = input[3];
-    if flags & 0xe0 != 0 {
-        return Err(DevinWireError::Gzip(format!(
-            "reserved FLG bits set: {flags:#04x}"
-        )));
-    }
-
-    let mut pos = GZIP_FIXED_HEADER_LEN;
-    if flags & GZIP_FEXTRA != 0 {
-        let Some(extra_len_bytes) = input.get(pos..pos + 2) else {
-            return Err(DevinWireError::Gzip("truncated FEXTRA length".into()));
-        };
-        let Ok(extra_len_bytes) = <[u8; 2]>::try_from(extra_len_bytes) else {
-            return Err(DevinWireError::Gzip("truncated FEXTRA length".into()));
-        };
-        let extra_len = usize::from(u16::from_le_bytes(extra_len_bytes));
-        pos = pos
-            .checked_add(2)
-            .and_then(|p| p.checked_add(extra_len))
-            .ok_or_else(|| DevinWireError::Gzip("FEXTRA length overflow".into()))?;
-    }
-    for flag in [GZIP_FNAME, GZIP_FCOMMENT] {
-        if flags & flag != 0 {
-            let Some(tail) = input.get(pos..) else {
-                return Err(DevinWireError::Gzip("truncated name/comment".into()));
-            };
-            let Some(nul) = tail.iter().position(|b| *b == 0) else {
-                return Err(DevinWireError::Gzip("unterminated name/comment".into()));
-            };
-            pos += nul + 1;
-        }
-    }
-    if flags & GZIP_FHCRC != 0 {
-        pos = pos
-            .checked_add(2)
-            .ok_or_else(|| DevinWireError::Gzip("header overflow".into()))?;
-    }
-    if pos > input.len() {
-        return Err(DevinWireError::Gzip("header exceeds input".into()));
-    }
+    let pos = crate::upstream::compression::compression_gzip::gzip_body_offset(input)
+        .map_err(|e| DevinWireError::Gzip(e.to_string()))?
+        .ok_or_else(|| DevinWireError::Gzip("truncated header".into()))?;
 
     miniz_oxide::inflate::decompress_to_vec_with_limit(
         input.get(pos..).unwrap_or(&[]),

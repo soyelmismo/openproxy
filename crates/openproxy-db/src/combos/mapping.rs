@@ -29,21 +29,42 @@ crate::def_table_select!(
 );
 pub(crate) use combo_target_select;
 
+/// Shared `LEFT JOIN (...) mc` subquery computing active model-level cooldowns
+/// across all combo targets sharing a `model_row_id`.
+macro_rules! model_cooldown_join_sql {
+    () => {
+        "LEFT JOIN ( \
+             SELECT ct2.model_row_id, MAX(tc2.cooldown_until) as model_cooldown_until \
+             FROM target_cooldowns tc2 \
+             INNER JOIN combo_targets ct2 ON ct2.id = tc2.combo_target_id \
+             WHERE ct2.model_row_id IS NOT NULL \
+               AND datetime(tc2.cooldown_until) > datetime('now') \
+             GROUP BY ct2.model_row_id \
+         ) mc ON mc.model_row_id = ct.model_row_id"
+    };
+    (with_reason) => {
+        "LEFT JOIN ( \
+             SELECT ct2.model_row_id, MAX(tc2.cooldown_until) as model_cooldown_until, MAX(tc2.reason) as model_cooldown_reason \
+             FROM target_cooldowns tc2 \
+             INNER JOIN combo_targets ct2 ON ct2.id = tc2.combo_target_id \
+             WHERE ct2.model_row_id IS NOT NULL \
+               AND datetime(tc2.cooldown_until) > datetime('now') \
+             GROUP BY ct2.model_row_id \
+         ) mc ON mc.model_row_id = ct.model_row_id"
+    };
+}
+pub(crate) use model_cooldown_join_sql;
+
 crate::def_table_select!(
     combo_target_with_model_select,
-    "combo_targets ct \
-     LEFT JOIN providers p ON p.id = ct.provider_id \
-     LEFT JOIN models m ON m.id = ct.model_row_id \
-     LEFT JOIN combos sc ON sc.id = ct.sub_combo_id \
-     LEFT JOIN target_cooldowns tc ON tc.combo_target_id = ct.id \
-     LEFT JOIN ( \
-         SELECT ct2.model_row_id, MAX(tc2.cooldown_until) as model_cooldown_until, MAX(tc2.reason) as model_cooldown_reason \
-         FROM target_cooldowns tc2 \
-         INNER JOIN combo_targets ct2 ON ct2.id = tc2.combo_target_id \
-         WHERE ct2.model_row_id IS NOT NULL \
-           AND datetime(tc2.cooldown_until) > datetime('now') \
-         GROUP BY ct2.model_row_id \
-     ) mc ON mc.model_row_id = ct.model_row_id",
+    concat!(
+        "combo_targets ct \
+         LEFT JOIN providers p ON p.id = ct.provider_id \
+         LEFT JOIN models m ON m.id = ct.model_row_id \
+         LEFT JOIN combos sc ON sc.id = ct.sub_combo_id \
+         LEFT JOIN target_cooldowns tc ON tc.combo_target_id = ct.id ",
+        model_cooldown_join_sql!(with_reason)
+    ),
     "ct.id, ct.combo_id, ct.provider_id, ct.account_id, ct.model_row_id, \
      ct.sub_combo_id, sc.name as sub_combo_name, \
      COALESCE(m.model_id, ct.upstream_model_id, ''), m.display_name, ct.priority_order, \

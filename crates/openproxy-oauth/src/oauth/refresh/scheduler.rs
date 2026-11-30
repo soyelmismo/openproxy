@@ -13,8 +13,6 @@ use crate::oauth::{
     TokenResponse,
 };
 
-use super::refresh_lead_seconds;
-
 /// Maximum refresh lead time across all providers (900s = 15 min).
 /// Used as the SQL query window; per-provider filtering happens in Rust.
 const MAX_REFRESH_LEAD_SECS: i64 = 900;
@@ -393,22 +391,15 @@ async fn fetch_expiring_oauth_accounts(
 }
 
 fn filter_accounts_due(accounts: Vec<crate::accounts::Account>) -> Vec<crate::accounts::Account> {
-    let now = chrono::Utc::now();
     accounts
         .into_iter()
-        .filter(|a| {
-            let Some(ref expires_at) = a.expires_at else {
-                // No deadline recorded: due by definition, otherwise the row
-                // stays invisible to every refresh path forever.
-                return true;
-            };
-            let Ok(expires_at) = openproxy_types::timestamp::parse_timestamp(expires_at) else {
-                return false;
-            };
-            let expires_at = expires_at.with_timezone(&chrono::Utc);
-            let lead = refresh_lead_seconds(&a.provider_id.0);
-            let threshold = now + chrono::Duration::seconds(lead as i64);
-            expires_at <= threshold
+        .filter(|a| match a.expires_at.as_deref() {
+            // No deadline recorded: due by definition, otherwise the row
+            // stays invisible to every refresh path forever.
+            None => true,
+            Some(ts) => {
+                super::resolve::pipeline_token_needs_refresh(Some(ts), None, &a.provider_id.0)
+            }
         })
         .collect()
 }

@@ -9,7 +9,7 @@ fn test_core_error_clone_and_codes() {
     let cloned = err.clone();
     assert_eq!(err.code(), cloned.code());
     assert_eq!(err.http_status(), cloned.http_status());
-    assert_eq!(err.clone_for_result().code(), "database");
+    assert_eq!(err.code(), "database");
 
     let distinct = [
         CoreError::Auth("x".into()),

@@ -1,6 +1,5 @@
 //! Upstream HTTP fetching, one-shot triggers, and periodic sync scheduler.
 
-use super::backfill::recompute_costs;
 use super::enrich::enrich_models_from_sync;
 use super::provider_map::MODELS_DEV_URL;
 use super::upsert::upsert_models_dev;
@@ -234,7 +233,7 @@ pub async fn run_one_shot(
 
         let repriced = {
             let conn = db_pool.writer();
-            recompute_costs(&conn)?
+            openproxy_db::cost::backfill_usage_pricing(&conn)?
         };
 
         Ok((count, enriched, 0, repriced))

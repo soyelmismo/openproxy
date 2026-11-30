@@ -49,19 +49,23 @@ impl std::fmt::Debug for CreateProviderInput {
     }
 }
 
+fn validate_stream_mode(stream_mode: Option<&str>) -> Result<()> {
+    if let Some(sm) = stream_mode
+        && !matches!(sm, "auto" | "streaming" | "unary")
+    {
+        return Err(CoreError::Validation(format!(
+            "invalid stream_mode '{sm}'; expected 'auto', 'streaming', or 'unary'"
+        )));
+    }
+    Ok(())
+}
+
 impl Validatable for CreateProviderInput {
     fn validate(&self) -> Result<()> {
         validate_base_url(&self.base_url)?;
         AuthType::parse(&self.auth_type).map_err(CoreError::Validation)?;
         ProviderFormat::parse(&self.format).map_err(CoreError::Validation)?;
-        if let Some(ref sm) = self.stream_mode
-            && !matches!(sm.as_str(), "auto" | "streaming" | "unary")
-        {
-            return Err(CoreError::Validation(format!(
-                "invalid stream_mode '{sm}'; expected 'auto', 'streaming', or 'unary'"
-            )));
-        }
-        Ok(())
+        validate_stream_mode(self.stream_mode.as_deref())
     }
 }
 
@@ -69,7 +73,6 @@ impl Validatable for CreateProviderInput {
 /// `auth_type` / `format` or a duplicate id surface as [`CoreError::Validation`].
 pub fn create_provider(conn: &Connection, input: CreateProviderInput) -> Result<ProviderId> {
     input.validate()?;
-    validate_base_url(&input.base_url)?;
     let id = ProviderId::new(input.id);
     let auth = AuthType::parse(&input.auth_type).map_err(CoreError::Validation)?;
     let format = ProviderFormat::parse(&input.format).map_err(CoreError::Validation)?;
@@ -227,14 +230,7 @@ impl Validatable for UpdateProviderInput {
         if let Some(ref fmt) = self.format {
             crate::providers::ProviderFormat::parse(fmt).map_err(CoreError::Validation)?;
         }
-        if let Some(ref sm) = self.stream_mode
-            && !matches!(sm.as_str(), "auto" | "streaming" | "unary")
-        {
-            return Err(CoreError::Validation(format!(
-                "invalid stream_mode '{sm}'; expected 'auto', 'streaming', or 'unary'"
-            )));
-        }
-        Ok(())
+        validate_stream_mode(self.stream_mode.as_deref())
     }
 }
 

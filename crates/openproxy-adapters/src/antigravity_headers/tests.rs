@@ -81,7 +81,7 @@ fn content_headers_preserve_explicit_beta_and_gemini_has_no_default_beta() {
 
 #[test]
 fn bearer_is_sensitive_in_debug_output() {
-    let header = build_bearer_header("private-test-token").unwrap();
+    let header = crate::upstream::bearer_header_value("private-test-token").unwrap();
     assert!(header.is_sensitive());
     assert!(!format!("{header:?}").contains("private-test-token"));
 }
@@ -221,7 +221,7 @@ fn test_dynamic_extra_headers_override() {
 #[test]
 fn build_bearer_header_produces_correct_value() {
     let token = "ya29.test-token-with.dots_and-dashes";
-    let header = build_bearer_header(token).expect("ascii token is valid");
+    let header = crate::upstream::bearer_header_value(token).expect("ascii token is valid");
     assert_eq!(
         header.to_str().unwrap(),
         "Bearer ya29.test-token-with.dots_and-dashes"
@@ -231,7 +231,7 @@ fn build_bearer_header_produces_correct_value() {
 #[test]
 fn build_bearer_header_is_zero_alloc() {
     let token = "tok";
-    let header = build_bearer_header(token).expect("ascii token is valid");
+    let header = crate::upstream::bearer_header_value(token).expect("ascii token is valid");
     let s = header.to_str().unwrap();
     assert_eq!(s.len(), "Bearer ".len() + token.len());
     assert!(s.starts_with("Bearer "));

@@ -11,11 +11,8 @@ import { t } from "../../i18n/index.js";
 import { statusPillClass } from "../../lib/constants.js";
 import type { RecentUsageRow } from "../../lib/types/api.js";
 import type { Snapshot, SavedScroll } from "./types.js";
-import {
-  formatLatency,
-  formatCost,
-  formatTokensInOut,
-} from "./kpis.js";
+import { formatLatency, formatCostAdaptive } from "../../lib/format.js";
+import { formatTokensInOut } from "./kpis.js";
 
 
 /** Activity feed scroll container, captured via `ref` to save/restore scrollTop. */
@@ -53,7 +50,7 @@ function renderActivityRow(r: RecentUsageRow, nowMs: number): TemplateResult {
       <span class="home-activity-status"><span class="status-pill ${cls}">${statusCode} ${age}</span></span>
       <span class="home-activity-latency">${latencyStr}</span>
       <span class="home-activity-tokens">${tokensStr}</span>
-      <span class="home-activity-cost">${formatCost(r.cost_usd)}</span>
+      <span class="home-activity-cost">${formatCostAdaptive(r.cost_usd)}</span>
     </div>
     <div class="home-mobile-card">
       <div class="home-m-line-1">
@@ -64,7 +61,7 @@ function renderActivityRow(r: RecentUsageRow, nowMs: number): TemplateResult {
         <div class="home-m-right">
           <span class="home-activity-tokens">${tokensStr}</span>
           <span class="home-activity-latency">${latencyStr}</span>
-          ${cost > 0 ? html`<span class="home-activity-cost">${formatCost(cost)}</span>` : ""}
+          ${cost > 0 ? html`<span class="home-activity-cost">${formatCostAdaptive(cost)}</span>` : ""}
         </div>
       </div>
       <div class="home-m-line-2">

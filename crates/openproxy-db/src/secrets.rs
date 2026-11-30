@@ -131,18 +131,54 @@ impl MasterKey {
     ///
     /// Output layout: `nonce (12 bytes) || ciphertext_with_tag` (legacy v0;
     /// no AAD). Prefer [`MasterKey::encrypt_ctx`] for new call sites.
-    pub fn encrypt(&self, plaintext: &str) -> Result<Vec<u8>> {
+    fn seal_with_aad(&self, plaintext: &str, aad: &[u8]) -> Result<([u8; NONCE_LEN], Vec<u8>)> {
         let cipher = Aes256Gcm::new_from_slice(&self.current)
             .map_err(|e| CoreError::Internal(format!("key init failed: {e}")))?;
-        let mut nonce_bytes = [0u8; 12];
+        let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce_bytes)
             .map_err(|e| CoreError::Internal(format!("nonce random failed: {e}")))?;
         let nonce = Nonce::try_from(nonce_bytes.as_slice())
             .map_err(|e| CoreError::Internal(format!("nonce len: {e}")))?;
-        let mut blob = nonce.to_vec();
         let ct = cipher
-            .encrypt(&nonce, plaintext.as_bytes())
+            .encrypt(
+                &nonce,
+                aes_gcm::aead::Payload {
+                    msg: plaintext.as_bytes(),
+                    aad,
+                },
+            )
             .map_err(|e| CoreError::Internal(format!("aes-gcm encrypt failed: {e}")))?;
+        Ok((nonce_bytes, ct))
+    }
+
+    fn decrypt_v0(&self, blob: &[u8], misread_as_v1: bool) -> Option<Result<String>> {
+        let (nonce_bytes, ct) = blob.split_at(NONCE_LEN);
+        let Ok(nonce) = Nonce::try_from(nonce_bytes) else {
+            return Some(Err(CoreError::Internal("failed to parse nonce".into())));
+        };
+        if let Some(res) = try_decrypt_aad(&self.current, &nonce, ct, &[]) {
+            if misread_as_v1 {
+                tracing::debug!("decrypted legacy v0 blob misread as v1");
+            }
+            return Some(res);
+        }
+        if let Some(prev) = &self.previous
+            && let Some(res) = try_decrypt_aad(prev, &nonce, ct, &[])
+        {
+            if misread_as_v1 {
+                tracing::debug!("decrypted legacy v0 blob (previous key) misread as v1");
+            } else {
+                tracing::debug!("decrypted with previous master key (rotation fallback)");
+            }
+            return Some(res);
+        }
+        None
+    }
+
+    pub fn encrypt(&self, plaintext: &str) -> Result<Vec<u8>> {
+        let (nonce_bytes, ct) = self.seal_with_aad(plaintext, &[])?;
+        let mut blob = Vec::with_capacity(NONCE_LEN + ct.len());
+        blob.extend_from_slice(&nonce_bytes);
         blob.extend_from_slice(&ct);
         Ok(blob)
     }
@@ -157,22 +193,7 @@ impl MasterKey {
     /// being quietly adopted. The key slot makes rotation deterministic: the
     /// blob records which key of the pair sealed it.
     pub fn encrypt_ctx(&self, plaintext: &str, ctx: &str) -> Result<Vec<u8>> {
-        let cipher = Aes256Gcm::new_from_slice(&self.current)
-            .map_err(|e| CoreError::Internal(format!("key init failed: {e}")))?;
-        let mut nonce_bytes = [0u8; 12];
-        getrandom::fill(&mut nonce_bytes)
-            .map_err(|e| CoreError::Internal(format!("nonce random failed: {e}")))?;
-        let nonce = Nonce::try_from(nonce_bytes.as_slice())
-            .map_err(|e| CoreError::Internal(format!("nonce len: {e}")))?;
-        let ct = cipher
-            .encrypt(
-                &nonce,
-                aes_gcm::aead::Payload {
-                    msg: plaintext.as_bytes(),
-                    aad: ctx.as_bytes(),
-                },
-            )
-            .map_err(|e| CoreError::Internal(format!("aes-gcm encrypt failed: {e}")))?;
+        let (nonce_bytes, ct) = self.seal_with_aad(plaintext, ctx.as_bytes())?;
         let mut blob = Vec::with_capacity(2 + NONCE_LEN + ct.len());
         blob.push(BLOB_V1);
         blob.push(0u8); // sealed with the current key
@@ -222,17 +243,7 @@ impl MasterKey {
             // A legacy v0 blob whose first nonce byte is 0x01 lands here.
             // Re-interpret it as v0 before giving up; a genuine v1 blob with
             // the wrong context fails BOTH interpretations (by design).
-            let (nonce_bytes, ct) = blob.split_at(NONCE_LEN);
-            let nonce = Nonce::try_from(nonce_bytes)
-                .map_err(|_| CoreError::Internal("failed to parse nonce".into()))?;
-            if let Some(res) = try_decrypt(&self.current, &nonce, ct) {
-                tracing::debug!("decrypted legacy v0 blob misread as v1");
-                return res;
-            }
-            if let Some(prev) = &self.previous
-                && let Some(res) = try_decrypt(prev, &nonce, ct)
-            {
-                tracing::debug!("decrypted legacy v0 blob (previous key) misread as v1");
+            if let Some(res) = self.decrypt_v0(blob, true) {
                 return res;
             }
 
@@ -244,18 +255,7 @@ impl MasterKey {
         }
 
         // v0 path: `nonce (12) || ct`, try current then previous.
-        let (nonce_bytes, ct) = blob.split_at(NONCE_LEN);
-        let nonce = Nonce::try_from(nonce_bytes)
-            .map_err(|_| CoreError::Internal("failed to parse nonce".into()))?;
-
-        if let Some(res) = try_decrypt(&self.current, &nonce, ct) {
-            return res;
-        }
-
-        if let Some(prev) = &self.previous
-            && let Some(res) = try_decrypt(prev, &nonce, ct)
-        {
-            tracing::debug!("decrypted with previous master key (rotation fallback)");
+        if let Some(res) = self.decrypt_v0(blob, false) {
             return res;
         }
 
@@ -263,22 +263,6 @@ impl MasterKey {
             "aes-gcm decrypt failed with both current and previous keys".into(),
         ))
     }
-}
-
-fn try_decrypt(
-    raw_key: &[u8; KEY_LEN],
-    nonce: &Nonce<aes_gcm::aead::consts::U12>,
-    ct: &[u8],
-) -> Option<Result<String>> {
-    let cipher = match Aes256Gcm::new_from_slice(raw_key) {
-        Ok(c) => c,
-        Err(e) => return Some(Err(CoreError::Internal(format!("key init failed: {e}")))),
-    };
-    let pt = cipher.decrypt(nonce, ct).ok()?;
-    Some(
-        String::from_utf8(pt)
-            .map_err(|e| CoreError::Internal(format!("decrypted plaintext is not utf-8: {e}"))),
-    )
 }
 
 fn try_decrypt_aad(

@@ -24,9 +24,7 @@ use self::matrix::MiniMaxRegion;
 use crate::error::{CoreError, Result};
 use crate::ids::AccountId;
 use crate::oauth::generic::{code_challenge_s256, generate_code_verifier};
-use crate::oauth::{
-    DbRef, DeviceAuthorizationResponse, OAuthFlow, OAuthProvider, TokenResponse, decode_jwt_payload,
-};
+use crate::oauth::{DbRef, DeviceAuthorizationResponse, OAuthFlow, OAuthProvider, TokenResponse};
 use openproxy_adapters::upstream::UpstreamClient;
 use openproxy_db::secrets::MasterKey;
 use serde::{Deserialize, Serialize};
@@ -328,7 +326,7 @@ impl OAuthProvider for MiniMaxOAuthProvider {
     }
 
     fn email_from_token(&self, token: &TokenResponse) -> Option<String> {
-        decode_jwt_payload(&token.access_token).and_then(|claims| {
+        openproxy_adapters::jwt::payload_json(&token.access_token).and_then(|claims| {
             claims
                 .get("email")
                 .or_else(|| claims.get("user_email"))
@@ -357,14 +355,15 @@ impl OAuthProvider for MiniMaxOAuthProvider {
     }
     fn provider_specific_from_token(&self, token: &TokenResponse) -> Option<String> {
         let region = resolve_default_region();
-        let real_user_id = decode_jwt_payload(&token.access_token).and_then(|claims| {
-            claims
-                .get("sub")
-                .or_else(|| claims.get("account_id"))
-                .or_else(|| claims.get("user_id"))
-                .and_then(serde_json::Value::as_str)
-                .map(std::string::ToString::to_string)
-        });
+        let real_user_id =
+            openproxy_adapters::jwt::payload_json(&token.access_token).and_then(|claims| {
+                claims
+                    .get("sub")
+                    .or_else(|| claims.get("account_id"))
+                    .or_else(|| claims.get("user_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(std::string::ToString::to_string)
+            });
         let email = self.email_from_token(token);
 
         let meta = MiniMaxAccountMeta {
@@ -471,10 +470,10 @@ impl OAuthProvider for MiniMaxOAuthProvider {
         };
 
         let key = master_key.clone();
-        crate::oauth::util::with_writer_timeout(
-            db_pool,
-            openproxy_db::conn::ADMIN_LOCK_TIMEOUT,
-            "minimax post_exchange",
+        db_pool
+            .spawn_write_with_timeout(
+                openproxy_db::conn::ADMIN_LOCK_TIMEOUT,
+                "minimax post_exchange",
             move |conn| {
                 let encrypted_meta =
                     openproxy_db::accounts::encrypt_oauth_provider_specific(&meta_json, &key)?;

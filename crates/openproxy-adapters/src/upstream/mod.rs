@@ -31,7 +31,7 @@ mod cancel;
 #[cfg(feature = "upstream-hyper")]
 mod client;
 #[cfg(feature = "upstream-hyper")]
-mod compression;
+pub(crate) mod compression;
 #[cfg(feature = "upstream-hyper")]
 mod conn_pool;
 #[cfg(feature = "upstream-hyper")]

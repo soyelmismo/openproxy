@@ -4,42 +4,13 @@ import { html, type TemplateResult } from "lit-html";
 import type uPlot from "uplot";
 
 import { t } from "../../i18n/index.js";
+import { formatCompact, formatCostAdaptive, formatLatency } from "../../lib/format.js";
 import type { Snapshot, SnapshotWindow } from "./types.js";
 import type { ThroughputPoint, StatusCodePoint, LatencyPoint } from "../../state/live-store.js";
 import { createSparkline, observeResize, CHART_COLORS } from "../../components/uplot-chart/index.js";
 
 
-/** Compact number formatter: 1234 → "1.2k", 12345 → "12.3k", 1234567 → "1.2M". */
-export function formatCompact(n: number): string {
-  if (!Number.isFinite(n)) return "0";
-  if (n < 1000) return String(Math.round(n));
-  if (n < 10000) return (n / 1000).toFixed(1) + "k";
-  if (n < 1_000_000) return Math.round(n / 1000) + "k";
-  return (n / 1_000_000).toFixed(1) + "M";
-}
 
-/** Currency formatter for the Cost/min KPI tile. */
-export function formatCostPerMin(usdPerMin: number): string {
-  if (!Number.isFinite(usdPerMin) || usdPerMin <= 0) return "$0.00";
-  if (usdPerMin < 0.01) return "$" + usdPerMin.toFixed(4);
-  if (usdPerMin < 1) return "$" + usdPerMin.toFixed(3);
-  return "$" + usdPerMin.toFixed(2);
-}
-
-/** Latency formatter: 1234ms → "1.2s", 850ms → "850ms". */
-export function formatLatency(ms: number | null | undefined): string {
-  if (ms == null || !Number.isFinite(ms)) return "—";
-  if (ms >= 1000) return (ms / 1000).toFixed(1) + "s";
-  return Math.round(ms) + "ms";
-}
-
-/** Cost formatter: 0.0023 → "$0.0023". */
-export function formatCost(usd: number | null | undefined): string {
-  if (usd == null || !Number.isFinite(usd)) return "—";
-  if (usd < 0.01) return "$" + usd.toFixed(4);
-  if (usd < 1) return "$" + usd.toFixed(3);
-  return "$" + usd.toFixed(2);
-}
 
 /** Token count formatter: in/out as "1.2k/850". */
 export function formatTokensInOut(inTok: number | null, outTok: number | null): string {
@@ -100,7 +71,7 @@ export function renderKpiGrid(
     ${renderKpiTile(t("home.kpi.p95_latency"), snapshot && responses > 0 ? formatLatency(snapshot.p95LatencyMs) : "—", `${t("home.kpi.p50")} ${snapshot && responses > 0 ? formatLatency(snapshot.p50LatencyMs) : "—"}`, "spark-latency")}
     ${renderKpiTile(t("home.kpi.success_rate"), success, `${formatCompact(status.errors)} ${t("home.kpi.failed")}`, "spark-success", successTone)}
     ${renderKpiTile(t("home.kpi.tokens_per_min"), snapshot ? formatCompact(snapshot.tokensPerSec * 60) : "—", t("home.kpi.rolling_rate"), "spark-tokens")}
-    ${renderKpiTile(t("home.kpi.cost_per_min"), snapshot ? formatCostPerMin(snapshot.costPerSec * 60) : "—", `${formatCostPerMin((snapshot?.costPerSec ?? 0) * 3600)} ${t("home.kpi.per_hour")}`, "spark-cost")}
+    ${renderKpiTile(t("home.kpi.cost_per_min"), snapshot ? formatCostAdaptive(snapshot.costPerSec * 60, "$0.00") : "—", `${formatCostAdaptive((snapshot?.costPerSec ?? 0) * 3600, "$0.00")} ${t("home.kpi.per_hour")}`, "spark-cost")}
   </div>`;
 }
 

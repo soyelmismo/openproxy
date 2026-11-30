@@ -37,13 +37,20 @@ async function bulkSetSelected(_providerId: string, active: boolean, e?: Event |
     // Targeted DOM patch: sync each toggled row's active-state UI, then clear the selection
     // (uncheck all, drop `selected` classes, hide the bulk bar, reset the master checkbox). No
     // requestUpdate() — a full rebuild closes an open <select> and steals search focus.
+    let patchedLegacyDom = false;
     for (const rowId of ids) {
       const rid = Number(rowId);
       if (!Number.isFinite(rid)) continue;
       const m = (state.models || []).find((x) => x.row_id === rid);
-      if (m) syncModelRowActive(rid, m.active);
+      if (m) {
+        if (document.getElementById("model-row-" + rid)) patchedLegacyDom = true;
+        syncModelRowActive(rid, m.active);
+      }
     }
     clearModelSelection();
+    if (!patchedLegacyDom) {
+      requestUpdate();
+    }
     // Refresh the (All / Active / Inactive) counts on the filter tabs.
     const ctx = state.currentView && state.currentView.context;
     if (ctx) {
@@ -81,6 +88,9 @@ export async function bulkTestSelected(_providerId: string, e?: Event | null): P
     // Refresh the models cache so the background poll is a no-op and the next render shows the
     // up-to-date last_test_* columns.
     state.models = await api("/models") as Model[];
+    if (state.currentView?.name === "provider-detail") {
+      requestUpdate();
+    }
   } catch (err: unknown) {
     showApiError(err, "Error refreshing models");
   } finally {

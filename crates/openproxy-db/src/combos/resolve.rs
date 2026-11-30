@@ -438,34 +438,80 @@ fn resolve_target_candidate_accounts(
     Ok(Some(candidate_accounts))
 }
 
-fn expand_single_target_rotation(
+trait RotatableTarget: Clone {
+    fn is_sub_combo(&self) -> bool;
+    fn provider_id(&self) -> &ProviderId;
+    fn account_id(&self) -> Option<AccountId>;
+    fn selected_accounts(&self) -> Option<&[AccountId]>;
+    fn set_account_id(&mut self, account_id: AccountId);
+}
+
+impl RotatableTarget for ComboTarget {
+    fn is_sub_combo(&self) -> bool {
+        self.sub_combo_id.is_some()
+    }
+    fn provider_id(&self) -> &ProviderId {
+        &self.provider_id
+    }
+    fn account_id(&self) -> Option<AccountId> {
+        self.account_id
+    }
+    fn selected_accounts(&self) -> Option<&[AccountId]> {
+        self.selected_accounts.as_deref()
+    }
+    fn set_account_id(&mut self, account_id: AccountId) {
+        self.account_id = Some(account_id);
+    }
+}
+
+impl RotatableTarget for openproxy_types::combos::ComboTargetWithModel {
+    fn is_sub_combo(&self) -> bool {
+        false
+    }
+    fn provider_id(&self) -> &ProviderId {
+        &self.provider_id
+    }
+    fn account_id(&self) -> Option<AccountId> {
+        self.account_id
+    }
+    fn selected_accounts(&self) -> Option<&[AccountId]> {
+        self.selected_accounts.as_deref()
+    }
+    fn set_account_id(&mut self, account_id: AccountId) {
+        self.account_id = Some(account_id);
+    }
+}
+
+fn expand_rotation_targets<T: RotatableTarget>(
     conn: &rusqlite::Connection,
-    target: ComboTarget,
-    out: &mut Vec<ComboTarget>,
-) -> Result<()> {
-    if target.sub_combo_id.is_some() {
-        out.push(target);
-        return Ok(());
+    targets: Vec<T>,
+) -> Result<Vec<T>> {
+    let mut out = Vec::with_capacity(targets.len());
+    for target in targets {
+        if target.is_sub_combo() {
+            out.push(target);
+            continue;
+        }
+        let Some(accounts) = resolve_target_candidate_accounts(
+            conn,
+            target.provider_id(),
+            target.account_id(),
+            target.selected_accounts(),
+        )?
+        else {
+            continue;
+        };
+        if accounts.is_empty() {
+            out.push(target);
+            continue;
+        }
+        for acc_id in accounts {
+            let mut ct = target.clone();
+            ct.set_account_id(acc_id);
+            out.push(ct);
+        }
     }
-    let candidates = resolve_target_candidate_accounts(
-        conn,
-        &target.provider_id,
-        target.account_id,
-        target.selected_accounts.as_deref(),
-    )?;
-    let Some(accounts) = candidates else {
-        return Ok(());
-    };
-    if accounts.is_empty() {
-        out.push(target);
-        return Ok(());
-    }
-    for acc_id in accounts {
-        let mut ct = target.clone();
-        ct.account_id = Some(acc_id);
-        out.push(ct);
-    }
-    Ok(())
+    Ok(out)
 }
 
 /// Expand a combo's targets into the concrete account list production would
@@ -478,37 +524,12 @@ pub fn expand_target_with_model_rotation(
     conn: &rusqlite::Connection,
     targets: Vec<openproxy_types::combos::ComboTargetWithModel>,
 ) -> Result<Vec<openproxy_types::combos::ComboTargetWithModel>> {
-    let mut out = Vec::with_capacity(targets.len());
-    for t in targets {
-        let Some(accounts) = resolve_target_candidate_accounts(
-            conn,
-            &t.provider_id,
-            t.account_id,
-            t.selected_accounts.as_deref(),
-        )?
-        else {
-            continue;
-        };
-        if accounts.is_empty() {
-            out.push(t);
-            continue;
-        }
-        for acc_id in accounts {
-            let mut ct = t.clone();
-            ct.account_id = Some(acc_id);
-            out.push(ct);
-        }
-    }
-    Ok(out)
+    expand_rotation_targets(conn, targets)
 }
 
 pub fn expand_account_rotation(
     conn: &rusqlite::Connection,
     targets: Vec<ComboTarget>,
 ) -> Result<Vec<ComboTarget>> {
-    let mut out = Vec::with_capacity(targets.len());
-    for t in &targets {
-        expand_single_target_rotation(conn, t.clone(), &mut out)?;
-    }
-    Ok(out)
+    expand_rotation_targets(conn, targets)
 }

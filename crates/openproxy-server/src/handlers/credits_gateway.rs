@@ -49,11 +49,6 @@ use openproxy_types::ids::ApiKeyId;
 /// acknowledge it, so a dropped response never costs the buyer the key.
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 
-/// Minimum receipt length: a UUIDv4 string is 36 chars; we accept any
-/// URL-safe token of at least 32 so `crypto.randomUUID()` works verbatim.
-const MIN_RECEIPT_LEN: usize = 32;
-const MAX_RECEIPT_LEN: usize = 128;
-
 /// Runtime master switch for the payment gateway (admin Config toggle).
 /// Fails CLOSED: if the flag cannot be read, the checkout is closed.
 async fn gateway_enabled(state: &AppState) -> Result<bool, CoreError> {
@@ -103,14 +98,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .layer(axum::middleware::from_fn(no_store))
 }
 
-pub(super) fn gateway_error(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/json")],
-        json!({"error": {"code": code, "message": message}}).to_string(),
-    )
-        .into_response()
-}
+pub(super) use crate::error::json_error_response as gateway_error;
 
 /// Map a core/DB failure onto a client-safe response. The detail goes to the
 /// log; the buyer gets a stable code and no internals.
@@ -550,13 +538,7 @@ fn receipt_of(headers: &HeaderMap) -> Option<Result<String, ()>> {
     let Ok(raw) = headers.get(IDEMPOTENCY_HEADER)?.to_str() else {
         return Some(Err(()));
     };
-    if raw.len() < MIN_RECEIPT_LEN || raw.len() > MAX_RECEIPT_LEN {
-        return Some(Err(()));
-    }
-    if !raw
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    if openproxy_core::credits::orders::validate_receipt(raw).is_err() {
         return Some(Err(()));
     }
     Some(Ok(raw.to_string()))

@@ -74,12 +74,7 @@ pub fn build_codebuddy_checkin_request(
     req
 }
 
-/// Parses daily-checkin claim response.
-#[must_use]
-pub fn parse_codebuddy_claim_response(
-    http_status: u16,
-    json: &serde_json::Value,
-) -> CodeBuddyClaimResult {
+fn extract_checkin_code_and_message(http_status: u16, json: &serde_json::Value) -> (i64, String) {
     let code = json
         .get("code")
         .and_then(serde_json::Value::as_i64)
@@ -88,7 +83,11 @@ pub fn parse_codebuddy_claim_response(
                 .or_else(|| json.pointer("/data/code"))
                 .and_then(serde_json::Value::as_i64)
         })
-        .unwrap_or(if http_status == 200 { 0 } else { http_status as i64 });
+        .unwrap_or(if http_status == 200 {
+            0
+        } else {
+            i64::from(http_status)
+        });
 
     let message = json
         .get("msg")
@@ -96,6 +95,17 @@ pub fn parse_codebuddy_claim_response(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .to_string();
+
+    (code, message)
+}
+
+/// Parses daily-checkin claim response.
+#[must_use]
+pub fn parse_codebuddy_claim_response(
+    http_status: u16,
+    json: &serde_json::Value,
+) -> CodeBuddyClaimResult {
+    let (code, message) = extract_checkin_code_and_message(http_status, json);
 
     match code {
         0 => {
@@ -178,22 +188,7 @@ pub fn parse_codebuddy_status_response(
     http_status: u16,
     json: &serde_json::Value,
 ) -> CodeBuddyActivityStatus {
-    let code = json
-        .get("code")
-        .and_then(serde_json::Value::as_i64)
-        .or_else(|| {
-            json.pointer("/Response/code")
-                .or_else(|| json.pointer("/data/code"))
-                .and_then(serde_json::Value::as_i64)
-        })
-        .unwrap_or(if http_status == 200 { 0 } else { http_status as i64 });
-
-    let message = json
-        .get("msg")
-        .or_else(|| json.get("message"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let (code, message) = extract_checkin_code_and_message(http_status, json);
 
     match code {
         0 => {

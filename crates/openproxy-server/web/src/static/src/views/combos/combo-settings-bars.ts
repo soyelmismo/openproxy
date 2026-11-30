@@ -1,8 +1,8 @@
 import { html, type TemplateResult } from 'lit-html';
 import { t } from "../../i18n/index.js";
 import { PRIORITY_MODE_TOOLTIPS, COOLDOWN_MODE_TOOLTIPS } from "../../lib/constants.js";
-import { priorityModeOptions, cooldownModeOptions } from "../../handlers/combo-handlers.js";
-import type { Combo, PriorityMode, CooldownMode } from "../../lib/types/api.js";
+import { priorityModeOptions, cooldownModeOptions, priorityModeOf, cooldownModeOf } from "../../handlers/combo-handlers.js";
+import type { Combo } from "../../lib/types/api.js";
 import { parsePricingSchedule, resolvePricing } from "../../lib/pricing-schedule.js";
 import { showPricingScheduleEditor } from "./pricing-schedule-editor.js";
 
@@ -24,8 +24,6 @@ export const PARAM_TOOLTIPS = {
   weight: "Relative weight for weighted random selection. Higher = more likely to be selected. Default 1.",
 };
 
-export const priorityModeOf = (c: Combo): PriorityMode => (c.priority_mode ?? "strict") as PriorityMode;
-export const cooldownModeOf = (c: Combo): CooldownMode => (c.cooldown_mode ?? "flat") as CooldownMode;
 
 export function formatTokens(n: number): string {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M";

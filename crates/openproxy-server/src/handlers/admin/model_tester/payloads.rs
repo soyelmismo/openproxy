@@ -365,10 +365,15 @@ pub fn extract_kiro_meta(
         .and_then(|a| a.oauth_provider_specific.as_ref())
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
         .map_or((None, None), |v| {
-            let r = v.get("region").and_then(|x| x.as_str()).map(String::from);
+            let r = v
+                .get("region")
+                .or_else(|| v.get("aws_region"))
+                .and_then(|x| x.as_str())
+                .map(String::from);
             let p = v
                 .get("profileArn")
                 .or_else(|| v.get("profile_arn"))
+                .or_else(|| v.get("aws_role_arn"))
                 .and_then(|x| x.as_str())
                 .map(String::from);
             (r, p)

@@ -30,12 +30,6 @@ pub fn get_header_val<'a>(headers: &'a BTreeMap<String, String>, key: &str) -> O
         .map(|(_, v)| v.as_str())
 }
 
-/// Deterministic session string to standard UUID v4.
-#[inline]
-pub fn format_as_uuid(input: &str) -> String {
-    openproxy_types::format_as_v4_uuid(input)
-}
-
 /// Hashes the invariant root messages (system prompt, first user turn).
 /// Those stay identical across turns 1..N, so a request without explicit
 /// client session headers still gets stable upstream session affinity and
@@ -162,7 +156,7 @@ impl ProviderSessionTranslator for CodeBuddySessionTranslator {
             if !canonical_session.is_empty() && !canonical_session.starts_with("sess-openproxy-") {
                 canonical_session.to_string()
             } else {
-                format_as_uuid(canonical_session)
+                openproxy_types::format_as_v4_uuid(canonical_session)
             };
         upsert_header(headers, "x-conversation-id", session_val);
     }
@@ -216,7 +210,7 @@ pub struct AntigravitySessionTranslator;
 
 impl ProviderSessionTranslator for AntigravitySessionTranslator {
     fn apply_session(&self, headers: &mut Vec<(String, String)>, canonical_session: &str) {
-        let uuid_val = format_as_uuid(canonical_session);
+        let uuid_val = openproxy_types::format_as_v4_uuid(canonical_session);
         upsert_header(headers, "x-vscode-sessionid", uuid_val);
         upsert_header(headers, "x-session-affinity", canonical_session.to_string());
     }
@@ -228,7 +222,7 @@ pub struct ClaudeCodeSessionTranslator;
 
 impl ProviderSessionTranslator for ClaudeCodeSessionTranslator {
     fn apply_session(&self, headers: &mut Vec<(String, String)>, canonical_session: &str) {
-        let uuid_val = format_as_uuid(canonical_session);
+        let uuid_val = openproxy_types::format_as_v4_uuid(canonical_session);
         upsert_header(headers, "x-claude-code-session-id", uuid_val);
     }
 }
@@ -593,14 +587,14 @@ mod tests {
     fn test_format_as_uuid_rfc4122() {
         let non_uuids = ["arbitrary-session-token", "sess-openproxy-12345", ""];
         for case in non_uuids {
-            let res = format_as_uuid(case);
+            let res = openproxy_types::format_as_v4_uuid(case);
             let u = uuid::Uuid::parse_str(&res).expect("valid uuid");
             assert_eq!(u.get_variant(), uuid::Variant::RFC4122);
             assert_eq!(u.get_version(), Some(uuid::Version::Random));
         }
 
         let existing = "123e4567-e89b-12d3-a456-426614174000";
-        let res = format_as_uuid(existing);
+        let res = openproxy_types::format_as_v4_uuid(existing);
         assert_eq!(res, existing);
     }
 }

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 /// Connect end-of-stream trailer flag. Compressed frames keep bit 0 set, so
 /// EOS detection is a mask test, not an equality check.
-const CONNECT_END_STREAM_MASK: u8 = 0x02;
+pub(crate) const CONNECT_END_STREAM_MASK: u8 = 0x02;
 
 /// Assigns (or reuses) the OpenAI tool-call `index` for a Devin tool-call id.
 /// Returns `Some((index, first_seen))`, or `None` once [`MAX_TOOL_CALLS`] is reached.
@@ -246,28 +246,7 @@ pub(crate) fn devin_done_chunk(
     model_name: &str,
 ) -> UpstreamSseChunk {
     let finish_reason = devin_finish_reason(state.last_stop_reason, state.saw_tool_calls);
-    let payload = json!({
-        "id": chunk_id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model_name,
-        "choices": [{
-            "index": 0,
-            "delta": {},
-            "finish_reason": finish_reason
-        }]
-    });
-    UpstreamSseChunk {
-        raw_payload: None,
-        payload,
-        done: true,
-        usage: None,
-        usage_presence: openproxy_types::UsagePresence::none(),
-        stop_reason: Some(finish_reason.to_string()),
-        delta_reasoning: None,
-        delta_tool_calls: Vec::new(),
-        has_content: false,
-    }
+    super::make_finish_chunk(chunk_id, created, model_name, finish_reason)
 }
 
 /// Folded unary shape: text is concatenated, thinking lands on

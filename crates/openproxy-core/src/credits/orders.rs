@@ -82,12 +82,8 @@ pub struct CreateOrderRequest {
     pub tier_id: Option<i64>,
 }
 
-/// Validate a delivery receipt and return its stored hash. The same helper is
-/// used at creation, reveal and acknowledgement so the three never disagree.
-///
-/// # Errors
-/// Length out of `32..=128` or a non-URL-safe byte.
-pub(crate) fn receipt_hash(receipt: &str) -> Result<String> {
+/// Validate that a delivery receipt is 32..=128 URL-safe ASCII characters.
+pub fn validate_receipt(receipt: &str) -> Result<()> {
     if !(MIN_RECEIPT_LEN..=MAX_RECEIPT_LEN).contains(&receipt.len())
         || receipt
             .bytes()
@@ -97,6 +93,16 @@ pub(crate) fn receipt_hash(receipt: &str) -> Result<String> {
             "delivery receipt must be 32..=128 URL-safe characters".into(),
         ));
     }
+    Ok(())
+}
+
+/// Validate a delivery receipt and return its stored hash. The same helper is
+/// used at creation, reveal and acknowledgement so the three never disagree.
+///
+/// # Errors
+/// Length out of `32..=128` or a non-URL-safe byte.
+pub(crate) fn receipt_hash(receipt: &str) -> Result<String> {
+    validate_receipt(receipt)?;
     Ok(crate::api_keys::models::hash_key(receipt))
 }
 

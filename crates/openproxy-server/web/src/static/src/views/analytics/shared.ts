@@ -1,6 +1,7 @@
 // views/analytics/shared.ts — view-local state, types, formatters, hash helpers, data transforms.
 
 import { html, type TemplateResult } from "lit-html";
+import { formatCostCurrency, formatDuration } from "../../lib/format.js";
 import type uPlot from "uplot";
 import type {
   ByDayRow,
@@ -133,16 +134,7 @@ export const PRESET_LABEL_KEYS = {
 
 // ── Formatters ──────────────────────────────────────────────────────
 
-export function fmtCost(v: number): string {
-  if (!Number.isFinite(v)) return "$0.00";
-  if (v !== 0 && Math.abs(v) < 0.01) return `$${v.toFixed(4)}`;
-  return new Intl.NumberFormat(undefined, {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(v);
-}
+export { formatCostCurrency as fmtCost };
 
 export function fmtNumber(v: number): string {
   return new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(v);
@@ -152,10 +144,7 @@ export function fmtPercent(v: number): string {
   return Number.isFinite(v) ? `${(v * 100).toFixed(v === 0 || v >= 0.1 ? 1 : 2)}%` : "—";
 }
 
-export function fmtDuration(v: number | null | undefined): string {
-  if (v == null || !Number.isFinite(v)) return "—";
-  return v >= 1000 ? `${(v / 1000).toFixed(2)}s` : `${Math.round(v)}ms`;
-}
+export { formatDuration as fmtDuration };
 
 export function fmtDateTime(v: string): string {
   const date = new Date(v);
@@ -501,7 +490,7 @@ export function rankMetricValue(item: RankingItem, metric: RankMetric): number {
 
 /** Display string for a ranking value under the given metric. */
 export function formatRankValue(metric: RankMetric, v: number): string {
-  if (metric === "cost") return fmtCost(v);
+  if (metric === "cost") return formatCostCurrency(v);
   if (metric === "requests") return `${fmtNumber(v)} req`;
   return `${fmtNumber(v)} tok`;
 }

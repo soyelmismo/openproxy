@@ -4,6 +4,11 @@ import { api } from "../../state/api.js";
 import { showToast } from "../../components/toast.js";
 import { OAuthLogin } from "../oauth-handlers.js";
 import { subscribeOAuthCode } from "../oauth-code-listener.js";
+import {
+  startDeviceCodePoller,
+  type DeviceCodePollerHandle,
+  type DeviceCodeStartResponse,
+} from "../oauth-device-poller.js";
 import { safeOAuthUrl } from "../../lib/url.js";
 import { parseOAuthManualCallback } from "../../lib/oauth-callback.js";
 import type { Provider } from "../../lib/types/api.js";
@@ -65,14 +70,14 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
   } | null = null;
   let manualCallbackUrl = "";
   let currentAuthUrl = "";
-  let devicePollInterval: ReturnType<typeof setInterval> | null = null;
+  let devicePoller: DeviceCodePollerHandle | null = null;
   let oauthBc: BroadcastChannel | null = null;
   let oauthCleanupListeners: (() => void) | null = null;
 
   const stop = (): void => {
-    if (devicePollInterval) {
-      clearInterval(devicePollInterval);
-      devicePollInterval = null;
+    if (devicePoller) {
+      devicePoller.stop();
+      devicePoller = null;
     }
     if (oauthBc) {
       try {
@@ -433,13 +438,7 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
       const resp = (await api(
         `/oauth/${encodeURIComponent(providerId)}/device-code`,
         { method: "POST" },
-      )) as {
-        error?: string;
-        device_code?: string;
-        verification_uri?: string;
-        verification_uri_complete?: string;
-        user_code?: string;
-      };
+      )) as DeviceCodeStartResponse;
       if (resp.error) throw new Error(resp.error);
 
       deviceInfo = {
@@ -451,42 +450,28 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
       status = "device_polling";
       requestRender();
 
-      devicePollInterval = setInterval(async () => {
-        try {
-          const pollPayload: Record<string, unknown> = {
-            device_code: resp.device_code,
-          };
-          if (accountId != null) {
-            pollPayload["account_id"] = accountId;
-          }
-          const pollResp = (await api(
-            `/oauth/${encodeURIComponent(providerId)}/device-poll`,
-            {
-              method: "POST",
-              body: JSON.stringify(pollPayload),
-            },
-          )) as { status?: string };
-
-          if (pollResp.status === "complete" || pollResp.status === "ok") {
-            stop();
-            showToast(
-              accountId != null
-                ? `Re-authenticated account #${accountId}`
-                : `Logged in with ${provider?.name || providerId}`,
-              "success",
-            );
-            state.accounts = (await api("/accounts")) as typeof state.accounts;
-            onSuccess();
-          } else if (pollResp.status === "expired") {
-            stop();
-            status = "idle";
-            error = "Device code expired. Please try again.";
-            requestRender();
-          }
-        } catch {
-          // Keep polling until timeout, cancel, or modal close.
-        }
-      }, 5000);
+      devicePoller = startDeviceCodePoller({
+        providerId,
+        deviceCode: resp.device_code,
+        accountId,
+        onComplete: async () => {
+          stop();
+          showToast(
+            accountId != null
+              ? `Re-authenticated account #${accountId}`
+              : `Logged in with ${provider?.name || providerId}`,
+            "success",
+          );
+          state.accounts = (await api("/accounts")) as typeof state.accounts;
+          onSuccess();
+        },
+        onExpired: () => {
+          stop();
+          status = "idle";
+          error = "Device code expired. Please try again.";
+          requestRender();
+        },
+      });
     } catch (err: unknown) {
       if (isClosed()) return;
       status = "idle";

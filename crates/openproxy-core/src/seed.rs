@@ -13,24 +13,12 @@ use crate::ids::ProviderId;
 use crate::providers::{self, AuthType, ProviderFormat};
 use rusqlite::{Connection, params};
 
-pub fn builtin_provider_ids() -> Vec<String> {
-    openproxy_adapters::adapters::builtin_adapters()
-        .iter()
-        .map(|a| a.config().id.0.clone())
-        .collect()
-}
-
+pub use openproxy_adapters::adapters::{builtin_provider_ids, is_builtin_provider as is_builtin};
 /// Id of the synthetic "combo" provider row, the placeholder `provider_id` on
 /// sub-combo targets. `active = 1` and `format = 'openai'` let sub-combo rows pass
 /// the `combo_targets` join on `p.active = 1`, and no adapter is registered
 /// against it: routing flattens the sub-combo's children into the parent instead.
 pub use openproxy_types::providers::VIRTUAL_COMBO_PROVIDER_ID;
-
-/// Whether `id` is a built-in seeded provider. Admin handlers use this to reject
-/// deletes (see [`builtin_provider_ids`]).
-pub fn is_builtin(id: &str) -> bool {
-    builtin_provider_ids().iter().any(|s| s == id)
-}
 
 /// Insert any missing built-in providers, returning how many rows were created.
 /// `AppState::new` calls this right after the migrations run.
@@ -554,38 +542,38 @@ mod tests {
             25
         };
         assert_eq!(ids.len(), expected);
-        assert!(ids.iter().any(|s| s == "claude-code"));
-        assert!(ids.iter().any(|s| s == "atomesus"));
-        assert!(ids.iter().any(|s| s == "openrouter"));
-        assert!(ids.iter().any(|s| s == "minimax"));
-        assert!(ids.iter().any(|s| s == "opencode-zen"));
-        assert!(ids.iter().any(|s| s == "ollama-cloud"));
-        assert!(ids.iter().any(|s| s == "nous-research"));
-        assert!(ids.iter().any(|s| s == "nvidia-nim"));
-        assert!(ids.iter().any(|s| s == "kilocode"));
-        assert!(ids.iter().any(|s| s == "gemini"));
-        assert!(ids.iter().any(|s| s == "horde"));
-        assert!(ids.iter().any(|s| s == "antigravity"));
-        assert!(ids.iter().any(|s| s == "codex"));
-        assert!(ids.iter().any(|s| s == "kiro"));
-        assert!(ids.iter().any(|s| s == "cloudflare-workers-ai"));
-        assert!(ids.iter().any(|s| s == "cline"));
-        assert!(ids.iter().any(|s| s == "codebuddy"));
-        assert!(ids.iter().any(|s| s == "vercel-gateway"));
-        assert!(ids.iter().any(|s| s == "commandcodego"));
-        assert!(ids.iter().any(|s| s == "zai"));
-        assert!(ids.iter().any(|s| s == "typesafe"));
-        assert!(ids.iter().any(|s| s == "laya"));
+        assert!(ids.contains(&"claude-code"));
+        assert!(ids.contains(&"atomesus"));
+        assert!(ids.contains(&"openrouter"));
+        assert!(ids.contains(&"minimax"));
+        assert!(ids.contains(&"opencode-zen"));
+        assert!(ids.contains(&"ollama-cloud"));
+        assert!(ids.contains(&"nous-research"));
+        assert!(ids.contains(&"nvidia-nim"));
+        assert!(ids.contains(&"kilocode"));
+        assert!(ids.contains(&"gemini"));
+        assert!(ids.contains(&"horde"));
+        assert!(ids.contains(&"antigravity"));
+        assert!(ids.contains(&"codex"));
+        assert!(ids.contains(&"kiro"));
+        assert!(ids.contains(&"cloudflare-workers-ai"));
+        assert!(ids.contains(&"cline"));
+        assert!(ids.contains(&"codebuddy"));
+        assert!(ids.contains(&"vercel-gateway"));
+        assert!(ids.contains(&"commandcodego"));
+        assert!(ids.contains(&"zai"));
+        assert!(ids.contains(&"typesafe"));
+        assert!(ids.contains(&"laya"));
         if cfg!(feature = "embed-engine") {
-            assert!(ids.iter().any(|s| s == "embeddinggemma"));
+            assert!(ids.contains(&"embeddinggemma"));
         }
-        assert!(ids.iter().any(|s| s == "eac"));
+        assert!(ids.contains(&"eac"));
     }
 
     #[test]
     fn is_builtin_matches_list() {
         for id in builtin_provider_ids() {
-            assert!(is_builtin(&id), "{id} should be marked built-in");
+            assert!(is_builtin(id), "{id} should be marked built-in");
         }
         // the predicate must reject custom ids (the same string
         // `create_provider` uses) and partial prefixes like "openrouter-x"

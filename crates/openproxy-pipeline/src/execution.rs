@@ -5,7 +5,6 @@ use openproxy_types::combos::{Combo, ComboTarget};
 use openproxy_types::error::{CoreError, Result};
 use openproxy_types::ids::ComboId;
 use std::sync::Arc;
-use tokio::sync::watch;
 
 /// Whether an error leaves the proxy as a generic class for a combo caller.
 ///
@@ -716,12 +715,6 @@ impl Pipeline {
         reason: openproxy_types::CancelReason,
     ) -> PipelineResult {
         Self::failure(CoreError::Cancelled(reason), attempts, ErrorPhase::Retry)
-    }
-
-    pub(crate) fn is_client_disconnected(
-        rx: &mut watch::Receiver<Option<openproxy_types::CancelReason>>,
-    ) -> Option<openproxy_types::CancelReason> {
-        crate::dispatcher::fail::is_client_disconnected(rx)
     }
 
     pub(crate) async fn record_and_fail(

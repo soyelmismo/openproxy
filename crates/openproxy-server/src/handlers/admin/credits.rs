@@ -44,14 +44,7 @@ pub fn router() -> Router<AppState> {
         .route("/renewals", get(renewals_status).post(set_renewals))
 }
 
-fn err(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        json!({"error": {"code": code, "message": message}}).to_string(),
-    )
-        .into_response()
-}
+use crate::error::json_error_response as err;
 
 /// Log the full error server-side and return a sanitized client message via
 /// [`crate::error::ApiError::sanitized_message`] so SQLite/internal details

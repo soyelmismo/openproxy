@@ -15,9 +15,7 @@ use crate::ids::AccountId;
 use crate::oauth::generic::{code_challenge_s256, generate_code_verifier};
 use crate::oauth::util::parse_oauth_callback_input;
 use crate::oauth::{DbRef, OAuthEndpointResolver, OAuthFlow, OAuthProvider, TokenResponse};
-use openproxy_adapters::upstream::{
-    CancellationToken, TimeoutProfile, UpstreamClient, UpstreamRequest,
-};
+use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use openproxy_db::secrets::MasterKey;
 
 pub const CLAUDE_CODE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -27,7 +25,7 @@ pub const CLAUDE_CODE_DEFAULT_PROFILE_URL: &str = "https://api.anthropic.com/api
 pub const CLAUDE_CODE_DEFAULT_REDIRECT_URI: &str =
     "https://platform.claude.com/oauth/code/callback";
 pub const CLAUDE_CODE_SCOPES: &[&str] = &["org:create_api_key", "user:profile", "user:inference"];
-pub const CLAUDE_CODE_USER_AGENT: &str = "claude-code/0.2.29";
+pub use openproxy_adapters::adapters::claude_code::CLAUDE_CODE_USER_AGENT;
 pub const CLAUDE_CODE_AXIOS_USER_AGENT: &str = "axios/1.15.2";
 
 #[derive(Serialize)]
@@ -440,8 +438,7 @@ impl OAuthProvider for ClaudeCodeOAuthProvider {
             http::HeaderValue::from_static(CLAUDE_CODE_AXIOS_USER_AGENT),
         );
 
-        let cancel = CancellationToken::new();
-        let profile_res = upstream.call(req, TimeoutProfile::OAuth, cancel).await;
+        let profile_res = crate::oauth::call_oauth(upstream, req, "claude-code profile").await;
 
         let mut fetched_email = None;
         let mut account_uuid = None;
@@ -449,9 +446,8 @@ impl OAuthProvider for ClaudeCodeOAuthProvider {
         let mut subscription_type = None;
         let mut rate_limit_tier = None;
 
-        if let Ok(resp) = profile_res
-            && resp.status.is_success()
-            && let Ok(body) = resp.collect().await
+        if let Ok((status, body)) = profile_res
+            && status.is_success()
             && let Ok(data) = serde_json::from_slice::<serde_json::Value>(&body)
         {
             if let Some(acc) = data.get("account").and_then(|v| v.as_object()) {

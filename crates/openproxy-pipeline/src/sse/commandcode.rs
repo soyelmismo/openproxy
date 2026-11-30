@@ -20,8 +20,75 @@ pub struct CommandCodeSseState {
     pub last_finish_step_usage_presence: openproxy_types::UsagePresence,
 }
 
-fn map_commandcode_finish_reason(reason: &str) -> String {
-    openproxy_types::map_stop_reason_to_finish_reason(reason).to_string()
+fn extract_commandcode_tool_identity(val: &Value) -> (&str, &str) {
+    let id = val
+        .get("toolCallId")
+        .or_else(|| val.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("call_cc");
+    let name = val
+        .get("toolName")
+        .or_else(|| val.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    (id, name)
+}
+
+fn extract_commandcode_finish_and_usage(
+    val: &Value,
+) -> (
+    Option<String>,
+    Option<crate::translation::OpenAIUsage>,
+    openproxy_types::UsagePresence,
+) {
+    let finish_reason = val
+        .get("rawFinishReason")
+        .or_else(|| val.get("finishReason"))
+        .or_else(|| val.get("finish_reason"))
+        .and_then(Value::as_str)
+        .map(|r| openproxy_types::map_stop_reason_to_finish_reason(r).to_string());
+
+    let usage_raw = val.get("totalUsage").or_else(|| val.get("usage"));
+    let usage_presence = usage_raw.map_or_else(
+        openproxy_types::UsagePresence::none,
+        crate::dispatcher::translation::commandcode_usage_presence_in,
+    );
+    let usage = usage_raw.map(|u| {
+        let prompt = u
+            .get("promptTokens")
+            .or_else(|| u.get("prompt_tokens"))
+            .or_else(|| u.get("inputTokens"))
+            .and_then(Value::as_u64);
+        let completion = u
+            .get("completionTokens")
+            .or_else(|| u.get("completion_tokens"))
+            .or_else(|| u.get("outputTokens"))
+            .and_then(Value::as_u64);
+        let total = u
+            .get("totalTokens")
+            .or_else(|| u.get("total_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| match (prompt, completion) {
+                (Some(p), Some(c)) => Some(p.saturating_add(c)),
+                (Some(p), None) => Some(p),
+                (None, Some(c)) => Some(c),
+                _ => None,
+            });
+        let cached = u
+            .get("cachedInputTokens")
+            .or_else(|| {
+                u.get("inputTokenDetails")
+                    .and_then(|d| d.get("cacheReadTokens"))
+            })
+            .and_then(Value::as_u64)
+            .and_then(|c| u32::try_from(c).ok());
+        let prompt_details = cached.map(|c| openproxy_types::message::PromptTokensDetails {
+            cached_tokens: Some(c),
+        });
+        super::build_openai_usage(prompt, completion, total, prompt_details)
+    });
+
+    (finish_reason, usage, usage_presence)
 }
 
 /// Parse a single Command Code SSE or NDJSON line into an OpenAI-format chunk.
@@ -100,16 +167,7 @@ pub fn parse_commandcode_sse_line(
             )))
         }
         "tool-input-start" | "tool-call-start" => {
-            let id = val
-                .get("toolCallId")
-                .or_else(|| val.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("call_cc");
-            let name = val
-                .get("toolName")
-                .or_else(|| val.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let (id, name) = extract_commandcode_tool_identity(&val);
 
             if let Some(pos) = state.tool_call_ids.iter().position(|i| i == id) {
                 return Ok(Some(make_tool_call_start(
@@ -170,16 +228,7 @@ pub fn parse_commandcode_sse_line(
             )))
         }
         "tool-call" => {
-            let id = val
-                .get("toolCallId")
-                .or_else(|| val.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("call_cc");
-            let name = val
-                .get("toolName")
-                .or_else(|| val.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let (id, name) = extract_commandcode_tool_identity(&val);
             let args = val
                 .get("input")
                 .or_else(|| val.get("args"))
@@ -257,53 +306,8 @@ pub fn parse_commandcode_sse_line(
             }))
         }
         "finish" => {
-            let mut finish_reason = val
-                .get("rawFinishReason")
-                .or_else(|| val.get("finishReason"))
-                .or_else(|| val.get("finish_reason"))
-                .and_then(Value::as_str)
-                .map(map_commandcode_finish_reason);
-
-            let usage_raw = val.get("totalUsage").or_else(|| val.get("usage"));
-            let usage_presence = usage_raw.map_or_else(
-                openproxy_types::UsagePresence::none,
-                crate::dispatcher::translation::commandcode_usage_presence_in,
-            );
-            let usage = usage_raw.map(|u| {
-                let prompt = u
-                    .get("promptTokens")
-                    .or_else(|| u.get("prompt_tokens"))
-                    .or_else(|| u.get("inputTokens"))
-                    .and_then(Value::as_u64);
-                let completion = u
-                    .get("completionTokens")
-                    .or_else(|| u.get("completion_tokens"))
-                    .or_else(|| u.get("outputTokens"))
-                    .and_then(Value::as_u64);
-                let total = u
-                    .get("totalTokens")
-                    .or_else(|| u.get("total_tokens"))
-                    .and_then(Value::as_u64)
-                    .or_else(|| match (prompt, completion) {
-                        (Some(p), Some(c)) => Some(p.saturating_add(c)),
-                        (Some(p), None) => Some(p),
-                        (None, Some(c)) => Some(c),
-                        _ => None,
-                    });
-                let cached = u
-                    .get("cachedInputTokens")
-                    .or_else(|| {
-                        u.get("inputTokenDetails")
-                            .and_then(|d| d.get("cacheReadTokens"))
-                    })
-                    .and_then(Value::as_u64)
-                    .and_then(|c| u32::try_from(c).ok());
-                let prompt_details =
-                    cached.map(|c| openproxy_types::message::PromptTokensDetails {
-                        cached_tokens: Some(c),
-                    });
-                super::build_openai_usage(prompt, completion, total, prompt_details)
-            });
+            let (mut finish_reason, usage, usage_presence) =
+                extract_commandcode_finish_and_usage(&val);
             let (usage, usage_presence) = match usage {
                 Some(u) => (Some(u), usage_presence),
                 None => (
@@ -350,53 +354,7 @@ pub fn parse_commandcode_sse_line(
             }))
         }
         "finish-step" | "step-finish" => {
-            let finish_reason = val
-                .get("rawFinishReason")
-                .or_else(|| val.get("finishReason"))
-                .or_else(|| val.get("finish_reason"))
-                .and_then(Value::as_str)
-                .map(map_commandcode_finish_reason);
-
-            let usage_raw = val.get("totalUsage").or_else(|| val.get("usage"));
-            let usage_presence = usage_raw.map_or_else(
-                openproxy_types::UsagePresence::none,
-                crate::dispatcher::translation::commandcode_usage_presence_in,
-            );
-            let usage = usage_raw.map(|u| {
-                let prompt = u
-                    .get("promptTokens")
-                    .or_else(|| u.get("prompt_tokens"))
-                    .or_else(|| u.get("inputTokens"))
-                    .and_then(Value::as_u64);
-                let completion = u
-                    .get("completionTokens")
-                    .or_else(|| u.get("completion_tokens"))
-                    .or_else(|| u.get("outputTokens"))
-                    .and_then(Value::as_u64);
-                let total = u
-                    .get("totalTokens")
-                    .or_else(|| u.get("total_tokens"))
-                    .and_then(Value::as_u64)
-                    .or_else(|| match (prompt, completion) {
-                        (Some(p), Some(c)) => Some(p.saturating_add(c)),
-                        (Some(p), None) => Some(p),
-                        (None, Some(c)) => Some(c),
-                        _ => None,
-                    });
-                let cached = u
-                    .get("cachedInputTokens")
-                    .or_else(|| {
-                        u.get("inputTokenDetails")
-                            .and_then(|d| d.get("cacheReadTokens"))
-                    })
-                    .and_then(Value::as_u64)
-                    .and_then(|c| u32::try_from(c).ok());
-                let prompt_details =
-                    cached.map(|c| openproxy_types::message::PromptTokensDetails {
-                        cached_tokens: Some(c),
-                    });
-                super::build_openai_usage(prompt, completion, total, prompt_details)
-            });
+            let (finish_reason, usage, usage_presence) = extract_commandcode_finish_and_usage(&val);
 
             if let Some(r) = finish_reason {
                 state.last_finish_step_reason = Some(r);
