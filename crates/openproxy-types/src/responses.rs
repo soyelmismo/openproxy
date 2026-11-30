@@ -36,6 +36,19 @@ pub struct ResponsesRequest {
     pub extra: Map<String, Value>,
 }
 
+/// Payload for [`ResponsesInputItem::Reasoning`], boxed to keep the enum compact.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReasoningItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponsesInputItem {
@@ -52,16 +65,7 @@ pub enum ResponsesInputItem {
     /// Tool result, re-injected to restore tool results.
     FunctionCallOutput { call_id: String, output: String },
     /// Reasoning block, re-injected on multi-turn conversations.
-    Reasoning {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        content: Option<Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        summary: Option<Value>,
-        #[serde(flatten)]
-        extra: Map<String, Value>,
-    },
+    Reasoning(Box<ReasoningItem>),
     /// Item type this build does not know. Dropped with a debug log.
     Unknown,
 }
@@ -127,12 +131,12 @@ fn parse_reasoning_item(mut map: Map<String, Value>) -> ResponsesInputItem {
         .remove("summary")
         .filter(|v| !v.is_null())
         .or_else(|| Some(Value::Array(Vec::new())));
-    ResponsesInputItem::Reasoning {
+    ResponsesInputItem::Reasoning(Box::new(ReasoningItem {
         id,
         content,
         summary,
         extra: map,
-    }
+    }))
 }
 
 impl<'de> Deserialize<'de> for ResponsesInputItem {
@@ -181,15 +185,15 @@ impl<'de> Deserialize<'de> for ResponsesInputItem {
 impl ResponsesInputItem {
     pub fn reasoning_id(&self) -> Option<&str> {
         match self {
-            ResponsesInputItem::Reasoning { id, .. } => id.as_deref(),
+            ResponsesInputItem::Reasoning(item) => item.id.as_deref(),
             _ => None,
         }
     }
 
     pub fn reasoning_encrypted_content(&self) -> Option<&str> {
         match self {
-            ResponsesInputItem::Reasoning { extra, .. } => {
-                extra.get("encrypted_content").and_then(Value::as_str)
+            ResponsesInputItem::Reasoning(item) => {
+                item.extra.get("encrypted_content").and_then(Value::as_str)
             }
             _ => None,
         }
@@ -197,31 +201,26 @@ impl ResponsesInputItem {
 
     pub fn reasoning_summary(&self) -> Option<&Value> {
         match self {
-            ResponsesInputItem::Reasoning { summary, .. } => summary.as_ref(),
+            ResponsesInputItem::Reasoning(item) => item.summary.as_ref(),
             _ => None,
         }
     }
 
     pub fn reasoning_text(&self) -> Option<String> {
         match self {
-            ResponsesInputItem::Reasoning {
-                content,
-                summary,
-                extra,
-                ..
-            } => {
-                if let Some(text) = content.as_ref().and_then(extract_json_text) {
+            ResponsesInputItem::Reasoning(item) => {
+                if let Some(text) = item.content.as_ref().and_then(extract_json_text) {
                     return Some(text);
                 }
-                if let Some(text) = summary.as_ref().and_then(extract_json_text) {
+                if let Some(text) = item.summary.as_ref().and_then(extract_json_text) {
                     return Some(text);
                 }
-                if let Some(s) = extra.get("text").and_then(Value::as_str)
+                if let Some(s) = item.extra.get("text").and_then(Value::as_str)
                     && !s.is_empty()
                 {
                     return Some(s.to_string());
                 }
-                if let Some(s) = extra.get("reasoning_content").and_then(Value::as_str)
+                if let Some(s) = item.extra.get("reasoning_content").and_then(Value::as_str)
                     && !s.is_empty()
                 {
                     return Some(s.to_string());

@@ -239,7 +239,7 @@ impl ProviderAdapter for KiroAdapter {
 
         let profile_arn = resolved_target
             .custom_meta
-            .as_ref()
+            .as_deref()
             .and_then(|m| m.kiro_profile_arn.as_deref());
 
         let kiro_req = build_kiro_request(&req, profile_arn);

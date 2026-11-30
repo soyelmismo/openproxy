@@ -9,6 +9,7 @@ mod codex_resets_test;
 mod commandcode_upstream_contract_test;
 mod discovery_adversarial_test;
 mod kiro_upstream_contract_test;
+mod memory_regression_contracts;
 mod minimax_upstream_contract_test;
 mod oauth_codebuddy_test;
 mod oauth_contracts_test;

@@ -92,7 +92,7 @@ fn test_responses_input_reasoning() {
     let req: ResponsesRequest = serde_json::from_str(raw).expect("parse reasoning input");
     assert_eq!(req.input.len(), 1);
     match &req.input[0] {
-        ResponsesInputItem::Reasoning { .. } => {
+        ResponsesInputItem::Reasoning(_) => {
             assert_eq!(
                 req.input[0].reasoning_text().as_deref(),
                 Some("Analyzing the multi-turn prompt...")
@@ -173,14 +173,14 @@ fn test_responses_input_item_deserialize_all_variants_heuristics_and_unknown() {
     let typeless_enc: ResponsesInputItem =
         serde_json::from_str(r#"{"encrypted_content":"abc123"}"#)
             .expect("typeless encrypted_content reasoning");
-    assert!(matches!(typeless_enc, ResponsesInputItem::Reasoning { .. }));
+    assert!(matches!(typeless_enc, ResponsesInputItem::Reasoning(_)));
 
     let typeless_summary: ResponsesInputItem =
         serde_json::from_str(r#"{"id":"r1","summary":[{"text":"thought"}]}"#)
             .expect("typeless summary+id reasoning");
     assert!(matches!(
         typeless_summary,
-        ResponsesInputItem::Reasoning { id: Some(ref id), .. } if id == "r1"
+        ResponsesInputItem::Reasoning(ref item) if item.id.as_deref() == Some("r1")
     ));
 
     // 4) Fallbacks to Unknown: unknown `type`, unrecognised object, JSON primitives

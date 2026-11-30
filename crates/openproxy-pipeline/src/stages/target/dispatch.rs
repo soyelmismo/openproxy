@@ -58,7 +58,7 @@ impl PipelineStage for DispatchStage {
 
         let api_key = current
             .custom_meta
-            .as_ref()
+            .as_deref()
             .map_or(current.api_key.as_str(), |m| m.access_token.as_str());
         let account_label_str = current.api_key_label.as_deref().unwrap_or("");
 
@@ -243,7 +243,7 @@ async fn finalize_and_dispatch(args: TargetDispatchArgs<'_>) -> Result<PipelineR
     let codex_ws = args
         .current
         .custom_meta
-        .as_ref()
+        .as_deref()
         .and_then(|m| m.codex_workspace_id.as_deref());
     crate::stages::target_headers::propagate_provider_target_headers_with_profile(
         &mut headers,
@@ -347,7 +347,7 @@ async fn try_lazy_fetch_antigravity_project(
     if current.target.provider_id.as_str() != "antigravity" {
         return;
     }
-    let Some(custom_meta) = current.custom_meta.as_mut() else {
+    let Some(custom_meta) = current.custom_meta.as_deref_mut() else {
         return;
     };
     if custom_meta.antigravity_project.is_some() {

@@ -207,7 +207,7 @@ fn oauth_account_embeds_access_token_in_metadata() {
         model: openproxy_types::models::Model::default(),
         api_key: String::new(),
         api_key_label: None,
-        custom_meta: Some(meta),
+        custom_meta: Some(Box::new(meta)),
     };
     let body = adapter
         .wrap_request_body(

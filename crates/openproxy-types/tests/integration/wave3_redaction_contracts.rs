@@ -198,7 +198,7 @@ fn context_and_config_types_debug_redact_secrets() {
 
     let target = ResolvedTarget {
         api_key: "ctx_apikey_sec_22".into(),
-        custom_meta: Some(meta),
+        custom_meta: Some(Box::new(meta)),
         ..ResolvedTarget::default()
     };
     assert_redacted(

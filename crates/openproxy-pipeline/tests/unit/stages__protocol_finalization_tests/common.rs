@@ -48,7 +48,7 @@ fn antigravity_full_chain_cleans_claude_metadata_and_keeps_user_content() {
     let mut resolved = resolved_target_for("antigravity", TargetFormat::Gemini);
     let mut meta = blank_custom_meta("test-token".into());
     meta.antigravity_project = Some("project-contract-test".into());
-    resolved.custom_meta = Some(meta);
+    resolved.custom_meta = Some(Box::new(meta));
     let (mut req, _tx) = make_request(ComboId(1));
     Arc::get_mut(&mut req.openai_request).expect("fresh request").messages = serde_json::from_value(json!([
         {"role":"system","content":"You are Claude Code, Anthropic's official CLI for Claude.\nPreserve this application instruction."},
@@ -155,7 +155,7 @@ pub(crate) fn claude_resolved_target() -> ResolvedTarget {
     let mut resolved = resolved_target_for("claude-code", TargetFormat::Anthropic);
     let mut meta = blank_custom_meta(TEST_CREDENTIAL.to_owned());
     meta.claude_account_uuid = Some(TEST_ACCOUNT_UUID.to_string());
-    resolved.custom_meta = Some(meta);
+    resolved.custom_meta = Some(Box::new(meta));
     resolved
 }
 
@@ -228,7 +228,7 @@ pub(crate) fn run_chain(
     let mut headers = adapter.build_headers(TEST_CREDENTIAL, target_format, &model.model_id);
     let codex_ws = resolved
         .custom_meta
-        .as_ref()
+        .as_deref()
         .and_then(|m| m.codex_workspace_id.as_deref());
     propagate_provider_target_headers(
         &mut headers,

@@ -17,7 +17,7 @@ pub struct ClientWsMessage {
 }
 
 pub enum NotifRxEvent {
-    Event(Box<openproxy_core::notifications::NotificationEvent>),
+    Event(std::sync::Arc<openproxy_core::notifications::NotificationEvent>),
     Lagged(u64),
     Closed,
 }
@@ -359,12 +359,14 @@ async fn handle_usage_event(
 
 async fn recv_next_notification(
     notification_rx: &mut Option<
-        tokio::sync::broadcast::Receiver<openproxy_core::notifications::NotificationEvent>,
+        tokio::sync::broadcast::Receiver<
+            std::sync::Arc<openproxy_core::notifications::NotificationEvent>,
+        >,
     >,
 ) -> NotifRxEvent {
     match notification_rx.as_mut() {
         Some(rx) => match rx.recv().await {
-            Ok(n) => NotifRxEvent::Event(Box::new(n)),
+            Ok(n) => NotifRxEvent::Event(n),
             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => NotifRxEvent::Lagged(n),
             Err(tokio::sync::broadcast::error::RecvError::Closed) => NotifRxEvent::Closed,
         },
@@ -375,7 +377,9 @@ async fn recv_next_notification(
 async fn handle_notification_event(
     evt: NotifRxEvent,
     notification_rx: &mut Option<
-        tokio::sync::broadcast::Receiver<openproxy_core::notifications::NotificationEvent>,
+        tokio::sync::broadcast::Receiver<
+            std::sync::Arc<openproxy_core::notifications::NotificationEvent>,
+        >,
     >,
     outbox_tx: &tokio::sync::mpsc::Sender<Box<str>>,
 ) {
@@ -599,8 +603,7 @@ async fn run_ws_usage_event_loop(
     let mut usage_rx = state.usage_tx().subscribe();
     let mut stage_rx = state.stage_tx().subscribe();
     let mut models_rx = state.models_refreshed_tx().subscribe();
-    let mut notification_rx =
-        openproxy_core::notifications::try_get_tx().map(tokio::sync::broadcast::Sender::subscribe);
+    let mut notification_rx = openproxy_core::notifications::subscribe();
 
     loop {
         tokio::select! {

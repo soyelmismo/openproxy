@@ -27,8 +27,8 @@ mod budget;
 mod credit;
 mod multipart;
 pub use multipart::{
-    MultipartFilePart, MultipartUpstreamPayload, call_unary_multipart_upstream,
-    sanitize_header_token,
+    MultipartFilePart, MultipartUpstreamPayload, build_multipart_body,
+    call_unary_multipart_upstream, sanitize_header_token,
 };
 mod usage;
 

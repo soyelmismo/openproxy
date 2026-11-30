@@ -53,7 +53,7 @@ pub struct ResolvedTarget {
     pub model: Model,
     pub api_key: String,
     pub api_key_label: Option<String>,
-    pub custom_meta: Option<CustomProviderMeta>,
+    pub custom_meta: Option<Box<CustomProviderMeta>>,
 }
 
 impl std::fmt::Debug for ResolvedTarget {

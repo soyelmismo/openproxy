@@ -3,6 +3,7 @@ pub mod client;
 pub mod enrich;
 pub mod provider_map;
 pub mod upsert;
+mod upsert_fields;
 
 #[cfg(test)]
 #[path = "../../tests/unit/models_dev_sync__tests/mod.rs"]

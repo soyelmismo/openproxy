@@ -87,7 +87,7 @@ async fn try_proactive_oauth_refresh(
     let Some(account_id) = current.target.account_id else {
         return;
     };
-    let Some(custom_meta) = current.custom_meta.as_mut() else {
+    let Some(custom_meta) = current.custom_meta.as_deref_mut() else {
         return;
     };
     let Some(refresh_token) = custom_meta.maybe_refresh.as_ref() else {

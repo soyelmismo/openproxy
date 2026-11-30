@@ -362,7 +362,7 @@ impl OpenCodeAdapter {
     ) -> Result<bytes::Bytes> {
         let api_key = resolved_target
             .custom_meta
-            .as_ref()
+            .as_deref()
             .map_or(resolved_target.api_key.as_str(), |m| {
                 m.access_token.as_str()
             });

@@ -120,11 +120,11 @@ fn test_antigravity_golden_contract_spec_parity() {
             ..Default::default()
         },
         api_key: "ya29.test-token".into(),
-        custom_meta: Some(openproxy_types::context::CustomProviderMeta {
+        custom_meta: Some(Box::new(openproxy_types::context::CustomProviderMeta {
             access_token: String::new(),
             antigravity_project: Some("p-proj-123".into()),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     };
 

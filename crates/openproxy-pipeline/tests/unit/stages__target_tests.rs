@@ -409,7 +409,7 @@ fn make_test_target(
         },
         api_key: "k1".into(),
         api_key_label: None,
-        custom_meta: Some(openproxy_types::context::CustomProviderMeta {
+        custom_meta: Some(Box::new(openproxy_types::context::CustomProviderMeta {
             access_token: access_token.to_string(),
             maybe_refresh: refresh.map(|s| s.to_string()),
             kiro_region: None,
@@ -420,7 +420,7 @@ fn make_test_target(
             claude_account_uuid: None,
             claude_metadata: None,
             devin_device_seed: None,
-        }),
+        })),
     }
 }
 

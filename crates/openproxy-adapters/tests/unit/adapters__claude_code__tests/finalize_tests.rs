@@ -41,7 +41,7 @@ pub(super) fn resolved_target_for(
             ..Default::default()
         },
         api_key: "test-token".to_string(),
-        custom_meta,
+        custom_meta: custom_meta.map(Box::new),
         ..Default::default()
     }
 }

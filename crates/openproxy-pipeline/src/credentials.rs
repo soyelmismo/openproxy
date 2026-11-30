@@ -398,7 +398,7 @@ fn resolve_account_credentials(
     maps: &ResolutionMaps<'_>,
     master_key: &MasterKey,
     oauth_registry: Option<&dyn crate::oauth::PipelineOAuthRegistry>,
-) -> Option<(String, Option<String>, Option<CustomProviderMeta>)> {
+) -> Option<(String, Option<String>, Option<Box<CustomProviderMeta>>)> {
     let raw_account = maps.accounts_map.get(&account_id).or_else(|| {
         tracing::error!("account {} not found during decryption phase", account_id);
         None
@@ -429,7 +429,7 @@ fn resolve_account_credentials(
     }
 
     let custom_meta = if is_oauth {
-        Some(resolve_account_oauth_meta(
+        Some(Box::new(resolve_account_oauth_meta(
             raw_account,
             t,
             account_id,
@@ -437,7 +437,7 @@ fn resolve_account_credentials(
             master_key,
             oauth_registry,
             &adapters,
-        )?)
+        )?))
     } else {
         None
     };

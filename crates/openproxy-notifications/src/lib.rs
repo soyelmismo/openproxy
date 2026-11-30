@@ -4,7 +4,7 @@
 //!
 //! - **Persistence**: `notifications` table (migration 000036). Rows are never
 //!   updated except for `read_at`/`archived_at`.
-//! - **Push**: process-global `broadcast::Sender<NotificationEvent>` (capacity
+//! - **Push**: process-global `broadcast::Sender<Arc<NotificationEvent>>` (capacity
 //!   [`BROADCAST_CAPACITY`]). The WS handler subscribes and pushes to clients.
 //! - **Generation**: rows commit atomically with the model changes they
 //!   describe (inside `upsert_many` / `apply_auto_activation`), so the
@@ -23,8 +23,8 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
 
 pub const KIND_MODEL_NEW: &str = "model_new";
@@ -83,7 +83,7 @@ pub const CODE_PROXY_FAILED: &str = "proxy_failed";
 
 /// Process-global broadcast channel for real-time push to WS clients.
 /// Subscribed by `stream_usage_rows` in handlers/admin.rs (see F2).
-pub static NOTIF_TX: OnceLock<broadcast::Sender<NotificationEvent>> = OnceLock::new();
+pub static NOTIF_TX: OnceLock<broadcast::Sender<Arc<NotificationEvent>>> = OnceLock::new();
 
 /// Process-global master switch. When `false` every insert path early-returns
 /// without touching the DB or the broadcast channel. Hydrated at boot from the
@@ -106,14 +106,14 @@ pub fn set_enabled(enabled: bool) {
 /// Initialize the broadcast channel. Called once at server startup from
 /// state.rs. Idempotent — subsequent calls are no-ops and return the
 /// already-installed sender.
-pub fn init_broadcast() -> &'static broadcast::Sender<NotificationEvent> {
+pub fn init_broadcast() -> &'static broadcast::Sender<Arc<NotificationEvent>> {
     NOTIF_TX.get_or_init(|| {
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
         let tx_clone = broadcast::Sender::clone(&tx);
         let _ =
             openproxy_types::notifications::NOTIFICATION_PUBLISHER.set(Box::new(move |event| {
                 if tx_clone.receiver_count() > 0 {
-                    let _ = tx_clone.send(event);
+                    let _ = tx_clone.send(Arc::new(event));
                 }
             }));
         tx
@@ -122,8 +122,13 @@ pub fn init_broadcast() -> &'static broadcast::Sender<NotificationEvent> {
 
 /// Get the sender if initialized. Returns `None` if `init_broadcast` hasn't
 /// been called yet (e.g. in tests that don't boot the full AppState).
-pub fn try_get_tx() -> Option<&'static broadcast::Sender<NotificationEvent>> {
+pub fn try_get_tx() -> Option<&'static broadcast::Sender<Arc<NotificationEvent>>> {
     NOTIF_TX.get()
+}
+
+/// Subscribe to the process-global notification broadcast channel if initialized.
+pub fn subscribe() -> Option<broadcast::Receiver<Arc<NotificationEvent>>> {
+    try_get_tx().map(broadcast::Sender::subscribe)
 }
 
 pub use openproxy_types::NotificationEvent;
@@ -236,12 +241,12 @@ pub fn broadcast_one(
     }
     let created_at = openproxy_db::notifications::get_created_at(conn, id)?
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-    let _ = tx.send(NotificationEvent {
+    let _ = tx.send(Arc::new(NotificationEvent {
         id,
         kind: kind.to_string(),
         payload: payload.to_owned(),
         created_at,
-    });
+    }));
     Ok(())
 }
 
@@ -251,7 +256,7 @@ pub fn broadcast_event(event: NotificationEvent) {
     if let Some(tx) = try_get_tx()
         && tx.receiver_count() > 0
     {
-        let _ = tx.send(event);
+        let _ = tx.send(Arc::new(event));
     }
 }
 
@@ -300,12 +305,12 @@ pub fn record_system(
         let created_at = openproxy_db::notifications::get_created_at(conn, id)?
             .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
         let payload = serde_json::to_value(&payload_ref)?;
-        let _ = tx.send(NotificationEvent {
+        let _ = tx.send(Arc::new(NotificationEvent {
             id,
             kind: KIND_SYSTEM.to_owned(),
             payload,
             created_at,
-        });
+        }));
     }
     Ok(id)
 }

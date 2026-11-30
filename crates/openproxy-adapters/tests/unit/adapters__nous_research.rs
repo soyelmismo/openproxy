@@ -75,8 +75,8 @@ fn target(
         model: openproxy_types::models::Model::default(),
         api_key: api_key.to_string(),
         api_key_label: label.map(str::to_string),
-        custom_meta: oauth.map(
-            |access_token| openproxy_types::context::CustomProviderMeta {
+        custom_meta: oauth.map(|access_token| {
+            Box::new(openproxy_types::context::CustomProviderMeta {
                 access_token: access_token.to_string(),
                 maybe_refresh: None,
                 kiro_region: None,
@@ -87,8 +87,8 @@ fn target(
                 claude_account_uuid: None,
                 claude_metadata: None,
                 devin_device_seed: None,
-            },
-        ),
+            })
+        }),
     }
 }
 

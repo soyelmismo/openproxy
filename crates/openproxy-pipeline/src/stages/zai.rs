@@ -51,7 +51,7 @@ pub(crate) async fn prepare_zai_route(
         .ok_or(CoreError::AccountNotFound(account_id.0))?;
     let fallback = current
         .custom_meta
-        .as_ref()
+        .as_deref()
         .map_or(current.api_key.as_str(), |meta| meta.access_token.as_str());
     let proxy = if let Some((_, url)) = proxy_override {
         Some(url.clone())

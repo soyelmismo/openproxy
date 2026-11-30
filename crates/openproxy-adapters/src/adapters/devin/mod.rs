@@ -187,7 +187,7 @@ impl ProviderAdapter for DevinAdapter {
         let upstream_model = req.model.clone();
         let device_seed = resolved_target
             .custom_meta
-            .as_ref()
+            .as_deref()
             .and_then(|m| m.devin_device_seed.as_deref())
             .unwrap_or("");
         // The session token embedded in ClientMetadata must be the same
@@ -196,7 +196,7 @@ impl ProviderAdapter for DevinAdapter {
         // (mirrors the effective-key resolution in stages/target.rs).
         let token = resolved_target
             .custom_meta
-            .as_ref()
+            .as_deref()
             .map_or(resolved_target.api_key.as_str(), |m| {
                 m.access_token.as_str()
             });

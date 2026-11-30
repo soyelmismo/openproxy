@@ -259,7 +259,7 @@ impl ProviderAdapter for AntigravityAdapter {
             let project = crate::antigravity_headers::resolve_antigravity_project(
                 resolved_target
                     .custom_meta
-                    .as_ref()
+                    .as_deref()
                     .and_then(|m| m.antigravity_project.as_deref()),
             );
             let physical_model = model.as_str();

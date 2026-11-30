@@ -197,7 +197,7 @@ fn resolved_target(account_id: AccountId, model: &str) -> ResolvedTarget {
         },
         api_key: API_KEY_SENTINEL.into(),
         api_key_label: None,
-        custom_meta: Some(CustomProviderMeta {
+        custom_meta: Some(Box::new(CustomProviderMeta {
             access_token: JWT_SENTINEL.into(),
             maybe_refresh: None,
             kiro_region: None,
@@ -208,7 +208,7 @@ fn resolved_target(account_id: AccountId, model: &str) -> ResolvedTarget {
             claude_account_uuid: None,
             claude_metadata: None,
             devin_device_seed: None,
-        }),
+        })),
     }
 }
 

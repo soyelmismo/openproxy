@@ -3,6 +3,7 @@ use crate::streaming::{StreamAction, StreamingChunkStage};
 
 mod fast_paths;
 mod framed;
+mod memory_regression;
 mod nested_sse;
 
 #[test]

@@ -669,6 +669,6 @@ fn build_dummy_resolved_target(
         model: model.clone(),
         api_key: api_key.to_string(),
         api_key_label: Some(account_label.to_string()),
-        custom_meta,
+        custom_meta: custom_meta.map(Box::new),
     }
 }

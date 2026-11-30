@@ -41,7 +41,7 @@ declare_openai_adapter!(
             // `custom_meta == None` and the raw key in `api_key`.
             let oauth_token = resolved_target
                 .custom_meta
-                .as_ref()
+                .as_deref()
                 .map(|m| m.access_token.as_str());
             let user_tag = nous_user_tag(
                 oauth_token,

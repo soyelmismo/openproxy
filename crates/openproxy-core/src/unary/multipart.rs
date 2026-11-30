@@ -40,22 +40,17 @@ pub struct MultipartUpstreamPayload<'a> {
     pub inject_model_field: bool,
 }
 
-/// Build and send a `multipart/form-data` upstream request shared by audio and
-/// image edit/variation endpoints.
-pub async fn call_unary_multipart_upstream(
-    upstream_client: &Arc<UpstreamClient>,
-    adapter: &ProviderAdapterEnum,
-    upstream_url: &str,
-    api_key: &str,
+/// Build a `multipart/form-data` body in a single pre-sized buffer (`len == capacity`).
+pub fn build_multipart_body(
+    boundary: &str,
     upstream_model_id: &str,
     payload: MultipartUpstreamPayload<'_>,
-) -> Result<UpstreamResponse> {
+) -> Vec<u8> {
     let MultipartUpstreamPayload {
         form_fields,
         files,
         inject_model_field,
     } = payload;
-    let boundary = format!("----OpenProxyFormBoundary{}", uuid::Uuid::new_v4().simple());
     let b_bytes = boundary.as_bytes();
     let needs_model = inject_model_field || !form_fields.iter().any(|(k, _)| k == "model");
     let safe_model = needs_model.then(|| sanitize_header_token(upstream_model_id, "model"));
@@ -152,6 +147,21 @@ pub async fn call_unary_multipart_upstream(
     body.extend_from_slice(PART_BOUNDARY_PREFIX);
     body.extend_from_slice(b_bytes);
     body.extend_from_slice(PART_END);
+    body
+}
+
+/// Build and send a `multipart/form-data` upstream request shared by audio and
+/// image edit/variation endpoints.
+pub async fn call_unary_multipart_upstream(
+    upstream_client: &Arc<UpstreamClient>,
+    adapter: &ProviderAdapterEnum,
+    upstream_url: &str,
+    api_key: &str,
+    upstream_model_id: &str,
+    payload: MultipartUpstreamPayload<'_>,
+) -> Result<UpstreamResponse> {
+    let boundary = format!("----OpenProxyFormBoundary{}", uuid::Uuid::new_v4().simple());
+    let body = build_multipart_body(&boundary, upstream_model_id, payload);
 
     let mut upstream_req = UpstreamRequest::post_json(upstream_url, Bytes::from(body));
     apply_adapter_headers(&mut upstream_req, adapter, api_key, upstream_model_id, true);

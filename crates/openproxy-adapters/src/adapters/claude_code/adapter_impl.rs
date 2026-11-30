@@ -93,12 +93,12 @@ impl ProviderAdapter for ClaudeCodeAdapter {
 
         let account_uuid = resolved_target
             .custom_meta
-            .as_ref()
+            .as_deref()
             .and_then(|m| m.claude_account_uuid.clone())
             .or_else(|| {
                 resolved_target
                     .custom_meta
-                    .as_ref()
+                    .as_deref()
                     .and_then(|m| m.claude_metadata.as_deref())
                     .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
                     .and_then(|v| {

@@ -393,7 +393,7 @@ pub(crate) fn translate_responses_to_openai(
 
     for item in &req.input {
         match item {
-            ResponsesInputItem::Reasoning { .. } => {
+            ResponsesInputItem::Reasoning(_) => {
                 let r_text = item.reasoning_text();
                 let r_id = item.reasoning_id().map(str::to_string);
                 let r_enc = item.reasoning_encrypted_content().map(str::to_string);
