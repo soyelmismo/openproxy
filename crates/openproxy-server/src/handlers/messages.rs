@@ -42,13 +42,14 @@ pub async fn anthropic_messages(
     );
 
     if prepared.req.openai_request.stream {
-        Ok(super::chat::handle_translated_streaming_response(
+        super::chat::handle_translated_streaming_response(
             pipeline,
             prepared,
             TargetFormat::Anthropic,
             "msg",
             OpenAIToAnthropicSseStream::new,
-        ))
+        )
+        .await
     } else {
         let (final_response, _, _) = super::chat::run_sync_pipeline(
             pipeline,

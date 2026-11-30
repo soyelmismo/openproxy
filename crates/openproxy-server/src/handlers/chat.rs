@@ -8,6 +8,7 @@
 //! timeouts, usage writes), and translate the [`PipelineResult`] into an
 //! OpenAI-shaped JSON response or a structured error.
 
+use crate::services::pipeline_runner::PrefixedReceiverStream;
 use axum::{
     Json,
     extract::State,
@@ -25,7 +26,6 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::time::Instant;
-use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     error::ApiError, middleware::auth::ParsedChatRequest, services::PipelineRunner, state::AppState,
@@ -54,7 +54,7 @@ const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// interleaved with keepalive comments. Unlike `axum::response::Sse` it writes raw
 /// `Bytes` with no extra wrapping: the pipeline already emits `data: {payload}\n\n`.
 struct SseBytesStream {
-    inner: futures::stream::SelectAll<ReceiverStream<Bytes>>,
+    inner: PrefixedReceiverStream,
     keepalive: tokio::time::Interval,
 }
 
@@ -103,16 +103,16 @@ pub(crate) fn prepare_chat_pipeline(
 
 /// Bridge a streaming pipeline into a translated SSE response (Anthropic / Responses)
 /// wrapped in [`crate::services::sse_coalesce::CoalescedSse`].
-pub(crate) fn handle_translated_streaming_response<S, F>(
+pub(crate) async fn handle_translated_streaming_response<S, F>(
     pipeline: Pipeline,
     prepared: crate::services::PreparedPipelineRequest,
     target_format: TargetFormat,
     id_prefix: &'static str,
     build_stream: F,
-) -> axum::response::Response
+) -> Result<axum::response::Response, ApiError>
 where
     S: Stream<Item = Result<Bytes, Infallible>> + Send + Unpin + 'static,
-    F: FnOnce(futures::stream::SelectAll<ReceiverStream<Bytes>>, String, String) -> S,
+    F: FnOnce(PrefixedReceiverStream, String, String) -> S,
 {
     let model = prepared.req.openai_request.model.clone();
     let request_id = prepared.req.request_id;
@@ -122,9 +122,10 @@ where
         prepared.done_tx,
         prepared.stream_rx,
         target_format,
-    );
+    )
+    .await?;
     let sse_stream = build_stream(merged, format!("{id_prefix}_{request_id}"), model);
-    into_coalesced_sse_response(sse_stream)
+    Ok(into_coalesced_sse_response(sse_stream))
 }
 
 pub async fn chat_completions(
@@ -145,12 +146,13 @@ pub async fn chat_completions(
     );
 
     if prepared.req.openai_request.stream {
-        return Ok(handle_streaming_response(
+        return handle_streaming_response(
             pipeline,
             prepared.req,
             prepared.done_tx,
             prepared.stream_rx,
-        ));
+        )
+        .await;
     }
 
     handle_sync_response(pipeline, prepared.req, prepared.done_tx).await
@@ -209,14 +211,15 @@ pub(crate) async fn run_sync_pipeline(
     ))
 }
 
-pub(crate) fn handle_streaming_response(
+pub(crate) async fn handle_streaming_response(
     pipeline: Pipeline,
     req: PipelineRequest,
     done_tx: tokio::sync::oneshot::Sender<()>,
     rx: tokio::sync::mpsc::Receiver<Bytes>,
-) -> axum::response::Response {
+) -> Result<axum::response::Response, ApiError> {
     let merged =
-        PipelineRunner::spawn_streaming_bridge(pipeline, req, done_tx, rx, TargetFormat::Openai);
+        PipelineRunner::spawn_streaming_bridge(pipeline, req, done_tx, rx, TargetFormat::Openai)
+            .await?;
 
     let sse_stream = SseBytesStream {
         inner: merged,
@@ -226,7 +229,7 @@ pub(crate) fn handle_streaming_response(
         ),
     };
 
-    into_coalesced_sse_response(sse_stream)
+    Ok(into_coalesced_sse_response(sse_stream))
 }
 
 pub(crate) async fn handle_sync_response(

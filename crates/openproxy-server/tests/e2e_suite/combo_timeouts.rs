@@ -70,7 +70,7 @@ async fn rotation_is_opt_in_and_reset_is_live() {
     );
     let (status, _, body) = call("combo:rotation-budget", true).await;
     let wire = String::from_utf8_lossy(&body);
-    assert_eq!(status, StatusCode::OK, "{wire}");
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{wire}");
     assert!(
         wire.contains("watchdog_timeout") && !wire.contains("[DONE]"),
         "{wire}"

@@ -211,32 +211,216 @@ impl PipelineRunner {
     }
 
     /// Spawn pipeline execution and enqueue any terminal error in its data FIFO.
-    pub fn spawn_streaming_bridge(
+    /// Spawn the pipeline and wait until at least one meaningful token chunk arrives
+    /// before committing an HTTP 200 SSE response.
+    ///
+    /// - If the pipeline fails before any real token is emitted (even if empty
+    ///   keepalive or role-only header deltas arrived first), returns `Err(ApiError)`
+    ///   so Axum replies with the true HTTP status (`429`/`503`/`502`/`400`) instead
+    ///   of committing a false HTTP `200 OK` SSE stream with an embedded error frame.
+    /// - Once the first real token arrives, returns `Ok(PrefixedReceiverStream)`
+    ///   replaying any buffered leading frames in exact FIFO order followed by the
+    ///   live upstream stream. Any error occurring *after* commit is delivered as a
+    ///   terminal SSE error frame on the already-open stream.
+    pub async fn spawn_streaming_bridge(
         pipeline: Pipeline,
         req: PipelineRequest,
         done_tx: oneshot::Sender<()>,
-        stream_rx: mpsc::Receiver<Bytes>,
+        mut stream_rx: mpsc::Receiver<Bytes>,
         target_format: TargetFormat,
-    ) -> futures::stream::SelectAll<ReceiverStream<Bytes>> {
-        // Use the SAME FIFO as data frames. Merging a second error channel
-        // can overtake queued content and put the terminal error before it.
+    ) -> Result<PrefixedReceiverStream, ApiError> {
         let error_sink = req.stream_sink.clone();
+        let (pre_stream_err_tx, mut pre_stream_err_rx) =
+            oneshot::channel::<openproxy_types::CoreError>();
+
         tokio::spawn(async move {
             let result = pipeline.run(req).await;
             if let Some(err) = result.error {
-                let frame = ApiError(err).to_sse_error_frame(target_format);
-                if let Some(sink) = error_sink {
-                    let _ = sink.send_terminal_error(frame).await;
+                // If the handler is still waiting for the first real token, hand the
+                // structured error back so it can return the true HTTP status code.
+                // If the receiver was already dropped (HTTP 200 committed), emit the
+                // terminal SSE error frame on the existing FIFO sink.
+                if let Err(err) = pre_stream_err_tx.send(err) {
+                    let frame = ApiError(err).to_sse_error_frame(target_format);
+                    if let Some(sink) = error_sink {
+                        let _ = sink.send_terminal_error(frame).await;
+                    }
                 }
             }
             let _ = done_tx.send(());
         });
 
-        let main_stream = ReceiverStream::new(stream_rx);
-        let mut merged = futures::stream::SelectAll::new();
-        merged.push(main_stream);
-        merged
+        const MAX_PRE_TOKEN_BUFFERED_CHUNKS: usize = 16;
+        let mut pending: std::collections::VecDeque<Bytes> = std::collections::VecDeque::new();
+
+        loop {
+            tokio::select! {
+                biased;
+                maybe_chunk = stream_rx.recv() => {
+                    match maybe_chunk {
+                        Some(chunk) => {
+                            let is_token = chunk_has_meaningful_token(&chunk);
+                            pending.push_back(chunk);
+                            if is_token || pending.len() >= MAX_PRE_TOKEN_BUFFERED_CHUNKS {
+                                drop(pre_stream_err_rx);
+                                return Ok(PrefixedReceiverStream {
+                                    prefix: pending,
+                                    rest: ReceiverStream::new(stream_rx),
+                                    trailing: None,
+                                });
+                            }
+                        }
+                        None => {
+                            // Pipeline finished and closed the sink before any real token.
+                            if let Ok(err) = pre_stream_err_rx.try_recv() {
+                                return Err(ApiError(err));
+                            }
+                            if !pending.is_empty() {
+                                return Ok(PrefixedReceiverStream {
+                                    prefix: pending,
+                                    rest: ReceiverStream::new(stream_rx),
+                                    trailing: None,
+                                });
+                            }
+                            return Err(ApiError(openproxy_types::CoreError::upstream(
+                                502,
+                                "stream",
+                                "",
+                                "upstream closed stream without sending any data",
+                            )));
+                        }
+                    }
+                }
+                err_res = &mut pre_stream_err_rx => {
+                    // Drain any chunks already queued in the FIFO before deciding whether
+                    // a real token was produced prior to the error.
+                    let mut saw_token = false;
+                    while let Ok(chunk) = stream_rx.try_recv() {
+                        if chunk_has_meaningful_token(&chunk) {
+                            saw_token = true;
+                        }
+                        pending.push_back(chunk);
+                    }
+                    match err_res {
+                        Ok(err) => {
+                            if saw_token {
+                                let frame = ApiError(err).to_sse_error_frame(target_format);
+                                return Ok(PrefixedReceiverStream {
+                                    prefix: pending,
+                                    rest: ReceiverStream::new(stream_rx),
+                                    trailing: Some(frame),
+                                });
+                            }
+                            return Err(ApiError(err));
+                        }
+                        Err(_) => {
+                            // Pipeline completed without an error; flush whatever arrived
+                            // or keep draining if `stream_rx` still has data.
+                            if !pending.is_empty() {
+                                return Ok(PrefixedReceiverStream {
+                                    prefix: pending,
+                                    rest: ReceiverStream::new(stream_rx),
+                                    trailing: None,
+                                });
+                            }
+                            return Err(ApiError(openproxy_types::CoreError::upstream(
+                                502,
+                                "stream",
+                                "",
+                                "upstream closed stream without sending any data",
+                            )));
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+/// Stream that replays buffered pre-commit SSE frames in FIFO order, then yields
+/// live frames from [`ReceiverStream`], and optionally emits a trailing frame.
+pub struct PrefixedReceiverStream {
+    prefix: std::collections::VecDeque<Bytes>,
+    rest: ReceiverStream<Bytes>,
+    trailing: Option<Bytes>,
+}
+
+impl futures::stream::Stream for PrefixedReceiverStream {
+    type Item = Bytes;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(chunk) = this.prefix.pop_front() {
+            return std::task::Poll::Ready(Some(chunk));
+        }
+        match std::pin::Pin::new(&mut this.rest).poll_next(cx) {
+            std::task::Poll::Ready(Some(chunk)) => std::task::Poll::Ready(Some(chunk)),
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(this.trailing.take()),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// Returns `true` when an SSE frame carries at least one meaningful output token
+/// (text content, reasoning/thinking content, refusal, audio, tool/function call,
+/// or a non-null `finish_reason`). Returns `false` for pure comments (`: keep-alive`),
+/// blank frames, bare `[DONE]`, or role-only header deltas with empty content.
+pub(crate) fn chunk_has_meaningful_token(chunk: &Bytes) -> bool {
+    let Ok(text) = std::str::from_utf8(chunk) else {
+        return !chunk.is_empty();
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
+            return true;
+        };
+        if let Some(choices) = val.get("choices").and_then(|v| v.as_array()) {
+            for choice in choices {
+                if choice.get("finish_reason").is_some_and(|v| !v.is_null()) {
+                    return true;
+                }
+                if let Some(delta) = choice.get("delta") {
+                    for key in ["content", "reasoning_content", "reasoning", "refusal"] {
+                        if delta
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            return true;
+                        }
+                    }
+                    if delta
+                        .get("tool_calls")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        return true;
+                    }
+                    if delta.get("function_call").is_some_and(|v| !v.is_null())
+                        || delta.get("audio").is_some_and(|v| !v.is_null())
+                    {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        // Non-chat-completions JSON payload (e.g., Anthropic / Responses / custom SSE).
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

@@ -43,13 +43,14 @@ pub async fn responses_completions(
     );
 
     if prepared.req.openai_request.stream {
-        return Ok(super::chat::handle_translated_streaming_response(
+        return super::chat::handle_translated_streaming_response(
             pipeline,
             prepared,
             openproxy_types::TargetFormat::Responses,
             "resp",
             openproxy_pipeline::translation::OpenAIToResponsesSseStream::new,
-        ));
+        )
+        .await;
     }
     crate::handlers::chat::handle_sync_response_responses(pipeline, prepared.req, prepared.done_tx)
         .await

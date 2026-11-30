@@ -215,6 +215,7 @@ async fn setup_test_env(cut_p1_midstream: bool) -> TestEnv {
                             priority_order: priority,
                             description: None,
                             selected_accounts: None,
+                            reserve: false,
                             client_profile: None,
                         },
                     )?;
@@ -309,7 +310,9 @@ async fn run_runner_bridge_with_cut(
         prepared.done_tx,
         prepared.stream_rx,
         target_format,
-    );
+    )
+    .await
+    .expect("bridge must commit HTTP 200 once first real token arrives");
 
     let mut collected = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -372,3 +375,121 @@ async fn test_bridge_fifo_order_openai_format() {
 #[path = "services__pipeline_runner_tests_extra.rs"]
 mod extra;
 use extra::run_with_big_stack;
+
+#[test]
+fn chunk_has_meaningful_token_distinguishes_empty_headers_from_tokens() {
+    use crate::services::pipeline_runner::chunk_has_meaningful_token;
+    assert!(!chunk_has_meaningful_token(&Bytes::from_static(
+        b": keep-alive\n\n"
+    )));
+    assert!(!chunk_has_meaningful_token(&Bytes::from_static(
+        b"data: [DONE]\n\n"
+    )));
+    assert!(!chunk_has_meaningful_token(&Bytes::from_static(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n"
+    )));
+    assert!(chunk_has_meaningful_token(&Bytes::from_static(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"
+    )));
+    assert!(chunk_has_meaningful_token(&Bytes::from_static(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"step\"},\"finish_reason\":null}]}\n\n"
+    )));
+    assert!(chunk_has_meaningful_token(&Bytes::from_static(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step\"},\"finish_reason\":null}]}\n\n"
+    )));
+    assert!(chunk_has_meaningful_token(&Bytes::from_static(
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0}]},\"finish_reason\":null}]}\n\n"
+    )));
+}
+
+#[tokio::test]
+async fn pre_token_upstream_failure_returns_http_error_instead_of_200_sse() {
+    run_with_big_stack(|| async {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                    let body = r#"{"error":{"message":"rate limited"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let env = setup_test_env(false).await;
+        {
+            let w = env.state.db_pool().writer();
+            w.execute(
+                "UPDATE providers SET base_url = ?1",
+                rusqlite::params![format!("http://{addr}/v1")],
+            )
+            .unwrap();
+        }
+        env.state
+            .rebuild_adapters()
+            .await
+            .expect("rebuild adapters for 429 mock");
+        let api_key_id = {
+            let w = env.state.db_pool().writer();
+            w.execute(
+                "INSERT INTO api_keys (key_hash, key_prefix, label, scopes_json, \
+                        allowed_models_json, allowed_combos_json, expires_at, created_by) \
+                     VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, 'test')",
+                rusqlite::params![
+                    openproxy_core::api_keys::hash_key("bridge-429-key"),
+                    "bridge-429-",
+                    "bridge-429",
+                    "[\"chat\"]",
+                ],
+            )
+            .unwrap();
+            w.last_insert_rowid()
+        };
+        let pipeline = PipelineRunner::build_pipeline(&env.state);
+        let prepared = PipelineRunner::prepare_request(PrepareRequestParams {
+            state: &env.state,
+            headers: &HeaderMap::new(),
+            cancel: CancelWatch::new(),
+            openai_req: Arc::new(OpenAIRequest {
+                model: "bridge-combo".into(),
+                stream: true,
+                ..Default::default()
+            }),
+            raw_request_body: Bytes::from_static(b"{\"model\":\"bridge-combo\",\"stream\":true}"),
+            api_key_id: Some(openproxy_types::ids::ApiKeyId(api_key_id)),
+            combo_id: env.combo_id,
+            combo_override: None,
+            targets_override: None,
+            endpoint_kind: EndpointKind::Chat,
+        });
+
+        let res = PipelineRunner::spawn_streaming_bridge(
+            pipeline,
+            prepared.req,
+            prepared.done_tx,
+            prepared.stream_rx,
+            TargetFormat::Openai,
+        )
+        .await;
+        server_task.abort();
+
+        let Err(err) = res else {
+            panic!("must NOT commit HTTP 200 SSE when upstream fails before first token");
+        };
+        assert_eq!(
+            err.0.http_status(),
+            429,
+            "must preserve real 429 HTTP status, got: {}",
+            err.0
+        );
+    });
+}
