@@ -174,7 +174,18 @@ pub fn image_tensors(
     use super::CoreError;
 
     settings.validate()?;
-    let expected = width as usize * height as usize * 3;
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| CoreError::Validation("image dimensions overflow pixel budget".into()))?;
+    if pixels > 64 * 1024 * 1024 {
+        return Err(CoreError::Validation(
+            "image exceeds the 64 megapixel budget".into(),
+        ));
+    }
+    let expected = usize::try_from(pixels)
+        .ok()
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| CoreError::Validation("image buffer size overflows address space".into()))?;
     if rgb.len() != expected {
         return Err(CoreError::Validation(format!(
             "image buffer holds {} bytes, expected {expected} for {width}x{height} RGB",

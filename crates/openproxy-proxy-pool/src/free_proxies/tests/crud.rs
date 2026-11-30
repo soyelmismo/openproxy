@@ -34,8 +34,10 @@ fn test_upsert_scraped_proxies() {
     let mut conn = setup_test_db();
 
     let scraped = vec![
-        super::scraped_with_country("proxifly", "10.0.0.1", 3128, "https", "FR"),
-        super::scraped("iplocate", "10.0.0.2", 1080, "socks5"),
+        super::scraped_with_country("proxifly", "1.1.1.1", 3128, "https", "FR"),
+        super::scraped("iplocate", "8.8.8.8", 1080, "socks5"),
+        super::scraped("private_ssrf", "10.0.0.1", 3128, "http"),
+        super::scraped("metadata_ssrf", "169.254.169.254", 80, "http"),
     ];
 
     upsert_scraped_proxies(&mut conn, &scraped).unwrap();

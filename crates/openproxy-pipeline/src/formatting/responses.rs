@@ -109,7 +109,10 @@ impl TargetFormatter for ResponsesFormatter {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
         strip_responses_disallowed_keys(&mut obj);
-        if let Some(m) = req.openai_request.max_tokens.or(max_completion_tokens_fallback)
+        if let Some(m) = req
+            .openai_request
+            .max_tokens
+            .or(max_completion_tokens_fallback)
             && !obj.contains_key("max_output_tokens")
         {
             obj.insert("max_output_tokens".to_string(), json!(m));
@@ -284,8 +287,7 @@ pub(crate) fn apply_responses_reasoning_and_tier(
 ) {
     let effort_val = obj.remove("reasoning_effort");
     let summary_val = obj.remove("reasoning_summary");
-    let summary = summary_val
-        .unwrap_or_else(|| Value::String("auto".to_string()));
+    let summary = summary_val.unwrap_or_else(|| Value::String("auto".to_string()));
     let effort = effort_val
         .as_ref()
         .and_then(|v| v.as_str())

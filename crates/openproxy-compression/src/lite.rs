@@ -122,27 +122,31 @@ pub fn dedup_system_prompt(msgs: &mut Messages) -> Vec<&'static str> {
         return Vec::new();
     }
     let mut applied = Vec::new();
-    let mut seen_prefixes: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut i = 0;
     while i < msgs.len() {
         let msg = &msgs[i];
         if msg.role != "system" {
-            seen_prefixes.clear();
+            seen.clear();
             i += 1;
             continue;
         }
-        let prefix = msg
-            .content
-            .as_ref()
-            .and_then(|c| c.as_str())
-            .map(|s| s.chars().take(200).collect::<String>())
-            .unwrap_or_default();
-        if seen_prefixes.contains(&prefix) {
+        let key = match msg.content.as_ref() {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(v) if !v.is_null() => serde_json::to_string(v)
+                .ok()
+                .filter(|s| !s.is_empty() && s != "[]"),
+            _ => None,
+        };
+        let Some(key) = key else {
+            i += 1;
+            continue;
+        };
+        if !seen.insert(key) {
             applied.push("lite::dedup_system_prompt");
             msgs.remove(i);
             continue;
         }
-        seen_prefixes.push(prefix);
         i += 1;
     }
     applied
@@ -408,6 +412,9 @@ fn is_json_candidate(trimmed: &str) -> bool {
 fn try_compact_json_text(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if !is_json_candidate(trimmed) {
+        return None;
+    }
+    if serde_json::from_str::<&serde_json::value::RawValue>(trimmed).is_err() {
         return None;
     }
     let minified = minify_json(trimmed);

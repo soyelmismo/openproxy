@@ -260,9 +260,7 @@ pub(crate) fn normalize_responses_tools(
 /// `handlers::responses::translate_responses_to_openai` but is
 /// invoked from `auth_middleware` so the routing layer can resolve
 /// the combo using the synthetic OpenAI payload.
-fn translate_responses_text_format_to_openai(
-    fmt: serde_json::Value,
-) -> Option<serde_json::Value> {
+fn translate_responses_text_format_to_openai(fmt: serde_json::Value) -> Option<serde_json::Value> {
     let obj = fmt.as_object()?;
     let kind = obj.get("type").and_then(serde_json::Value::as_str)?;
     if kind != "json_schema" {

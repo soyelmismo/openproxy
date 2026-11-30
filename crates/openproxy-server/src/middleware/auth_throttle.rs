@@ -192,10 +192,17 @@ pub async fn public_auth_throttle_middleware(
         }
     }
 
+    let presented_token_hash =
+        crate::middleware::auth::extract_bearer_or_api_key_token(req.headers())
+            .map(openproxy_core::api_keys::hash_key);
     let response = next.run(req).await;
     if response.status() == axum::http::StatusCode::UNAUTHORIZED {
         state.public_auth_limiter().record_failure(client_ip);
-    } else if response.status().is_success() {
+    } else if response.status().is_success()
+        && presented_token_hash
+            .as_deref()
+            .is_some_and(|h| state.get_cached_api_key(h).is_some_and(|key| key.is_active))
+    {
         state.public_auth_limiter().record_success(client_ip);
     }
     Ok(response)

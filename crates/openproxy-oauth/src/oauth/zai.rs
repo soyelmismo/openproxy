@@ -557,7 +557,7 @@ impl OAuthProvider for ZaiOAuthProvider {
 
         Ok(TokenResponse {
             access_token: new_access,
-            token_type: "_fb30a070Bearer".into(),
+            token_type: "Bearer".into(),
             expires_in,
             refresh_token: new_refresh,
             scope: None,

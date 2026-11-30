@@ -294,7 +294,11 @@ impl ProviderAdapter for CodeBuddyAdapter {
 
         // Static API Keys (ck_/pt_): official CLI sends both Authorization and X-API-Key
         if access_token.starts_with("ck_") || access_token.starts_with("pt_") {
-            crate::spoofer::upsert_header(&mut headers, "x-api-key", access_token.trim().to_string());
+            crate::spoofer::upsert_header(
+                &mut headers,
+                "x-api-key",
+                access_token.trim().to_string(),
+            );
         }
 
         // X-User-Id is the account attribution header the official CLI derives

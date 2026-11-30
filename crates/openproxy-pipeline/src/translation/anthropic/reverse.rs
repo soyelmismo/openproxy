@@ -417,7 +417,11 @@ fn build_anthropic_content_from_openai_choice(
             match typ {
                 "thinking" | "redacted_thinking" => content.push(part.clone()),
                 "text" => {
-                    if let Some(t) = part.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    if let Some(t) = part
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
                         content.push(serde_json::json!({
                             "type": "text",
                             "text": t

@@ -614,6 +614,9 @@ fn parse_compound_duration(s: &str) -> Option<u64> {
             total_secs += parse_duration_unit(b, val);
         }
     }
+    if !total_secs.is_finite() || total_secs <= 0.0 || total_secs > u64::MAX as f64 {
+        return None;
+    }
     let total = total_secs.ceil() as u64;
     if total > 0 { Some(total) } else { None }
 }
@@ -624,6 +627,9 @@ pub fn parse_reset_time(s: &str) -> Option<u64> {
         return Some(secs);
     }
     if let Ok(secs_f) = s.parse::<f64>() {
+        if !secs_f.is_finite() || secs_f < 0.0 || secs_f > u64::MAX as f64 {
+            return None;
+        }
         return Some(secs_f.ceil() as u64);
     }
     parse_compound_duration(s)

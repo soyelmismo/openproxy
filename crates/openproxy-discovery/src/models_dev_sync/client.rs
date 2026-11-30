@@ -15,8 +15,9 @@ async fn handle_fetch_attempt_error(
     max_retries: u32,
     backoff: &mut std::time::Duration,
     e: CoreError,
+    cancel: &CancellationToken,
 ) -> Result<()> {
-    if attempt == max_retries {
+    if cancel.is_cancelled() || attempt == max_retries {
         tracing::warn!(attempt, error = %e, "models.dev fetch failed after all retries");
         Err(e)
     } else {
@@ -26,7 +27,15 @@ async fn handle_fetch_attempt_error(
             error = %e,
             "models.dev fetch failed; retrying"
         );
-        tokio::time::sleep(*backoff).await;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(CoreError::Cancelled(
+                    openproxy_types::CancelReason::ClientDisconnected,
+                ));
+            }
+            () = tokio::time::sleep(*backoff) => {}
+        }
         *backoff *= 2;
         Ok(())
     }
@@ -34,10 +43,23 @@ async fn handle_fetch_attempt_error(
 
 /// Fetch raw JSON bytes from models.dev, with retries.
 pub async fn fetch_models_dev(upstream: &Arc<UpstreamClient>) -> Result<bytes::Bytes> {
+    let cancel = CancellationToken::new();
+    fetch_models_dev_cancellable(upstream, &cancel).await
+}
+
+pub async fn fetch_models_dev_cancellable(
+    upstream: &Arc<UpstreamClient>,
+    cancel: &CancellationToken,
+) -> Result<bytes::Bytes> {
     const MAX_RETRIES: u32 = 3;
     let mut backoff = std::time::Duration::from_secs(2);
     for attempt in 1..=MAX_RETRIES {
-        match fetch_models_dev_once(upstream).await {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled(
+                openproxy_types::CancelReason::ClientDisconnected,
+            ));
+        }
+        match fetch_models_dev_once(upstream, cancel).await {
             Ok(bytes) => {
                 if attempt > 1 {
                     tracing::info!(attempt, "models.dev fetch succeeded after retry");
@@ -45,7 +67,7 @@ pub async fn fetch_models_dev(upstream: &Arc<UpstreamClient>) -> Result<bytes::B
                 return Ok(bytes);
             }
             Err(e) => {
-                handle_fetch_attempt_error(attempt, MAX_RETRIES, &mut backoff, e).await?;
+                handle_fetch_attempt_error(attempt, MAX_RETRIES, &mut backoff, e, cancel).await?;
             }
         }
     }
@@ -66,11 +88,13 @@ fn map_fetch_upstream_error(
 }
 
 /// One fetch attempt against models.dev.
-async fn fetch_models_dev_once(upstream: &Arc<UpstreamClient>) -> Result<bytes::Bytes> {
+async fn fetch_models_dev_once(
+    upstream: &Arc<UpstreamClient>,
+    cancel: &CancellationToken,
+) -> Result<bytes::Bytes> {
     let req = UpstreamRequest::get(MODELS_DEV_URL);
-    let cancel = CancellationToken::new();
     let response = upstream
-        .call(req, TimeoutProfile::ModelDiscovery, cancel)
+        .call(req, TimeoutProfile::ModelDiscovery, cancel.clone())
         .await
         .map_err(|e| map_fetch_upstream_error(e, "models.dev fetch"))?;
 
@@ -123,10 +147,11 @@ fn process_models_dev_sync_payload(db_pool: &openproxy_db::DbPool, body: &[u8]) 
 async fn run_single_sync_iteration(
     db_pool: &Arc<openproxy_db::DbPool>,
     upstream_client: &Arc<UpstreamClient>,
+    cancel: &CancellationToken,
 ) {
     tracing::info!("models.dev sync: starting");
 
-    let body = match fetch_models_dev(upstream_client).await {
+    let body = match fetch_models_dev_cancellable(upstream_client, cancel).await {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(error = %e, "models.dev sync fetch failed");
@@ -178,7 +203,7 @@ pub async fn run_sync_scheduler(
             return;
         }
 
-        run_single_sync_iteration(&db_pool, &upstream_client).await;
+        run_single_sync_iteration(&db_pool, &upstream_client, &cancel).await;
 
         if cancel.is_cancelled() {
             return;

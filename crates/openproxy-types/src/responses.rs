@@ -143,6 +143,7 @@ impl<'de> Deserialize<'de> for ResponsesInputItem {
                         ResponsesInputItem::FunctionCallOutput { call_id, output }
                     }
                     Some("reasoning") => {
+                        map.remove("type");
                         let id = map.remove("id").and_then(|v| match v {
                             Value::String(s) => Some(s),
                             _ => None,

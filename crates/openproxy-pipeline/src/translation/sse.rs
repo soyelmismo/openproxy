@@ -247,6 +247,9 @@ pub struct OpenAIToAnthropicSseStream<S> {
     pub in_text_block: bool,
     pub in_tool_block: bool,
     pub scratch: BytesMut,
+    parser: crate::sse::SseParser,
+    out_queue: std::collections::VecDeque<Bytes>,
+    output_tokens: u32,
 }
 
 impl<S> OpenAIToAnthropicSseStream<S> {
@@ -261,6 +264,9 @@ impl<S> OpenAIToAnthropicSseStream<S> {
             in_text_block: false,
             in_tool_block: false,
             scratch: BytesMut::with_capacity(4096),
+            parser: crate::sse::SseParser::new(crate::sse::MAX_SSE_LINE_BYTES),
+            out_queue: std::collections::VecDeque::new(),
+            output_tokens: 0,
         }
     }
 
@@ -393,13 +399,19 @@ impl<S> OpenAIToAnthropicSseStream<S> {
         let msg_delta = serde_json::json!({
             "type": "message_delta",
             "delta": {"stop_reason": anthropic_stop},
-            "usage": {"output_tokens": 0}
+            "usage": {"output_tokens": self.output_tokens}
         });
         append_sse_event(out, "message_delta", &msg_delta);
         out.extend_from_slice(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
     }
 
     fn process_openai_probe(&mut self, v: OpenAISseProbe<'_>, out: &mut BytesMut) {
+        if let Some(u) = &v.usage {
+            let out_toks = u.completion_tokens.or(u.output_tokens).unwrap_or(0);
+            if out_toks > self.output_tokens {
+                self.output_tokens = out_toks;
+            }
+        }
         self.emit_message_start(out);
         let Some(first) = v.choices.as_ref().and_then(|c| c.first()) else {
             return;
@@ -421,23 +433,57 @@ impl<S> OpenAIToAnthropicSseStream<S> {
         }
     }
 
-    fn process_raw_chunk(&mut self, chunk: &Bytes) -> Option<Bytes> {
-        let s = std::str::from_utf8(chunk).unwrap_or("");
-        if s.starts_with("data: ") && !s.contains("[DONE]") {
-            let json_str = s.trim_start_matches("data: ").trim();
-            if let Ok(v) = serde_json::from_slice::<OpenAISseProbe<'_>>(json_str.as_bytes()) {
+    fn process_line_bytes(&mut self, line: &[u8]) {
+        let Ok(s) = std::str::from_utf8(line) else {
+            return;
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with("event: error") || trimmed.starts_with(": keep-alive") {
+            let mut b = BytesMut::with_capacity(trimmed.len() + 2);
+            b.extend_from_slice(trimmed.as_bytes());
+            b.extend_from_slice(b"\n\n");
+            self.out_queue.push_back(b.freeze());
+            return;
+        }
+        let Some(rest) = trimmed.strip_prefix("data:") else {
+            return;
+        };
+        let payload = rest.trim();
+        if payload == "[DONE]" {
+            if self.has_started && !self.has_finished {
                 self.scratch.clear();
                 let mut out = std::mem::take(&mut self.scratch);
-                self.process_openai_probe(v, &mut out);
+                self.handle_finish_reason("stop", &mut out);
                 let frozen = out.split().freeze();
                 self.scratch = out;
-                return Some(frozen);
+                if !frozen.is_empty() {
+                    self.out_queue.push_back(frozen);
+                }
+            }
+        } else if !payload.is_empty()
+            && let Ok(v) = serde_json::from_slice::<OpenAISseProbe<'_>>(payload.as_bytes())
+        {
+            self.scratch.clear();
+            let mut out = std::mem::take(&mut self.scratch);
+            self.process_openai_probe(v, &mut out);
+            let frozen = out.split().freeze();
+            self.scratch = out;
+            if !frozen.is_empty() {
+                self.out_queue.push_back(frozen);
             }
         }
-        if s.starts_with("event: error") || s.starts_with(": keep-alive") {
-            return Some(chunk.clone());
+    }
+
+    fn process_incoming_chunk(&mut self, chunk: Bytes) {
+        if self.parser.push_bytes(chunk).is_err() {
+            return;
         }
-        None
+        while let Some(line) = self.parser.next_line() {
+            self.process_line_bytes(&line);
+        }
     }
 }
 
@@ -448,13 +494,32 @@ impl<S: Stream<Item = Bytes> + Unpin> Stream for OpenAIToAnthropicSseStream<S> {
         let this = self.get_mut();
 
         loop {
+            if let Some(out) = this.out_queue.pop_front() {
+                return Poll::Ready(Some(Ok(out)));
+            }
             match Pin::new(&mut this.inner).poll_next(cx) {
                 Poll::Ready(Some(chunk)) => {
-                    if let Some(out) = this.process_raw_chunk(&chunk) {
+                    this.process_incoming_chunk(chunk);
+                }
+                Poll::Ready(None) => {
+                    if !this.parser.remaining_bytes().is_empty() {
+                        this.process_incoming_chunk(Bytes::from_static(b"\n"));
+                    }
+                    if this.has_started && !this.has_finished {
+                        this.scratch.clear();
+                        let mut out = std::mem::take(&mut this.scratch);
+                        this.handle_finish_reason("stop", &mut out);
+                        let frozen = out.split().freeze();
+                        this.scratch = out;
+                        if !frozen.is_empty() {
+                            this.out_queue.push_back(frozen);
+                        }
+                    }
+                    if let Some(out) = this.out_queue.pop_front() {
                         return Poll::Ready(Some(Ok(out)));
                     }
+                    return Poll::Ready(None);
                 }
-                Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -462,9 +527,19 @@ impl<S: Stream<Item = Bytes> + Unpin> Stream for OpenAIToAnthropicSseStream<S> {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct OpenAISseUsageProbe {
+    #[serde(default)]
+    pub completion_tokens: Option<u32>,
+    #[serde(default)]
+    pub output_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct OpenAISseProbe<'a> {
     #[serde(borrow)]
     pub choices: Option<Vec<OpenAIChoiceProbe<'a>>>,
+    #[serde(default)]
+    pub usage: Option<OpenAISseUsageProbe>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

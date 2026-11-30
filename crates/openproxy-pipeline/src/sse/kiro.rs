@@ -51,15 +51,25 @@ pub(crate) fn kiro_frame_to_chunk(
             let (idx, is_new) = state.get_or_create_tool_index(tool_use_id);
 
             if is_new && !name.is_empty() {
-                // Emit start chunk with tool name
-                Some(crate::sse::make_tool_call_start(
+                let mut start = crate::sse::make_tool_call_start(
                     chunk_id,
                     created,
                     model_name,
                     idx,
                     tool_use_id,
                     name,
-                ))
+                );
+                if !input.is_empty() {
+                    if let Some(arg_slot) = start
+                        .payload
+                        .pointer_mut("/choices/0/delta/tool_calls/0/function/arguments")
+                    {
+                        *arg_slot = Value::String(input.to_string());
+                    }
+                    start.raw_payload = None;
+                    start.has_content = true;
+                }
+                Some(start)
             } else if !input.is_empty() {
                 // Emit delta chunk with argument fragment
                 Some(crate::sse::make_tool_call_delta(

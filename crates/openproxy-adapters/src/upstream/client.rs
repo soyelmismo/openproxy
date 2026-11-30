@@ -96,22 +96,27 @@ pub struct UpstreamClient {
     transport: Arc<dyn UpstreamTransport>,
 }
 
+type PhasedHyperClient = HyperClient<ObservedConnector<PhasedConnector>, RequestBody>;
+
 #[derive(Debug)]
 pub(crate) struct ProductionTransport {
-    pub(crate) direct_client: HyperClient<ObservedConnector<PhasedConnector>, RequestBody>,
-    pub(crate) proxy_clients:
-        Arc<DashMap<String, HyperClient<ObservedConnector<PhasedConnector>, RequestBody>>>,
+    pub(crate) direct_client: PhasedHyperClient,
+    pub(crate) direct_client_loopback: PhasedHyperClient,
+    pub(crate) proxy_clients: Arc<DashMap<(String, bool), PhasedHyperClient>>,
 }
 
 impl ProductionTransport {
     pub(crate) fn new() -> Self {
-        let connector = PhasedConnector::with_defaults();
-        let direct_client = HyperClient::builder(TaskLocalExecutor)
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(std::time::Duration::from_secs(20))
-            .build(ObservedConnector(connector));
+        let build_client = || {
+            let connector = PhasedConnector::with_defaults();
+            HyperClient::builder(TaskLocalExecutor)
+                .pool_max_idle_per_host(8)
+                .pool_idle_timeout(std::time::Duration::from_secs(20))
+                .build(ObservedConnector(connector))
+        };
         Self {
-            direct_client,
+            direct_client: build_client(),
+            direct_client_loopback: build_client(),
             proxy_clients: Arc::new(DashMap::new()),
         }
     }
@@ -119,11 +124,19 @@ impl ProductionTransport {
     pub(crate) fn client_for_proxy(
         &self,
         proxy_url: Option<&str>,
+        allow_loopback: bool,
     ) -> HyperClient<ObservedConnector<PhasedConnector>, RequestBody> {
         match proxy_url {
-            None => self.direct_client.clone(),
+            None => {
+                if allow_loopback {
+                    self.direct_client_loopback.clone()
+                } else {
+                    self.direct_client.clone()
+                }
+            }
             Some(proxy) => {
-                if let Some(client) = self.proxy_clients.get(proxy) {
+                let key = (proxy.to_string(), allow_loopback);
+                if let Some(client) = self.proxy_clients.get(&key) {
                     client.clone()
                 } else {
                     let connector = PhasedConnector::with_defaults();
@@ -134,7 +147,7 @@ impl ProductionTransport {
                     if self.proxy_clients.len() >= 128 {
                         self.proxy_clients.clear();
                     }
-                    self.proxy_clients.insert(proxy.to_string(), client.clone());
+                    self.proxy_clients.insert(key, client.clone());
                     client
                 }
             }
@@ -156,7 +169,7 @@ impl UpstreamTransport for ProductionTransport {
                 + '_,
         >,
     > {
-        let client = self.client_for_proxy(proxy_url.as_deref());
+        let client = self.client_for_proxy(proxy_url.as_deref(), allow_loopback);
         Box::pin(async move {
             let fut = async move {
                 client

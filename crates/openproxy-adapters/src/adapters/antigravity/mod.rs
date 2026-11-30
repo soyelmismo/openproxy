@@ -302,8 +302,7 @@ impl ProviderAdapter for AntigravityAdapter {
             let step = json
                 .get("contents")
                 .and_then(|v| v.as_array())
-                .map(|arr| arr.len() as u64)
-                .unwrap_or(1)
+                .map_or(1, |arr| arr.len() as u64)
                 .max(1);
             let (req_type, request_id) = if is_image {
                 (
@@ -719,7 +718,10 @@ pub(crate) fn hash_to_antigravity_session_id(seed: &str) -> String {
 
 pub(crate) fn normalize_antigravity_session_id(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.starts_with('-') && trimmed[1..].bytes().all(|b| b.is_ascii_digit()) && trimmed.len() > 1 {
+    if trimmed.starts_with('-')
+        && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
+        && trimmed.len() > 1
+    {
         trimmed.to_string()
     } else {
         hash_to_antigravity_session_id(trimmed)

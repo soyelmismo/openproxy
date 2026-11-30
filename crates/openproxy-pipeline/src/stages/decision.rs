@@ -19,6 +19,20 @@ pub const MAX_PROMPT_CHARS: usize = 2000;
 pub const ELASTIC_HYSTERESIS_MARGIN: f64 = 0.05;
 pub const ELASTIC_CONFIDENCE_THRESHOLD: f64 = 0.05;
 
+pub(crate) fn redact_state_text_if_pii(
+    ctx: &crate::context::PipelineContext,
+    raw_state: String,
+) -> String {
+    let pii_cfg = &ctx.pipeline.config.pii_config;
+    if !pii_cfg.pii_enabled || raw_state.is_empty() {
+        return raw_state;
+    }
+    let mut guard = ctx.req.pii_session.lock();
+    let session = guard.get_or_insert_with(|| crate::pii::PiiSession::new(pii_cfg.pii_reversible));
+    let engine = crate::pii::PiiEngine::new(&pii_cfg.pii_entities);
+    engine.redact_text(&raw_state, session)
+}
+
 pub fn extract_prompt_state(req: &openproxy_types::OpenAIRequest, max_chars: usize) -> String {
     let mut state = String::new();
     for msg in req.messages.iter().rev() {
@@ -211,10 +225,11 @@ pub async fn apply_decision_routing(
         return;
     }
 
-    let state_text = extract_prompt_state(&ctx.req.openai_request, MAX_PROMPT_CHARS);
-    if state_text.is_empty() {
+    let raw_state = extract_prompt_state(&ctx.req.openai_request, MAX_PROMPT_CHARS);
+    if raw_state.is_empty() {
         return;
     }
+    let state_text = redact_state_text_if_pii(ctx, raw_state);
 
     let mut criteria_map = HashMap::new();
     let mut options_vec = Vec::new();

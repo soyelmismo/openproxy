@@ -114,12 +114,34 @@ fn reconcile_blocking(
                     0,
                     "delivered response carried no billable cost",
                 ),
-                None if open.generated_units > 0 => (
-                    db::STATE_SETTLED,
-                    db::OUTCOME_RECOVERED_PARTIAL,
-                    charge_observed(conn, api_key_id, open.generated_units)?,
-                    "usage row lost after checkpoints: charged what was durably produced",
-                ),
+                None if open.generated_units > 0 => {
+                    let tx = rusqlite::Transaction::new_unchecked(
+                        conn,
+                        rusqlite::TransactionBehavior::Immediate,
+                    )
+                    .map_err(openproxy_db::error::map_db_error)?;
+                    let charged = charge_observed(&tx, api_key_id, open.generated_units)?;
+                    let closed = db::close(
+                        &tx,
+                        open.id,
+                        db::STATE_SETTLED,
+                        db::OUTCOME_RECOVERED_PARTIAL,
+                        charged,
+                        "usage row lost after checkpoints: charged what was durably produced",
+                    )?;
+                    tx.commit().map_err(openproxy_db::error::map_db_error)?;
+                    if closed {
+                        report.billed += 1;
+                        tracing::warn!(
+                            api_key_id,
+                            request_id = %open.request_id,
+                            outcome = db::OUTCOME_RECOVERED_PARTIAL,
+                            charged_units = charged,
+                            "credit intent recovered from durable state"
+                        );
+                    }
+                    continue;
+                }
                 None => (
                     db::STATE_RELEASED,
                     db::OUTCOME_RECOVERED_UNBILLED,
@@ -269,28 +291,26 @@ fn close_unbilled(
         .map_err(openproxy_db::error::map_db_error)?
         .unwrap_or(0);
     if observed <= 0 {
-        tx.commit().map_err(openproxy_db::error::map_db_error)?;
         db::close(
-            conn,
+            &tx,
             reservation_id,
             db::STATE_RELEASED,
             db::OUTCOME_UNBILLED,
             0,
             "owner settled without a billable response",
-        )
-        .map(|_| ())
+        )?;
+        tx.commit().map_err(openproxy_db::error::map_db_error)
     } else {
         let charged = charge_observed(&tx, api_key_id, observed)?;
-        tx.commit().map_err(openproxy_db::error::map_db_error)?;
         db::close(
-            conn,
+            &tx,
             reservation_id,
             db::STATE_SETTLED,
             db::OUTCOME_RECOVERED_PARTIAL,
             charged,
             "client disconnect after partial delivery: billed the durable checkpoint",
-        )
-        .map(|_| ())
+        )?;
+        tx.commit().map_err(openproxy_db::error::map_db_error)
     }
 }
 

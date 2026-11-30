@@ -121,8 +121,8 @@ fn test_apply_responses_reasoning_and_tier_sets_include_for_muse() {
 
 #[test]
 fn test_responses_formatter_preserves_max_output_tokens_and_reasoning_summary() {
-    use crate::formatting::test_helpers::{test_model, test_req};
     use crate::formatting::TargetFormatter;
+    use crate::formatting::test_helpers::{test_model, test_req};
     use openproxy_adapters::adapters::ProviderAdapterEnum;
     use openproxy_types::OpenAIRequest;
 
@@ -131,8 +131,14 @@ fn test_responses_formatter_preserves_max_output_tokens_and_reasoning_summary() 
     let model = test_model();
 
     let mut extra = serde_json::Map::new();
-    extra.insert("reasoning_effort".to_string(), Value::String("high".to_string()));
-    extra.insert("reasoning_summary".to_string(), Value::String("concise".to_string()));
+    extra.insert(
+        "reasoning_effort".to_string(),
+        Value::String("high".to_string()),
+    );
+    extra.insert(
+        "reasoning_summary".to_string(),
+        Value::String("concise".to_string()),
+    );
 
     let openai_req = OpenAIRequest {
         model: "gpt-5".to_string(),

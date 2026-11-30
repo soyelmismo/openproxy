@@ -301,7 +301,7 @@ fn scraped_protocol_changes_reset_health_but_cannot_replace_manual_proxies() {
 fn e2e_upsert_is_idempotent_for_same_host_port() {
     let (_tmp, pool) = fresh_pool("idempotent");
 
-    let scraped = vec![scraped_with_country("test", "10.0.0.1", 8080, "http", "US")];
+    let scraped = vec![scraped_with_country("test", "1.1.1.1", 8080, "http", "US")];
 
     {
         let mut w = pool.writer();
@@ -329,7 +329,7 @@ fn e2e_upsert_is_idempotent_for_same_host_port() {
     let new_source: String = {
         let r = pool.reader();
         r.query_row(
-            "SELECT source FROM free_proxies WHERE host = '10.0.0.1'",
+            "SELECT source FROM free_proxies WHERE host = '1.1.1.1'",
             [],
             |row| row.get(0),
         )

@@ -1,10 +1,10 @@
 use super::super::openai_to_anthropic;
-use super::reverse::{anthropic_request_to_openai, map_openai_finish_reason_to_anthropic};
-use openproxy_types::{OpenAIMessage, OpenAIRequest};
 use super::diagnostics::translate_anthropic_tool_choice_to_openai;
 use super::identity::{
     CLAUDE_AGENT_SDK_IDENTITY, CLAUDE_CODE_CLI_IDENTITY, normalize_claude_client_identity,
 };
+use super::reverse::{anthropic_request_to_openai, map_openai_finish_reason_to_anthropic};
+use openproxy_types::{OpenAIMessage, OpenAIRequest};
 use serde_json::json;
 
 #[test]
@@ -88,7 +88,12 @@ fn test_openai_to_anthropic_response_format_json_schema_and_json_object() {
         stop: None,
     };
 
-    let anthropic_schema = openai_to_anthropic(&req_schema, "claude-sonnet-4-5", &req_schema.messages, false);
+    let anthropic_schema = openai_to_anthropic(
+        &req_schema,
+        "claude-sonnet-4-5",
+        &req_schema.messages,
+        false,
+    );
     assert_eq!(
         anthropic_schema.extra.get("output_config"),
         Some(&json!({
@@ -104,12 +109,16 @@ fn test_openai_to_anthropic_response_format_json_schema_and_json_object() {
     );
 
     let mut extra_obj = serde_json::Map::new();
-    extra_obj.insert("response_format".to_string(), json!({ "type": "json_object" }));
+    extra_obj.insert(
+        "response_format".to_string(),
+        json!({ "type": "json_object" }),
+    );
     let req_obj = OpenAIRequest {
         extra: extra_obj,
         ..req_schema
     };
-    let anthropic_obj = openai_to_anthropic(&req_obj, "claude-sonnet-4-5", &req_obj.messages, false);
+    let anthropic_obj =
+        openai_to_anthropic(&req_obj, "claude-sonnet-4-5", &req_obj.messages, false);
     assert_eq!(
         anthropic_obj.extra.get("output_config"),
         Some(&json!({
@@ -167,8 +176,14 @@ fn test_anthropic_thinking_sampling_constraints_text_format_and_tools() {
 #[test]
 fn test_anthropic_reverse_preserves_thinking_effort_and_content_filter_refusal() {
     let mut extra_req = serde_json::Map::new();
-    extra_req.insert("thinking".to_string(), serde_json::json!({"type": "enabled", "budget_tokens": 4096}));
-    extra_req.insert("output_config".to_string(), serde_json::json!({"effort": "high"}));
+    extra_req.insert(
+        "thinking".to_string(),
+        serde_json::json!({"type": "enabled", "budget_tokens": 4096}),
+    );
+    extra_req.insert(
+        "output_config".to_string(),
+        serde_json::json!({"effort": "high"}),
+    );
 
     let anth_req = crate::translation::types::AnthropicRequest {
         model: "claude-sonnet-4-5".to_string(),
@@ -189,15 +204,26 @@ fn test_anthropic_reverse_preserves_thinking_effort_and_content_filter_refusal()
     let openai_req = anthropic_request_to_openai(anth_req);
     assert_eq!(openai_req.extra["thinking"]["budget_tokens"], 4096);
     assert_eq!(openai_req.extra["reasoning_effort"], "high");
-    assert_eq!(map_openai_finish_reason_to_anthropic(Some("content_filter")).as_deref(), Some("refusal"));
+    assert_eq!(
+        map_openai_finish_reason_to_anthropic(Some("content_filter")).as_deref(),
+        Some("refusal")
+    );
 }
-
 
 #[test]
 fn test_translate_anthropic_tool_choice_auto_none_any_to_openai() {
-    assert_eq!(translate_anthropic_tool_choice_to_openai(json!({"type": "auto"})), json!("auto"));
-    assert_eq!(translate_anthropic_tool_choice_to_openai(json!({"type": "none"})), json!("none"));
-    assert_eq!(translate_anthropic_tool_choice_to_openai(json!({"type": "any"})), json!("required"));
+    assert_eq!(
+        translate_anthropic_tool_choice_to_openai(json!({"type": "auto"})),
+        json!("auto")
+    );
+    assert_eq!(
+        translate_anthropic_tool_choice_to_openai(json!({"type": "none"})),
+        json!("none")
+    );
+    assert_eq!(
+        translate_anthropic_tool_choice_to_openai(json!({"type": "any"})),
+        json!("required")
+    );
 }
 
 #[test]

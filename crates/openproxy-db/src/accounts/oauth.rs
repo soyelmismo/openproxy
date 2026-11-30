@@ -524,14 +524,23 @@ pub fn update_antigravity_project_id(
     // clear). The current value is now decrypted through the fail-closed
     // helper, mutated as a JSON map (preserving fields this writer does not
     // know about), and re-sealed for this column.
-    let current_json_opt = current_json_opt
-        .as_deref()
-        .and_then(|s| decrypt_oauth_provider_specific(Some(s), master_key));
-
-    let mut obj: serde_json::Map<String, serde_json::Value> = current_json_opt
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    let mut obj: serde_json::Map<String, serde_json::Value> =
+        match current_json_opt.as_deref().filter(|raw| !raw.is_empty()) {
+            Some(raw) => {
+                let decrypted =
+                    decrypt_oauth_provider_specific(Some(raw), master_key).ok_or_else(|| {
+                        CoreError::Internal(format!(
+                            "update_antigravity_project_id decrypt failed for account {account_id}"
+                        ))
+                    })?;
+                serde_json::from_str(&decrypted).map_err(|e| {
+                    CoreError::Internal(format!(
+                        "update_antigravity_project_id parse failed for account {account_id}: {e}"
+                    ))
+                })?
+            }
+            None => serde_json::Map::new(),
+        };
     // Migration 000065 semantics: rename a legacy camelCase `projectId`.
     if let Some(v) = obj.remove("projectId")
         && !obj.contains_key("project_id")
@@ -578,14 +587,23 @@ pub fn update_codex_reset_credits(
     // Security (audit H-10): same root cause as
     // `update_antigravity_project_id` — read through the fail-closed decrypt,
     // mutate, and write back sealed for this column.
-    let current_json_opt = current_json_opt
-        .as_deref()
-        .and_then(|s| decrypt_oauth_provider_specific(Some(s), master_key));
-
-    let mut obj: serde_json::Map<String, serde_json::Value> = current_json_opt
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    let mut obj: serde_json::Map<String, serde_json::Value> =
+        match current_json_opt.as_deref().filter(|raw| !raw.is_empty()) {
+            Some(raw) => {
+                let decrypted =
+                    decrypt_oauth_provider_specific(Some(raw), master_key).ok_or_else(|| {
+                        CoreError::Internal(format!(
+                            "update_codex_reset_credits decrypt failed for account {account_id}"
+                        ))
+                    })?;
+                serde_json::from_str(&decrypted).map_err(|e| {
+                    CoreError::Internal(format!(
+                        "update_codex_reset_credits parse failed for account {account_id}: {e}"
+                    ))
+                })?
+            }
+            None => serde_json::Map::new(),
+        };
     obj.insert(
         "reset_credits".to_string(),
         serde_json::Value::from(reset_credits),

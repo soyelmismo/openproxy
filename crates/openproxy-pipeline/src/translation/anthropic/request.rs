@@ -100,9 +100,13 @@ pub fn openai_to_anthropic(
     if let Some(effort) = effort_opt
         && matches!(effort, "low" | "medium" | "high" | "max")
     {
-        match extra.get_mut("output_config").and_then(|v| v.as_object_mut()) {
+        match extra
+            .get_mut("output_config")
+            .and_then(|v| v.as_object_mut())
+        {
             Some(oc) => {
-                oc.entry("effort".to_string()).or_insert_with(|| json!(effort));
+                oc.entry("effort".to_string())
+                    .or_insert_with(|| json!(effort));
             }
             None => {
                 extra.insert("output_config".to_string(), json!({ "effort": effort }));
@@ -117,7 +121,10 @@ pub fn openai_to_anthropic(
     if let Some(rf) = rf_opt
         && let Some(format) = translate_openai_response_format_to_anthropic(rf)
     {
-        match extra.get_mut("output_config").and_then(|v| v.as_object_mut()) {
+        match extra
+            .get_mut("output_config")
+            .and_then(|v| v.as_object_mut())
+        {
             Some(oc) => {
                 oc.entry("format".to_string()).or_insert(format);
             }
@@ -137,7 +144,7 @@ pub fn openai_to_anthropic(
         })
         .unwrap_or(DEFAULT_MAX_TOKENS);
     let effective_max_tokens = if max_tokens_override > 0 {
-        base_max_tokens.max(max_tokens_override + 1024)
+        base_max_tokens.max(max_tokens_override.saturating_add(1024))
     } else {
         base_max_tokens
     };
@@ -571,7 +578,10 @@ fn build_anthropic_conversation(
 fn translate_openai_tool_to_anthropic(tool: &serde_json::Value) -> Option<serde_json::Value> {
     if let Some(tool_type) = tool.get("type").and_then(|v| v.as_str())
         && tool_type != "function"
-        && tool.get("name").and_then(|v| v.as_str()).is_some_and(|n| !n.is_empty())
+        && tool
+            .get("name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|n| !n.is_empty())
     {
         return Some(tool.clone());
     }

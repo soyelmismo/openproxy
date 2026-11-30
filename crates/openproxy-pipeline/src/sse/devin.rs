@@ -90,7 +90,8 @@ pub(crate) fn devin_finish_reason(stop_reason: u64, saw_tool_calls: bool) -> &'s
 
 fn devin_usage_to_openai(u: &wire::DevinUsage) -> OpenAIUsage {
     let cached = u.cached_tokens.clamp(0, i64::from(u32::MAX)) as u32;
-    let prompt = (u.prompt_tokens + u.cached_tokens).clamp(0, i64::from(u32::MAX)) as u32;
+    let prompt =
+        (u.prompt_tokens.saturating_add(u.cached_tokens)).clamp(0, i64::from(u32::MAX)) as u32;
     let completion = u.completion_tokens.clamp(0, i64::from(u32::MAX)) as u32;
     OpenAIUsage {
         prompt_tokens: prompt,
@@ -126,7 +127,8 @@ fn devin_frame_usage(frame: &wire::DevinFrame) -> Option<OpenAIUsage> {
     }
     if frame.dim_found {
         let cached = frame.dim_cached.clamp(0, i64::from(u32::MAX)) as u32;
-        let prompt = (frame.dim_prompt + frame.dim_cached).clamp(0, i64::from(u32::MAX)) as u32;
+        let prompt = (frame.dim_prompt.saturating_add(frame.dim_cached))
+            .clamp(0, i64::from(u32::MAX)) as u32;
         let completion = frame.dim_completion.clamp(0, i64::from(u32::MAX)) as u32;
         return Some(OpenAIUsage {
             prompt_tokens: prompt,

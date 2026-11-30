@@ -454,8 +454,7 @@ mod tests {
             "background": "transparent",
             "moderation": "auto"
         }"#;
-        let edit_req: ImageEditRequest =
-            serde_json::from_str(edit_json).expect("deserialize edit");
+        let edit_req: ImageEditRequest = serde_json::from_str(edit_json).expect("deserialize edit");
         assert_eq!(edit_req.quality.as_deref(), Some("medium"));
         assert_eq!(edit_req.output_format.as_deref(), Some("png"));
         assert_eq!(edit_req.output_compression, Some(90));
@@ -491,7 +490,10 @@ mod tests {
         assert_eq!(usage.total_tokens, Some(100));
         assert_eq!(usage.input_tokens, Some(50));
         assert_eq!(usage.output_tokens, Some(50));
-        let details = usage.input_tokens_details.as_ref().expect("details present");
+        let details = usage
+            .input_tokens_details
+            .as_ref()
+            .expect("details present");
         assert_eq!(details.text_tokens, Some(10));
         assert_eq!(details.image_tokens, Some(40));
 
@@ -521,8 +523,7 @@ mod tests {
             "model": "gpt-image-1",
             "input_fidelity": "high"
         }"#;
-        let edit_req: ImageEditRequest =
-            serde_json::from_str(edit_json).expect("deserialize edit");
+        let edit_req: ImageEditRequest = serde_json::from_str(edit_json).expect("deserialize edit");
         assert_eq!(edit_req.input_fidelity.as_deref(), Some("high"));
     }
 }

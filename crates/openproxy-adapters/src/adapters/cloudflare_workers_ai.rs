@@ -62,7 +62,8 @@ impl ProviderAdapter for CloudflareWorkersAIAdapter {
     ) -> String {
         // Sanitize the account label to prevent path traversal — strip
         // "/" and "." characters that could alter the URL structure.
-        let safe_label = account_label.replace(['/', '.'], "");
+        let safe_label =
+            crate::adapters::traits::sanitize_url_path_segment(account_label).replace('.', "");
         format!(
             "{}/{}/ai/v1/chat/completions",
             self.config.base_url, safe_label
@@ -85,7 +86,8 @@ impl ProviderAdapter for CloudflareWorkersAIAdapter {
             return None;
         }
         // Sanitize the account label to prevent path traversal.
-        let safe_label = account_label.replace(['/', '.'], "");
+        let safe_label =
+            crate::adapters::traits::sanitize_url_path_segment(account_label).replace('.', "");
         Some(format!(
             "{}/{}/ai/models/search",
             self.config.base_url, safe_label

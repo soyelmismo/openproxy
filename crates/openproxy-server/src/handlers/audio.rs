@@ -111,8 +111,7 @@ pub async fn speech(
 ) -> Result<Response, ApiError> {
     validate_speech_request(&req)?;
 
-    let api_key_id =
-        authenticate_and_authorize_model(&state, &headers, &req.model).await?;
+    let api_key_id = authenticate_and_authorize_model(&state, &headers, &req.model).await?;
 
     let response = call_unary_executor!(execute_speech, state, req, api_key_id);
 
@@ -322,19 +321,26 @@ mod tests {
         acc.model_name = "whisper-1".into();
         acc.file_bytes = Some(bytes::Bytes::from_static(b"RIFFdata"));
         acc.form_fields.push(("prompt".into(), "translate".into()));
-        let parsed = acc.finish().expect("translation without stream=true should succeed");
+        let parsed = acc
+            .finish()
+            .expect("translation without stream=true should succeed");
         assert_eq!(parsed.endpoint, AudioEndpointKind::Translation);
 
         let mut acc_stream = AudioMultipartAccumulator::new(AudioEndpointKind::Transcription);
         acc_stream.model_name = "whisper-1".into();
         acc_stream.file_bytes = Some(bytes::Bytes::from_static(b"RIFFdata"));
-        acc_stream.form_fields.push(("stream".into(), "true".into()));
+        acc_stream
+            .form_fields
+            .push(("stream".into(), "true".into()));
         assert!(acc_stream.finish().is_err());
     }
 
     #[tokio::test]
     async fn audio_router_wires_transcriptions_translations_and_speech() {
-        use axum::{body::Body, http::{Method, Request}};
+        use axum::{
+            body::Body,
+            http::{Method, Request},
+        };
         use tower::ServiceExt;
 
         let dir = openproxy_db::testing::TempDir::new("audio-router-test").expect("mkdir");
@@ -365,7 +371,11 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
             let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path {path} should be routed");
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "path {path} should be routed"
+            );
         }
     }
 }

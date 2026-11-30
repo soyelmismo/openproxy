@@ -621,7 +621,13 @@ fn responses_formatter_translates_response_format_json_schema_and_json_object() 
     );
     let pipeline_req_obj = test_req(openai_req_obj.clone());
     let bytes_obj = formatter
-        .format_request(&pipeline_req_obj, &model, &openai_req_obj.messages, false, &adapter)
+        .format_request(
+            &pipeline_req_obj,
+            &model,
+            &openai_req_obj.messages,
+            false,
+            &adapter,
+        )
         .expect("format json_object");
     let body_obj: serde_json::Value = serde_json::from_slice(&bytes_obj).expect("json");
     assert!(body_obj.get("response_format").is_none());
@@ -660,6 +666,9 @@ fn test_responses_formatter_maps_max_completion_tokens_and_stop() {
     let val: Value = serde_json::from_slice(&formatted).unwrap();
 
     assert!(val.get("max_completion_tokens").is_none());
-    assert_eq!(val.get("max_output_tokens").and_then(Value::as_u64), Some(2048));
+    assert_eq!(
+        val.get("max_output_tokens").and_then(Value::as_u64),
+        Some(2048)
+    );
     assert_eq!(val.get("stop"), Some(&json!(["END"])));
 }

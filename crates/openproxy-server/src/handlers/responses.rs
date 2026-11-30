@@ -592,6 +592,9 @@ mod tests {
             openai_obj.extra.get("response_format"),
             Some(&json!({ "type": "json_object" }))
         );
-        assert_eq!(openai_obj.extra.get("text"), Some(&json!({ "verbosity": "low" })));
+        assert_eq!(
+            openai_obj.extra.get("text"),
+            Some(&json!({ "verbosity": "low" }))
+        );
     }
 }

@@ -605,13 +605,15 @@ impl CreditStreamGuard {
         if delivered_bytes == 0 {
             return 0;
         }
-        let output_units = (self.output_per_1m * delivered_bytes as f64 / UNITS_PER_USD).ceil();
+        let output_units = (self.output_per_1m * delivered_bytes as f64).ceil();
         let units = self
             .input_units
-            .saturating_add(if output_units.is_finite() && output_units > 0.0 {
-                output_units as i64
-            } else {
+            .saturating_add(if output_units.is_nan() || output_units <= 0.0 {
                 0
+            } else if !output_units.is_finite() || output_units >= i64::MAX as f64 {
+                i64::MAX
+            } else {
+                output_units as i64
             })
             .saturating_add(1)
             .min(self.max_units);

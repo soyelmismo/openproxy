@@ -216,7 +216,7 @@ pub fn mark_consumed(conn: &Connection, device_code: &str) -> Result<i64> {
         )
         .map_err(openproxy_db::error::map_db_error)?;
     if rows == 0 {
-        return Err(CoreError::not_found("oauth_device_ticket", device_code));
+        return Err(CoreError::not_found("oauth_device_ticket", "<redacted>"));
     }
     let id: i64 = conn
         .query_row(

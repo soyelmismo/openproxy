@@ -382,6 +382,15 @@ pub fn upsert_scraped_proxies(
         .iter()
         .filter_map(|p| {
             let host = canonical_host(&p.host)?;
+            let trimmed_ip = host.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = trimmed_ip.parse::<std::net::IpAddr>() {
+                let canonical = ip.to_canonical();
+                if openproxy_adapters::upstream::is_private_or_reserved(&canonical)
+                    || canonical.is_multicast()
+                {
+                    return None;
+                }
+            }
             let scheme = canonical_scheme(p.r#type.trim())?;
             if p.port == 0 || !valid_auth(scheme, p.username.as_deref(), p.password.as_deref()) {
                 return None;

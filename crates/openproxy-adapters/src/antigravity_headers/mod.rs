@@ -207,7 +207,6 @@ pub const ANTIGRAVITY_USER_AGENT_TAG: &str = "antigravity";
 const HUB_FINGERPRINT_OS: &str = "windows";
 const HUB_FINGERPRINT_ARCH: &str = "amd64";
 
-
 /// Build official `requestId` matching Antigravity-Manager v5.0.4:
 /// `agent/{conv}/{ts}/{traj}/{step}`
 pub fn build_official_request_id(session_id: &str, step: u64) -> String {

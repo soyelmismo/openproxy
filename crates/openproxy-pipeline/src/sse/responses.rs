@@ -378,10 +378,8 @@ pub fn parse_responses_sse_stream_line(
             _ => Some("stop".to_string()),
         };
 
-        let (final_usage, final_usage_presence) = match usage {
-            Some(u) => (Some(u), usage_presence),
-            None => (state.usage.clone(), state.usage_presence),
-        };
+        let _ = (usage, usage_presence);
+        let (final_usage, final_usage_presence) = (state.usage.clone(), state.usage_presence);
         // The snapshot stays raw: an absent upstream total remains absent from
         // presence and zero in the fold. The wire payload, however, keeps the
         // historical behavior of deriving prompt + completion when the total

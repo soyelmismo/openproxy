@@ -491,10 +491,9 @@ pub(crate) async fn execute_image_multipart(
             parsed_response.data.len(),
         );
         let (prompt_tokens, completion_tokens) = match parsed_response.usage.as_ref() {
-            Some(u) if u.input_tokens.is_some() || u.output_tokens.is_some() => (
-                u.input_tokens.or(delivered_images),
-                u.output_tokens,
-            ),
+            Some(u) if u.input_tokens.is_some() || u.output_tokens.is_some() => {
+                (u.input_tokens.or(delivered_images), u.output_tokens)
+            }
             _ => (delivered_images, None),
         };
         let args = UnaryUsageArgs {

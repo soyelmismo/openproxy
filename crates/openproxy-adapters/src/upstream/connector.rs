@@ -524,18 +524,23 @@ async fn run_phased_connect(
     })?;
 
     let proxy_config_opt = resolve_call_proxy_config()?;
-    if proxy_config_opt.is_some() {
-        validate_proxy_target_host(host, port, connect_deadline, timeouts.dns).await?;
-    }
+    let pinned_proxy_dest: Option<String> = if proxy_config_opt.is_some() {
+        validate_proxy_target_host(host, port, connect_deadline, timeouts.dns)
+            .await?
+            .map(|ip| ip.to_string())
+    } else {
+        None
+    };
     let (dial_host, dial_port) = resolve_dial_target(proxy_config_opt.as_ref(), host, port);
 
     let stream = establish_raw_tcp_stream(dial_host, dial_port, connect_deadline, timeouts).await?;
     // TCP tuning applies to the raw socket before any proxy/TLS wrapping.
     configure_tcp_stream(&stream);
+    let tunnel_dest_host = pinned_proxy_dest.as_deref().unwrap_or(host);
     let stream = proxy_tunnel_phase(
         stream,
         proxy_config_opt.as_ref(),
-        host,
+        tunnel_dest_host,
         port,
         connect_deadline,
     )
@@ -572,23 +577,22 @@ async fn validate_proxy_target_host(
     port: u16,
     connect_deadline: std::time::Instant,
     dns_timeout_config: Duration,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Option<IpAddr>, Box<dyn std::error::Error + Send + Sync>> {
     if let Some(literal) = parse_literal_ip(host, port) {
-        filter_ssrf_addresses(vec![literal])
-            .map(|_| ())
+        let allowed = filter_ssrf_addresses(vec![literal])
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-        return Ok(());
+        return Ok(allowed.first().map(SocketAddr::ip));
     }
     let allow_all = cfg!(test) || cfg!(feature = "ssrf-bypass");
     if !allow_all {
         let addrs = dns_phase(host, port, connect_deadline, dns_timeout_config)
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-        filter_ssrf_addresses(addrs)
-            .map(|_| ())
+        let allowed = filter_ssrf_addresses(addrs)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+        return Ok(allowed.first().map(SocketAddr::ip));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// If `host` is an IP literal (v4 or v6), build the corresponding

@@ -163,7 +163,10 @@ impl Pipeline {
             original = %err,
             "combo response masked; the real cause stays in this log and in usage"
         );
-        result.error = Some(CoreError::masked_upstream(result.status_code, retry_after_ms));
+        result.error = Some(CoreError::masked_upstream(
+            result.status_code,
+            retry_after_ms,
+        ));
     }
 
     async fn run_stages(&self, req: PipelineRequest) -> PipelineResult {

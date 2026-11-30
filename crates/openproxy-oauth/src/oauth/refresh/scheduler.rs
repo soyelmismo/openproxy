@@ -72,7 +72,8 @@ pub async fn run_refresh_scheduler(
 
     backfill_missing_expiries(&db_pool, &master_key, &registry).await;
 
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(check_interval_secs));
+    let mut tick =
+        tokio::time::interval(std::time::Duration::from_secs(check_interval_secs.max(1)));
     // Skip the first immediate tick while respecting cancellation.
     tokio::select! {
         () = cancel.cancelled() => {
@@ -105,6 +106,7 @@ pub async fn run_refresh_scheduler(
             &registry,
             &mut failure_counts,
             &mut last_refresh_attempts,
+            &cancel,
         )
         .await;
 
@@ -192,6 +194,7 @@ async fn tick_refresh_cycle(
     registry: &Arc<OAuthProviderRegistry>,
     failure_counts: &mut HashMap<i64, u32>,
     last_refresh_attempts: &mut HashMap<i64, chrono::DateTime<chrono::Utc>>,
+    cancel: &CancellationToken,
 ) {
     let accounts = fetch_expiring_oauth_accounts(db_pool, master_key).await;
     let accounts = filter_accounts_due(accounts);
@@ -288,9 +291,21 @@ async fn tick_refresh_cycle(
         let upstream_client = Arc::clone(upstream_client);
         let db_pool = Arc::clone(db_pool);
         let master_key = Arc::clone(master_key);
+        let task_cancel = cancel.child_token();
 
         join_set.spawn(async move {
-            lim.until_ready().await;
+            tokio::select! {
+                biased;
+                () = task_cancel.cancelled() => {
+                    return (
+                        account,
+                        Err(openproxy_types::CoreError::Cancelled(
+                            openproxy_types::CancelReason::ClientDisconnected,
+                        )),
+                    );
+                }
+                () = lim.until_ready() => {}
+            }
 
             let res = TokenRefreshCoordinator::global()
                 .refresh_and_store(OAuthRefreshParams {
@@ -305,7 +320,11 @@ async fn tick_refresh_cycle(
                 })
                 .await;
 
-            tokio::time::sleep(std::time::Duration::from_secs(SETTLE_GAP_SECS)).await;
+            tokio::select! {
+                biased;
+                () = task_cancel.cancelled() => {}
+                () = tokio::time::sleep(std::time::Duration::from_secs(SETTLE_GAP_SECS)) => {}
+            }
             (account, res)
         });
     }

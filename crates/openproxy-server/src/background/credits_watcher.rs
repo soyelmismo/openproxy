@@ -126,12 +126,23 @@ const fn bootstrap_target_ts(
 pub struct BaseRpc {
     url: String,
     client: Arc<openproxy_adapters::upstream::UpstreamClient>,
+    cancel: openproxy_adapters::upstream::CancellationToken,
 }
 
 impl BaseRpc {
     #[must_use]
     pub fn new(url: String, client: Arc<openproxy_adapters::upstream::UpstreamClient>) -> Self {
-        Self { url, client }
+        Self {
+            url,
+            client,
+            cancel: openproxy_adapters::upstream::CancellationToken::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: openproxy_adapters::upstream::CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     async fn call(
@@ -153,7 +164,7 @@ impl BaseRpc {
                 http::header::CONTENT_TYPE,
                 http::HeaderValue::from_static("application/json"),
             );
-        let cancel = openproxy_adapters::upstream::CancellationToken::new();
+        let cancel = self.cancel.child();
         let resp = self
             .client
             .call(
@@ -514,6 +525,14 @@ impl CreditsWatcherService {
     /// Transport/RPC failures, malformed logs, chain mismatch and DB
     /// failures.
     pub async fn tick(&self) -> Result<ScanReport, String> {
+        let cancel = openproxy_adapters::upstream::CancellationToken::new();
+        self.tick_cancellable(&cancel).await
+    }
+
+    pub async fn tick_cancellable(
+        &self,
+        cancel: &openproxy_adapters::upstream::CancellationToken,
+    ) -> Result<ScanReport, String> {
         let pool = Arc::clone(&self.db_pool);
         let mut report = ScanReport::default();
 
@@ -524,7 +543,8 @@ impl CreditsWatcherService {
         let rpc = BaseRpc::new(
             self.config.rpc_url.clone(),
             Arc::clone(&self.upstream_client),
-        );
+        )
+        .with_cancel(cancel.child());
         // Wrong network = zero logs forever. Refuse to scan.
         let chain = rpc.chain_id().await?;
         if chain != self.config.chain_id {
@@ -542,6 +562,9 @@ impl CreditsWatcherService {
         };
         let mut scanned_any = false;
         for _ in 0..MAX_CHUNKS_PER_TICK {
+            if cancel.is_cancelled() {
+                return Err("credits watcher cancelled".to_string());
+            }
             let chunk = i64::from(self.config.max_block_chunk.max(1));
             let Some((from_block, to_block)) = scan_window(last, head, boot_from, chunk) else {
                 break;
@@ -810,7 +833,7 @@ impl crate::background::BackgroundService for CreditsWatcherService {
                     return;
                 }
                 _ = ticker.tick() => {
-                    match self.tick().await {
+                    match self.tick_cancellable(&cancel).await {
                         Ok(report) if report.logs_seen > 0 || report.credited > 0 => {
                             tracing::info!(
                                 from = report.from_block,

@@ -12,8 +12,7 @@ use crate::upstream::UpstreamRequest;
 const VERSION: &str = "4.0.0";
 const APP_ID: &str = "100003";
 const APP_KEY: &str = "38d2391985e2369a5fb8227d8e6cd5e5";
-const REQUIRED_SYSTEM_PREFIX: &str =
-    "You are AutoClaw. Answer the user directly and concisely.";
+const REQUIRED_SYSTEM_PREFIX: &str = "You are AutoClaw. Answer the user directly and concisely.";
 
 fn identity_headers(platform: &str) -> [(&'static str, String); 8] {
     let now = openproxy_types::now_unix_secs_str();

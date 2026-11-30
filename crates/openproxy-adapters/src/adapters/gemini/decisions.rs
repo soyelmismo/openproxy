@@ -87,7 +87,8 @@ fn criteria(
             let mut ids = BTreeMap::new();
             let mut wire = Map::with_capacity(options.len());
             // Iterate deterministically regardless of serde_json's map backend.
-            for id in options.keys().collect::<BTreeSet<_>>() {
+            let sorted_ids: BTreeSet<_> = options.keys().collect();
+            for id in sorted_ids {
                 let alias = wire_id(id, valid_option_id, &mut used, &mut next);
                 let description = &options[id];
                 // The reference allows an empty description when the ID itself

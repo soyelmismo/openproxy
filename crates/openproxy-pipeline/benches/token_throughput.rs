@@ -78,7 +78,8 @@ fn bench_anthropic_token_throughput(c: &mut Criterion) {
             &stream,
             |b, stream_data| {
                 b.iter(|| {
-                    let mut acc: Option<AnthropicToolUseAccumulator> = None;
+                    let mut acc =
+                        std::collections::HashMap::<u32, AnthropicToolUseAccumulator>::new();
                     let mut counter: u32 = 0;
                     let mut translated = 0usize;
                     for event in stream_data {

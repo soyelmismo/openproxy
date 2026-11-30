@@ -329,12 +329,44 @@ pub fn kiro_runtime_url(region: &str) -> String {
         && !host.trim().is_empty()
     {
         host.trim().trim_end_matches('/').to_string()
-    } else if region == "us-east-1" {
-        format!("https://codewhisperer.{region}.amazonaws.com")
     } else {
-        format!("https://q.{region}.amazonaws.com")
+        let safe_region = sanitize_kiro_region(region);
+        if safe_region == "us-east-1" {
+            "https://codewhisperer.us-east-1.amazonaws.com".to_string()
+        } else {
+            format!("https://q.{safe_region}.amazonaws.com")
+        }
     };
     format!("{host}/generateAssistantResponse")
+}
+
+fn is_valid_aws_region(r: &str) -> bool {
+    let bytes = r.as_bytes();
+    if bytes.len() < 6 || bytes.len() > 32 {
+        return false;
+    }
+    let parts: Vec<&str> = r.split('-').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    let first = parts[0];
+    let last = parts[parts.len() - 1];
+    first.len() == 2
+        && first.bytes().all(|b| b.is_ascii_lowercase())
+        && !last.is_empty()
+        && last.bytes().all(|b| b.is_ascii_digit())
+        && parts[1..parts.len() - 1]
+            .iter()
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+fn sanitize_kiro_region(r: &str) -> &str {
+    let trimmed = r.trim();
+    if is_valid_aws_region(trimmed) {
+        trimmed
+    } else {
+        "us-east-1"
+    }
 }
 
 fn parse_kiro_meta_config(provider_specific: Option<&str>) -> (String, Option<String>) {
@@ -347,7 +379,7 @@ fn parse_kiro_meta_config(provider_specific: Option<&str>) -> (String, Option<St
         if let Some(r) = meta.get("region").and_then(|v| v.as_str())
             && !r.is_empty()
         {
-            region = r.to_string();
+            region = sanitize_kiro_region(r).to_string();
         }
         if let Some(arn) = meta
             .get("profileArn")

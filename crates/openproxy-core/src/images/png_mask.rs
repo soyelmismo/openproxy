@@ -229,8 +229,21 @@ fn encode_grayscale_png(width: u32, height: u32, mask_scanlines: &[u8]) -> Vec<u
 /// Returns `Some(mask_png_bytes)` if transparency was found, or `None` if the image
 /// has no transparency, is opaque, or is not a valid 8-bit RGBA/GA PNG.
 pub fn extract_png_alpha_mask(image_bytes: &[u8]) -> Option<Vec<u8>> {
+    const MAX_PNG_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
     let header = parse_png_chunks(image_bytes)?;
-    let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib(&header.idat_data).ok()?;
+    let bpp: usize = match header.color_type {
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    };
+    let row_bytes = (header.width as usize).checked_mul(bpp)?.checked_add(1)?;
+    let expected_len = (header.height as usize).checked_mul(row_bytes)?;
+    if expected_len == 0 || expected_len > MAX_PNG_DECOMPRESSED_BYTES {
+        return None;
+    }
+    let decompressed =
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&header.idat_data, expected_len)
+            .ok()?;
     let mask_scanlines = extract_mask_scanlines(
         &decompressed,
         header.width,

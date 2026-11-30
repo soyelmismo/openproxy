@@ -484,7 +484,9 @@ pub fn inject_gemini_thought_signatures(contents: &mut [serde_json::Value]) {
                 let has_real_sig = part
                     .get("thoughtSignature")
                     .and_then(|s| s.as_str())
-                    .is_some_and(crate::adapters::thought_signature_cache::is_real_thought_signature);
+                    .is_some_and(
+                        crate::adapters::thought_signature_cache::is_real_thought_signature,
+                    );
                 if !has_real_sig {
                     let fc_id = part
                         .get("functionCall")
@@ -671,8 +673,7 @@ pub fn gemini_to_openai(resp: &GeminiResponse) -> openproxy_types::OpenAIRespons
         })
         .unwrap_or_default();
 
-    static GEMINI_CALL_SEQ: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
+    static GEMINI_CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     let mut tool_calls = Vec::new();
     if let Some(c) = candidate
@@ -716,8 +717,7 @@ pub fn gemini_to_openai(resp: &GeminiResponse) -> openproxy_types::OpenAIRespons
                     && let Some(obj) = tc_obj.as_object_mut()
                 {
                     crate::adapters::thought_signature_cache::cache_thought_signature(
-                        &call_id,
-                        &sig,
+                        &call_id, &sig,
                     );
                     obj.insert(
                         "thought_signature".to_string(),

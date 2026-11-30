@@ -55,13 +55,18 @@ pub fn spawn_single_shot_handler(
     port: u16,
     provider: String,
 ) {
-    tokio::spawn(async move {
-        let Ok((mut stream, _)) = listener.accept().await else {
+    let supervisor = std::sync::Arc::clone(state.supervisor());
+    supervisor.spawn_cancellable_one_shot("zai_loopback_callback", async move {
+        let Ok(Ok((mut stream, _))) =
+            tokio::time::timeout(std::time::Duration::from_secs(600), listener.accept()).await
+        else {
             return;
         };
         use tokio::io::AsyncReadExt;
         let mut buf = [0u8; 4096];
-        let Ok(n) = stream.read(&mut buf).await else {
+        let Ok(Ok(n)) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf)).await
+        else {
             return;
         };
         let req_str = String::from_utf8_lossy(&buf[..n]);

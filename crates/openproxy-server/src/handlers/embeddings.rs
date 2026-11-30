@@ -65,12 +65,13 @@ fn validate_embedding_request(req: &EmbeddingRequest) -> Result<(), CoreError> {
     if req.input.is_empty() {
         return Err(CoreError::Validation("input cannot be empty".into()));
     }
-    if let Some(fmt) = req.encoding_format.as_deref() {
-        if fmt != "float" && fmt != "base64" {
-            return Err(CoreError::Validation(format!(
-                "encoding_format must be 'float' or 'base64', got '{fmt}'"
-            )));
-        }
+    if let Some(fmt) = req.encoding_format.as_deref()
+        && fmt != "float"
+        && fmt != "base64"
+    {
+        return Err(CoreError::Validation(format!(
+            "encoding_format must be 'float' or 'base64', got '{fmt}'"
+        )));
     }
     if req.dimensions == Some(0) {
         return Err(CoreError::Validation(

@@ -214,6 +214,15 @@ fn filter_combo_targets_by_auth(
         .is_some_and(|ac| !ac.is_empty() && ac.contains(&combo_id.0));
 
     let r = state.db_pool().reader();
+    if !is_whitelisted_combo {
+        targets.retain(|target| {
+            target
+                .sub_combo_id
+                .is_none_or(|sub_id| auth.is_combo_allowed(sub_id.0))
+        });
+        *targets = openproxy_core::routing::flatten_targets(&r, std::mem::take(targets))
+            .map_err(ApiError)?;
+    }
     targets.retain(|target| {
         // `allowed_models` is additive and overrides BOTH the model and the
         // provider blacklists (see `ApiKey::is_model_allowed`), so the provider

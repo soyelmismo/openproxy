@@ -112,11 +112,12 @@ pub const MAX_BLOCK_CHUNK: u32 = 10_000;
 
 /// `true` for a canonical 20-byte EVM address (`0x` + 40 hex characters).
 fn is_evm_address(s: &str) -> bool {
-    let body = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .unwrap_or(s);
-    body.len() == 40 && body.bytes().all(|b| b.is_ascii_hexdigit())
+    let Some(body) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) else {
+        return false;
+    };
+    body.len() == 40
+        && body.bytes().all(|b| b.is_ascii_hexdigit())
+        && !body.bytes().all(|b| b == b'0')
 }
 
 impl CreditsConfig {

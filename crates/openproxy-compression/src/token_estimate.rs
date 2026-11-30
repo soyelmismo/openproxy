@@ -74,13 +74,13 @@ pub(crate) fn estimate_single_message_tokens(msg: &OpenAIMessage, model: Option<
                 .is_some_and(|t| t == "image_url" || t == "input_image" || t == "image")
                 || part.get("image_url").is_some();
             if is_image {
-                total += 800;
+                total = total.saturating_add(800);
             }
         }
     }
 
     // 4 tokens of role framing: <|im_start|>role\ncontent<|im_end|>\n.
-    total + 4
+    total.saturating_add(4)
 }
 
 /// Estimate prompt tokens from string and array-of-parts (Anthropic-style
@@ -1147,9 +1147,9 @@ fn count_custom(t: &TiktokenCustom, text: &str, nfkc: bool) -> u32 {
             continue;
         }
         if bytes.len() == 1 || t.ranks.contains_key(bytes) {
-            total += 1; // every single byte is in these vocabs
+            total = total.saturating_add(1); // every single byte is in these vocabs
         } else {
-            total += bpe_token_count(bytes, &t.ranks);
+            total = total.saturating_add(bpe_token_count(bytes, &t.ranks));
         }
     }
     total

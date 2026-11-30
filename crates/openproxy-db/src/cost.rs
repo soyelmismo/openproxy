@@ -139,7 +139,7 @@ fn insert_usage_record(
                     .response_headers
                     .as_ref()
                     .and_then(|h| { serde_json::to_string(h).ok() }),
-                input.error_message,
+                prepare_usage_error_msg(input.error_message.as_ref()).as_deref(),
                 i64::from(input.has_flag(USAGE_FLAG_IS_STREAMING)),
                 i64::from(input.has_flag(USAGE_FLAG_STREAM_COMPLETE)),
                 input.stop_reason,
@@ -770,10 +770,11 @@ pub fn record_no_healthy_targets_row(
     created_str: &str,
     error_msg: &str,
 ) -> openproxy_types::Result<()> {
+    let sanitized_error = redact_error_msg(error_msg);
     conn.execute(
         "INSERT INTO usage(request_id, trace_id, combo_id, total_ms, created_at, status_code, error_msg, error_message, was_winner, client_response, prompt_tokens, completion_tokens, provider_id, upstream_model_id, attempt, race_total, race_lost) \
          VALUES (?1, ?2, ?3, ?4, ?5, 502, ?6, ?6, 1, 0, 0, 0, 'virtual', 'none', 1, 1, 0)",
-        params![request_id, trace_id, combo_id.0, elapsed as i64, created_str, error_msg],
+        params![request_id, trace_id, combo_id.0, elapsed as i64, created_str, sanitized_error],
     )
     .map(|_| ())
     .map_err(crate::error::map_db_error_ctx("insert no_healthy_targets usage"))

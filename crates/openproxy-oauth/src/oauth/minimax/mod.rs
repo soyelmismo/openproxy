@@ -17,7 +17,6 @@ pub use identity::{resolve_membership_info, resolve_user_identity};
 mod tests;
 
 use dashmap::DashMap;
-use rusqlite::OptionalExtension;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -353,47 +352,7 @@ impl OAuthProvider for MiniMaxOAuthProvider {
         account_id: AccountId,
         db: DbRef<'_>,
     ) -> Result<TokenResponse> {
-        let region = db
-            .with_read_conn_async(move |conn| {
-                conn.query_row(
-                    "SELECT oauth_provider_specific FROM accounts WHERE id = ?1",
-                    rusqlite::params![account_id.0],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()
-                .map_err(openproxy_db::error::map_db_error_ctx(
-                    "get provider_specific",
-                ))
-            })
-            .await?
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<MiniMaxAccountMeta>(&raw).ok())
-            .and_then(|meta| meta.region)
-            .map_or_else(resolve_default_region, |r| MiniMaxRegion::parse_str(&r));
-
-        let endpoint = format!("{}/oauth2/token", region.resolved_account_origin());
-
-        let params = [
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("client_id", CLIENT_ID),
-            ("scope", SCOPE),
-            ("audience", AUDIENCE),
-        ];
-
-        let body = urlencoded_body(&params);
-        let mut req = UpstreamRequest::post_json(&endpoint, body).with_accept_json();
-        req.headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-        req.headers.insert(
-            http::header::USER_AGENT,
-            http::HeaderValue::from_static("MiniMaxCode"),
-        );
-
-        crate::oauth::call_oauth_json(upstream_client, req, "minimax", "minimax token refresh")
-            .await
+        refresh_minimax_token_inner(refresh_token, upstream_client, account_id, db, None).await
     }
 
     fn email_from_token(&self, token: &TokenResponse) -> Option<String> {
@@ -407,6 +366,23 @@ impl OAuthProvider for MiniMaxOAuthProvider {
         })
     }
 
+    async fn refresh_token_with_key(
+        &self,
+        refresh_token: &str,
+        upstream_client: &Arc<UpstreamClient>,
+        account_id: AccountId,
+        db: DbRef<'_>,
+        master_key: Option<&MasterKey>,
+    ) -> Result<TokenResponse> {
+        refresh_minimax_token_inner(
+            refresh_token,
+            upstream_client,
+            account_id,
+            db,
+            master_key.cloned(),
+        )
+        .await
+    }
     fn provider_specific_from_token(&self, token: &TokenResponse) -> Option<String> {
         let region = resolve_default_region();
         let real_user_id = decode_jwt_payload(&token.access_token).and_then(|claims| {
@@ -592,4 +568,47 @@ async fn poll_token_request(
         crate::oauth::call_oauth(upstream_client, req, "minimax device poll").await?;
 
     Ok((status, body_bytes.to_vec()))
+}
+
+async fn refresh_minimax_token_inner(
+    refresh_token: &str,
+    upstream_client: &Arc<UpstreamClient>,
+    account_id: AccountId,
+    db: DbRef<'_>,
+    master_key: Option<openproxy_db::secrets::MasterKey>,
+) -> Result<TokenResponse> {
+    let region = db
+        .with_read_conn_async(move |conn| {
+            openproxy_db::accounts::read_provider_meta::<MiniMaxAccountMeta>(
+                conn,
+                master_key.as_ref(),
+                account_id.0,
+            )
+        })
+        .await?
+        .and_then(|meta| meta.region)
+        .map_or_else(resolve_default_region, |r| MiniMaxRegion::parse_str(&r));
+
+    let endpoint = format!("{}/oauth2/token", region.resolved_account_origin());
+
+    let params = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", CLIENT_ID),
+        ("scope", SCOPE),
+        ("audience", AUDIENCE),
+    ];
+
+    let body = urlencoded_body(&params);
+    let mut req = UpstreamRequest::post_json(&endpoint, body).with_accept_json();
+    req.headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    req.headers.insert(
+        http::header::USER_AGENT,
+        http::HeaderValue::from_static("MiniMaxCode"),
+    );
+
+    crate::oauth::call_oauth_json(upstream_client, req, "minimax", "minimax token refresh").await
 }

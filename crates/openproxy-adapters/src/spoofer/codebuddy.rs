@@ -33,11 +33,17 @@ pub const CODEBUDDY_SPOOFING_HEADERS: &[(&str, &str)] = &[
     ("X-Domain", "www.workbuddy.ai"),
     ("User-Agent", "CLI/2.168.2 CodeBuddy/2.168.2"),
     ("x-stainless-lang", "js"),
-    ("x-stainless-package-version", DEFAULT_STAINLESS_PACKAGE_VERSION),
+    (
+        "x-stainless-package-version",
+        DEFAULT_STAINLESS_PACKAGE_VERSION,
+    ),
     ("x-stainless-os", DEFAULT_STAINLESS_OS),
     ("x-stainless-arch", DEFAULT_STAINLESS_ARCH),
     ("x-stainless-runtime", "node"),
-    ("x-stainless-runtime-version", DEFAULT_STAINLESS_RUNTIME_VERSION),
+    (
+        "x-stainless-runtime-version",
+        DEFAULT_STAINLESS_RUNTIME_VERSION,
+    ),
     ("x-stainless-retry-count", "0"),
     ("x-stainless-timeout", "1200"),
 ];

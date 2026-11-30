@@ -132,6 +132,7 @@ impl ModelCapabilities {
             self.decisions,
             self.streaming,
             self.video,
+            self.image,
         ]
         .iter()
         .all(Option::is_none)
@@ -177,6 +178,9 @@ impl ModelCapabilities {
         }
         if other.video == Some(true) {
             self.video = Some(true);
+        }
+        if other.streaming == Some(true) {
+            self.streaming = Some(true);
         }
         if other.image == Some(true) {
             self.image = Some(true);

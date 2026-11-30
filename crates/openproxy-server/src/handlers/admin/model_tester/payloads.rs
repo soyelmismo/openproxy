@@ -352,7 +352,8 @@ pub fn build_decision_test_payload(
         .collect(),
     };
     let val = if adapter.format() == adapters::AdapterFormat::SystemOne {
-        serde_json::to_value(&s1req).unwrap_or_else(|_| serde_json::json!({"state": "Health check"}))
+        serde_json::to_value(&s1req)
+            .unwrap_or_else(|_| serde_json::json!({"state": "Health check"}))
     } else {
         match adapter.format_system_one_request(&s1req, model.model_id.as_str()) {
             Ok(bytes) => serde_json::from_slice(&bytes)

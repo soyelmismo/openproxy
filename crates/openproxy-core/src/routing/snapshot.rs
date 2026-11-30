@@ -408,7 +408,9 @@ fn target_row_active(snap: &RoutingSnapshot, r: &TargetRow, now: Option<&str>) -
     {
         return false;
     }
-    if r.model_cooldown_until.is_some() {
+    if let (Some(mc), Some(now_val)) = (r.model_cooldown_until.as_deref(), now)
+        && mc > now_val
+    {
         return false;
     }
     let _ = snap;
@@ -455,7 +457,7 @@ pub fn resolve_with_options_snap(
             .map_or(&[][..], Vec::as_slice);
         let now = rows
             .iter()
-            .any(|r| r.cooldown_until.is_some())
+            .any(|r| r.cooldown_until.is_some() || r.model_cooldown_until.is_some())
             .then(now_utc_str);
         let mut targets: Vec<ComboTarget> = rows
             .iter()

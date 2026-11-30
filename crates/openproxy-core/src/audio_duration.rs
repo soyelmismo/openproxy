@@ -202,6 +202,20 @@ fn mp4_duration_ms(b: &[u8]) -> Option<u32> {
 
 /// Depth-first search for a box type within `[start, end)`.
 fn find_box(b: &[u8], kind: [u8; 4], start: usize, end: usize) -> Option<usize> {
+    find_box_inner(b, kind, start, end, 0)
+}
+
+fn find_box_inner(
+    b: &[u8],
+    kind: [u8; 4],
+    start: usize,
+    end: usize,
+    depth: usize,
+) -> Option<usize> {
+    const MAX_MP4_BOX_DEPTH: usize = 16;
+    if depth >= MAX_MP4_BOX_DEPTH {
+        return None;
+    }
     let mut off = start;
     while off + 8 <= end {
         let size = be_u32(b, off)? as usize;
@@ -221,12 +235,16 @@ fn find_box(b: &[u8], kind: [u8; 4], start: usize, end: usize) -> Option<usize> 
         } else {
             size
         };
-        if advance < 8 {
+        let header_len = if size == 1 { 16 } else { 8 };
+        if advance < header_len {
             return None;
         }
         if is_container {
+            let inner_start = off.checked_add(header_len)?;
             let inner_end = off.checked_add(advance)?.min(end);
-            if let Some(found) = find_box(b, kind, off + 8, inner_end) {
+            if inner_start < inner_end
+                && let Some(found) = find_box_inner(b, kind, inner_start, inner_end, depth + 1)
+            {
                 return Some(found);
             }
         }
@@ -234,7 +252,6 @@ fn find_box(b: &[u8], kind: [u8; 4], start: usize, end: usize) -> Option<usize> 
     }
     None
 }
-
 
 /// Read an EBML variable-size integer (VINT) used for element IDs (`preserve_marker = true`)
 /// or element data sizes (`preserve_marker = false`).
@@ -326,7 +343,7 @@ fn webm_duration_ms(b: &[u8]) -> Option<u32> {
                             break;
                         }
                         match f_id {
-                            0x2AD7_B1 => {
+                            0x002A_D7B1 => {
                                 if let Some(scale) = read_ebml_uint(&b[f_body..f_end]) {
                                     ts_scale = scale;
                                 }

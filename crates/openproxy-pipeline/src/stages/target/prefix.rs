@@ -72,10 +72,11 @@ pub(super) async fn resolve_system_prefix_for_target(
         .clone()
         .unwrap_or_else(|| "jev-latest".to_string());
 
-    let state_text = crate::stages::decision::extract_prompt_state(
+    let raw_state = crate::stages::decision::extract_prompt_state(
         &ctx.req.openai_request,
         crate::stages::decision::MAX_PROMPT_CHARS,
     );
+    let state_text = crate::stages::decision::redact_state_text_if_pii(ctx, raw_state);
 
     let mut criteria_map = std::collections::HashMap::new();
     let mut options_vec = Vec::new();

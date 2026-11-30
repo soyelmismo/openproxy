@@ -20,6 +20,9 @@ pub fn find_substring_match<T: Copy>(haystack: &str, table: &[(&str, T)]) -> Opt
 /// Checks whether `token` exists in `haystack` bounded by string ends or delimiters (`-`, `_`, `/`, `.`, `:`, ` `).
 #[inline]
 pub fn contains_delimited_token(haystack: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(token) {
         let abs_pos = start + pos;
@@ -39,7 +42,7 @@ pub fn contains_delimited_token(haystack: &str, token: &str) -> bool {
         if prev_ok && next_ok {
             return true;
         }
-        start = abs_pos + 1;
+        start = abs_pos + haystack[abs_pos..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }

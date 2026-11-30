@@ -440,6 +440,9 @@ impl BodyDecoding {
         if self.pos >= self.pending.len() {
             self.pending.clear();
             self.pos = 0;
+        } else if self.pos >= 4096 || self.pos.saturating_mul(2) >= self.pending.len() {
+            self.pending.drain(..self.pos);
+            self.pos = 0;
         }
     }
 

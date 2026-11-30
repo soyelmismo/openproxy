@@ -19,8 +19,9 @@ struct ProxyRaceContext {
 }
 
 async fn execute_proxy_worker(req: PipelineRequest, ctx: ProxyRaceContext) {
+    let mut _done_guard =
+        crate::racing::WorkerDoneGuard::new(Arc::clone(&ctx.running), Arc::clone(&ctx.all_done));
     if ctx.token.is_cancelled() {
-        crate::racing::notify_worker_done!(ctx.running, ctx.all_done);
         return;
     }
 
@@ -50,17 +51,14 @@ async fn execute_proxy_worker(req: PipelineRequest, ctx: ProxyRaceContext) {
         if w.is_none() {
             *w = Some((result, ctx.proxy_id));
         }
-        ctx.running
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        ctx.all_done.notify_one();
+        drop(w);
+        _done_guard.mark_winner();
         return;
     }
 
     if let Some(e) = &result.error {
         *ctx.last_err.lock() = Some(e.clone_for_result());
     }
-
-    crate::racing::notify_worker_done!(ctx.running, ctx.all_done);
 }
 
 fn handle_proxy_race_winner(

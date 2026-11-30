@@ -56,7 +56,6 @@ pub fn resolve_embedding_targets(
     )
 }
 
-
 fn encode_floats_base64(floats: &[f32]) -> String {
     use base64::Engine as _;
     let mut bytes = Vec::with_capacity(floats.len() * 4);
@@ -68,7 +67,9 @@ fn encode_floats_base64(floats: &[f32]) -> String {
 
 fn decode_base64_floats(encoded: &str) -> Option<Box<[f32]>> {
     use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
     if bytes.len() % 4 != 0 {
         return None;
     }
@@ -113,11 +114,10 @@ fn finalize_embedding_response(
                 .map(|mut obj| {
                     if let openproxy_types::embeddings::EmbeddingVector::Base64(ref encoded) =
                         obj.embedding
+                        && let Some(floats) = decode_base64_floats(encoded)
                     {
-                        if let Some(floats) = decode_base64_floats(encoded) {
-                            obj.embedding =
-                                openproxy_types::embeddings::EmbeddingVector::Floats(floats);
-                        }
+                        obj.embedding =
+                            openproxy_types::embeddings::EmbeddingVector::Floats(floats);
                     }
                     obj
                 })

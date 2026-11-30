@@ -192,7 +192,8 @@ fn translate_anthropic_content_block_delta(
             } else {
                 tool_use_acc.values_mut().next()
             };
-            acc_opt.map(|acc| handle_anthropic_input_json_delta(&delta, chunk_id, created, model, acc))
+            acc_opt
+                .map(|acc| handle_anthropic_input_json_delta(&delta, chunk_id, created, model, acc))
         }
         "thinking_delta" => handle_anthropic_thinking_delta(&delta, chunk_id, created, model),
         "signature_delta" => None,
@@ -240,7 +241,10 @@ fn translate_anthropic_content_block_start(
         acc.arguments.push_str(&serialized);
         inline_args = serialized;
     }
-    tool_use_acc.insert(block_index, acc);
+    const MAX_CONCURRENT_TOOL_USES: usize = 128;
+    if tool_use_acc.len() < MAX_CONCURRENT_TOOL_USES || tool_use_acc.contains_key(&block_index) {
+        tool_use_acc.insert(block_index, acc);
+    }
 
     let has_inline_args = !inline_args.is_empty();
     let chunk = serde_json::json!({
@@ -318,11 +322,10 @@ pub fn translate_anthropic_sse_event(
             tool_call_index_counter,
         ),
         "content_block_stop" => {
-            if let Ok(stop_probe) =
-                super::super::parse_provider_json::<AnthropicContentBlockStopProbe, _>(
-                    data_json,
-                    "anthropic",
-                )
+            if let Ok(stop_probe) = super::super::parse_provider_json::<
+                AnthropicContentBlockStopProbe,
+                _,
+            >(data_json, "anthropic")
             {
                 if let Some(idx) = stop_probe.index {
                     tool_use_acc.remove(&idx);
@@ -589,7 +592,8 @@ mod tests {
     /// not silently empty.
     #[test]
     fn tool_use_with_inline_input_seeds_arguments() {
-        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
+        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> =
+            std::collections::HashMap::new();
         let mut counter = 0u32;
         let payload = format!(
             "{}\n{}",
@@ -607,7 +611,10 @@ mod tests {
         .expect("content_block_start must translate")
         .expect("tool_use start must emit a chunk");
         assert!(!chunk.done);
-        let acc = acc.values().next().expect("tool_use accumulator must be created");
+        let acc = acc
+            .values()
+            .next()
+            .expect("tool_use accumulator must be created");
         assert_eq!(acc.arguments, r#"{"code":"print(1)"}"#);
     }
 
@@ -616,7 +623,8 @@ mod tests {
     /// fragments own the arguments string.
     #[test]
     fn tool_use_with_empty_inline_input_stays_empty() {
-        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
+        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> =
+            std::collections::HashMap::new();
         let mut counter = 0u32;
         let payload = format!(
             "{}\n{}",
@@ -632,7 +640,10 @@ mod tests {
             &mut counter,
         )
         .expect("content_block_start must translate");
-        let acc = acc.values().next().expect("tool_use accumulator must be created");
+        let acc = acc
+            .values()
+            .next()
+            .expect("tool_use accumulator must be created");
         assert!(acc.arguments.is_empty());
     }
 
@@ -642,7 +653,8 @@ mod tests {
     /// never a silent `Ok(None)` drop.
     #[test]
     fn whole_message_event_produces_done_chunk() {
-        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
+        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> =
+            std::collections::HashMap::new();
         let mut counter = 0u32;
         let payload = format!(
             "{}\n{}",
@@ -674,7 +686,8 @@ mod tests {
     /// `base_resp` + `content`). The message branch must still translate it.
     #[test]
     fn whole_message_without_type_tag_produces_done_chunk() {
-        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
+        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> =
+            std::collections::HashMap::new();
         let mut counter = 0u32;
         let payload = format!(
             "{}\n{}",
@@ -700,7 +713,8 @@ mod tests {
     /// a silently dropped `Ok(None)`.
     #[test]
     fn error_event_surfaces_failure() {
-        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> = std::collections::HashMap::new();
+        let mut acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator> =
+            std::collections::HashMap::new();
         let mut counter = 0u32;
         let payload = format!(
             "{}\n{}",

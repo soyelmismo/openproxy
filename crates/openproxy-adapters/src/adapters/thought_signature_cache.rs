@@ -11,7 +11,7 @@ struct CachedSignature {
     inserted_at: Instant,
 }
 
-static THOUGHT_SIGNATURE_CACHE: LazyLock<DashMap<String, CachedSignature>> =
+static THOUGHT_SIGNATURE_CACHE: LazyLock<DashMap<(String, String), CachedSignature>> =
     LazyLock::new(DashMap::new);
 
 pub fn is_real_thought_signature(sig: &str) -> bool {
@@ -20,6 +20,11 @@ pub fn is_real_thought_signature(sig: &str) -> bool {
 }
 
 pub fn cache_thought_signature(call_id: &str, signature: &str) {
+    cache_thought_signature_scoped("", call_id, signature);
+}
+
+pub fn cache_thought_signature_scoped(scope: &str, call_id: &str, signature: &str) {
+    let scope = scope.trim();
     let id = call_id.trim();
     let sig = signature.trim();
     if id.is_empty() || !is_real_thought_signature(sig) {
@@ -30,7 +35,7 @@ pub fn cache_thought_signature(call_id: &str, signature: &str) {
     if THOUGHT_SIGNATURE_CACHE.len() >= MAX_CACHE_ENTRIES {
         THOUGHT_SIGNATURE_CACHE.retain(|_, v| now.duration_since(v.inserted_at) < CACHE_TTL);
         if THOUGHT_SIGNATURE_CACHE.len() >= MAX_CACHE_ENTRIES {
-            let mut entries: Vec<(String, Instant)> = THOUGHT_SIGNATURE_CACHE
+            let mut entries: Vec<((String, String), Instant)> = THOUGHT_SIGNATURE_CACHE
                 .iter()
                 .map(|entry| (entry.key().clone(), entry.value().inserted_at))
                 .collect();
@@ -43,7 +48,7 @@ pub fn cache_thought_signature(call_id: &str, signature: &str) {
     }
 
     THOUGHT_SIGNATURE_CACHE.insert(
-        id.to_string(),
+        (scope.to_string(), id.to_string()),
         CachedSignature {
             signature: sig.to_string(),
             inserted_at: now,
@@ -52,17 +57,23 @@ pub fn cache_thought_signature(call_id: &str, signature: &str) {
 }
 
 pub fn get_cached_thought_signature(call_id: &str) -> Option<String> {
+    get_cached_thought_signature_scoped("", call_id)
+}
+
+pub fn get_cached_thought_signature_scoped(scope: &str, call_id: &str) -> Option<String> {
+    let scope = scope.trim();
     let id = call_id.trim();
     if id.is_empty() {
         return None;
     }
+    let key = (scope.to_string(), id.to_string());
     let now = Instant::now();
-    if let Some(entry) = THOUGHT_SIGNATURE_CACHE.get(id) {
+    if let Some(entry) = THOUGHT_SIGNATURE_CACHE.get(&key) {
         if now.duration_since(entry.inserted_at) < CACHE_TTL {
             return Some(entry.signature.clone());
         }
         drop(entry);
-        THOUGHT_SIGNATURE_CACHE.remove(id);
+        THOUGHT_SIGNATURE_CACHE.remove(&key);
     }
     None
 }
@@ -91,10 +102,10 @@ mod tests {
         let old_key = "call_evict_test_oldest";
         let new_key = "call_evict_test_newest";
         THOUGHT_SIGNATURE_CACHE.insert(
-            old_key.to_string(),
+            (String::new(), old_key.to_string()),
             CachedSignature {
                 signature: "old_sig_value_12345".to_string(),
-                inserted_at: now - Duration::from_secs(1800),
+                inserted_at: now.checked_sub(Duration::from_secs(1800)).unwrap_or(now),
             },
         );
         // Fill up to MAX_CACHE_ENTRIES with intermediate timestamps
@@ -102,12 +113,12 @@ mod tests {
         let current_len = THOUGHT_SIGNATURE_CACHE.len();
         let needed = MAX_CACHE_ENTRIES.saturating_sub(current_len);
         for i in 0..needed {
-            let k = format!("call_evict_filler_{i}");
+            let k = (String::new(), format!("call_evict_filler_{i}"));
             THOUGHT_SIGNATURE_CACHE.insert(
                 k.clone(),
                 CachedSignature {
                     signature: format!("filler_sig_{i}"),
-                    inserted_at: now - Duration::from_secs(600),
+                    inserted_at: now.checked_sub(Duration::from_secs(600)).unwrap_or(now),
                 },
             );
             temp_keys.push(k);
@@ -127,7 +138,7 @@ mod tests {
         );
 
         // Cleanup test entries
-        THOUGHT_SIGNATURE_CACHE.remove(new_key);
+        THOUGHT_SIGNATURE_CACHE.remove(&(String::new(), new_key.to_string()));
         for k in temp_keys {
             THOUGHT_SIGNATURE_CACHE.remove(&k);
         }

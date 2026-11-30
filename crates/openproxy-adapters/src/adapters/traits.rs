@@ -170,6 +170,19 @@ pub type LocalSystemOneExecutor = fn(
     &openproxy_types::systemone::SystemOneRequest,
 ) -> Result<openproxy_types::systemone::SystemOneResponse>;
 
+pub(crate) fn sanitize_url_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        }
+    }
+    while out.contains("..") {
+        out = out.replace("..", "");
+    }
+    out.trim_matches('.').to_string()
+}
+
 pub trait ProviderAdapter: Send + Sync {
     fn id(&self) -> &ProviderId {
         &self.config().id
@@ -241,10 +254,8 @@ pub trait ProviderAdapter: Send + Sync {
     fn build_chat_url(&self, target_format: TargetFormat, model: &ModelId) -> String {
         let base_url = &self.config().base_url;
         if self.format() == AdapterFormat::Gemini {
-            return format!(
-                "{base_url}/models/{}:streamGenerateContent?alt=sse",
-                model.as_str()
-            );
+            let safe_model = sanitize_url_path_segment(model.as_str());
+            return format!("{base_url}/models/{safe_model}:streamGenerateContent?alt=sse");
         }
         let eff_format = resolve_target_format(self.format(), target_format);
         format!("{base_url}{}", target_format_path(eff_format))

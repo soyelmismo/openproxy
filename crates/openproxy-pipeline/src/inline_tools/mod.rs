@@ -281,8 +281,7 @@ pub fn extract_inline_tools_from_response_value(mut val: Value) -> Value {
         }
         let extracted = extract_inline_tools(content);
         if !extracted.has_tools() {
-            if is_length_truncated
-                && let Some(cleaned) = strip_truncated_inline_tool_tail(content)
+            if is_length_truncated && let Some(cleaned) = strip_truncated_inline_tool_tail(content)
             {
                 if cleaned.is_empty() {
                     message.insert("content".to_string(), Value::Null);

@@ -42,11 +42,7 @@ pub struct GeminiRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub tool_config: Option<GeminiToolConfig>,
-    #[serde(
-        default,
-        rename = "sessionId",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, rename = "sessionId", skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
 

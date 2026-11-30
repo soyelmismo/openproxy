@@ -26,16 +26,26 @@ static RE_SK: LazyLock<regex::Regex> =
 static RE_OP_LIVE: LazyLock<regex::Regex> =
     LazyLock::new(|| crate::static_regex!(r"op_live_[A-Za-z0-9]{16,}"));
 static RE_XAPIKEY: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex!(r"(?i)x-api-key:\s*\S+"));
+    LazyLock::new(|| crate::static_regex!(r#"(?i)"?x-api-key"?\s*:\s*"?[^\s",}]+"?"#));
 static RE_APIKEY: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex!(r"(?i)api-key:\s*\S+"));
+    LazyLock::new(|| crate::static_regex!(r#"(?i)"?api-key"?\s*:\s*"?[^\s",}]+"?"#));
 static RE_AUTH_BEARER: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex!(r"(?i)authorization:\s*bearer\s+\S+"));
+    LazyLock::new(|| crate::static_regex!(r#"(?i)"?authorization"?\s*:\s*"?bearer\s+[^\s",}]+"?"#));
 static RE_AUTH_SCHEME: LazyLock<regex::Regex> = LazyLock::new(|| {
-    crate::static_regex!(r"(?i)authorization:\s*(basic|token|digest|mutual)\s+\S+")
+    crate::static_regex!(
+        r#"(?i)"?authorization"?\s*:\s*"?(basic|token|digest|mutual)\s+[^\s",}]+"?"#
+    )
 });
-static RE_AUTH_BARE: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex!(r"(?i)authorization:\s*[A-Za-z0-9._~+/=-]{16,}"));
+static RE_AUTH_BARE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    crate::static_regex!(r#"(?i)"?authorization"?\s*:\s*"?[A-Za-z0-9._~+/=-]{16,}"?"#)
+});
+static RE_URL_USERINFO: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex!(r"(?i)(https?|socks[45][ah]?)://[^/\s:@]+:[^/\s@]+@"));
+static RE_QUERY_SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
+    crate::static_regex!(
+        r#"(?i)([?&](?:api[_-]?key|key|access[_-]?token|token|secret)=)[^&\s"'<>]+"#
+    )
+});
 static RE_BARE_BEARER: LazyLock<regex::Regex> =
     LazyLock::new(|| crate::static_regex!(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{16,}"));
 static RE_JWT: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -73,6 +83,8 @@ static PATTERNS: &[(&LazyLock<regex::Regex>, &str)] = &[
     (&RE_JWT, "eyJ…[REDACTED]"),
     // Google API keys (`AIza` + 35 base64-ish chars).
     (&RE_GOOGLE_KEY, "AIza…[REDACTED]"),
+    (&RE_URL_USERINFO, "$1://[REDACTED]@"),
+    (&RE_QUERY_SECRET, "${1}[REDACTED]"),
 ];
 
 /// Apply every redaction pattern to `text`.

@@ -516,14 +516,13 @@ pub async fn run_test_for_model(
                             dp["response_body"] = serde_json::from_str(&text)
                                 .unwrap_or_else(|_| serde_json::json!(text.to_string()));
                         }
-                        decision_ok = serde_json::from_str::<serde_json::Value>(&text)
-                            .map(|v| {
+                        decision_ok =
+                            serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|v| {
                                 v.get("answers")
                                     .and_then(|a| a.as_object())
                                     .is_some_and(|m| !m.is_empty())
                                     || v.get("decision").is_some()
-                            })
-                            .unwrap_or(false);
+                            });
                         (status, None)
                     }
                 }

@@ -247,10 +247,10 @@ impl Client {
     /// `POST /admin/accounts/:id/active`. Sets whether this account is active for request routing.
     pub async fn set_account_active(&self, id: AccountId, active: bool) -> Result<(), ClientError> {
         let path = format!("/admin/accounts/{}/active", id.0);
-        let _ = self
+        let resp = self
             .post_json(&path, &serde_json::json!({ "active": active }))
             .await?;
-        Ok(())
+        parse_unit(resp).await
     }
 
     // Combos
@@ -395,7 +395,7 @@ impl_client_crud_methods! {
     get list_models("/v1/models") -> serde_json::Value;
 
     /// `DELETE /admin/providers/:id`. Idempotente.
-    delete delete_provider(id: &ProviderId => format!("/admin/providers/{}", urlencoded(id.as_str())));
+    delete delete_provider(id: &ProviderId => format!("/admin/providers/{}", encode_path_segment(id.as_str())));
 
     /// `DELETE /admin/accounts/:id`. Idempotente.
     delete delete_account(id: AccountId => format!("/admin/accounts/{}", id.0));
@@ -433,13 +433,19 @@ impl Client {
         &self,
         passphrase: Option<&str>,
     ) -> Result<openproxy_types::backup::BackupBundle, ClientError> {
-        let path = match passphrase {
-            Some(p) if !p.is_empty() => {
-                format!("/admin/api/backup/export?passphrase={}", urlencoded(p))
-            }
-            _ => "/admin/api/backup/export".to_string(),
-        };
-        self.get_json(&path).await
+        let url = self.url("/admin/api/backup/export");
+        let mut req = openproxy_adapters::upstream::UpstreamRequest::get(url);
+        if let Some(p) = passphrase.filter(|p| !p.is_empty()) {
+            let val = http::HeaderValue::from_str(p).map_err(|_| {
+                ClientError::Http("invalid backup passphrase header value".to_string())
+            })?;
+            req = req.with_header(
+                http::header::HeaderName::from_static("x-backup-passphrase"),
+                val,
+            );
+        }
+        let resp = self.req(req).await?;
+        parse_json(resp).await
     }
 
     /// `POST /admin/api/backup/validate`.
@@ -601,17 +607,41 @@ fn build_query(pairs: &[(&str, Option<&str>)]) -> String {
 fn usage_filter_query(f: &UsageFilter) -> String {
     let account_id_str = f.account_id.map(|a| a.0.to_string());
     let combo_id_str = f.combo_id.map(|c| c.0.to_string());
+    let api_key_id_str = f.api_key_id.map(|k| k.0.to_string());
+    let key_kind_str = f.key_kind.map(|k| k.as_str());
+    let exclude_models_str = (!f.exclude_models.is_empty()).then(|| f.exclude_models.join(","));
+    let exclude_providers_str =
+        (!f.exclude_providers.is_empty()).then(|| f.exclude_providers.join(","));
 
-    let pairs: [(&str, Option<&str>); 6] = [
+    let pairs: [(&str, Option<&str>); 10] = [
         ("from", f.from.as_deref()),
         ("to", f.to.as_deref()),
         ("provider_id", f.provider_id.as_ref().map(|p| p.0.as_str())),
         ("model_id", f.model_id.as_deref()),
         ("account_id", account_id_str.as_deref()),
         ("combo_id", combo_id_str.as_deref()),
+        ("api_key_id", api_key_id_str.as_deref()),
+        ("api_key_kind", key_kind_str),
+        ("exclude_models", exclude_models_str.as_deref()),
+        ("exclude_providers", exclude_providers_str.as_deref()),
     ];
 
     build_query(&pairs)
+}
+
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'~' => out.push(*b as char),
+            _ => {
+                out.push('%');
+                out.push(hex_digit((*b >> 4) & 0x0f));
+                out.push(hex_digit(*b & 0x0f));
+            }
+        }
+    }
+    out
 }
 
 /// Percent-encoding mínimo para un único valor de query string.

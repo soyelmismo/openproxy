@@ -262,7 +262,7 @@ impl StreamingChunkStage for InlineToolStreamExtractor {
                 }
                 obj.insert("tool_calls".to_string(), Value::Array(tc_array));
             }
-            if choice.get("finish_reason").is_some() {
+            if choice.get("finish_reason").is_some_and(|v| !v.is_null()) {
                 choice["finish_reason"] = Value::String("tool_calls".to_string());
             }
             if let Ok(mutated) = serde_json::to_string(&chunk_val) {

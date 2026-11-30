@@ -248,10 +248,18 @@ fn push_public_visibility(
     );
     push_in_list(&mut direct_sub, params, "m.model_id NOT", excluded);
     if let Some(providers) = &scope.allowed_providers {
-        push_in_list(&mut direct_sub, params, "m.provider_id", providers);
+        if providers.is_empty() {
+            direct_sub.push_str(" AND 1=0");
+        } else {
+            push_in_list(&mut direct_sub, params, "m.provider_id", providers);
+        }
     }
     if let Some(models) = &scope.allowed_models {
-        push_in_list(&mut direct_sub, params, "m.model_id", models);
+        if models.is_empty() {
+            direct_sub.push_str(" AND 1=0");
+        } else {
+            push_in_list(&mut direct_sub, params, "m.model_id", models);
+        }
     }
     direct_sub.push_str("))");
 

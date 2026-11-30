@@ -40,6 +40,7 @@ impl ChunkProcessor<'_> {
             ctx.created,
             ctx.model_name,
         ) {
+            Some(chunk) if chunk.done => self.handle_translated_done(ctx, chunk).await,
             Some(chunk) => self.handle_translated_chunk(ctx, stream, chunk).await,
             None => Ok(ChunkEvent::Skip),
         }

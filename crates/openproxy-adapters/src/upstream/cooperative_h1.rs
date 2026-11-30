@@ -169,7 +169,7 @@ impl UpstreamTransport for CooperativeH1Transport {
                     UpstreamError::Invalid(error.to_string())
                 })?;
 
-            let mut pooled = self.idle.checkout(&authority);
+            let mut pooled = self.idle.checkout(&authority, allow_loopback);
             loop {
                 let reused = pooled.is_some();
                 let mut conn = match pooled.take() {
@@ -200,6 +200,7 @@ impl UpstreamTransport for CooperativeH1Transport {
                                 release: open.then(|| Release {
                                     pool: Arc::clone(&self.idle),
                                     authority: authority.clone(),
+                                    allow_loopback,
                                     sender,
                                     flush,
                                 }),
@@ -284,7 +285,7 @@ impl Idle {
 }
 
 #[derive(Default)]
-struct IdlePool(Mutex<HashMap<Authority, Vec<Idle>>>);
+struct IdlePool(Mutex<HashMap<(Authority, bool), Vec<Idle>>>);
 
 impl std::fmt::Debug for IdlePool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -295,14 +296,15 @@ impl std::fmt::Debug for IdlePool {
 
 impl IdlePool {
     /// Most recently used first. Validation runs outside the lock.
-    fn checkout(&self, authority: &Authority) -> Option<Idle> {
+    fn checkout(&self, authority: &Authority, allow_loopback: bool) -> Option<Idle> {
+        let key = (authority.clone(), allow_loopback);
         loop {
             let mut idle = {
                 let mut hosts = self.0.lock();
-                let entries = hosts.get_mut(authority)?;
+                let entries = hosts.get_mut(&key)?;
                 let idle = entries.pop();
                 if entries.is_empty() {
-                    hosts.remove(authority);
+                    hosts.remove(&key);
                 }
                 idle?
             };
@@ -312,7 +314,7 @@ impl IdlePool {
         }
     }
 
-    fn put(&self, authority: Authority, mut idle: Idle) {
+    fn put(&self, authority: Authority, allow_loopback: bool, mut idle: Idle) {
         if !idle.reusable() {
             return;
         }
@@ -322,7 +324,7 @@ impl IdlePool {
             entries.retain(|entry| entry.since.elapsed() < IDLE_TIMEOUT);
             !entries.is_empty()
         });
-        let entries = hosts.entry(authority).or_default();
+        let entries = hosts.entry((authority, allow_loopback)).or_default();
         if entries.len() < MAX_IDLE_PER_HOST {
             entries.push(idle);
         }
@@ -333,6 +335,7 @@ impl IdlePool {
 struct Release {
     pool: Arc<IdlePool>,
     authority: Authority,
+    allow_loopback: bool,
     sender: SendRequest<RequestBody>,
     flush: FlushProgress,
 }
@@ -413,6 +416,7 @@ impl Drop for CooperativeIncoming {
         {
             release.pool.put(
                 release.authority,
+                release.allow_loopback,
                 Idle {
                     sender: release.sender,
                     connection,

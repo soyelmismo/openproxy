@@ -191,20 +191,48 @@ async fn parse_image_json(
         crate::middleware::auth::authenticate_and_authorize_model(state, headers, &model_name)
             .await?;
 
+    const MAX_IMAGE_INPUTS: usize = 16;
     let mut files = Vec::new();
+    let mut total_image_bytes: usize = 0;
     let mut form_fields = Vec::new();
 
     if let Some(map) = json.as_object() {
         for (k, v) in map {
             if k == "image" || k == "image[]" || k == "mask" {
                 if let Some(s) = v.as_str() {
-                    files.push(resolve_image_input(s, k, upstream_client).await?);
+                    if files.len() >= MAX_IMAGE_INPUTS {
+                        return Err(ApiError(CoreError::Validation(format!(
+                            "too many image inputs (max {MAX_IMAGE_INPUTS})"
+                        ))));
+                    }
+                    let resolved = resolve_image_input(s, k, upstream_client).await?;
+                    total_image_bytes = total_image_bytes.saturating_add(resolved.bytes.len());
+                    if total_image_bytes > IMAGE_FETCH_LIMIT_BYTES {
+                        return Err(ApiError(CoreError::Validation(format!(
+                            "total image payload exceeds limit of {IMAGE_FETCH_LIMIT_BYTES} bytes"
+                        ))));
+                    }
+                    files.push(resolved);
                 } else if (k == "image" || k == "image[]")
                     && let Some(arr) = v.as_array()
                 {
+                    if files.len().saturating_add(arr.len()) > MAX_IMAGE_INPUTS {
+                        return Err(ApiError(CoreError::Validation(format!(
+                            "too many image inputs (max {MAX_IMAGE_INPUTS})"
+                        ))));
+                    }
                     for item in arr {
                         if let Some(s) = item.as_str() {
-                            files.push(resolve_image_input(s, "image[]", upstream_client).await?);
+                            let resolved =
+                                resolve_image_input(s, "image[]", upstream_client).await?;
+                            total_image_bytes =
+                                total_image_bytes.saturating_add(resolved.bytes.len());
+                            if total_image_bytes > IMAGE_FETCH_LIMIT_BYTES {
+                                return Err(ApiError(CoreError::Validation(format!(
+                                    "total image payload exceeds limit of {IMAGE_FETCH_LIMIT_BYTES} bytes"
+                                ))));
+                            }
+                            files.push(resolved);
                         }
                     }
                 }
@@ -571,12 +599,14 @@ mod tests {
 
         let boundary = "BOUNDARY123";
         let raw_body = format!(
-            "--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-1\r\n--{b}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nadd sunglasses\r\n--{b}\r\nContent-Disposition: form-data; name=\"image[]\"\r\n\r\nrawpngbytes\r\n--{b}--\r\n",
-            b = boundary
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-image-1\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nadd sunglasses\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"image[]\"\r\n\r\nrawpngbytes\r\n--{boundary}--\r\n"
         );
 
         let req = Request::builder()
-            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
             .body(Body::from(raw_body))
             .unwrap();
 

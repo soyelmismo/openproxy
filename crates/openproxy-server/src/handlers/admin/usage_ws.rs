@@ -585,8 +585,7 @@ mod tests {
         assert_eq!(with_cursor.msg_type, "subscribe");
         assert_eq!(with_cursor.since_id, Some(99));
 
-        let without_cursor: ClientWsMessage =
-            serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
+        let without_cursor: ClientWsMessage = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
         assert_eq!(without_cursor.msg_type, "ping");
         assert_eq!(without_cursor.since_id, None);
     }

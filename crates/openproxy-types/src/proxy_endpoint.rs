@@ -42,7 +42,7 @@ pub fn canonical_host(host: &str) -> Option<String> {
     {
         return None;
     }
-    Some(host.to_ascii_lowercase())
+    Some(name.to_ascii_lowercase())
 }
 
 pub fn authority(host: &str, port: impl std::fmt::Display) -> String {

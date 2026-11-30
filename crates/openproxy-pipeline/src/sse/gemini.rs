@@ -171,14 +171,14 @@ fn extract_gemini_usage_metadata(probe: &GeminiSseProbe) -> Option<&GeminiUsageP
         })
 }
 
-fn extract_gemini_parts(
-    candidates: &[GeminiCandidateProbe],
-) -> (
+type GeminiExtractedParts = (
     String,
     Option<String>,
     Vec<(GeminiFunctionCallProbe, Option<String>)>,
     Option<String>,
-) {
+);
+
+fn extract_gemini_parts(candidates: &[GeminiCandidateProbe]) -> GeminiExtractedParts {
     let mut content_parts = String::new();
     let mut reasoning_parts = String::new();
     let mut function_calls = Vec::new();
@@ -224,7 +224,7 @@ fn extract_gemini_usage_presence(
     usage_metadata.map_or_else(openproxy_types::UsagePresence::none, |u| {
         openproxy_types::UsagePresence {
             prompt: u.prompt().is_some(),
-            completion: u.completion().is_some(),
+            completion: u.completion().is_some() || u.thoughts().is_some(),
             total: u.total().is_some(),
             cached: u.cached().is_some(),
         }
@@ -247,7 +247,10 @@ fn extract_gemini_usage_internal(usage_metadata: Option<&GeminiUsageProbe>) -> O
     {
         return None;
     }
-    let completion = u.completion().map(|c| c.saturating_add(u.thoughts().unwrap_or(0))).or_else(|| u.thoughts());
+    let completion = u
+        .completion()
+        .map(|c| c.saturating_add(u.thoughts().unwrap_or(0)))
+        .or_else(|| u.thoughts());
     Some(super::build_openai_usage(
         u.prompt(),
         completion,
@@ -331,14 +334,16 @@ pub fn parse_gemini_sse_line_with_sig(
             inline_err.status_code,
             inline_err.message,
         );
-        return Err(openproxy_types::error::CoreError::upstream_error_classified(
-            inline_err.status_code,
-            provider,
-            model,
-            inline_err.message,
-            false,
-            class,
-        ));
+        return Err(
+            openproxy_types::error::CoreError::upstream_error_classified(
+                inline_err.status_code,
+                provider,
+                model,
+                inline_err.message,
+                false,
+                class,
+            ),
+        );
     }
 
     let probe: GeminiSseProbe = parse_provider_json(payload, "gemini")?;
@@ -380,8 +385,7 @@ pub fn parse_gemini_sse_line_with_sig(
             && let Some(obj) = tc_val.as_object_mut()
         {
             openproxy_adapters::adapters::thought_signature_cache::cache_thought_signature(
-                &call_id,
-                &sig,
+                &call_id, &sig,
             );
             obj.insert("thought_signature".to_string(), json!(sig));
         }
@@ -1082,9 +1086,8 @@ mod tests {
     #[test]
     fn parse_gemini_inline_error_frame_returns_classified_upstream_error() {
         let line = r#"data: {"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}"#;
-        let err = match parse_gemini_sse_line(line, "chunk-err", 0, "gemini-2.5-flash") {
-            Err(e) => e,
-            Ok(_) => panic!("inline error frame must fail instead of turning into liveness"),
+        let Err(err) = parse_gemini_sse_line(line, "chunk-err", 0, "gemini-2.5-flash") else {
+            panic!("inline error frame must fail instead of turning into liveness");
         };
         assert_eq!(err.http_status(), 429);
         let msg = err.to_string();

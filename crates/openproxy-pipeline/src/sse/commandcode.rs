@@ -287,7 +287,7 @@ pub fn parse_commandcode_sse_line(
                     .or_else(|| u.get("total_tokens"))
                     .and_then(Value::as_u64)
                     .or_else(|| match (prompt, completion) {
-                        (Some(p), Some(c)) => Some(p + c),
+                        (Some(p), Some(c)) => Some(p.saturating_add(c)),
                         (Some(p), None) => Some(p),
                         (None, Some(c)) => Some(c),
                         _ => None,
@@ -380,7 +380,7 @@ pub fn parse_commandcode_sse_line(
                     .or_else(|| u.get("total_tokens"))
                     .and_then(Value::as_u64)
                     .or_else(|| match (prompt, completion) {
-                        (Some(p), Some(c)) => Some(p + c),
+                        (Some(p), Some(c)) => Some(p.saturating_add(c)),
                         (Some(p), None) => Some(p),
                         (None, Some(c)) => Some(c),
                         _ => None,

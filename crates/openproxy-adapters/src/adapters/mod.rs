@@ -6,8 +6,8 @@
 pub mod macros;
 pub mod discovery;
 mod systemone;
-pub mod traits;
 pub mod thought_signature_cache;
+pub mod traits;
 
 #[cfg(test)]
 mod tests;

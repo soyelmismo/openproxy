@@ -290,7 +290,6 @@ pub async fn execute_transcribe(
     Err(last_error.unwrap_or_else(|| CoreError::Internal("No valid targets found".into())))
 }
 
-
 async fn dispatch_single_speech(
     db_pool: &DbPool,
     upstream_client: &Arc<UpstreamClient>,
@@ -403,6 +402,19 @@ pub async fn execute_speech(
             continue;
         };
 
+        let estimated_ms =
+            ((req.input.chars().count() as u64).saturating_mul(1_000) / 15).max(1_000);
+        let bound = credit
+            .authorize_dispatch(
+                db_pool,
+                &target,
+                crate::unary::UnaryCharge::Audio {
+                    duration_ms: Some(u32::try_from(estimated_ms).unwrap_or(u32::MAX)),
+                },
+                None,
+            )
+            .await?;
+
         match dispatch_single_speech(
             db_pool,
             upstream_client,
@@ -427,7 +439,7 @@ pub async fn execute_speech(
                 if let Some(ms) = audio_ms {
                     args = args.with_audio_ms(Some(ms));
                 }
-                credit.settle(db_pool, &args).await?;
+                credit.settle_quoted(db_pool, &args, bound.as_ref()).await?;
 
                 tracing::info!("Speech request succeeded after {} attempts", attempt);
                 return Ok(resp);
@@ -543,8 +555,14 @@ mod tests {
 
     #[test]
     fn audio_endpoint_kind_default_and_variants() {
-        assert_eq!(AudioEndpointKind::default(), AudioEndpointKind::Transcription);
-        assert_ne!(AudioEndpointKind::Transcription, AudioEndpointKind::Translation);
+        assert_eq!(
+            AudioEndpointKind::default(),
+            AudioEndpointKind::Transcription
+        );
+        assert_ne!(
+            AudioEndpointKind::Transcription,
+            AudioEndpointKind::Translation
+        );
     }
 
     #[test]

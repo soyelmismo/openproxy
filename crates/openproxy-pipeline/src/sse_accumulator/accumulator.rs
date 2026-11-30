@@ -157,6 +157,19 @@ impl ResponseAccumulator {
             return;
         }
         let r = self.reasoning.get_or_insert_with(Vec::new);
+        r.extend_from_slice(text.as_bytes());
+        self.total_bytes += text.len();
+    }
+
+    pub fn append_reasoning_json_escaped(&mut self, text: &str) {
+        if text.is_empty() || self.truncated {
+            return;
+        }
+        if self.total_bytes + text.len() > MAX_ACCUMULATED_BYTES {
+            self.truncated = true;
+            return;
+        }
+        let r = self.reasoning.get_or_insert_with(Vec::new);
         let prev_len = r.len();
         decode_json_escape_into(text, r);
         self.total_bytes += r.len() - prev_len;
@@ -222,24 +235,41 @@ impl ResponseAccumulator {
         name: Option<&str>,
         arguments: Option<&str>,
     ) {
+        const MAX_ACCUMULATED_TOOL_CALLS: usize = 128;
+        if self.truncated || index >= MAX_ACCUMULATED_TOOL_CALLS {
+            self.truncated = true;
+            return;
+        }
         while self.tool_calls.len() <= index {
             self.tool_calls.push(AccumulatedToolCall::default());
         }
         let tc = &mut self.tool_calls[index];
         if let Some(id) = id {
+            let add = id.len().saturating_sub(tc.id.len());
+            if self.total_bytes.saturating_add(add) > MAX_ACCUMULATED_BYTES {
+                self.truncated = true;
+                return;
+            }
             tc.id = id.to_string();
+            self.total_bytes = self.total_bytes.saturating_add(add);
         }
         if let Some(name) = name {
+            let add = name.len().saturating_sub(tc.name.len());
+            if self.total_bytes.saturating_add(add) > MAX_ACCUMULATED_BYTES {
+                self.truncated = true;
+                return;
+            }
             tc.name = name.to_string();
+            self.total_bytes = self.total_bytes.saturating_add(add);
         }
         if let Some(args) = arguments {
             let additional = args.len();
-            if self.total_bytes + additional > MAX_ACCUMULATED_BYTES {
+            if self.total_bytes.saturating_add(additional) > MAX_ACCUMULATED_BYTES {
                 self.truncated = true;
                 return;
             }
             tc.arguments.push_str(args);
-            self.total_bytes += additional;
+            self.total_bytes = self.total_bytes.saturating_add(additional);
         }
     }
 
@@ -248,8 +278,22 @@ impl ResponseAccumulator {
     }
 
     pub fn update_anthropic_tool_use(&mut self, event: AnthropicToolEvent) {
+        const MAX_ACCUMULATED_TOOL_CALLS: usize = 128;
+        if self.truncated {
+            return;
+        }
         match event {
             AnthropicToolEvent::Open(open) => {
+                if self.tool_calls.len() >= MAX_ACCUMULATED_TOOL_CALLS {
+                    self.truncated = true;
+                    return;
+                }
+                let add = open.id.len().saturating_add(open.name.len());
+                if self.total_bytes.saturating_add(add) > MAX_ACCUMULATED_BYTES {
+                    self.truncated = true;
+                    return;
+                }
+                self.total_bytes = self.total_bytes.saturating_add(add);
                 self.tool_calls.push(AccumulatedToolCall {
                     id: open.id,
                     name: open.name,
@@ -257,8 +301,14 @@ impl ResponseAccumulator {
                 });
             }
             AnthropicToolEvent::Delta { partial_json } => {
+                let add = partial_json.len();
+                if self.total_bytes.saturating_add(add) > MAX_ACCUMULATED_BYTES {
+                    self.truncated = true;
+                    return;
+                }
                 if let Some(last) = self.tool_calls.last_mut() {
                     last.arguments.push_str(&partial_json);
+                    self.total_bytes = self.total_bytes.saturating_add(add);
                 }
             }
             AnthropicToolEvent::Close => {}
@@ -413,7 +463,7 @@ impl crate::streaming::StreamingChunkStage for ResponseAccumulator {
         }
         // Preserve content -> tools -> reasoning priority at the byte cap.
         if let Some(rc) = fields.reasoning_content {
-            self.append_reasoning(rc);
+            self.append_reasoning_json_escaped(rc);
         }
 
         crate::streaming::StreamAction::Passthrough

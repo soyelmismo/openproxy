@@ -95,9 +95,8 @@ fn auth_header_for_type<'a>(
         return None;
     }
     match auth_type {
-        AdapterAuthType::Bearer | AdapterAuthType::OAuth | AdapterAuthType::None => {
-            Some(("Authorization", bearer_buf))
-        }
+        AdapterAuthType::None => None,
+        AdapterAuthType::Bearer | AdapterAuthType::OAuth => Some(("Authorization", bearer_buf)),
         AdapterAuthType::XApiKey => Some(("x-api-key", api_key)),
         AdapterAuthType::GoogApiKey => Some(("x-goog-api-key", api_key)),
     }

@@ -119,31 +119,47 @@ pub fn resolve_client_ip(
         // 1. X-Forwarded-For, rightmost-untrusted (see doc comment): the
         //    spoof-resistant source, because the trusted proxy appends the
         //    real peer to this chain.
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            let entries: Vec<Option<IpAddr>> = xff.split(',').map(parse_ip_or_bracketed).collect();
-            if let Some(ip) = rightmost_untrusted(&entries, trusted_proxies) {
-                return Some(ip);
-            }
+        let xff_entries: Vec<Option<IpAddr>> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(parse_ip_or_bracketed)
+            .collect();
+        if !xff_entries.is_empty()
+            && let Some(ip) = rightmost_untrusted(&xff_entries, trusted_proxies)
+        {
+            return Some(ip);
         }
 
         // 2. RFC 7239 Forwarded: for=192.0.2.60;proto=http;by=203.0.113.43 —
-        //    multiple comma-separated sections may each carry a for=; the
-        //    rightmost non-trusted one wins, mirroring XFF semantics.
-        if let Some(forwarded) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
-            let entries: Vec<Option<IpAddr>> = forwarded
-                .split(',')
-                .filter_map(|section| {
-                    section.split(';').find_map(|part| {
-                        part.trim()
-                            .strip_prefix("for=")
-                            .and_then(parse_ip_or_bracketed)
-                    })
+        //    multiple headers and comma-separated sections may each carry a for=;
+        //    the rightmost non-trusted one wins, mirroring XFF semantics.
+        let fwd_entries: Vec<Option<IpAddr>> = headers
+            .get_all("forwarded")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .filter_map(|section| {
+                section.split(';').find_map(|part| {
+                    let trimmed = part.trim();
+                    if trimmed
+                        .as_bytes()
+                        .get(..4)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(b"for="))
+                    {
+                        parse_ip_or_bracketed(&trimmed[4..])
+                    } else {
+                        None
+                    }
                 })
-                .map(Some)
-                .collect();
-            if let Some(ip) = rightmost_untrusted(&entries, trusted_proxies) {
-                return Some(ip);
-            }
+            })
+            .map(Some)
+            .collect();
+        if !fwd_entries.is_empty()
+            && let Some(ip) = rightmost_untrusted(&fwd_entries, trusted_proxies)
+        {
+            return Some(ip);
         }
 
         // 3. X-Real-IP — fallback only (audit H-4: must not override the

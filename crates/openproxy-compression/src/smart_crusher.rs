@@ -159,7 +159,7 @@ fn all_fields<'a>(arr: &'a [Value]) -> Box<[&'a str]> {
 }
 
 fn object_has_sufficient_fields(obj: &serde_json::Map<String, Value>, fields: &[&str]) -> bool {
-    let present = fields.iter().filter(|f| obj.contains_key(**f)).count();
+    let present = obj.len();
     at_least(present, fields.len(), COVERAGE_NUM, COVERAGE_DEN)
 }
 

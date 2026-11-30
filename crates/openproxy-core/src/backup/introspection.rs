@@ -216,7 +216,13 @@ pub fn restore_extra_tables(
         // a crafted or replayed bundle could write rows into tables that are
         // excluded by design (telemetry, ephemeral state, device tickets),
         // forging internal state. The restore honors the same policy.
-        if TABLE_BLACKLIST.contains(&table_name.as_str()) {
+        let lower = table_name.to_ascii_lowercase();
+        if lower.starts_with("sqlite_")
+            || TABLE_BLACKLIST
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&lower))
+            || CORE_TABLES.iter().any(|t| t.eq_ignore_ascii_case(&lower))
+        {
             continue;
         }
         let cols = match get_table_columns(tx, table_name) {

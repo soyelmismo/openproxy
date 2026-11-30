@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 /// Return `true` if `name` (case-insensitive) is a known credential header.
 pub fn is_sensitive(name: &str) -> bool {
     match name.len() {
-        6 => name.eq_ignore_ascii_case("cookie"),
+        6 => name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("apikey"),
         7 => name.eq_ignore_ascii_case("api-key"),
         9 => name.eq_ignore_ascii_case("x-api-key"),
         10 => name.eq_ignore_ascii_case("set-cookie"),

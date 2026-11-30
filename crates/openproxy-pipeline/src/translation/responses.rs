@@ -203,7 +203,7 @@ pub fn responses_to_openai(val: &Value, fallback_model: &str) -> Result<OpenAIRe
                 .get("total_tokens")
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(prompt_tokens + completion_tokens);
+                .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
 
             let cached_tokens = extract_responses_cached_tokens(u);
 

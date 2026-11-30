@@ -366,7 +366,10 @@ mod systemone;
 #[test]
 fn test_response_format_json_object() {
     let mut extra = serde_json::Map::new();
-    extra.insert("response_format".to_string(), json!({"type": "json_object"}));
+    extra.insert(
+        "response_format".to_string(),
+        json!({"type": "json_object"}),
+    );
     let req = openproxy_types::OpenAIRequest {
         model: "gemini-2.5-flash".into(),
         extra,
@@ -467,7 +470,10 @@ fn test_gemini_function_calling_mode_uppercase_thoughts_token_and_signature() {
         }
     }"#;
     let resp: GeminiResponse = serde_json::from_str(resp_json).unwrap();
-    assert_eq!(resp.usage_metadata.as_ref().unwrap().thoughts_token_count, Some(5));
+    assert_eq!(
+        resp.usage_metadata.as_ref().unwrap().thoughts_token_count,
+        Some(5)
+    );
     let openai_resp = gemini_to_openai(&resp);
     let tc = &openai_resp.choices[0].message.tool_calls.as_ref().unwrap()[0];
     assert_eq!(tc["thought_signature"], "sig_roundtrip_123");
@@ -501,8 +507,16 @@ fn gemini_to_openai_propagates_thought_signature_from_thought_part_and_avoids_ca
     let openai_resp_1 = gemini_to_openai(&resp);
     let openai_resp_2 = gemini_to_openai(&resp);
 
-    let tc1 = &openai_resp_1.choices[0].message.tool_calls.as_ref().unwrap()[0];
-    let tc2 = &openai_resp_2.choices[0].message.tool_calls.as_ref().unwrap()[0];
+    let tc1 = &openai_resp_1.choices[0]
+        .message
+        .tool_calls
+        .as_ref()
+        .unwrap()[0];
+    let tc2 = &openai_resp_2.choices[0]
+        .message
+        .tool_calls
+        .as_ref()
+        .unwrap()[0];
 
     assert_eq!(tc1["thought_signature"], "sig_from_thought_part_abc123");
     assert_eq!(tc2["thought_signature"], "sig_from_thought_part_abc123");

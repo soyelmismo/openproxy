@@ -271,6 +271,17 @@ pub trait OAuthProvider: Send + Sync {
         db: DbRef<'_>,
     ) -> impl std::future::Future<Output = Result<TokenResponse>> + Send;
 
+    fn refresh_token_with_key(
+        &self,
+        refresh_token: &str,
+        upstream_client: &Arc<UpstreamClient>,
+        account_id: AccountId,
+        db: DbRef<'_>,
+        _master_key: Option<&MasterKey>,
+    ) -> impl std::future::Future<Output = Result<TokenResponse>> + Send {
+        self.refresh_token(refresh_token, upstream_client, account_id, db)
+    }
+
     /// Non-secret `id_token` claims to persist before `post_exchange` runs,
     /// stored as plaintext JSON in `accounts.oauth_provider_specific`.
     fn provider_specific_from_token(&self, _token: &TokenResponse) -> Option<String> {
@@ -443,6 +454,19 @@ macro_rules! define_oauth_provider {
                 match self {
                     $( Self::$b_variant(inner) => inner.refresh_token(refresh_token, upstream_client, account_id, db).await, )+
                     $( Self::$c_variant(inner) => inner.refresh_token(refresh_token, upstream_client, account_id, db).await, )+
+                }
+            }
+            async fn refresh_token_with_key(
+                &self,
+                refresh_token: &str,
+                upstream_client: &std::sync::Arc<openproxy_adapters::upstream::UpstreamClient>,
+                account_id: AccountId,
+                db: DbRef<'_>,
+                master_key: Option<&MasterKey>,
+            ) -> Result<TokenResponse> {
+                match self {
+                    $( Self::$b_variant(inner) => inner.refresh_token_with_key(refresh_token, upstream_client, account_id, db, master_key).await, )+
+                    $( Self::$c_variant(inner) => inner.refresh_token_with_key(refresh_token, upstream_client, account_id, db, master_key).await, )+
                 }
             }
             fn provider_specific_from_token(&self, token: &TokenResponse) -> Option<String> {

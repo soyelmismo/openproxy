@@ -136,10 +136,8 @@ impl crate::adapters::ProviderAdapter for OpenCodeAdapter {
     ) -> String {
         let base_url = &self.config.base_url;
         if target_format == openproxy_types::TargetFormat::Gemini {
-            format!(
-                "{base_url}/models/{}:streamGenerateContent?alt=sse",
-                model.as_str()
-            )
+            let safe_model = crate::adapters::traits::sanitize_url_path_segment(model.as_str());
+            format!("{base_url}/models/{safe_model}:streamGenerateContent?alt=sse")
         } else {
             // Wire-fidelity: the native CLI walks `/inference/openai/v1` for
             // OpenAI-format calls and `/inference/anthropic/v1` for Anthropic

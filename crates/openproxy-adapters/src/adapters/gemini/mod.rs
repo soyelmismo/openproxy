@@ -54,19 +54,11 @@ impl ProviderAdapter for GeminiAdapter {
     }
 
     fn build_chat_url(&self, _target_format: TargetFormat, model: &ModelId) -> String {
-        let model_str = model.as_str();
-        if model_str.contains('/') {
-            let safe_model = model_str.replace('/', "");
-            format!(
-                "{}/models/{}:streamGenerateContent?alt=sse",
-                self.config.base_url, safe_model
-            )
-        } else {
-            format!(
-                "{}/models/{}:streamGenerateContent?alt=sse",
-                self.config.base_url, model_str
-            )
-        }
+        let safe_model = crate::adapters::traits::sanitize_url_path_segment(model.as_str());
+        format!(
+            "{}/models/{safe_model}:streamGenerateContent?alt=sse",
+            self.config.base_url
+        )
     }
 
     fn models_url(&self) -> Option<String> {
@@ -83,8 +75,7 @@ impl ProviderAdapter for GeminiAdapter {
     /// there is exactly one request shape and one response shape. The response
     /// translator still understands the singular envelope.
     fn build_embeddings_url(&self, model: &ModelId) -> String {
-        let model_str = model.as_str();
-        let safe_model = model_str.replace('/', "");
+        let safe_model = crate::adapters::traits::sanitize_url_path_segment(model.as_str());
         format!(
             "{}/models/{}:batchEmbedContents",
             self.config.base_url, safe_model

@@ -103,6 +103,9 @@ fn push_public_visibility<'a>(
 ) {
     let mut push_list = |sql: &mut String, col: &str, values: &'a [String], negated: bool| {
         if values.is_empty() {
+            if !negated {
+                sql.push_str(" AND 1=0");
+            }
             return;
         }
         let placeholders = std::iter::repeat_n("?", values.len())
@@ -236,6 +239,9 @@ impl StreamingDigest {
     }
 
     fn push(&mut self, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
         self.count += 1;
         self.buffer.push(value);
         if self.buffer.len() >= MERGE_BATCH {

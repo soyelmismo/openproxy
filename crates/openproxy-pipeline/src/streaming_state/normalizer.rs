@@ -344,14 +344,62 @@ impl StreamingChunkStage for ReasoningNormalizer {
     }
 
     fn finalize(&mut self) -> Option<String> {
-        if let Some(tool_chunk) = self.inline_tool_extractor.finalize() {
-            return Some(tool_chunk);
+        let (clean_content, reasoning) = self.think_extractor.flush();
+        let tool_chunk = self.inline_tool_extractor.finalize();
+        if let Some(mut chunk_str) = tool_chunk {
+            if (!clean_content.is_empty() || !reasoning.is_empty())
+                && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&chunk_str)
+                && let Some(delta) = val
+                    .get_mut("choices")
+                    .and_then(|c| c.get_mut(0))
+                    .and_then(|c| c.get_mut("delta"))
+                    .and_then(|d| d.as_object_mut())
+            {
+                if !clean_content.is_empty() && !delta.contains_key("content") {
+                    delta.insert(
+                        "content".to_string(),
+                        serde_json::Value::String(clean_content),
+                    );
+                }
+                if !reasoning.is_empty() && !delta.contains_key("reasoning_content") {
+                    delta.insert(
+                        "reasoning_content".to_string(),
+                        serde_json::Value::String(reasoning),
+                    );
+                }
+                if let Ok(updated) = serde_json::to_string(&val) {
+                    chunk_str = updated;
+                }
+            }
+            return Some(chunk_str);
         }
-        let (clean_content, _) = self.think_extractor.flush();
-        if clean_content.is_empty() {
-            None
-        } else {
-            Some(clean_content)
+        if clean_content.is_empty() && reasoning.is_empty() {
+            return None;
         }
+        let mut delta = serde_json::Map::new();
+        if !clean_content.is_empty() {
+            delta.insert(
+                "content".to_string(),
+                serde_json::Value::String(clean_content),
+            );
+        }
+        if !reasoning.is_empty() {
+            delta.insert(
+                "reasoning_content".to_string(),
+                serde_json::Value::String(reasoning),
+            );
+        }
+        let chunk = serde_json::json!({
+            "id": "chatcmpl-flush",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "",
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": serde_json::Value::Null
+            }]
+        });
+        serde_json::to_string(&chunk).ok()
     }
 }

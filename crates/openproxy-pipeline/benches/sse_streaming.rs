@@ -41,7 +41,7 @@ fn bench_anthropic_sse_streaming(c: &mut Criterion) {
 
     c.bench_function("anthropic_sse_event_translation", |b| {
         b.iter(|| {
-            let mut acc: Option<AnthropicToolUseAccumulator> = None;
+            let mut acc = std::collections::HashMap::<u32, AnthropicToolUseAccumulator>::new();
             let mut counter: u32 = 0;
             translate_anthropic_sse_event(
                 black_box(payload),

@@ -62,15 +62,25 @@ fn fallback_unresolved_ref(map: &mut serde_json::Map<String, Value>, ref_path: &
     }
 }
 
+const MAX_REF_EXPANSIONS: usize = 512;
+
 fn resolve_ref_path(
     map: &mut serde_json::Map<String, Value>,
     defs: &serde_json::Map<String, Value>,
     ref_path: &str,
     depth: usize,
+    visiting: &mut std::collections::HashSet<String>,
+    remaining_budget: &mut usize,
 ) {
     let ref_name = ref_path.split('/').next_back().unwrap_or(ref_path);
+    if *remaining_budget == 0 || !visiting.insert(ref_name.to_string()) {
+        fallback_unresolved_ref(map, ref_path);
+        return;
+    }
+    *remaining_budget -= 1;
 
     let Some(Value::Object(def_map)) = defs.get(ref_name) else {
+        visiting.remove(ref_name);
         fallback_unresolved_ref(map, ref_path);
         return;
     };
@@ -80,21 +90,26 @@ fn resolve_ref_path(
             map.insert(k.clone(), v.clone());
         }
     }
-    flatten_refs(map, defs, depth + 1);
+    flatten_refs_inner(map, defs, depth + 1, visiting, remaining_budget);
+    visiting.remove(ref_name);
 }
 
 fn flatten_refs_in_children(
     map: &mut serde_json::Map<String, Value>,
     defs: &serde_json::Map<String, Value>,
     depth: usize,
+    visiting: &mut std::collections::HashSet<String>,
+    remaining_budget: &mut usize,
 ) {
     for (_, v) in map.iter_mut() {
         match v {
-            Value::Object(child_map) => flatten_refs(child_map, defs, depth + 1),
+            Value::Object(child_map) => {
+                flatten_refs_inner(child_map, defs, depth + 1, visiting, remaining_budget);
+            }
             Value::Array(arr) => {
                 for item in arr {
                     if let Value::Object(item_map) = item {
-                        flatten_refs(item_map, defs, depth + 1);
+                        flatten_refs_inner(item_map, defs, depth + 1, visiting, remaining_budget);
                     }
                 }
             }
@@ -103,20 +118,35 @@ fn flatten_refs_in_children(
     }
 }
 
+fn flatten_refs_inner(
+    map: &mut serde_json::Map<String, Value>,
+    defs: &serde_json::Map<String, Value>,
+    depth: usize,
+    visiting: &mut std::collections::HashSet<String>,
+    remaining_budget: &mut usize,
+) {
+    if depth > MAX_RECURSION_DEPTH || *remaining_budget == 0 {
+        tracing::warn!(
+            "[Schema-Flatten] Max recursion depth or budget reached, stopping ref expansion."
+        );
+        return;
+    }
+
+    if let Some(Value::String(ref_path)) = map.remove("$ref") {
+        resolve_ref_path(map, defs, &ref_path, depth, visiting, remaining_budget);
+        return;
+    }
+
+    flatten_refs_in_children(map, defs, depth, visiting, remaining_budget);
+}
+
 /// 递归展开 $ref
 pub fn flatten_refs(
     map: &mut serde_json::Map<String, Value>,
     defs: &serde_json::Map<String, Value>,
     depth: usize,
 ) {
-    if depth > MAX_RECURSION_DEPTH {
-        tracing::warn!("[Schema-Flatten] Max recursion depth reached, stopping ref expansion.");
-        return;
-    }
-
-    if let Some(Value::String(ref_path)) = map.remove("$ref") {
-        resolve_ref_path(map, defs, &ref_path, depth);
-    }
-
-    flatten_refs_in_children(map, defs, depth);
+    let mut visiting = std::collections::HashSet::new();
+    let mut remaining_budget = MAX_REF_EXPANSIONS;
+    flatten_refs_inner(map, defs, depth, &mut visiting, &mut remaining_budget);
 }

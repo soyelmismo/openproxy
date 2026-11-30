@@ -227,7 +227,13 @@ impl TokenRefreshCoordinator {
         }
 
         let token = match provider
-            .refresh_token(&effective_refresh_token, upstream_client, account_id, db)
+            .refresh_token_with_key(
+                &effective_refresh_token,
+                upstream_client,
+                account_id,
+                db,
+                Some(master_key),
+            )
             .await
         {
             Ok(tok) => tok,
@@ -294,7 +300,13 @@ impl TokenRefreshCoordinator {
 
                     if let Some(new_rt) = &disk_token.refresh_token {
                         provider
-                            .refresh_token(new_rt, upstream_client, account_id, db)
+                            .refresh_token_with_key(
+                                new_rt,
+                                upstream_client,
+                                account_id,
+                                db,
+                                Some(master_key),
+                            )
                             .await?
                     } else {
                         return Err(e);

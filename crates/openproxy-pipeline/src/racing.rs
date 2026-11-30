@@ -13,15 +13,6 @@ pub(crate) struct RaceOutcome {
     pub failed_models: HashSet<ModelRowId>,
 }
 
-macro_rules! notify_worker_done {
-    ($running:expr, $all_done:expr) => {
-        if $running.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-            $all_done.notify_one();
-        }
-    };
-}
-pub(crate) use notify_worker_done;
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn wait_for_race_winner<T>(
     winner: Arc<parking_lot::Mutex<Option<T>>>,
@@ -75,20 +66,52 @@ struct RaceContext {
     total_targets: u8,
 }
 
+pub(crate) struct WorkerDoneGuard {
+    running: Arc<std::sync::atomic::AtomicUsize>,
+    all_done: Arc<tokio::sync::Notify>,
+    force_notify: bool,
+}
+
+impl WorkerDoneGuard {
+    pub(crate) fn new(
+        running: Arc<std::sync::atomic::AtomicUsize>,
+        all_done: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            running,
+            all_done,
+            force_notify: false,
+        }
+    }
+
+    pub(crate) fn mark_winner(&mut self) {
+        self.force_notify = true;
+    }
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .running
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if self.force_notify || prev <= 1 || std::thread::panicking() {
+            self.all_done.notify_one();
+        }
+    }
+}
+
 async fn execute_race_worker(mut req: PipelineRequest, ctx: RaceContext) {
+    let mut _done_guard = WorkerDoneGuard::new(Arc::clone(&ctx.running), Arc::clone(&ctx.all_done));
     let Some(worker_token) = req.race_cancel.clone() else {
-        notify_worker_done!(ctx.running, ctx.all_done);
         return;
     };
     loop {
         if worker_token.is_cancelled() {
-            notify_worker_done!(ctx.running, ctx.all_done);
             return;
         }
 
         let target = ctx.queue.lock().pop_front();
         let Some(target) = target else {
-            notify_worker_done!(ctx.running, ctx.all_done);
             return;
         };
 
@@ -96,7 +119,6 @@ async fn execute_race_worker(mut req: PipelineRequest, ctx: RaceContext) {
         req.race_cancelled = true;
 
         if worker_token.is_cancelled() {
-            notify_worker_done!(ctx.running, ctx.all_done);
             return;
         }
 
@@ -123,7 +145,8 @@ async fn execute_race_worker(mut req: PipelineRequest, ctx: RaceContext) {
             if w.is_none() {
                 *w = Some(result);
             }
-            notify_worker_done!(ctx.running, ctx.all_done);
+            drop(w);
+            _done_guard.mark_winner();
             return;
         }
 

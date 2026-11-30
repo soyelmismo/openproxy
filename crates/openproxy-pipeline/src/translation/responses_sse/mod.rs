@@ -414,7 +414,11 @@ impl<S> OpenAIToResponsesSseStream<S> {
         }
 
         if let Some(u) = probe.usage {
-            self.usage = Some(u.to_openai_usage());
+            let incoming = u.to_openai_usage();
+            self.usage = Some(match self.usage.take() {
+                Some(prev) => crate::sse::merge_usage(prev, incoming),
+                None => incoming,
+            });
         }
 
         self.ensure_started();
@@ -456,7 +460,14 @@ impl<S> OpenAIToResponsesSseStream<S> {
                     let mut b = BytesMut::with_capacity(256);
                     append_sse_event(&mut b, "response.reasoning_text.delta", &delta_event);
                     self.out_queue.push_back(b.freeze());
-                    self.accumulated_reasoning.push_str(reasoning);
+                    if self
+                        .accumulated_reasoning
+                        .len()
+                        .saturating_add(reasoning.len())
+                        <= 4 * 1024 * 1024
+                    {
+                        self.accumulated_reasoning.push_str(reasoning);
+                    }
                 }
 
                 if let Some(text) = delta.content.as_deref().filter(|s| !s.is_empty()) {
@@ -493,7 +504,9 @@ impl<S> OpenAIToResponsesSseStream<S> {
                     let mut b = BytesMut::with_capacity(256);
                     append_sse_event(&mut b, "response.output_text.delta", &delta_event);
                     self.out_queue.push_back(b.freeze());
-                    self.accumulated_text.push_str(text);
+                    if self.accumulated_text.len().saturating_add(text.len()) <= 4 * 1024 * 1024 {
+                        self.accumulated_text.push_str(text);
+                    }
                 }
 
                 if let Some(tool_calls) = delta.tool_calls {
@@ -540,14 +553,16 @@ impl<S> OpenAIToResponsesSseStream<S> {
                                 append_sse_event(&mut b, "response.output_item.added", &add_event);
                                 self.out_queue.push_back(b.freeze());
 
-                                self.tool_calls.push(StreamToolCall {
-                                    tool_index: tc_idx,
-                                    output_index: out_idx,
-                                    call_id: call_id.clone(),
-                                    name,
-                                    arguments: String::new(),
-                                    done_emitted: false,
-                                });
+                                if self.tool_calls.len() < 128 {
+                                    self.tool_calls.push(StreamToolCall {
+                                        tool_index: tc_idx,
+                                        output_index: out_idx,
+                                        call_id: call_id.clone(),
+                                        name,
+                                        arguments: String::new(),
+                                        done_emitted: false,
+                                    });
+                                }
                                 (out_idx, call_id)
                             }
                         };
@@ -557,6 +572,7 @@ impl<S> OpenAIToResponsesSseStream<S> {
                         {
                             if let Some(t) =
                                 self.tool_calls.iter_mut().find(|t| t.tool_index == tc_idx)
+                                && t.arguments.len().saturating_add(args.len()) <= 1024 * 1024
                             {
                                 t.arguments.push_str(args);
                             }
@@ -604,7 +620,12 @@ impl<S: Stream<Item = Bytes> + Unpin> Stream for OpenAIToResponsesSseStream<S> {
                 }
                 Poll::Ready(None) => {
                     if !this.has_completed {
-                        this.finish();
+                        if !this.parser.remaining_bytes().is_empty() {
+                            this.process_incoming_chunk(b"\n");
+                        }
+                        if !this.has_completed {
+                            this.finish();
+                        }
                         if let Some(chunk) = this.out_queue.pop_front() {
                             return Poll::Ready(Some(Ok(chunk)));
                         }

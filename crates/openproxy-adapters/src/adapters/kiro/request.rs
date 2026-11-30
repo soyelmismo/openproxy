@@ -38,10 +38,10 @@ pub fn build_kiro_request(openai: &OpenAIRequest, profile_arn: Option<&str>) -> 
                     .filter_map(|t| {
                         let func = t.get("function")?;
                         let name = func.get("name")?.as_str()?;
-                        if let Some(target) = forced_tool_name {
-                            if name != target {
-                                return None;
-                            }
+                        if let Some(target) = forced_tool_name
+                            && name != target
+                        {
+                            return None;
                         }
                         let description = func
                             .get("description")

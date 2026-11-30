@@ -33,21 +33,31 @@ pub async fn fetch_custom_proxy_source(
         crate::error::CoreError::Internal("Custom proxy source URL missing host".to_string())
     })?;
 
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if is_private_or_reserved(&ip) {
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        let canonical = ip.to_canonical();
+        if is_private_or_reserved(&canonical) || canonical.is_multicast() {
             return Err(crate::error::CoreError::Internal(
                 "SSRF Block: Custom proxy source host resolves to a private or reserved IP"
                     .to_string(),
             ));
         }
-    } else if let Ok(mut addrs) = tokio::net::lookup_host((host, 0)).await {
-        for addr in addrs.by_ref() {
-            if is_private_or_reserved(&addr.ip()) {
+    } else if let Ok(addrs) = tokio::net::lookup_host((unbracketed, 0)).await {
+        let mut saw_any = false;
+        for addr in addrs {
+            saw_any = true;
+            let canonical = addr.ip().to_canonical();
+            if is_private_or_reserved(&canonical) || canonical.is_multicast() {
                 return Err(crate::error::CoreError::Internal(
                     "SSRF Block: Custom proxy source host resolves to a private or reserved IP"
                         .to_string(),
                 ));
             }
+        }
+        if !saw_any {
+            return Err(crate::error::CoreError::Internal(
+                "Failed to resolve host for custom proxy source (empty DNS response)".to_string(),
+            ));
         }
     } else {
         return Err(crate::error::CoreError::Internal(

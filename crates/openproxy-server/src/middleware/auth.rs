@@ -512,7 +512,7 @@ pub async fn auth_middleware(
     // into its shared Arc and raw bytes, so formatters, translations and
     // recordings cannot leak what the messages redactor scrubbed.
     let pii_sidecar_changed =
-        super::auth_sanitization::redact_pii_sidecar_fields(&mut parsed, &state.config().pii);
+        super::auth_sanitization::redact_pii_sidecar_fields(&mut parsed, &state.pii_config());
     let bytes = if pii_sidecar_changed {
         serde_json::to_vec(&parsed)
             .map(bytes::Bytes::from)

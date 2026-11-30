@@ -419,7 +419,11 @@ pub struct OpenAIRequest {
     pub model: String,
     #[serde(default)]
     pub messages: Vec<OpenAIMessage>,
-    #[serde(default, deserialize_with = "deserialize_string_or_vec", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string_or_vec",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stop: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<serde_json::Value>>,
@@ -754,13 +758,19 @@ mod stop_tests {
 
     #[test]
     fn test_openai_request_stop_string_array_null() {
-        let req_str: OpenAIRequest = serde_json::from_str(r#"{"model":"gpt-4","stop":"END"}"#).unwrap();
+        let req_str: OpenAIRequest =
+            serde_json::from_str(r#"{"model":"gpt-4","stop":"END"}"#).unwrap();
         assert_eq!(req_str.stop, Some(vec!["END".to_string()]));
 
-        let req_arr: OpenAIRequest = serde_json::from_str(r#"{"model":"gpt-4","stop":["END","STOP"]}"#).unwrap();
-        assert_eq!(req_arr.stop, Some(vec!["END".to_string(), "STOP".to_string()]));
+        let req_arr: OpenAIRequest =
+            serde_json::from_str(r#"{"model":"gpt-4","stop":["END","STOP"]}"#).unwrap();
+        assert_eq!(
+            req_arr.stop,
+            Some(vec!["END".to_string(), "STOP".to_string()])
+        );
 
-        let req_null: OpenAIRequest = serde_json::from_str(r#"{"model":"gpt-4","stop":null}"#).unwrap();
+        let req_null: OpenAIRequest =
+            serde_json::from_str(r#"{"model":"gpt-4","stop":null}"#).unwrap();
         assert_eq!(req_null.stop, None);
     }
 }

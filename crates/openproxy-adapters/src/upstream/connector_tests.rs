@@ -218,18 +218,26 @@ fn test_production_transport_proxy_pool_segregation() {
 
     assert_eq!(transport.proxy_clients.len(), 0);
 
-    let _c1 = transport.client_for_proxy(Some(p1));
+    let _c1 = transport.client_for_proxy(Some(p1), false);
     assert_eq!(transport.proxy_clients.len(), 1);
-    assert!(transport.proxy_clients.contains_key(p1));
+    assert!(
+        transport
+            .proxy_clients
+            .contains_key(&(p1.to_string(), false))
+    );
 
-    let _c2 = transport.client_for_proxy(Some(p2));
+    let _c2 = transport.client_for_proxy(Some(p2), false);
     assert_eq!(transport.proxy_clients.len(), 2);
-    assert!(transport.proxy_clients.contains_key(p2));
+    assert!(
+        transport
+            .proxy_clients
+            .contains_key(&(p2.to_string(), false))
+    );
 
-    let _cdirect = transport.client_for_proxy(None);
+    let _cdirect = transport.client_for_proxy(None, false);
     assert_eq!(transport.proxy_clients.len(), 2);
 
-    let _c1_again = transport.client_for_proxy(Some(p1));
+    let _c1_again = transport.client_for_proxy(Some(p1), false);
     assert_eq!(transport.proxy_clients.len(), 2);
 }
 
@@ -323,7 +331,7 @@ async fn test_adversarial_concurrent_proxy_pool_segregation() {
                 Some(format!("http://proxy{}.internal.local:8080", i % 10))
             };
 
-            let _client = t.client_for_proxy(proxy.as_deref());
+            let _client = t.client_for_proxy(proxy.as_deref(), false);
 
             let host_key = HostKey::with_proxy(Scheme::Https, "api.openai.com", 443, proxy);
             p.record_dial(host_key.clone());
@@ -342,7 +350,9 @@ async fn test_adversarial_concurrent_proxy_pool_segregation() {
     for i in 1..10 {
         let proxy_url = format!("http://proxy{i}.internal.local:8080");
         assert!(
-            transport.proxy_clients.contains_key(&proxy_url),
+            transport
+                .proxy_clients
+                .contains_key(&(proxy_url.clone(), false)),
             "Proxy {proxy_url} must be present in proxy_clients map"
         );
     }
@@ -352,7 +362,7 @@ async fn test_adversarial_concurrent_proxy_pool_segregation() {
         let t = Arc::clone(&transport);
         tasks.spawn(async move {
             let proxy_url = format!("http://proxy-churn-{i}.internal.local:8080");
-            let _client = t.client_for_proxy(Some(&proxy_url));
+            let _client = t.client_for_proxy(Some(&proxy_url), false);
             HostKey::with_proxy(Scheme::Https, "api.openai.com", 443, Some(proxy_url))
         });
     }
