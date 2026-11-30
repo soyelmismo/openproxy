@@ -476,3 +476,41 @@ mod tests {
         assert_eq!(to_only.params.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod wave1_fail_closed_whitelist_tests {
+    use super::*;
+
+    #[test]
+    fn empty_allowed_models_or_providers_fails_closed_with_false_predicate() {
+        let f_models = UsageFilter {
+            scope_public: Some(PublicScope {
+                excluded_public: vec![],
+                allowed_providers: None,
+                allowed_models: Some(vec![]),
+            }),
+            ..UsageFilter::default()
+        };
+        let where_models = BuiltWhere::from_filter(&f_models);
+        assert!(
+            where_models.sql.contains("1 = 0") || where_models.sql.contains("1=0"),
+            "empty allowed_models must fail closed, got SQL: {}",
+            where_models.sql
+        );
+
+        let f_providers = UsageFilter {
+            scope_public: Some(PublicScope {
+                excluded_public: vec![],
+                allowed_providers: Some(vec![]),
+                allowed_models: None,
+            }),
+            ..UsageFilter::default()
+        };
+        let where_providers = BuiltWhere::from_filter(&f_providers);
+        assert!(
+            where_providers.sql.contains("1 = 0") || where_providers.sql.contains("1=0"),
+            "empty allowed_providers must fail closed, got SQL: {}",
+            where_providers.sql
+        );
+    }
+}

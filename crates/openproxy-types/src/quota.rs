@@ -602,6 +602,9 @@ fn parse_duration_unit(unit: u8, val: f64) -> f64 {
 }
 
 fn parse_compound_duration(s: &str) -> Option<u64> {
+    if s.contains('-') {
+        return None;
+    }
     let mut total_secs = 0.0;
     let mut num_range: Option<(usize, usize)> = None;
     for (i, b) in s.bytes().enumerate() {
