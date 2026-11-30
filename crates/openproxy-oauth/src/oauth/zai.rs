@@ -551,9 +551,7 @@ impl OAuthProvider for ZaiOAuthProvider {
 
         // The response carries no `expires_in`; the JWT's own `exp` is the only
         // deadline, and the coordinator reads it straight off the token.
-        let expires_in = openproxy_adapters::jwt::claim_i64(&new_access, "exp")
-            .zip(openproxy_adapters::jwt::claim_i64(&new_access, "iat"))
-            .and_then(|(exp, iat)| u64::try_from(exp - iat).ok());
+        let expires_in = jwt_expires_in_secs(&new_access);
 
         Ok(TokenResponse {
             access_token: new_access,
@@ -664,6 +662,13 @@ impl OAuthProvider for ZaiOAuthProvider {
                 .filter(|e| e.contains('@'))
         })
     }
+}
+
+pub(crate) fn jwt_expires_in_secs(jwt: &str) -> Option<u64> {
+    openproxy_adapters::jwt::claim_i64(jwt, "exp")
+        .zip(openproxy_adapters::jwt::claim_i64(jwt, "iat"))
+        .and_then(|(exp, iat)| exp.checked_sub(iat))
+        .and_then(|d| u64::try_from(d).ok())
 }
 
 pub(crate) mod exchange;

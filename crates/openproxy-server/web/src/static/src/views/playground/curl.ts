@@ -24,9 +24,18 @@ function getEffectiveChatModel(st: PlaygroundState): string {
   return model;
 }
 
-export function generateCurlCommand(st: PlaygroundState): string {
-  const key = getEffectiveApiKeyFromState(st) || '<YOUR_API_KEY>';
-  const host = window.location.origin;
+export interface GenerateCurlOptions {
+  /** When true, never include the real bearer secret in the returned snippet. */
+  maskKey?: boolean;
+}
+
+export function generateCurlCommand(
+  st: PlaygroundState,
+  opts: GenerateCurlOptions = {},
+): string {
+  const rawKey = getEffectiveApiKeyFromState(st);
+  const key = opts.maskKey ? '<YOUR_API_KEY>' : (rawKey || '<YOUR_API_KEY>');
+  const host = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
   const model = getEffectiveChatModel(st);
   const accountHeader = st.selectedAccountId
     ? ` \\\n  -H "x-openproxy-account: ${st.selectedAccountId}"`

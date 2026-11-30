@@ -40,7 +40,7 @@ static RE_AUTH_BARE: LazyLock<regex::Regex> = LazyLock::new(|| {
     crate::static_regex!(r#"(?i)"?authorization"?\s*:\s*"?[A-Za-z0-9._~+/=-]{16,}"?"#)
 });
 static RE_URL_USERINFO: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex!(r"(?i)(https?|socks[45][ah]?)://[^/\s:@]+:[^/\s@]+@"));
+    LazyLock::new(|| crate::static_regex!(r"(?i)(https?|socks[45][ah]?)://[^/\s@]+@"));
 static RE_QUERY_SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
     crate::static_regex!(
         r#"(?i)([?&](?:api[_-]?key|key|access[_-]?token|token|secret)=)[^&\s"'<>]+"#
@@ -183,5 +183,30 @@ mod tests {
         assert!(out.len() <= SANITIZED_MESSAGE_MAX_BYTES + 14);
         assert!(out.ends_with("...[truncated]"));
         assert!(out.chars().all(|c| c == 'á' || c.is_ascii()));
+    }
+
+    #[test]
+    fn redacts_url_userinfo_with_and_without_password() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "proxy http://user:secret@proxy.example.com:8080/path failed",
+                "proxy http://[REDACTED]@proxy.example.com:8080/path failed",
+            ),
+            (
+                "proxy socks4://user@host:1080 failed",
+                "proxy socks4://[REDACTED]@host:1080 failed",
+            ),
+            (
+                "upstream https://token@host/path failed",
+                "upstream https://[REDACTED]@host/path failed",
+            ),
+            (
+                "socks5h://u:p@127.0.0.1:1080",
+                "socks5h://[REDACTED]@127.0.0.1:1080",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(&redact_secrets(input), expected, "input: {input}");
+        }
     }
 }

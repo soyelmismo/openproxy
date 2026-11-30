@@ -113,6 +113,7 @@ export interface PlaygroundState {
   embeddingEncodingFormat: 'float' | 'base64';
 
   audioFile: File | null;
+  audioObjectUrl: string | null;
   audioPrompt: string;
   audioLanguage: string;
   audioTemperature: number;
@@ -197,6 +198,7 @@ export function createInitialPlaygroundState(): PlaygroundState {
     embeddingEncodingFormat: 'float',
 
     audioFile: null,
+    audioObjectUrl: null,
     audioPrompt: '',
     audioLanguage: '',
     audioTemperature: 0.0,
@@ -371,4 +373,25 @@ export function extractThinkingProcess(
     content: content.trim(),
     isThinking,
   };
+}
+
+export function setPlaygroundAudioFile(st: PlaygroundState, file: File | null): void {
+  if (st.audioFile === file && (file === null || st.audioObjectUrl !== null)) {
+    return;
+  }
+  if (st.audioObjectUrl) {
+    URL.revokeObjectURL(st.audioObjectUrl);
+    st.audioObjectUrl = null;
+  }
+  st.audioFile = file;
+  if (file) {
+    st.audioObjectUrl = URL.createObjectURL(file);
+  }
+}
+
+export function revokePlaygroundAudioUrl(st: PlaygroundState): void {
+  if (st.audioObjectUrl) {
+    URL.revokeObjectURL(st.audioObjectUrl);
+    st.audioObjectUrl = null;
+  }
 }

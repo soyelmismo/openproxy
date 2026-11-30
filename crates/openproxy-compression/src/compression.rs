@@ -31,11 +31,23 @@ impl TextCompressor for LiteCompressor {
     }
 }
 
+fn apply_content_routing_and_rtk(messages: &mut [OpenAIMessage], techniques: &mut Vec<String>) {
+    let mut routed = vec![false; messages.len()];
+    for (idx, msg) in messages.iter_mut().enumerate() {
+        let applied = content_router::apply_content_routing(std::slice::from_mut(msg));
+        if !applied.is_empty() {
+            routed[idx] = true;
+            techniques.extend(applied);
+        }
+    }
+    techniques.extend(rtk::apply_rtk_skipping(messages, &routed));
+}
+
 pub struct RtkCompressor;
 impl TextCompressor for RtkCompressor {
     fn compress(&self, messages: &mut Vec<OpenAIMessage>) -> Vec<String> {
-        let mut techniques = content_router::apply_content_routing(messages);
-        techniques.extend(rtk::apply_rtk(messages));
+        let mut techniques = Vec::new();
+        apply_content_routing_and_rtk(messages, &mut techniques);
         techniques
     }
 }
@@ -47,8 +59,7 @@ impl TextCompressor for LiteRtkCompressor {
             .into_iter()
             .map(std::string::ToString::to_string)
             .collect::<Vec<_>>();
-        techniques.extend(content_router::apply_content_routing(messages));
-        techniques.extend(rtk::apply_rtk(messages));
+        apply_content_routing_and_rtk(messages, &mut techniques);
         techniques
     }
 }
@@ -453,5 +464,53 @@ mod tests {
 
         assert!(!would_compress(&small_msg, CompressionMode::LiteRtk));
         assert!(would_compress(&large_msg, CompressionMode::LiteRtk));
+    }
+
+    #[test]
+    fn test_rtk_does_not_reprocess_smart_crusher_large_schema() {
+        let mut array = Vec::new();
+        for i in 0..150 {
+            let status = if i == 42 { "error: boom" } else { "ok" };
+            array.push(serde_json::json!({
+                "id": i,
+                "name": format!("item_{i}"),
+                "status": status,
+            }));
+        }
+        let json_content = serde_json::to_string(&array).unwrap();
+        let mut messages = vec![OpenAIMessage {
+            role: "tool".into(),
+            content: Some(Value::String(json_content)),
+            name: None,
+            tool_call_id: Some("call_1".into()),
+            tool_calls: None,
+            extra: serde_json::Map::default(),
+        }];
+
+        let stats = apply_compression(&mut messages, CompressionMode::LiteRtk);
+        assert!(
+            stats
+                .techniques
+                .iter()
+                .any(|t| t == "lite::smart_crusher_lossless"),
+            "expected smart_crusher_lossless, got: {:?}",
+            stats.techniques
+        );
+        assert!(
+            !stats
+                .techniques
+                .iter()
+                .any(|t| t.starts_with("generic::") || t.starts_with("generic-error::")),
+            "rtk should not reprocess smart_crusher output, got: {:?}",
+            stats.techniques
+        );
+        let compressed = messages[0]
+            .content
+            .as_ref()
+            .and_then(|c| c.as_str())
+            .unwrap();
+        assert!(compressed.starts_with("#schema:id,name,status\n"));
+        assert_eq!(compressed.lines().count(), 151);
+        assert!(!compressed.contains("[rtk:truncated"));
     }
 }

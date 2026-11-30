@@ -17,36 +17,36 @@ use serde_json::{Value, json};
 /// EOS detection is a mask test, not an equality check.
 const CONNECT_END_STREAM_MASK: u8 = 0x02;
 
+/// Maximum distinct tool calls tracked per Devin stream (DoS guard).
+pub(crate) const MAX_TOOL_CALLS: usize = 128;
+
 /// Assigns (or reuses) the OpenAI tool-call `index` for a Devin tool-call id.
-/// Returns `(index, first_seen)` — first-seen deltas must carry `id`/`name`
-/// per the OpenAI streaming convention.
-///
-/// Deltas carrying an id resolve by id. Id-less deltas continue the most
-/// recently touched call (`active_tool_index`): upstream emits argument
-/// fragments on bare deltas carrying neither id nor name, and the reference
-/// executor attributes them to the last open call (`lastBuilderIdx`).
-fn devin_tool_index(state: &mut DevinStreamState, id: &str) -> (u32, bool) {
+/// Returns `Some((index, first_seen))`, or `None` once [`MAX_TOOL_CALLS`] is reached.
+fn devin_tool_index(state: &mut DevinStreamState, id: &str) -> Option<(u32, bool)> {
     if !id.is_empty() {
         if let Some(&index) = state.tool_index_by_id.get(id) {
             state.active_tool_index = Some(index);
-            return (index, false);
+            return Some((index, false));
+        }
+        if state.tool_index_by_id.len() >= MAX_TOOL_CALLS {
+            return None;
         }
         let index = state.next_tool_index;
         state.next_tool_index += 1;
         state.tool_index_by_id.insert(id.to_string(), index);
         state.active_tool_index = Some(index);
-        return (index, true);
+        return Some((index, true));
     }
     if let Some(index) = state.active_tool_index {
-        return (index, false);
+        return Some((index, false));
     }
-    // Id-less delta with no open call: an anonymous call starts here. Its
-    // index is intentionally not keyed under "" so a later real id still
-    // opens its own call.
+    if (state.next_tool_index as usize) >= MAX_TOOL_CALLS {
+        return None;
+    }
     let index = state.next_tool_index;
     state.next_tool_index += 1;
     state.active_tool_index = Some(index);
-    (index, true)
+    Some((index, true))
 }
 
 /// Argument fragment carried by a delta: `invalid_json_str` holds the raw
@@ -181,7 +181,9 @@ pub(crate) fn devin_frame_to_chunk(
             // them (upstream `cpa_tid_v1_` encoding); request-side matching
             // decodes them back in `restore_devin_tool_call_ids`.
             let client_id = wire::encode_devin_tool_call_id(&tc.id);
-            let (index, first_seen) = devin_tool_index(state, &client_id);
+            let Some((index, first_seen)) = devin_tool_index(state, &client_id) else {
+                continue;
+            };
             state.saw_tool_calls = true;
             has_content = true;
             let mut function = serde_json::Map::new();
@@ -338,7 +340,9 @@ pub(crate) fn fold_devin_body_to_openai_response(
             state.last_stop_reason = frame.stop_reason;
         }
         for tc in &frame.tool_call_deltas {
-            let (index, first_seen) = devin_tool_index(&mut state, &tc.id);
+            let Some((index, first_seen)) = devin_tool_index(&mut state, &tc.id) else {
+                continue;
+            };
             state.saw_tool_calls = true;
             let entry = tool_calls.entry(index).or_default();
             if first_seen {
@@ -747,5 +751,20 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["index"], 0);
         assert_eq!(calls[0]["function"]["arguments"], "{\"command\":\"ls\"}");
+    }
+
+    #[test]
+    fn devin_tool_index_caps_at_max_tool_calls() {
+        let mut state = DevinStreamState::default();
+        for i in 0..(MAX_TOOL_CALLS + 32) {
+            let res = devin_tool_index(&mut state, &format!("toolu_{i}"));
+            if i < MAX_TOOL_CALLS {
+                assert_eq!(res, Some((i as u32, true)));
+            } else {
+                assert_eq!(res, None);
+            }
+        }
+        assert_eq!(state.tool_index_by_id.len(), MAX_TOOL_CALLS);
+        assert_eq!(devin_tool_index(&mut state, "toolu_0"), Some((0, false)));
     }
 }

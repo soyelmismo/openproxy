@@ -156,8 +156,23 @@ impl OAuthProvider for KiroOAuthProvider {
         account_id: AccountId,
         db: crate::oauth::DbRef<'_>,
     ) -> Result<TokenResponse> {
+        self.refresh_token_with_key(refresh_token, upstream_client, account_id, db, None)
+            .await
+    }
+
+    async fn refresh_token_with_key(
+        &self,
+        refresh_token: &str,
+        upstream_client: &Arc<UpstreamClient>,
+        account_id: AccountId,
+        db: crate::oauth::DbRef<'_>,
+        master_key: Option<&MasterKey>,
+    ) -> Result<TokenResponse> {
+        let read_mk = master_key.cloned();
         let meta = db
-            .with_read_conn_async(move |conn| read_profile_meta(conn, account_id))
+            .with_read_conn_async(move |conn| {
+                read_profile_meta_with_key(conn, account_id, read_mk.as_ref())
+            })
             .await?
             .unwrap_or_else(KiroProviderMeta::default);
 
@@ -263,7 +278,7 @@ impl OAuthProvider for KiroOAuthProvider {
                         let mut updated_meta = meta.clone();
                         updated_meta.client_id = new_cid;
                         updated_meta.client_secret = new_csec;
-                        match profiles::master_key() {
+                        match master_key.cloned().or_else(profiles::master_key) {
                             Some(mk) => {
                                 let write_account = account_id;
                                 let write_meta = updated_meta.clone();

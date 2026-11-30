@@ -209,3 +209,33 @@ fn test_collapse_ascii_separators() {
         "Start\n----------\nEnd"
     );
 }
+
+#[test]
+fn test_apply_lite_preserves_separators_in_json() {
+    let compact = r#"{"sep1":"================"}"#;
+    let pretty = "{\n  \"sep2\": \"================\"\n}";
+    let expected_pretty = r#"{"sep2":"================"}"#;
+    let mut msgs = vec![msg("tool", compact), msg("tool", pretty)];
+    let _ = apply_lite(&mut msgs);
+    assert_eq!(
+        msgs[0].content.as_ref().and_then(|c| c.as_str()).unwrap(),
+        compact
+    );
+    assert_eq!(
+        msgs[1].content.as_ref().and_then(|c| c.as_str()).unwrap(),
+        expected_pretty
+    );
+}
+
+#[test]
+fn test_apply_lite_preserves_separators_in_fenced_code_blocks() {
+    let content = "Before\n--------------------\n```rust\nlet s = \"----------------\";\n```\n~~~text\n====================\n~~~\nAfter\n====================";
+    let expected = "Before\n----------\n```rust\nlet s = \"----------------\";\n```\n~~~text\n====================\n~~~\nAfter\n==========";
+    let mut msgs = vec![msg("user", content)];
+    let applied = apply_lite(&mut msgs);
+    assert!(applied.contains(&"lite::collapse_separators"));
+    assert_eq!(
+        msgs[0].content.as_ref().and_then(|c| c.as_str()).unwrap(),
+        expected
+    );
+}

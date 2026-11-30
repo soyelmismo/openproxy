@@ -134,7 +134,7 @@ fn default_prompt_cache_ttl_str() -> String {
     "auto".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupAccount {
     pub id: i64,
     pub provider_id: ProviderId,
@@ -168,6 +168,42 @@ pub struct BackupAccount {
     pub current_proxy_id: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_fields: BTreeMap<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for BackupAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupAccount")
+            .field("id", &self.id)
+            .field("provider_id", &self.provider_id)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("label", &self.label)
+            .field("priority", &self.priority)
+            .field(
+                "extra_config_json",
+                &self.extra_config_json.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("health_status", &self.health_status)
+            .field("rate_limited_until", &self.rate_limited_until)
+            .field("auth_type", &self.auth_type)
+            .field("email", &self.email)
+            .field("oauth_scope", &self.oauth_scope)
+            .field(
+                "oauth_provider_specific",
+                &self.oauth_provider_specific.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("current_proxy_id", &self.current_proxy_id)
+            .field("extra_fields", &self.extra_fields)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -355,12 +391,24 @@ pub struct BackupValidationSummary {
 }
 
 /// Options passed into restore operation.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct RestoreOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+}
+
+impl std::fmt::Debug for RestoreOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreOptions")
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("mode", &self.mode)
+            .finish()
+    }
 }
 
 /// Result report produced after restoring a backup bundle.
@@ -470,5 +518,49 @@ mod tests {
         let deserialized: BackupValidationSummary =
             serde_json::from_str(&json).expect("should deserialize");
         assert_eq!(summary, deserialized);
+    }
+
+    #[test]
+    fn test_backup_debug_redacts_secrets() {
+        let acc = BackupAccount {
+            id: 1,
+            provider_id: ProviderId::new("openai"),
+            api_key: Some("sk-backup-secret".into()),
+            label: Some("main".into()),
+            priority: 100,
+            extra_config_json: Some(r#"{"secret":"extra_cfg_val"}"#.into()),
+            health_status: "healthy".into(),
+            rate_limited_until: None,
+            auth_type: Some("oauth".into()),
+            email: Some("a@b.com".into()),
+            oauth_scope: None,
+            oauth_provider_specific: Some(r#"{"token":"prov_spec_val"}"#.into()),
+            expires_at: None,
+            access_token: Some("at-backup-secret".into()),
+            refresh_token: Some("rt-backup-secret".into()),
+            current_proxy_id: None,
+            extra_fields: BTreeMap::new(),
+        };
+        let acc_dbg = format!("{acc:?}");
+        assert!(acc_dbg.contains("BackupAccount"));
+        for secret in [
+            "sk-backup-secret",
+            "extra_cfg_val",
+            "prov_spec_val",
+            "at-backup-secret",
+            "rt-backup-secret",
+        ] {
+            assert!(!acc_dbg.contains(secret), "leaked {secret}");
+        }
+        assert!(acc_dbg.contains("[REDACTED]"));
+
+        let opts = RestoreOptions {
+            passphrase: Some("super-secret-passphrase".into()),
+            mode: Some("merge".into()),
+        };
+        let opts_dbg = format!("{opts:?}");
+        assert!(opts_dbg.contains("RestoreOptions"));
+        assert!(!opts_dbg.contains("super-secret-passphrase"));
+        assert!(opts_dbg.contains("[REDACTED]"));
     }
 }

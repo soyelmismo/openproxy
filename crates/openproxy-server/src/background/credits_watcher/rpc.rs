@@ -142,7 +142,7 @@ impl BaseRpc {
     ///
     /// # Errors
     /// Transport, RPC or malformed-status failures.
-    async fn transaction_receipt(&self, tx_hash: &str) -> Result<Option<bool>, String> {
+    pub(super) async fn transaction_receipt(&self, tx_hash: &str) -> Result<Option<bool>, String> {
         let v = self
             .call("eth_getTransactionReceipt", serde_json::json!([tx_hash]))
             .await?;

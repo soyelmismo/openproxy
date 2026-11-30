@@ -95,3 +95,26 @@ fn test_zai_email_from_access_token_jti_fallback() {
     };
     assert_eq!(provider.email_from_token(&token), None);
 }
+
+#[test]
+fn test_zai_jwt_expires_in_checked_sub_overflow_returns_none() {
+    use base64::Engine;
+
+    let make_jwt = |exp: i64, iat: i64| {
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        format!(
+            "{}.{}.sig",
+            b64(br#"{"alg":"HS256"}"#),
+            b64(format!(r#"{{"exp":{exp},"iat":{iat}}}"#).as_bytes()),
+        )
+    };
+
+    // Overflowing i64 subtraction (i64::MAX - (-1)) must not panic and must return None.
+    assert_eq!(jwt_expires_in_secs(&make_jwt(i64::MAX, -1)), None);
+    // Underflowing i64 subtraction (i64::MIN - 1) must not panic and must return None.
+    assert_eq!(jwt_expires_in_secs(&make_jwt(i64::MIN, 1)), None);
+    // Negative duration (exp < iat) returns None.
+    assert_eq!(jwt_expires_in_secs(&make_jwt(1000, 2000)), None);
+    // Valid positive duration returns Some(exp - iat).
+    assert_eq!(jwt_expires_in_secs(&make_jwt(2500, 1000)), Some(1500));
+}

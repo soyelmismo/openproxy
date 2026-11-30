@@ -3,6 +3,9 @@ use openproxy_adapters::adapters::kiro::{KiroEventType, KiroFrameEvent};
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// Maximum distinct tool calls tracked per Kiro stream (DoS guard).
+pub(crate) const MAX_TOOL_CALLS: usize = 128;
+
 #[derive(Default)]
 pub(crate) struct KiroStreamState {
     pub tool_index_by_id: HashMap<String, u32>,
@@ -11,14 +14,16 @@ pub(crate) struct KiroStreamState {
 }
 
 impl KiroStreamState {
-    pub fn get_or_create_tool_index(&mut self, id: &str) -> (u32, bool) {
+    pub fn get_or_create_tool_index(&mut self, id: &str) -> Option<(u32, bool)> {
         if let Some(&idx) = self.tool_index_by_id.get(id) {
-            (idx, false)
+            Some((idx, false))
+        } else if self.tool_index_by_id.len() >= MAX_TOOL_CALLS {
+            None
         } else {
             let idx = self.next_tool_index;
             self.next_tool_index += 1;
             self.tool_index_by_id.insert(id.to_string(), idx);
-            (idx, true)
+            Some((idx, true))
         }
     }
 }
@@ -47,8 +52,8 @@ pub(crate) fn kiro_frame_to_chunk(
             let name = json.get("name").and_then(Value::as_str).unwrap_or("");
             let input = json.get("input").and_then(Value::as_str).unwrap_or("");
 
+            let (idx, is_new) = state.get_or_create_tool_index(tool_use_id)?;
             state.saw_tool_calls = true;
-            let (idx, is_new) = state.get_or_create_tool_index(tool_use_id);
 
             if is_new && !name.is_empty() {
                 let mut start = crate::sse::make_tool_call_start(
@@ -127,5 +132,25 @@ pub(crate) fn kiro_done_chunk(
         delta_reasoning: None,
         delta_tool_calls: Vec::new(),
         has_content: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kiro_tool_index_caps_at_max_tool_calls() {
+        let mut state = KiroStreamState::default();
+        for i in 0..(MAX_TOOL_CALLS + 32) {
+            let res = state.get_or_create_tool_index(&format!("tool_{i}"));
+            if i < MAX_TOOL_CALLS {
+                assert_eq!(res, Some((i as u32, true)));
+            } else {
+                assert_eq!(res, None);
+            }
+        }
+        assert_eq!(state.tool_index_by_id.len(), MAX_TOOL_CALLS);
+        assert_eq!(state.get_or_create_tool_index("tool_0"), Some((0, false)));
     }
 }

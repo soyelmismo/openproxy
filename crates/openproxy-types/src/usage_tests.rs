@@ -165,3 +165,62 @@ fn test_recent_usage_row_flags_and_serde() {
     assert!(deserialized.credits_debited);
     assert_eq!(deserialized.charge_state(), ChargeState::Charged);
 }
+
+#[test]
+fn test_redact_for_broadcast_redacts_proxy_url_credentials() {
+    let make_row = |proxy_url: &str| RecentUsageRow {
+        request_id: "req-1".to_string(),
+        trace_id: "trace-1".to_string(),
+        provider_id: ProviderId::new("openai"),
+        upstream_model_id: "gpt-4o".to_string(),
+        created_at: "2026-08-28T00:00:00Z".to_string(),
+        error_message: None,
+        stop_reason: None,
+        compression_techniques: None,
+        pii_redacted: None,
+        proxy_url: Some(proxy_url.to_string()),
+        proxy_status: None,
+        request_body_json: Some(serde_json::json!({"secret": "body"})),
+        response_body_json: Some(serde_json::json!({"secret": "resp"})),
+        request_headers: Some(std::collections::BTreeMap::from([(
+            "authorization".to_string(),
+            "Bearer secret".to_string(),
+        )])),
+        response_headers: Some(std::collections::BTreeMap::new()),
+        id: crate::ids::UsageId(1),
+        total_ms: 100,
+        cost_usd: None,
+        connect_ms: None,
+        ttft_ms: None,
+        compression_savings_pct: None,
+        prompt_tokens: None,
+        completion_tokens: None,
+        cached_tokens: None,
+        status_code: 200,
+        race_total: None,
+        race_attempts: None,
+        flags: 0,
+        endpoint_kind: EndpointKind::Chat,
+        api_key_id: None,
+        audio_ms: None,
+        session_hash: None,
+        charged_units: None,
+        credits_debited: false,
+    };
+
+    let r1 = redact_for_broadcast(make_row("http://user:pass@proxy:8080"));
+    assert_eq!(
+        r1.proxy_url.as_deref(),
+        Some("http://[REDACTED]@proxy:8080")
+    );
+    assert!(r1.request_body_json.is_none());
+    assert!(r1.response_body_json.is_none());
+    assert!(r1.request_headers.is_none());
+    assert!(r1.response_headers.is_none());
+
+    let r2 = redact_for_broadcast(make_row("socks4://user@proxy:1080"));
+    assert_eq!(
+        r2.proxy_url.as_deref(),
+        Some("socks4://[REDACTED]@proxy:1080")
+    );
+}

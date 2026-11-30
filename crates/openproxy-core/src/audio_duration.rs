@@ -268,7 +268,10 @@ fn read_ebml_vint(b: &[u8], off: usize, preserve_marker: bool) -> Option<(u64, u
     let mut val = if preserve_marker {
         u64::from(first)
     } else {
-        let mask = 0xFFu8 >> width;
+        let mask = u32::try_from(width)
+            .ok()
+            .and_then(|w| 0xFFu8.checked_shr(w))
+            .unwrap_or(0);
         u64::from(first & mask)
     };
     for i in 1..width {

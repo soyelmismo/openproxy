@@ -35,8 +35,31 @@ fn compress_with_filter(
     }
 }
 
+fn is_protected_rtk_content(content_str: &str) -> bool {
+    let trimmed = content_str.trim_start();
+    if trimmed.starts_with("#schema:")
+        || trimmed.starts_with("[#crushed:")
+        || trimmed.starts_with("[#diff_compressed:")
+        || trimmed.starts_with("[#log_compressed:")
+    {
+        return true;
+    }
+    if content_str.contains("```") {
+        return true;
+    }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<&serde_json::value::RawValue>(trimmed).is_ok()
+    {
+        return true;
+    }
+    false
+}
+
 fn compress_rtk_content(content_str: &str, techniques: &mut Vec<String>) -> Option<String> {
-    if content_str.len() < 20 || content_str.trim().is_empty() {
+    if content_str.len() < 20
+        || content_str.trim().is_empty()
+        || is_protected_rtk_content(content_str)
+    {
         return None;
     }
 
@@ -59,6 +82,17 @@ fn process_rtk_message(msg: &mut OpenAIMessage, all_techniques: &mut Vec<String>
     mutate_message_text(msg, |text| compress_rtk_content(text, all_techniques));
 }
 
+pub(crate) fn apply_rtk_skipping(msgs: &mut [OpenAIMessage], skip: &[bool]) -> Vec<String> {
+    let mut all_techniques: Vec<String> = Vec::new();
+    for (idx, msg) in msgs.iter_mut().enumerate() {
+        if skip.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        process_rtk_message(msg, &mut all_techniques);
+    }
+    all_techniques
+}
+
 /// Aplica compresión RTK a los mensajes. Retorna las técnicas aplicadas.
 ///
 /// Each builtin filter and the generic filter are looked up from
@@ -69,7 +103,7 @@ fn process_rtk_message(msg: &mut OpenAIMessage, all_techniques: &mut Vec<String>
 /// `compression::apply_compression`.
 pub fn apply_rtk(msgs: &mut [OpenAIMessage]) -> Vec<String> {
     let mut all_techniques: Vec<String> = Vec::new();
-    for msg in msgs.iter_mut() {
+    for msg in msgs {
         process_rtk_message(msg, &mut all_techniques);
     }
     all_techniques
@@ -121,5 +155,58 @@ mod tests {
         )];
         let techniques = apply_rtk(&mut msgs);
         assert!(techniques.is_empty());
+    }
+
+    #[test]
+    fn test_rtk_preserves_multiline_json_and_error_json() {
+        let mut entries = Vec::new();
+        for i in 0..140 {
+            entries.push(format!("  \"k{i}\": \"value_{i}\""));
+        }
+        let long_json = format!("{{\n{}\n}}", entries.join(",\n"));
+        let error_json = "{\n  \"status\": \"error: not found\",\n  \"code\": 404,\n  \"details\": {\"id\": 1}\n}";
+        let mut msgs = vec![msg("tool", &long_json), msg("user", error_json)];
+
+        let techniques = apply_rtk(&mut msgs);
+        assert!(techniques.is_empty(), "got techniques: {techniques:?}");
+        assert_eq!(
+            msgs[0].content.as_ref().and_then(|c| c.as_str()).unwrap(),
+            long_json
+        );
+        assert_eq!(
+            msgs[1].content.as_ref().and_then(|c| c.as_str()).unwrap(),
+            error_json
+        );
+    }
+
+    #[test]
+    fn test_rtk_preserves_content_router_schema_output() {
+        let mut rows = vec!["#schema:id,status,msg".to_string()];
+        for i in 0..150 {
+            let msg_cell = if i == 50 { "error: timeout" } else { "ok" };
+            rows.push(format!("{i},done,{msg_cell}"));
+        }
+        let schema_out = rows.join("\n");
+        let mut msgs = vec![msg("tool", &schema_out)];
+
+        let techniques = apply_rtk(&mut msgs);
+        assert!(techniques.is_empty(), "got techniques: {techniques:?}");
+        assert_eq!(
+            msgs[0].content.as_ref().and_then(|c| c.as_str()).unwrap(),
+            schema_out
+        );
+    }
+
+    #[test]
+    fn test_rtk_preserves_fenced_code_block_with_error_keyword() {
+        let prompt = "I hit error: mismatched types in this snippet:\n```rust\nfn main() {\n    let x: i32 = \"oops\";\n}\n```\nPlease help fix it.";
+        let mut msgs = vec![msg("user", prompt)];
+
+        let techniques = apply_rtk(&mut msgs);
+        assert!(techniques.is_empty(), "got techniques: {techniques:?}");
+        assert_eq!(
+            msgs[0].content.as_ref().and_then(|c| c.as_str()).unwrap(),
+            prompt
+        );
     }
 }

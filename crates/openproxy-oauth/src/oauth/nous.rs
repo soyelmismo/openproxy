@@ -158,16 +158,20 @@ impl OAuthProvider for NousOAuthProvider {
         let client_id = self.generic.spec().client_id_default.to_string();
         let device_code = device_code.to_string();
         async move {
-            let body = nous_post_form(
-                upstream_client,
+            let req = nous_form_request(
                 &url,
                 &[
                     ("grant_type", NOUS_DEVICE_CODE_GRANT_TYPE),
                     ("device_code", device_code.as_str()),
                     ("client_id", client_id.as_str()),
                 ],
-            )
-            .await?;
+            );
+            let (status, body) =
+                crate::oauth::call_oauth(upstream_client, req, "nous oauth").await?;
+            if let Some(outcome) = classify_nous_poll_response(status, &body) {
+                return outcome;
+            }
+            crate::oauth::check_oauth_status(status, NOUS_OAUTH_PROVIDER, &body)?;
             serde_json::from_slice::<TokenResponse>(&body)
                 .map(Some)
                 .map_err(|e| crate::error::CoreError::Parse(e.to_string()))
@@ -202,6 +206,35 @@ impl OAuthProvider for NousOAuthProvider {
     fn email_from_token(&self, token: &TokenResponse) -> Option<String> {
         jwt_email(&token.access_token).or_else(|| token.id_token.as_deref().and_then(jwt_email))
     }
+}
+
+/// Classify RFC 8628 HTTP 400/428 device-token poll responses.
+///
+/// Returns `Some(Ok(None))` for `authorization_pending` / `slow_down` (or bare
+/// 428), `Some(Err(..))` for terminal `access_denied` / `expired_token`, and
+/// `None` so all other responses fall through to `check_oauth_status`.
+fn classify_nous_poll_response(
+    status: http::StatusCode,
+    body: &[u8],
+) -> Option<Result<Option<TokenResponse>>> {
+    if status.as_u16() != 400 && status.as_u16() != 428 {
+        return None;
+    }
+    if let Ok(err_json) = serde_json::from_slice::<serde_json::Value>(body) {
+        let error = err_json.get("error").and_then(serde_json::Value::as_str);
+        if matches!(error, Some("authorization_pending" | "slow_down")) {
+            return Some(Ok(None));
+        }
+        if let Some(code @ ("access_denied" | "expired_token")) = error {
+            return Some(Err(crate::error::CoreError::Validation(format!(
+                "Nous device authorization {code}"
+            ))));
+        }
+    }
+    if status.as_u16() == 428 {
+        return Some(Ok(None));
+    }
+    None
 }
 
 /// RFC 8628 device-code grant type, as the Portal expects it.
@@ -328,5 +361,92 @@ mod tests {
             spec.request_encoding,
             OAuthRequestEncoding::FormUrlEncoded
         ));
+    }
+
+    #[test]
+    fn poll_response_classifies_rfc8628_pending_and_terminal_errors() {
+        let pending = classify_nous_poll_response(
+            http::StatusCode::BAD_REQUEST,
+            br#"{"error":"authorization_pending"}"#,
+        );
+        assert!(matches!(pending, Some(Ok(None))));
+
+        let slow_down =
+            classify_nous_poll_response(http::StatusCode::BAD_REQUEST, br#"{"error":"slow_down"}"#);
+        assert!(matches!(slow_down, Some(Ok(None))));
+
+        let denied = classify_nous_poll_response(
+            http::StatusCode::BAD_REQUEST,
+            br#"{"error":"access_denied"}"#,
+        );
+        assert!(matches!(
+            denied,
+            Some(Err(crate::error::CoreError::Validation(ref msg))) if msg.contains("access_denied")
+        ));
+
+        let expired = classify_nous_poll_response(
+            http::StatusCode::BAD_REQUEST,
+            br#"{"error":"expired_token"}"#,
+        );
+        assert!(matches!(
+            expired,
+            Some(Err(crate::error::CoreError::Validation(ref msg))) if msg.contains("expired_token")
+        ));
+    }
+
+    #[tokio::test]
+    async fn poll_device_token_handles_pending_slow_down_and_terminal_over_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(status_line: &'static str, body: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local mock");
+            let addr = listener.local_addr().expect("local_addr");
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let client = UpstreamClient::new();
+
+        let base_pending =
+            serve_once("400 Bad Request", r#"{"error":"authorization_pending"}"#).await;
+        let res = NousOAuthProvider::with_base_url(base_pending)
+            .poll_device_token("dev-1", &client)
+            .await
+            .expect("authorization_pending must return Ok(None)");
+        assert!(res.is_none());
+
+        let base_slow = serve_once("400 Bad Request", r#"{"error":"slow_down"}"#).await;
+        let res = NousOAuthProvider::with_base_url(base_slow)
+            .poll_device_token("dev-2", &client)
+            .await
+            .expect("slow_down must return Ok(None)");
+        assert!(res.is_none());
+
+        let base_denied = serve_once("400 Bad Request", r#"{"error":"access_denied"}"#).await;
+        let err = NousOAuthProvider::with_base_url(base_denied)
+            .poll_device_token("dev-3", &client)
+            .await
+            .expect_err("access_denied must return Err");
+        assert!(err.to_string().contains("access_denied"));
+
+        let base_expired = serve_once("400 Bad Request", r#"{"error":"expired_token"}"#).await;
+        let err = NousOAuthProvider::with_base_url(base_expired)
+            .poll_device_token("dev-4", &client)
+            .await
+            .expect_err("expired_token must return Err");
+        assert!(err.to_string().contains("expired_token"));
     }
 }

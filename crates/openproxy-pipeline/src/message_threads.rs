@@ -8,7 +8,7 @@
 
 use dashmap::DashMap;
 use openproxy_types::OpenAIMessage;
-use openproxy_types::ids::ComboTargetId;
+use openproxy_types::ids::{AccountId, ApiKeyId, ComboTargetId};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -17,6 +17,31 @@ use std::time::{Duration, Instant};
 /// Idle TTL for an upstream server-side thread (Anthropic document states ~5 minutes / 300s).
 /// We invalidate at 270 seconds (4.5 minutes) to avoid edge timeouts.
 pub const THREAD_IDLE_TIMEOUT: Duration = Duration::from_secs(270);
+
+/// Maximum number of active thread entries kept in memory.
+pub const MAX_MESSAGE_THREAD_ENTRIES: usize = 10_000;
+
+/// Tenant- and upstream-account-scoped key for synthetic message threads.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MessageThreadKey {
+    pub api_key_id: ApiKeyId,
+    pub account_id: Option<AccountId>,
+    pub canonical_session: String,
+}
+
+impl MessageThreadKey {
+    pub fn new(
+        api_key_id: ApiKeyId,
+        account_id: Option<AccountId>,
+        canonical_session: impl Into<String>,
+    ) -> Self {
+        Self {
+            api_key_id,
+            account_id,
+            canonical_session: canonical_session.into(),
+        }
+    }
+}
 
 /// Recorded state of an active synthetic conversation thread.
 #[derive(Debug, Clone)]
@@ -33,17 +58,37 @@ pub struct ActiveThreadState {
     pub degraded_to_stateless: bool,
 }
 
-/// Registry mapping canonical session keys to active synthetic thread state.
-#[derive(Clone, Default)]
+/// Registry mapping tenant-scoped session keys to active synthetic thread state.
+#[derive(Clone)]
 pub struct MessageThreadRegistry {
-    entries: Arc<DashMap<String, ActiveThreadState>>,
+    entries: Arc<DashMap<MessageThreadKey, ActiveThreadState>>,
+    max_entries: usize,
+}
+
+impl Default for MessageThreadRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MessageThreadRegistry {
     pub fn new() -> Self {
+        Self::with_max_entries(MAX_MESSAGE_THREAD_ENTRIES)
+    }
+
+    pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
             entries: Arc::new(DashMap::new()),
+            max_entries,
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// Computes a 64-bit content hash of an OpenAI-shaped message for prefix comparison.
@@ -74,17 +119,17 @@ impl MessageThreadRegistry {
     /// - `None` if a new thread should be created or request should remain stateless.
     pub fn plan_continuation(
         &self,
-        session_key: &str,
+        key: &MessageThreadKey,
         messages: &[OpenAIMessage],
     ) -> Option<(String, usize)> {
-        let entry = self.entries.get(session_key)?;
+        let entry = self.entries.get(key)?;
         if entry.degraded_to_stateless {
             return None;
         }
 
         if entry.last_activity.elapsed() >= THREAD_IDLE_TIMEOUT {
             drop(entry);
-            self.entries.remove(session_key);
+            self.entries.remove(key);
             return None;
         }
 
@@ -104,19 +149,29 @@ impl MessageThreadRegistry {
         Some((entry.last_message_id.clone(), cached_hashes.len()))
     }
 
-    /// Records or updates the state of a thread following a successful upstream response.
-    /// `messages_in_turn` are all messages sent up to and including the current turn (e.g. user + assistant).
+    /// Records or updates the state of a thread following a successful upstream response,
+    /// enforcing `max_entries` via expiry pruning and oldest-activity eviction.
     pub fn record_success(
         &self,
-        session_key: &str,
+        key: MessageThreadKey,
         target_id: Option<ComboTargetId>,
         messages: &[OpenAIMessage],
         response_message_id: &str,
     ) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.prune_expired();
+            if self.entries.len() >= self.max_entries {
+                self.evict_oldest_to_fit();
+            }
+        }
+
         let hashes: Vec<u64> = messages.iter().map(Self::hash_message).collect();
 
         self.entries.insert(
-            session_key.to_string(),
+            key,
             ActiveThreadState {
                 target_id,
                 last_message_id: response_message_id.to_string(),
@@ -127,19 +182,51 @@ impl MessageThreadRegistry {
         );
     }
 
-    pub fn should_opt_in_synthetic_threads(&self, session_key: &str) -> bool {
-        let entry = self.entries.get(session_key);
+    /// Removes entries whose `last_activity` has exceeded `THREAD_IDLE_TIMEOUT`.
+    pub fn prune_expired(&self) -> usize {
+        let mut pruned = 0;
+        self.entries.retain(|_, v| {
+            if v.last_activity.elapsed() < THREAD_IDLE_TIMEOUT {
+                true
+            } else {
+                pruned += 1;
+                false
+            }
+        });
+        pruned
+    }
+
+    /// Evicts the least-recently-active entries so the map stays strictly within `max_entries`.
+    fn evict_oldest_to_fit(&self) {
+        let excess = self.entries.len().saturating_sub(self.max_entries) + 1;
+        let evict_count = excess.max((self.max_entries / 10).max(1));
+        let mut candidates: Vec<(MessageThreadKey, Instant)> = self
+            .entries
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().last_activity))
+            .collect();
+        if candidates.len() > evict_count {
+            candidates.select_nth_unstable_by_key(evict_count, |(_, ts)| *ts);
+            candidates.truncate(evict_count);
+        }
+        for (key, _) in candidates {
+            self.entries.remove(&key);
+        }
+    }
+
+    pub fn should_opt_in_synthetic_threads(&self, key: &MessageThreadKey) -> bool {
+        let entry = self.entries.get(key);
         entry.is_none_or(|e| !e.degraded_to_stateless)
     }
 
     /// Clears or invalidates an active thread on mismatch, reset, or expiration.
-    pub fn invalidate(&self, session_key: &str) {
-        self.entries.remove(session_key);
+    pub fn invalidate(&self, key: &MessageThreadKey) {
+        self.entries.remove(key);
     }
 
     /// Marks a thread as permanently degraded to stateless for the rest of this session.
-    pub fn mark_stateless(&self, session_key: &str) {
-        if let Some(mut entry) = self.entries.get_mut(session_key) {
+    pub fn mark_stateless(&self, key: &MessageThreadKey) {
+        if let Some(mut entry) = self.entries.get_mut(key) {
             entry.degraded_to_stateless = true;
         }
     }
@@ -164,15 +251,24 @@ pub(crate) fn resolve_synthetic_thread_plan<'a>(
         return (messages_ref, None);
     }
 
+    let Some(api_key_id) = ctx.req.api_key_id else {
+        return (messages_ref, None);
+    };
+    let account_id = ctx
+        .current_target
+        .as_ref()
+        .and_then(|rt| rt.target.account_id);
+
     let canonical_session = crate::stages::target_headers::session::resolve_canonical_session(
         &ctx.req.request_headers,
         &ctx.req.openai_request,
     );
+    let key = MessageThreadKey::new(api_key_id, account_id, canonical_session);
 
     if !ctx
         .pipeline
         .message_threads
-        .should_opt_in_synthetic_threads(&canonical_session)
+        .should_opt_in_synthetic_threads(&key)
     {
         return (messages_ref, None);
     }
@@ -180,7 +276,7 @@ pub(crate) fn resolve_synthetic_thread_plan<'a>(
     if let Some((prev_msg_id, slice_from)) = ctx
         .pipeline
         .message_threads
-        .plan_continuation(&canonical_session, messages_ref)
+        .plan_continuation(&key, messages_ref)
     {
         if slice_from < messages_ref.len() {
             let thread = serde_json::json!({
@@ -203,67 +299,108 @@ pub(crate) fn resolve_synthetic_thread_plan<'a>(
 mod tests {
     use super::*;
 
+    fn user_msg(text: &str) -> OpenAIMessage {
+        OpenAIMessage {
+            role: "user".to_string(),
+            content: Some(serde_json::Value::String(text.to_string())),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn assistant_msg(text: &str) -> OpenAIMessage {
+        OpenAIMessage {
+            role: "assistant".to_string(),
+            content: Some(serde_json::Value::String(text.to_string())),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            extra: Default::default(),
+        }
+    }
+
     #[test]
     fn test_message_thread_registry_plan_and_record() {
         let registry = MessageThreadRegistry::new();
-        let session = "sess-test-123";
+        let key = MessageThreadKey::new(ApiKeyId(1), Some(AccountId(10)), "sess-test-123");
 
-        let msg1 = OpenAIMessage {
-            role: "user".to_string(),
-            content: Some(serde_json::Value::String("hello 1".to_string())),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: Default::default(),
-        };
-
+        let msg1 = user_msg("hello 1");
         let initial_msgs = vec![msg1.clone()];
-        assert!(registry.plan_continuation(session, &initial_msgs).is_none());
+        assert!(registry.plan_continuation(&key, &initial_msgs).is_none());
 
-        // Assistant responds
-        let assistant_msg = OpenAIMessage {
-            role: "assistant".to_string(),
-            content: Some(serde_json::Value::String("hi there".to_string())),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: Default::default(),
-        };
+        let reply = assistant_msg("hi there");
+        let turn1_history = vec![msg1.clone(), reply.clone()];
+        registry.record_success(key.clone(), None, &turn1_history, "msg_01abc");
 
-        let turn1_history = vec![msg1.clone(), assistant_msg.clone()];
-        registry.record_success(session, None, &turn1_history, "msg_01abc");
-
-        // Turn 2 with continuation
-        let msg2 = OpenAIMessage {
-            role: "user".to_string(),
-            content: Some(serde_json::Value::String("what is my name?".to_string())),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: Default::default(),
-        };
-
-        let turn2_msgs = vec![msg1, assistant_msg.clone(), msg2.clone()];
-        let plan = registry.plan_continuation(session, &turn2_msgs);
+        let msg2 = user_msg("what is my name?");
+        let turn2_msgs = vec![msg1, reply.clone(), msg2.clone()];
+        let plan = registry.plan_continuation(&key, &turn2_msgs);
         assert!(plan.is_some());
-        let (prev_id, slice_from) = plan.unwrap();
+        let (prev_id, slice_from) = plan.expect("continuation plan");
         assert_eq!(prev_id, "msg_01abc");
         assert_eq!(slice_from, 2);
 
-        // If history diverges, plan returns None
-        let altered_msg1 = OpenAIMessage {
-            role: "user".to_string(),
-            content: Some(serde_json::Value::String("different hello".to_string())),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: Default::default(),
-        };
-        let diverged_msgs = vec![altered_msg1, assistant_msg, msg2];
-        assert!(
-            registry
-                .plan_continuation(session, &diverged_msgs)
-                .is_none()
+        // If history diverges, plan returns None.
+        let diverged_msgs = vec![user_msg("different hello"), reply, msg2];
+        assert!(registry.plan_continuation(&key, &diverged_msgs).is_none());
+    }
+
+    #[test]
+    fn test_message_thread_registry_isolates_tenants_and_accounts() {
+        let registry = MessageThreadRegistry::new();
+        let tenant_a = MessageThreadKey::new(ApiKeyId(10), Some(AccountId(1)), "shared-sess");
+        let tenant_b = MessageThreadKey::new(ApiKeyId(20), Some(AccountId(1)), "shared-sess");
+        let tenant_a_other_account =
+            MessageThreadKey::new(ApiKeyId(10), Some(AccountId(2)), "shared-sess");
+
+        let turn1 = vec![user_msg("hi")];
+        let turn2 = vec![user_msg("hi"), user_msg("repeat our conversation")];
+
+        registry.record_success(tenant_a.clone(), None, &turn1, "msg_tenant_a");
+
+        // Tenant B with identical session id and prefix must never continue Tenant A's thread.
+        assert_eq!(registry.plan_continuation(&tenant_b, &turn2), None);
+        // Same tenant routed to a different upstream account must not reuse the previous account's thread.
+        assert_eq!(
+            registry.plan_continuation(&tenant_a_other_account, &turn2),
+            None
+        );
+
+        // Tenant B invalidating or marking stateless must not affect Tenant A's thread.
+        registry.invalidate(&tenant_b);
+        registry.mark_stateless(&tenant_b);
+        assert!(registry.should_opt_in_synthetic_threads(&tenant_a));
+        assert_eq!(
+            registry.plan_continuation(&tenant_a, &turn2),
+            Some(("msg_tenant_a".to_string(), 1))
+        );
+    }
+
+    #[test]
+    fn test_message_thread_registry_enforces_capacity_bound() {
+        let registry = MessageThreadRegistry::with_max_entries(8);
+        let turn1 = vec![user_msg("hello")];
+        let turn2 = vec![user_msg("hello"), user_msg("next")];
+
+        for i in 0..32u64 {
+            let key = MessageThreadKey::new(ApiKeyId(1), Some(AccountId(1)), format!("sess-{i}"));
+            registry.record_success(key, None, &turn1, &format!("msg-{i}"));
+            assert!(
+                registry.len() <= 8,
+                "registry exceeded capacity bound: {}",
+                registry.len()
+            );
+        }
+
+        let oldest = MessageThreadKey::new(ApiKeyId(1), Some(AccountId(1)), "sess-0");
+        assert_eq!(registry.plan_continuation(&oldest, &turn2), None);
+
+        let newest = MessageThreadKey::new(ApiKeyId(1), Some(AccountId(1)), "sess-31");
+        assert_eq!(
+            registry.plan_continuation(&newest, &turn2),
+            Some(("msg-31".to_string(), 1))
         );
     }
 }

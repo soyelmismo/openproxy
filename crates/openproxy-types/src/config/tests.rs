@@ -180,3 +180,25 @@ fn test_storage_config_backward_compatibility_and_synchronous() {
     let roundtripped: StorageConfig = serde_json::from_str(&serialized).unwrap();
     assert_eq!(roundtripped.synchronous, SqliteSynchronous::Normal);
 }
+
+#[test]
+fn test_credits_config_debug_redacts_rpc_url() {
+    let cfg = CreditsConfig {
+        rpc_url: "https://base-mainnet.g.alchemy.com/v2/secret_alchemy_key_123".to_string(),
+        usdc_address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_string(),
+        collector_address: "0x1111111111111111111111111111111111111111".to_string(),
+        payment_window_minutes: 15,
+        scan_interval_secs: 5,
+        ttl_days: vec![7, 15, 30],
+        chain_id: 8453,
+        max_block_chunk: 500,
+        payment_tolerance_units: 250_000,
+        checkout_order_creations_per_ip: 30,
+        checkout_order_window_secs: 600,
+        checkout_poll_per_ip_per_min: 240,
+    };
+    let debug_str = format!("{cfg:?}");
+    assert!(debug_str.contains("CreditsConfig"));
+    assert!(!debug_str.contains("secret_alchemy_key_123"));
+    assert!(debug_str.contains("[REDACTED]"));
+}

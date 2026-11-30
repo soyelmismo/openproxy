@@ -248,6 +248,9 @@ fn check_and_handle_thread_errors(
     if target.provider_id.as_str() != "claude-code" {
         return;
     }
+    let Some(api_key_id) = ctx.req.api_key_id else {
+        return;
+    };
     let CoreError::UpstreamError { status, body, .. } = err else {
         return;
     };
@@ -255,15 +258,17 @@ fn check_and_handle_thread_errors(
         &ctx.req.request_headers,
         &ctx.req.openai_request,
     );
+    let key =
+        crate::message_threads::MessageThreadKey::new(api_key_id, target.account_id, canonical);
     if *status == 404
         || body.contains("thread_not_found")
         || body.contains("thread_fingerprint_mismatch")
         || body.contains("thread_already_continued")
         || body.contains("previous_message_id_invalid")
     {
-        ctx.pipeline.message_threads.invalidate(&canonical);
+        ctx.pipeline.message_threads.invalidate(&key);
     } else if body.contains("thread_unsupported_request") {
-        ctx.pipeline.message_threads.mark_stateless(&canonical);
+        ctx.pipeline.message_threads.mark_stateless(&key);
     }
 }
 

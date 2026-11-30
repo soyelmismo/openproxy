@@ -176,6 +176,7 @@ impl UpstreamDispatcher {
         message_id: &str,
     ) {
         if let Some(registry) = self.message_threads.as_ref()
+            && let Some(api_key_id) = req.api_key_id
             && target.provider_id.as_str() == "claude-code"
             && req.active_system_prefix.is_none()
         {
@@ -183,8 +184,13 @@ impl UpstreamDispatcher {
                 &req.request_headers,
                 &req.openai_request,
             );
+            let key = crate::message_threads::MessageThreadKey::new(
+                api_key_id,
+                target.account_id,
+                canonical,
+            );
             registry.record_success(
-                &canonical,
+                key,
                 Some(target.id),
                 &req.openai_request.messages,
                 message_id,

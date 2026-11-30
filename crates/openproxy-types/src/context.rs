@@ -1,7 +1,7 @@
 use crate::combos::ComboTarget;
 use crate::models::Model;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct CustomProviderMeta {
     pub access_token: String,
     pub maybe_refresh: Option<String>,
@@ -18,13 +18,54 @@ pub struct CustomProviderMeta {
     pub devin_device_seed: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+impl std::fmt::Debug for CustomProviderMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomProviderMeta")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "maybe_refresh",
+                &self.maybe_refresh.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("kiro_region", &self.kiro_region)
+            .field("kiro_profile_arn", &self.kiro_profile_arn)
+            .field("antigravity_project", &self.antigravity_project)
+            .field(
+                "antigravity_metadata",
+                &self.antigravity_metadata.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("codex_workspace_id", &self.codex_workspace_id)
+            .field("claude_account_uuid", &self.claude_account_uuid)
+            .field(
+                "claude_metadata",
+                &self.claude_metadata.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "devin_device_seed",
+                &self.devin_device_seed.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ResolvedTarget {
     pub target: ComboTarget,
     pub model: Model,
     pub api_key: String,
     pub api_key_label: Option<String>,
     pub custom_meta: Option<CustomProviderMeta>,
+}
+
+impl std::fmt::Debug for ResolvedTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedTarget")
+            .field("target", &self.target)
+            .field("model", &self.model)
+            .field("api_key", &"[REDACTED]")
+            .field("api_key_label", &self.api_key_label)
+            .field("custom_meta", &self.custom_meta)
+            .finish()
+    }
 }
 
 impl ResolvedTarget {
@@ -91,7 +132,16 @@ mod tests {
 
         let debug_str = format!("{meta:?}");
         assert!(debug_str.contains("CustomProviderMeta"));
-        assert!(debug_str.contains("token123"));
+        for secret in [
+            "token123",
+            "refresh123",
+            "meta_data",
+            "meta_json",
+            "seed_123",
+        ] {
+            assert!(!debug_str.contains(secret), "leaked {secret}");
+        }
+        assert!(debug_str.contains("[REDACTED]"));
     }
 
     #[test]
@@ -129,6 +179,7 @@ mod tests {
 
         let debug_str = format!("{resolved:?}");
         assert!(debug_str.contains("ResolvedTarget"));
-        assert!(debug_str.contains("sk-testkey"));
+        assert!(!debug_str.contains("sk-testkey"));
+        assert!(debug_str.contains("[REDACTED]"));
     }
 }

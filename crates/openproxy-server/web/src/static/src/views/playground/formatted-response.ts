@@ -19,7 +19,7 @@ function renderErrorBanner(st: PlaygroundState): TemplateResult {
   const errorDetails = (typeof st.parsedResponseJson === 'object' && st.parsedResponseJson !== null)
     ? st.parsedResponseJson
     : null;
-  const curl = generateCurlCommand(st);
+  const displayCurl = generateCurlCommand(st, { maskKey: true });
 
   return html`
     <div class="banner banner-error" style="display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-3); border-radius: var(--radius-md);">
@@ -51,9 +51,9 @@ function renderErrorBanner(st: PlaygroundState): TemplateResult {
       <div style="padding: var(--space-2); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-sm);">
         <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--space-1);">
           <span style="font-weight: 600; font-size: var(--fs-xs); color: var(--color-text-muted);">${t('playground.inspector.sent_request')}</span>
-          <button class="button small" @click=${() => copyText(curl, 'cURL command')}>${t('playground.header.copy_curl')}</button>
+          <button class="button small" @click=${() => copyText(generateCurlCommand(st), 'cURL command')}>${t('playground.header.copy_curl')}</button>
         </div>
-        <pre class="playground-code-view" style="margin: 0; max-height: 180px; font-size: var(--fs-xs);"><code>${curl}</code></pre>
+        <pre class="playground-code-view" style="margin: 0; max-height: 180px; font-size: var(--fs-xs);"><code>${displayCurl}</code></pre>
       </div>
     </div>
   `;

@@ -38,7 +38,7 @@ pub struct ServerConfig {
 }
 
 /// Single-address USDC top-up funnel (Base L2).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CreditsConfig {
     /// JSON-RPC endpoint of a Base node used to watch incoming transfers.
     pub rpc_url: String,
@@ -95,6 +95,34 @@ pub struct CreditsConfig {
     /// magnitude of headroom while bounding receipt brute-force attempts.
     #[serde(default = "default_checkout_poll_per_ip_per_min")]
     pub checkout_poll_per_ip_per_min: u32,
+}
+
+impl std::fmt::Debug for CreditsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreditsConfig")
+            .field("rpc_url", &"[REDACTED]")
+            .field("usdc_address", &self.usdc_address)
+            .field("collector_address", &self.collector_address)
+            .field("payment_window_minutes", &self.payment_window_minutes)
+            .field("scan_interval_secs", &self.scan_interval_secs)
+            .field("ttl_days", &self.ttl_days)
+            .field("chain_id", &self.chain_id)
+            .field("max_block_chunk", &self.max_block_chunk)
+            .field("payment_tolerance_units", &self.payment_tolerance_units)
+            .field(
+                "checkout_order_creations_per_ip",
+                &self.checkout_order_creations_per_ip,
+            )
+            .field(
+                "checkout_order_window_secs",
+                &self.checkout_order_window_secs,
+            )
+            .field(
+                "checkout_poll_per_ip_per_min",
+                &self.checkout_poll_per_ip_per_min,
+            )
+            .finish()
+    }
 }
 
 /// Upper bound for [`CreditsConfig::payment_tolerance_units`] (µUSDC). The

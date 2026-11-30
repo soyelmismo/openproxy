@@ -414,3 +414,46 @@ async fn openai_to_anthropic_sse_stream_preserves_trailing_usage_after_finish_re
     );
     assert!(joined.contains("event: message_stop"));
 }
+
+#[tokio::test]
+async fn openai_to_anthropic_sse_stream_forwards_error_event_without_synthetic_message() {
+    use futures_util::StreamExt;
+    let error_frame = concat!(
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}\n\n"
+    );
+    let sse_stream = OpenAIToAnthropicSseStream::new(
+        futures_util::stream::iter(vec![bytes::Bytes::from(error_frame)]),
+        "msg_err".into(),
+        "claude-3".into(),
+    );
+    let results: Vec<bytes::Bytes> = sse_stream.map(|r| r.unwrap()).collect().await;
+    let joined: String = results
+        .iter()
+        .map(|b| std::str::from_utf8(b).unwrap())
+        .collect();
+    assert_eq!(joined, error_frame);
+    assert!(!joined.contains("message_start"));
+    assert!(!joined.contains("end_turn"));
+    assert!(!joined.contains("message_stop"));
+}
+
+#[tokio::test]
+async fn openai_to_anthropic_sse_stream_forwards_bare_error_data_payload() {
+    use futures_util::StreamExt;
+    let payload = r#"{"error":{"type":"overloaded_error","message":"try again"}}"#;
+    let input = format!("data: {payload}\n\n");
+    let sse_stream = OpenAIToAnthropicSseStream::new(
+        futures_util::stream::iter(vec![bytes::Bytes::from(input)]),
+        "msg_err2".into(),
+        "claude-3".into(),
+    );
+    let results: Vec<bytes::Bytes> = sse_stream.map(|r| r.unwrap()).collect().await;
+    let joined: String = results
+        .iter()
+        .map(|b| std::str::from_utf8(b).unwrap())
+        .collect();
+    assert_eq!(joined, format!("event: error\ndata: {payload}\n\n"));
+    assert!(!joined.contains("message_start"));
+    assert!(!joined.contains("end_turn"));
+}

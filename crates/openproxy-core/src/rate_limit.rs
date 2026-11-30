@@ -97,7 +97,7 @@ impl SlidingWindowRateLimiter {
             .iter()
             .map(|e| (now.duration_since(e.value().1), *e.key()))
             .collect();
-        oldest.sort_unstable_by_key(|a| a.0);
+        oldest.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
         for (_, key) in oldest.into_iter().take(n) {
             self.windows.remove(&key);
         }
@@ -514,5 +514,46 @@ mod tests {
             !rl.check(blocked_key),
             "BLOCKED key must remain blocked after spoofed-key flood — clear() regression"
         );
+    }
+
+    #[test]
+    fn evict_oldest_throttled_evicts_oldest_and_keeps_newest() {
+        let rl = SlidingWindowRateLimiter::new(RateLimitConfig {
+            max_requests: 1,
+            window: Duration::from_secs(60),
+            max_capacity: 10,
+        });
+
+        let old1 = RateLimitKey::Key(ApiKeyId(1));
+        let old2 = RateLimitKey::Key(ApiKeyId(2));
+        let new1 = RateLimitKey::Key(ApiKeyId(3));
+        let new2 = RateLimitKey::Key(ApiKeyId(4));
+
+        assert!(rl.check(old1));
+        assert!(rl.check(old2));
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(rl.check(new1));
+        assert!(rl.check(new2));
+
+        rl.evict_oldest_throttled_windows(2);
+
+        assert!(
+            !rl.windows.contains_key(&old1),
+            "oldest entry 1 should be evicted"
+        );
+        assert!(
+            !rl.windows.contains_key(&old2),
+            "oldest entry 2 should be evicted"
+        );
+        assert!(
+            rl.windows.contains_key(&new1),
+            "newest entry 1 should be kept"
+        );
+        assert!(
+            rl.windows.contains_key(&new2),
+            "newest entry 2 should be kept"
+        );
+        assert!(!rl.check(new1), "newest entry 1 must remain throttled");
+        assert!(!rl.check(new2), "newest entry 2 must remain throttled");
     }
 }

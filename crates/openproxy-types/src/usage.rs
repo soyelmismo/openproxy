@@ -586,6 +586,7 @@ pub fn redact_for_broadcast(mut row: RecentUsageRow) -> RecentUsageRow {
     row.response_body_json = None;
     row.request_headers = None;
     row.response_headers = None;
+    row.proxy_url = row.proxy_url.map(|u| crate::redaction::redact_secrets(&u));
     row
 }
 

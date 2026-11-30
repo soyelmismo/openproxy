@@ -445,28 +445,74 @@ fn flush_char_run(out: &mut String, ch: char, count: usize) {
     }
 }
 
-fn try_collapse_separator_runs(s: &str) -> Option<String> {
-    if !has_long_separator_run(s.as_bytes()) {
-        return None;
-    }
+fn is_valid_json_document(text: &str) -> bool {
+    let trimmed = text.trim();
+    let has_delims = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    has_delims && serde_json::from_str::<&serde_json::value::RawValue>(trimmed).is_ok()
+}
 
-    let mut out = String::with_capacity(s.len());
+fn opening_fence(line: &str) -> Option<char> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    if trimmed.starts_with("```") {
+        Some('`')
+    } else if trimmed.starts_with("~~~") {
+        Some('~')
+    } else {
+        None
+    }
+}
+
+fn is_closing_fence(line: &str, fence: char) -> bool {
+    let trimmed = line.trim();
+    let count = trimmed.chars().take_while(|&c| c == fence).count();
+    count >= 3 && count == trimmed.len()
+}
+
+fn collapse_separator_runs_line(out: &mut String, line: &str) {
+    if !has_long_separator_run(line.as_bytes()) {
+        out.push_str(line);
+        return;
+    }
     let mut cur_char: Option<char> = None;
     let mut cur_count: usize = 0;
 
-    for ch in s.chars() {
+    for ch in line.chars() {
         if cur_char == Some(ch) {
             cur_count += 1;
         } else {
             if let Some(prev_ch) = cur_char {
-                flush_char_run(&mut out, prev_ch, cur_count);
+                flush_char_run(out, prev_ch, cur_count);
             }
             cur_char = Some(ch);
             cur_count = 1;
         }
     }
     if let Some(prev_ch) = cur_char {
-        flush_char_run(&mut out, prev_ch, cur_count);
+        flush_char_run(out, prev_ch, cur_count);
+    }
+}
+
+fn try_collapse_separator_runs(s: &str) -> Option<String> {
+    if !has_long_separator_run(s.as_bytes()) || is_valid_json_document(s) {
+        return None;
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut active_fence: Option<char> = None;
+
+    for line in s.split_inclusive('\n') {
+        if let Some(fence) = active_fence {
+            out.push_str(line);
+            if is_closing_fence(line, fence) {
+                active_fence = None;
+            }
+        } else if let Some(fence) = opening_fence(line) {
+            active_fence = Some(fence);
+            out.push_str(line);
+        } else {
+            collapse_separator_runs_line(&mut out, line);
+        }
     }
     if out == s { None } else { Some(out) }
 }

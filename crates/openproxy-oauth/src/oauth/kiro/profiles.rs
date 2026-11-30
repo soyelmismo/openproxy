@@ -250,6 +250,14 @@ pub fn read_profile_meta(
     conn: &Connection,
     account_id: AccountId,
 ) -> Result<Option<KiroProviderMeta>> {
+    read_profile_meta_with_key(conn, account_id, None)
+}
+
+pub fn read_profile_meta_with_key(
+    conn: &Connection,
+    account_id: AccountId,
+    explicit_master_key: Option<&MasterKey>,
+) -> Result<Option<KiroProviderMeta>> {
     let raw: Option<Option<String>> = conn
         .query_row(
             "SELECT oauth_provider_specific FROM accounts WHERE id = ?1",
@@ -267,7 +275,15 @@ pub fn read_profile_meta(
     if raw.is_empty() {
         return Ok(Some(KiroProviderMeta::default()));
     }
-    let mut meta = parse_kiro_provider_specific(Some(&raw), master_key().as_ref())?;
+    let env_key;
+    let effective_key = match explicit_master_key {
+        Some(mk) => Some(mk),
+        None => {
+            env_key = master_key();
+            env_key.as_ref()
+        }
+    };
+    let mut meta = parse_kiro_provider_specific(Some(&raw), effective_key)?;
     meta.region = sanitize_aws_region(&meta.region).to_string();
     Ok(Some(meta))
 }

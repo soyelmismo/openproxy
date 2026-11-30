@@ -45,7 +45,7 @@ pub mod message_threads;
 pub mod redact;
 pub mod response_sanitizer;
 pub mod schema_sanitizer;
-pub use message_threads::MessageThreadRegistry;
+pub use message_threads::{MessageThreadKey, MessageThreadRegistry};
 pub mod session_affinity;
 pub mod sse;
 pub mod sse_accumulator;

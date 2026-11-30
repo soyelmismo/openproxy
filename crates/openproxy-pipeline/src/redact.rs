@@ -27,9 +27,11 @@ pub fn is_sensitive(name: &str) -> bool {
         7 => name.eq_ignore_ascii_case("api-key"),
         9 => name.eq_ignore_ascii_case("x-api-key"),
         10 => name.eq_ignore_ascii_case("set-cookie"),
+        11 => name.eq_ignore_ascii_case("x-auth-sign"),
         12 => name.eq_ignore_ascii_case("x-auth-token"),
         13 => name.eq_ignore_ascii_case("authorization"),
         14 => name.eq_ignore_ascii_case("x-goog-api-key"),
+        15 => name.eq_ignore_ascii_case("x-authorization"),
         19 => name.eq_ignore_ascii_case("proxy-authorization"),
         _ => false,
     }
@@ -367,5 +369,30 @@ mod tests {
         assert!(v.ends_with("...[truncated]"));
         let kept = v.strip_suffix("...[truncated]").unwrap();
         assert!(kept.len() <= REDACTED_HEADER_VALUE_MAX);
+    }
+
+    #[test]
+    fn x_authorization_and_x_auth_sign_are_redacted_case_insensitively() {
+        for raw in ["x-authorization", "X-Authorization", "X-AUTHORIZATION"] {
+            let m = hmap(&[(raw, "Bearer live-credential")]);
+            let out = redact_sensitive_headers(&m);
+            assert_eq!(out.get("x-authorization").unwrap(), "[REDACTED]");
+
+            let mut btree = BTreeMap::new();
+            btree.insert(raw.to_string(), "Bearer live-credential".to_string());
+            let out_bt = redact_btreemap_sensitive(btree);
+            assert_eq!(out_bt.get(raw).unwrap(), "[REDACTED]");
+        }
+
+        for raw in ["x-auth-sign", "X-Auth-Sign", "X-AUTH-SIGN"] {
+            let m = hmap(&[(raw, "hmac-sha256-deadbeef")]);
+            let out = redact_sensitive_headers(&m);
+            assert_eq!(out.get("x-auth-sign").unwrap(), "[REDACTED]");
+
+            let mut btree = BTreeMap::new();
+            btree.insert(raw.to_string(), "hmac-sha256-deadbeef".to_string());
+            let out_bt = redact_btreemap_sensitive(btree);
+            assert_eq!(out_bt.get(raw).unwrap(), "[REDACTED]");
+        }
     }
 }

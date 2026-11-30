@@ -234,3 +234,45 @@ fn pending_kiro_clients_respects_max_capacity_bound() {
     );
     PENDING_KIRO_CLIENTS.clear();
 }
+
+#[test]
+fn read_and_store_profile_meta_uses_explicit_master_key_without_env() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute(
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, oauth_provider_specific TEXT)",
+        [],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO accounts (id) VALUES (7)", [])
+        .unwrap();
+
+    // Generate an explicit key independent of OPENPROXY_MASTER_KEY in the env.
+    let explicit_key = openproxy_db::secrets::MasterKey::generate().unwrap();
+    let expected = KiroProviderMeta {
+        client_id: "cid-from-file-key".to_string(),
+        client_secret: "csec-from-file-key".to_string(),
+        profile_arn: Some("arn:aws:codewhisperer:us-west-2:123456789012:profile/ABC".to_string()),
+        region: "us-west-2".to_string(),
+        auth_method: Some("oidc".to_string()),
+    };
+
+    profiles::store_kiro_provider_specific(&conn, AccountId(7), &expected, Some(&explicit_key))
+        .expect("store sealed kiro meta with explicit key");
+
+    let loaded = read_profile_meta_with_key(&conn, AccountId(7), Some(&explicit_key))
+        .expect("read with explicit key")
+        .expect("meta present");
+    assert_eq!(loaded.client_id, "cid-from-file-key");
+    assert_eq!(loaded.client_secret, "csec-from-file-key");
+    assert_eq!(loaded.region, "us-west-2");
+    assert_eq!(loaded.profile_arn, expected.profile_arn);
+    assert_eq!(loaded.auth_method.as_deref(), Some("oidc"));
+
+    // Without the explicit key (and with no matching env key), sealed blob fails closed.
+    let wrong_key = openproxy_db::secrets::MasterKey::generate().unwrap();
+    let fallback = read_profile_meta_with_key(&conn, AccountId(7), Some(&wrong_key))
+        .expect("wrong key fails closed to default")
+        .expect("default meta");
+    assert!(fallback.client_id.is_empty());
+    assert!(fallback.client_secret.is_empty());
+}

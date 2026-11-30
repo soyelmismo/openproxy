@@ -8,7 +8,7 @@ import { icons } from '../../lib/icons.js';
 import { copyToClipboard } from '../../lib/clipboard.js';
 import { t } from '../../i18n/index.js';
 import type { ModalityType, PlaygroundState } from './shared.js';
-import { generateId } from './shared.js';
+import { generateId, setPlaygroundAudioFile } from './shared.js';
 import { generateCurlCommand } from './curl.js';
 
 function resetExecutionState(st: PlaygroundState): void {
@@ -43,7 +43,7 @@ export function clearPlayground(st: PlaygroundState): void {
   } else if (modality === 'embedding') {
     st.embeddingInput = '';
   } else if (modality === 'audio') {
-    st.audioFile = null;
+    setPlaygroundAudioFile(st, null);
     st.audioPrompt = '';
   } else if (modality === 'decision') {
     st.decisionState = '';

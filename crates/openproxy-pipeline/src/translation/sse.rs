@@ -251,6 +251,7 @@ pub struct OpenAIToAnthropicSseStream<S> {
     out_queue: std::collections::VecDeque<Bytes>,
     output_tokens: u32,
     pending_finish_reason: Option<String>,
+    in_error_event: bool,
 }
 
 impl<S> OpenAIToAnthropicSseStream<S> {
@@ -269,6 +270,7 @@ impl<S> OpenAIToAnthropicSseStream<S> {
             out_queue: std::collections::VecDeque::new(),
             output_tokens: 0,
             pending_finish_reason: None,
+            in_error_event: false,
         }
     }
 
@@ -444,25 +446,57 @@ impl<S> OpenAIToAnthropicSseStream<S> {
         }
     }
 
+    fn is_error_payload(payload: &str) -> bool {
+        #[derive(Deserialize)]
+        struct ErrorPayloadProbe<'a> {
+            #[serde(default)]
+            error: Option<serde_json::Value>,
+            #[serde(borrow, default)]
+            r#type: Option<std::borrow::Cow<'a, str>>,
+        }
+        if !payload.starts_with('{') {
+            return false;
+        }
+        let Ok(probe) = serde_json::from_str::<ErrorPayloadProbe<'_>>(payload) else {
+            return false;
+        };
+        probe.error.is_some_and(|e| !e.is_null()) || probe.r#type.as_deref() == Some("error")
+    }
+
     fn process_line_bytes(&mut self, line: &[u8]) {
         let Ok(s) = std::str::from_utf8(line) else {
             return;
         };
         let trimmed = s.trim();
         if trimmed.is_empty() {
+            self.in_error_event = false;
             return;
         }
-        if trimmed.starts_with("event: error") || trimmed.starts_with(": keep-alive") {
+        if trimmed.starts_with(": keep-alive") {
             let mut b = BytesMut::with_capacity(trimmed.len() + 2);
             b.extend_from_slice(trimmed.as_bytes());
             b.extend_from_slice(b"\n\n");
             self.out_queue.push_back(b.freeze());
             return;
         }
+        if trimmed.starts_with("event: error") {
+            self.in_error_event = true;
+            return;
+        }
         let Some(rest) = trimmed.strip_prefix("data:") else {
             return;
         };
         let payload = rest.trim();
+        if self.in_error_event || Self::is_error_payload(payload) {
+            self.in_error_event = false;
+            self.has_finished = true;
+            let mut b = BytesMut::with_capacity(payload.len() + 24);
+            b.extend_from_slice(b"event: error\ndata: ");
+            b.extend_from_slice(payload.as_bytes());
+            b.extend_from_slice(b"\n\n");
+            self.out_queue.push_back(b.freeze());
+            return;
+        }
         if payload == "[DONE]" {
             if self.has_started && !self.has_finished {
                 self.scratch.clear();

@@ -13,7 +13,7 @@ impl_string_enum! {
     error: "health"
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
     pub id: AccountId,
     pub provider_id: ProviderId,
@@ -50,12 +50,51 @@ pub struct Account {
     pub active: bool,
 }
 
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("id", &self.id)
+            .field("provider_id", &self.provider_id)
+            .field("label", &self.label)
+            .field("priority", &self.priority)
+            .field("health_status", &self.health_status)
+            .field(
+                "extra_config_json",
+                &self.extra_config_json.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("rate_limited_until", &self.rate_limited_until)
+            .field("quota_session_used", &self.quota_session_used)
+            .field("quota_session_limit", &self.quota_session_limit)
+            .field("quota_session_reset_at", &self.quota_session_reset_at)
+            .field("quota_weekly_used", &self.quota_weekly_used)
+            .field("quota_weekly_limit", &self.quota_weekly_limit)
+            .field("quota_weekly_reset_at", &self.quota_weekly_reset_at)
+            .field("quota_plan_name", &self.quota_plan_name)
+            .field("quota_last_fetched_at", &self.quota_last_fetched_at)
+            .field("quota_fetch_error", &self.quota_fetch_error)
+            .field("quota_model_details", &self.quota_model_details)
+            .field("quota_pools", &self.quota_pools)
+            .field("auth_type", &self.auth_type)
+            .field("email", &self.email)
+            .field("oauth_scope", &self.oauth_scope)
+            .field(
+                "oauth_provider_specific",
+                &self.oauth_provider_specific.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("created_at", &self.created_at)
+            .field("current_proxy_id", &self.current_proxy_id)
+            .field("active", &self.active)
+            .finish()
+    }
+}
+
 fn default_true() -> bool {
     true
 }
 
 /// Parameters for storing or updating OAuth tokens on an account.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct StoreOAuthTokensParams<'a> {
     pub access_token: &'a str,
     pub refresh_token: Option<&'a str>,
@@ -64,6 +103,23 @@ pub struct StoreOAuthTokensParams<'a> {
     pub scope: Option<&'a str>,
     pub provider_specific: Option<&'a str>,
     pub email: Option<&'a str>,
+}
+
+impl std::fmt::Debug for StoreOAuthTokensParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreOAuthTokensParams")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &self.refresh_token.map(|_| "[REDACTED]"))
+            .field("token_type", &self.token_type)
+            .field("expires_at", &self.expires_at)
+            .field("scope", &self.scope)
+            .field(
+                "provider_specific",
+                &self.provider_specific.map(|_| "[REDACTED]"),
+            )
+            .field("email", &self.email)
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -183,7 +239,47 @@ mod tests {
 
         let debug_str = format!("{custom_params:?}");
         assert!(debug_str.contains("StoreOAuthTokensParams"));
-        assert!(debug_str.contains("access_123"));
+        assert!(!debug_str.contains("access_123"));
+        assert!(!debug_str.contains("refresh_456"));
+        assert!(!debug_str.contains("custom_data"));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_account_debug_redacts_secrets() {
+        let acc = Account {
+            id: AccountId::new(1),
+            provider_id: ProviderId::new("zai"),
+            label: Some("prod".into()),
+            priority: 1,
+            health_status: HealthStatus::Healthy,
+            extra_config_json: Some(r#"{"api_secret":"extra_secret_val"}"#.into()),
+            rate_limited_until: None,
+            quota_session_used: None,
+            quota_session_limit: None,
+            quota_session_reset_at: None,
+            quota_weekly_used: None,
+            quota_weekly_limit: None,
+            quota_weekly_reset_at: None,
+            quota_plan_name: None,
+            quota_last_fetched_at: None,
+            quota_fetch_error: None,
+            quota_model_details: None,
+            quota_pools: None,
+            auth_type: "oauth".into(),
+            email: Some("user@example.com".into()),
+            oauth_scope: None,
+            oauth_provider_specific: Some(r#"{"zcode_jwt_token":"jwt_secret_val"}"#.into()),
+            expires_at: None,
+            created_at: "2026-09-18 12:00:00".into(),
+            current_proxy_id: None,
+            active: true,
+        };
+        let debug_str = format!("{acc:?}");
+        assert!(debug_str.contains("Account"));
+        assert!(!debug_str.contains("extra_secret_val"));
+        assert!(!debug_str.contains("jwt_secret_val"));
+        assert!(debug_str.contains("[REDACTED]"));
     }
 
     #[test]

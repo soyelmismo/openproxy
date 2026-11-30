@@ -62,12 +62,10 @@
 //! destination changes.
 
 mod logs;
-mod logs;
 mod maintenance;
 mod rpc;
 
 pub use self::logs::UsdcTransfer;
-use self::logs::{DecodedLog, TRANSFER_TOPIC, decode_log, parse_quantity};
 pub use self::maintenance::{CreditsExpiryService, CreditsSweepService};
 pub use self::rpc::BaseRpc;
 use openproxy_core::credits::matcher::{PaymentBlock, PaymentOutcome};

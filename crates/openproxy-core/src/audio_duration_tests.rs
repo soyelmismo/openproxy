@@ -257,3 +257,31 @@ fn webm_ebml_info_duration() {
         let _ = probe_duration_ms(&b[..cut]);
     }
 }
+
+#[test]
+fn webm_ebml_eight_byte_vint_unknown_segment_size() {
+    // 8-byte EBML VINT with unknown size (0x01 followed by seven 0xFF bytes):
+    // must not panic on shift overflow and must clear the marker bit.
+    let unknown_vint = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    assert_eq!(
+        read_ebml_vint(&unknown_vint, 0, false),
+        Some((0x00FF_FFFF_FFFF_FFFF, 8))
+    );
+
+    // End-to-end WebM with unknown-size Segment (FFmpeg/MediaRecorder layout)
+    let mut info = Vec::new();
+    info.extend_from_slice(&[0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40]);
+    info.extend_from_slice(&[0x44, 0x89, 0x88]);
+    info.extend_from_slice(&2500.0_f64.to_be_bytes());
+
+    let mut b = Vec::new();
+    b.extend_from_slice(&[0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01]);
+    // Segment ID (0x18538067) + 8-byte unknown-size VINT
+    b.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]);
+    b.extend_from_slice(&unknown_vint);
+    // Info ID (0x1549A966) + 1-byte VINT size + Info body
+    b.extend_from_slice(&[0x15, 0x49, 0xA9, 0x66, 0x80 | (info.len() as u8)]);
+    b.extend_from_slice(&info);
+
+    assert_eq!(probe_duration_ms(&b), Some(2500));
+}

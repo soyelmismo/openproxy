@@ -4,7 +4,7 @@
 // per-modality workspace dispatch. Executors live in executors.ts / chat.ts;
 // inspector sub-views in formatted-response.ts and metrics-bar.ts.
 
-import { html, type TemplateResult } from 'lit-html';
+import { html, nothing, type TemplateResult } from 'lit-html';
 import { state } from '../../state/index.js';
 import { api } from '../../state/api.js';
 import { requestUpdate } from '../../state/reactive.js';
@@ -16,6 +16,8 @@ import type { PlaygroundState } from './shared.js';
 import {
   createInitialPlaygroundState,
   bindPlaygroundState,
+  setPlaygroundAudioFile,
+  revokePlaygroundAudioUrl,
 } from './shared.js';
 import { executeRequest } from './dispatcher.js';
 import { isFullAdmin } from '../../state/auth.js';
@@ -92,7 +94,7 @@ function renderEmbeddingWorkspace(st: PlaygroundState): TemplateResult {
   `;
 }
 
-function renderAudioWorkspace(st: PlaygroundState): TemplateResult {
+export function renderAudioWorkspace(st: PlaygroundState): TemplateResult {
   return html`
     <div class="playground-workspace-column">
       <div class="playground-card">
@@ -109,7 +111,7 @@ function renderAudioWorkspace(st: PlaygroundState): TemplateResult {
               @change=${(e: Event) => {
                 const input = e.target as HTMLInputElement;
                 if (input.files && input.files[0]) {
-                  st.audioFile = input.files[0];
+                  setPlaygroundAudioFile(st, input.files[0]);
                   requestUpdate();
                 }
               }}
@@ -118,7 +120,9 @@ function renderAudioWorkspace(st: PlaygroundState): TemplateResult {
               ? html`
                   <div class="playground-file-info">
                     <strong>${t('playground.audio.selected')}</strong> ${st.audioFile.name} (${Math.round(st.audioFile.size / 1024)} KB)
-                    <audio controls src=${URL.createObjectURL(st.audioFile)} style="margin-top: var(--space-2); width: 100%;"></audio>
+                    ${st.audioObjectUrl
+                      ? html`<audio controls src=${st.audioObjectUrl} style="margin-top: var(--space-2); width: 100%;"></audio>`
+                      : nothing}
                   </div>
                 `
               : html`<p class="text-muted">${icons.audio()} ${t('playground.audio.dropzone')}</p>`}
@@ -211,6 +215,9 @@ export async function mountPlayground(
 ): Promise<(() => void) | void> {
   const container = (target instanceof HTMLElement) ? target : document.getElementById("main");
   stateInternal.loadError = null;
+  if (stateInternal.audioFile && !stateInternal.audioObjectUrl) {
+    setPlaygroundAudioFile(stateInternal, stateInternal.audioFile);
+  }
   window.addEventListener('keydown', handleGlobalKeydown);
   window.addEventListener('playground:run', handleRunShortcut);
 
@@ -309,6 +316,7 @@ export async function mountPlayground(
   return () => {
     window.removeEventListener('keydown', handleGlobalKeydown);
     window.removeEventListener('playground:run', handleRunShortcut);
+    revokePlaygroundAudioUrl(stateInternal);
     if (cleanup) cleanup();
   };
 }

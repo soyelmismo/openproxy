@@ -111,12 +111,14 @@ pub fn create_ticket(
     provider: &str,
     dar: &crate::oauth::DeviceAuthorizationResponse,
 ) -> Result<i64> {
-    let upstream_secs = match dar.expires_in {
-        Some(s) => s as i64,
-        None => HARD_TTL_SECS,
-    }
-    .min(HARD_TTL_SECS);
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(upstream_secs))
+    let upstream_secs = dar.expires_in.map_or(HARD_TTL_SECS, |s| {
+        i64::try_from(s)
+            .unwrap_or(HARD_TTL_SECS)
+            .clamp(0, HARD_TTL_SECS)
+    });
+    let delta = chrono::TimeDelta::try_seconds(upstream_secs)
+        .unwrap_or_else(|| chrono::TimeDelta::seconds(HARD_TTL_SECS));
+    let expires_at = (chrono::Utc::now() + delta)
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
 
@@ -494,5 +496,38 @@ mod tests {
             t.device_code, "",
             "an unopenable blob must not surface the plaintext"
         );
+    }
+
+    #[test]
+    fn expires_in_overflow_values_clamp_without_panic() {
+        let conn = fresh_conn();
+        let mk = MasterKey::generate().unwrap();
+        for (idx, huge_expires_in) in [u64::MAX, 10_000_000_000_000_000_000u64]
+            .into_iter()
+            .enumerate()
+        {
+            let dev_code = format!("DEV-OVERFLOW-{idx}");
+            let dar = crate::oauth::DeviceAuthorizationResponse {
+                device_code: dev_code.clone(),
+                user_code: format!("USER-OVF-{idx}"),
+                verification_uri: "https://example.com".into(),
+                verification_uri_complete: None,
+                expires_in: Some(huge_expires_in),
+                interval: Some(5),
+            };
+            create_ticket(&conn, &mk, "kiro", &dar).expect("create must not panic on huge u64");
+            let status = lookup_active(&conn, &mk, &dev_code).expect("lookup");
+            let TicketStatus::Active(t) = status else {
+                panic!("expected Active for {dev_code}, got {status:?}");
+            };
+            let dt = openproxy_types::timestamp::parse_timestamp(&t.expires_at)
+                .expect("parse expires_at")
+                .with_timezone(&chrono::Utc);
+            let lifetime_secs = (dt - chrono::Utc::now()).num_seconds();
+            assert!(
+                (0..=HARD_TTL_SECS + 2).contains(&lifetime_secs),
+                "huge expires_in ({huge_expires_in}) must clamp to 0..={HARD_TTL_SECS}; got {lifetime_secs}"
+            );
+        }
     }
 }
