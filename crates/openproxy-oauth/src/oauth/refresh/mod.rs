@@ -297,12 +297,13 @@ async fn refresh_and_store_locked(params: OwnedRefreshParams) -> Result<TokenRes
 
     // Check if host CLI (Claude Code, Antigravity) updated tokens on disk
     if let Some((acc, access_token_ref)) = &acc_and_access
-        && let Some(discovered) = crate::account_scanner::check_local_cli_updated_tokens(
+        && let Some(discovered) = check_local_cli_updated_tokens_async(
             &provider_id,
             acc,
             access_token_ref.as_deref(),
             Some(&effective_refresh_token),
         )
+        .await
     {
         tracing::info!(
             account = account_id.0,
@@ -350,12 +351,13 @@ async fn refresh_and_store_locked(params: OwnedRefreshParams) -> Result<TokenRes
 
             if is_invalid_grant
                 && let Some((acc, access_token_ref)) = &acc_and_access
-                && let Some(discovered) = crate::account_scanner::check_local_cli_updated_tokens(
+                && let Some(discovered) = check_local_cli_updated_tokens_async(
                     &provider_id,
                     acc,
                     access_token_ref.as_deref(),
                     Some(&effective_refresh_token),
                 )
+                .await
                 && discovered.refresh_token.as_deref() != Some(&effective_refresh_token)
             {
                 tracing::warn!(
@@ -439,17 +441,79 @@ async fn refresh_and_store_locked(params: OwnedRefreshParams) -> Result<TokenRes
 
     // Propagate newly refreshed tokens back to host CLI if this account is active locally
     if let Some((acc, _)) = &acc_and_access {
-        crate::account_scanner::sync_to_local_cli_if_active(
+        sync_to_local_cli_if_active_async(
             &provider_id,
             acc,
             &token.access_token,
             token.refresh_token.as_deref(),
             expires_at.as_deref(),
             email.as_deref(),
-        );
+        )
+        .await;
     }
 
     Ok(token)
+}
+
+#[inline]
+fn supports_local_cli_sync(provider_id: &str) -> bool {
+    matches!(provider_id, "claude-code" | "claude" | "antigravity")
+}
+
+async fn check_local_cli_updated_tokens_async(
+    provider_id: &str,
+    acc: &crate::accounts::Account,
+    db_access_token: Option<&str>,
+    db_refresh_token: Option<&str>,
+) -> Option<crate::account_scanner::DiscoveredAccount> {
+    if !supports_local_cli_sync(provider_id) {
+        return None;
+    }
+    let provider_id = provider_id.to_string();
+    let acc = acc.clone();
+    let db_access_token = db_access_token.map(str::to_string);
+    let db_refresh_token = db_refresh_token.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        crate::account_scanner::check_local_cli_updated_tokens(
+            &provider_id,
+            &acc,
+            db_access_token.as_deref(),
+            db_refresh_token.as_deref(),
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn sync_to_local_cli_if_active_async(
+    provider_id: &str,
+    acc: &crate::accounts::Account,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expires_at: Option<&str>,
+    email: Option<&str>,
+) {
+    if !supports_local_cli_sync(provider_id) {
+        return;
+    }
+    let provider_id = provider_id.to_string();
+    let acc = acc.clone();
+    let access_token = access_token.to_string();
+    let refresh_token = refresh_token.map(str::to_string);
+    let expires_at = expires_at.map(str::to_string);
+    let email = email.map(str::to_string);
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::account_scanner::sync_to_local_cli_if_active(
+            &provider_id,
+            &acc,
+            &access_token,
+            refresh_token.as_deref(),
+            expires_at.as_deref(),
+            email.as_deref(),
+        );
+    })
+    .await;
 }
 
 #[cfg(test)]

@@ -249,3 +249,52 @@ async fn formatting_stage_uses_policy_not_client_mode_or_sink() {
         }
     }
 }
+
+#[test]
+fn enforce_stream_body_nested_stream_true_in_tools_is_not_false_positive() {
+    let raw = bytes::Bytes::from_static(
+        br#"{"model":"gpt-4","stream":false,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"stream":true,"stream_options":{"include_usage":true}}}}]}"#,
+    );
+    let out = enforce_stream_body(raw.clone(), TargetFormat::Openai, true)
+        .expect("enforce_stream_body must patch root stream=false");
+    assert_ne!(
+        out.as_ptr(),
+        raw.as_ptr(),
+        "nested stream:true inside tools must not trigger zero-DOM fast path"
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    assert_eq!(parsed["stream"], true);
+    assert_eq!(parsed["stream_options"]["include_usage"], true);
+}
+
+#[test]
+fn enforce_stream_body_whitespace_conforming_json_hits_zero_dom_fast_path() {
+    let raw = bytes::Bytes::from_static(
+        b"{\n  \"model\": \"gpt-4\",\n  \"stream\": true,\n  \"messages\": [ {\"role\": \"user\", \"content\": \"hi\"} ],\n  \"stream_options\": { \"include_usage\": true }\n}",
+    );
+    let out = enforce_stream_body(raw.clone(), TargetFormat::Openai, true)
+        .expect("enforce_stream_body ok");
+    assert_eq!(out, raw, "conforming body bytes must stay identical");
+    assert_eq!(
+        out.as_ptr(),
+        raw.as_ptr(),
+        "conforming JSON with whitespace must return the exact same Bytes without re-serialization"
+    );
+}
+
+#[test]
+fn enforce_stream_body_escaped_quotes_in_content_is_not_false_positive() {
+    let raw = bytes::Bytes::from_static(
+        br#"{"model":"gpt-4","stream":false,"messages":[{"role":"user","content":"example \"stream\":true and \"stream_options\":{\"include_usage\":true}"}]}"#,
+    );
+    let out = enforce_stream_body(raw.clone(), TargetFormat::Openai, true)
+        .expect("enforce_stream_body must patch root stream=false");
+    assert_ne!(
+        out.as_ptr(),
+        raw.as_ptr(),
+        "escaped stream:true inside string content must not trigger zero-DOM fast path"
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid json");
+    assert_eq!(parsed["stream"], true);
+    assert_eq!(parsed["stream_options"]["include_usage"], true);
+}

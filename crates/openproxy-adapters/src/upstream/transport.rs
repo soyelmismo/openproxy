@@ -58,10 +58,10 @@ pub(crate) struct ProxyClientEntry {
     last_used_ms: std::sync::atomic::AtomicU64,
 }
 
-fn build_hyper_client() -> PhasedHyperClient {
+fn build_hyper_client(max_idle_per_host: usize) -> PhasedHyperClient {
     let connector = PhasedConnector::with_defaults();
     HyperClient::builder(TaskLocalExecutor)
-        .pool_max_idle_per_host(8)
+        .pool_max_idle_per_host(max_idle_per_host)
         .pool_idle_timeout(std::time::Duration::from_secs(20))
         .pool_timer(hyper_util::rt::TokioTimer::new())
         .timer(hyper_util::rt::TokioTimer::new())
@@ -70,18 +70,29 @@ fn build_hyper_client() -> PhasedHyperClient {
         .build(ObservedConnector(connector))
 }
 
+fn is_connection_close(req: &Request<RequestBody>) -> bool {
+    req.headers()
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+}
+
 #[derive(Debug)]
 pub(crate) struct ProductionTransport {
     pub(crate) direct_client: PhasedHyperClient,
     pub(crate) direct_client_loopback: PhasedHyperClient,
+    pub(crate) ephemeral_proxy_client: PhasedHyperClient,
     pub(crate) proxy_clients: Arc<DashMap<(String, bool), ProxyClientEntry>>,
 }
 
 impl ProductionTransport {
     pub(crate) fn new() -> Self {
         Self {
-            direct_client: build_hyper_client(),
-            direct_client_loopback: build_hyper_client(),
+            direct_client: build_hyper_client(8),
+            direct_client_loopback: build_hyper_client(8),
+            ephemeral_proxy_client: build_hyper_client(0),
             proxy_clients: Arc::new(DashMap::with_shard_amount(4)),
         }
     }
@@ -137,7 +148,7 @@ impl ProductionTransport {
                         .store(now_ms, std::sync::atomic::Ordering::Relaxed);
                     entry.client.clone()
                 } else {
-                    let client = build_hyper_client();
+                    let client = build_hyper_client(8);
                     self.evict_proxy_clients_if_full(now_ms);
                     self.proxy_clients.insert(
                         key,
@@ -167,7 +178,13 @@ impl UpstreamTransport for ProductionTransport {
                 + '_,
         >,
     > {
-        let client = self.client_for_proxy(proxy_url.as_deref(), allow_loopback);
+        // Ephemeral `Connection: close` proxy requests (e.g. proxy-pool probes)
+        // share one zero-idle client instead of thrashing `proxy_clients`.
+        let client = if proxy_url.is_some() && is_connection_close(&req) {
+            self.ephemeral_proxy_client.clone()
+        } else {
+            self.client_for_proxy(proxy_url.as_deref(), allow_loopback)
+        };
         Box::pin(async move {
             let fut = async move {
                 client

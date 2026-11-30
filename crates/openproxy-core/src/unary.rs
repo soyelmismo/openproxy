@@ -91,6 +91,7 @@ fn is_target_allowed(
 }
 
 fn resolve_single_target(
+    db_pool: &DbPool,
     r: &rusqlite::Connection,
     target: openproxy_types::ComboTarget,
     req_model: &str,
@@ -98,12 +99,18 @@ fn resolve_single_target(
     maybe_key: Option<&crate::api_keys::ApiKey>,
 ) -> Option<UnaryTarget> {
     let (provider, upstream_model, model_row_id) = if let Some(model_row_id) = target.model_row_id {
-        let model = models::get_by_row_id(r, model_row_id).ok().flatten()?;
-        (
-            model.provider_id,
-            model.model_id.as_str().to_string(),
-            Some(model_row_id),
-        )
+        if let Some((provider, upstream_model)) =
+            routing::snapshot::lookup_model_by_row_id(db_pool, model_row_id)
+        {
+            (provider, upstream_model, Some(model_row_id))
+        } else {
+            let model = models::get_by_row_id(r, model_row_id).ok().flatten()?;
+            (
+                model.provider_id,
+                model.model_id.as_str().to_string(),
+                Some(model_row_id),
+            )
+        }
     } else {
         (target.provider_id.clone(), req_model.to_string(), None)
     };
@@ -123,6 +130,7 @@ fn resolve_single_target(
 }
 
 fn resolve_combo_plan(
+    db_pool: &DbPool,
     r: &rusqlite::Connection,
     combo_id: ComboId,
     targets: Vec<openproxy_types::ComboTarget>,
@@ -140,7 +148,9 @@ fn resolve_combo_plan(
 
     let unary_targets: Vec<UnaryTarget> = targets
         .into_iter()
-        .filter_map(|t| resolve_single_target(r, t, req_model, combo_id, maybe_key.as_ref()))
+        .filter_map(|t| {
+            resolve_single_target(db_pool, r, t, req_model, combo_id, maybe_key.as_ref())
+        })
         .collect();
 
     if unary_targets.is_empty() {
@@ -195,7 +205,15 @@ pub fn resolve_unary_targets(
             combo_id, targets, ..
         } => {
             let r = db_pool.reader();
-            resolve_combo_plan(&r, combo_id, targets, req_model, api_key_id, endpoint_kind)
+            resolve_combo_plan(
+                db_pool,
+                &r,
+                combo_id,
+                targets,
+                req_model,
+                api_key_id,
+                endpoint_kind,
+            )
         }
         RoutingPlan::NotFound { model, hint } => handle_model_not_found(
             db_pool,
@@ -300,10 +318,11 @@ pub fn is_target_available(
         return false;
     }
     if let Some(target_id) = combo_target_id {
-        let is_cooling_down = {
-            let r = db_pool.reader();
-            is_target_cooling_down(&r, target_id)
-        };
+        let is_cooling_down = routing::snapshot::is_target_cooling_down_snap(db_pool, target_id)
+            .unwrap_or_else(|| {
+                let r = db_pool.reader();
+                is_target_cooling_down(&r, target_id)
+            });
         if is_cooling_down {
             tracing::debug!("Combo target {target_id:?} is in cooldown, skipping");
             return false;
@@ -334,10 +353,16 @@ pub async fn is_target_available_async(
     let Some(target_id) = combo_target_id else {
         return true;
     };
-    let is_cooling_down = db_pool
-        .spawn_read(move |conn| Ok(is_target_cooling_down(conn, target_id)))
-        .await
-        .unwrap_or(false);
+    let is_cooling_down = if let Some(cooling) =
+        routing::snapshot::is_target_cooling_down_snap_cached(db_pool, target_id)
+    {
+        cooling
+    } else {
+        db_pool
+            .spawn_read(move |conn| Ok(is_target_cooling_down(conn, target_id)))
+            .await
+            .unwrap_or(false)
+    };
     if is_cooling_down {
         tracing::debug!(?target_id, "Combo target is in cooldown, skipping");
     }

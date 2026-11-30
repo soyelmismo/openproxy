@@ -1,11 +1,10 @@
 use crate::error::Result;
 use crate::ids::ProviderId;
 use crate::models::{DiscoveredModel, UpsertResult};
-use openproxy_db::models::upsert::{
-    DISCOVERED_MODEL_UPSERT_SQL, prune_obsolete_models, reconnect_inserted_combo_targets,
-};
+use openproxy_db::models::upsert::{prune_obsolete_models, reconnect_inserted_combo_targets};
 use rusqlite::{Connection, params};
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub struct SyncDiff<'a> {
@@ -82,42 +81,152 @@ struct ModelsDevMeta {
     vision: Option<bool>,
 }
 
-/// Read the `model_capabilities_sync` row for this provider/model pair.
-///
-/// Matches the enrich's own resolution order: the provider's own row first,
-/// then any row sharing the normalized id. Returns `Ok(None)` when models.dev
-/// has nothing to say, and degrades to `None` if the table is absent
-/// (fresh databases, tests) instead of failing the whole discovery tick.
-const MODELS_DEV_META_SQL: &str = "SELECT modalities_input, modalities_output, vision \
-     FROM model_capabilities_sync \
-     WHERE provider_id = ?1 AND model_id = ?2 \
-     UNION ALL \
-     SELECT modalities_input, modalities_output, vision \
-     FROM model_capabilities_sync \
-     WHERE model_id_normalized = ?3 AND modalities_input IS NOT NULL \
-       AND NOT EXISTS (SELECT 1 FROM model_capabilities_sync x \
-                        WHERE x.provider_id = ?1 AND x.model_id = ?2) \
-     LIMIT 1";
+/// Diff-aware discovered-model upsert: identical to `DISCOVERED_MODEL_UPSERT_SQL`
+/// except `ON CONFLICT DO UPDATE` skips rewriting unchanged rows.
+const DIFF_AWARE_DISCOVERED_MODEL_UPSERT_SQL: &str = "\
+    INSERT INTO models (\
+        provider_id, model_id, display_name, target_format, \
+        discovered_at, expires_at, \
+        context_length, max_output_tokens, \
+        input_modalities_json, output_modalities_json, \
+        model_type, family, capabilities_json, model_id_normalized\
+     ) VALUES (\
+        ?, ?, ?, ?, datetime('now'), datetime('now', '+' || ? || ' seconds'), \
+        ?, ?, ?, ?, COALESCE(?, 'chat'), ?, ?, ?\
+     ) ON CONFLICT(provider_id, model_id) DO UPDATE SET \
+        display_name = excluded.display_name, \
+        target_format = excluded.target_format, \
+        context_length = COALESCE(excluded.context_length, context_length), \
+        max_output_tokens = COALESCE(excluded.max_output_tokens, max_output_tokens), \
+        input_modalities_json = COALESCE(excluded.input_modalities_json, input_modalities_json), \
+        output_modalities_json = COALESCE(excluded.output_modalities_json, output_modalities_json), \
+        model_type = CASE \
+            WHEN models.custom = 1 THEN COALESCE(models.model_type, excluded.model_type) \
+            WHEN models.model_type = 'audio' AND excluded.model_type = 'chat' THEN excluded.model_type \
+            WHEN models.model_type = 'chat' AND excluded.model_type != 'chat' THEN excluded.model_type \
+            WHEN models.model_type = 'embedding' AND excluded.model_type = 'rerank' THEN excluded.model_type \
+            ELSE COALESCE(models.model_type, excluded.model_type) \
+        END, \
+        family = COALESCE(excluded.family, family), \
+        capabilities_json = COALESCE(excluded.capabilities_json, capabilities_json), \
+        model_id_normalized = COALESCE(excluded.model_id_normalized, model_id_normalized) \
+     WHERE models.display_name IS NOT excluded.display_name \
+        OR models.target_format IS NOT excluded.target_format \
+        OR COALESCE(excluded.context_length, models.context_length) IS NOT models.context_length \
+        OR COALESCE(excluded.max_output_tokens, models.max_output_tokens) IS NOT models.max_output_tokens \
+        OR COALESCE(excluded.input_modalities_json, models.input_modalities_json) IS NOT models.input_modalities_json \
+        OR COALESCE(excluded.output_modalities_json, models.output_modalities_json) IS NOT models.output_modalities_json \
+        OR (CASE \
+                WHEN models.custom = 1 THEN COALESCE(models.model_type, excluded.model_type) \
+                WHEN models.model_type = 'audio' AND excluded.model_type = 'chat' THEN excluded.model_type \
+                WHEN models.model_type = 'chat' AND excluded.model_type != 'chat' THEN excluded.model_type \
+                WHEN models.model_type = 'embedding' AND excluded.model_type = 'rerank' THEN excluded.model_type \
+                ELSE COALESCE(models.model_type, excluded.model_type) \
+            END) IS NOT models.model_type \
+        OR COALESCE(excluded.family, models.family) IS NOT models.family \
+        OR COALESCE(excluded.capabilities_json, models.capabilities_json) IS NOT models.capabilities_json \
+        OR COALESCE(excluded.model_id_normalized, models.model_id_normalized) IS NOT models.model_id_normalized";
 
-fn load_models_dev_meta(
-    stmt: &mut rusqlite::Statement<'_>,
-    provider_id: &str,
-    model_id: &str,
-    normalized: &str,
-) -> Option<ModelsDevMeta> {
-    stmt.query_row(
-        rusqlite::params![provider_id, model_id, normalized],
-        map_models_dev_meta,
-    )
-    .ok()
+const NORM_LOOKUP_BATCH_SIZE: usize = 500;
+
+struct ModelsDevMetaCache {
+    by_exact: HashMap<String, ModelsDevMeta>,
+    by_norm: HashMap<String, ModelsDevMeta>,
 }
 
-fn map_models_dev_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelsDevMeta> {
-    Ok(ModelsDevMeta {
-        modalities_input: row.get(0)?,
-        modalities_output: row.get(1)?,
-        vision: row.get::<_, Option<i64>>(2)?.map(|v| v != 0),
-    })
+impl ModelsDevMetaCache {
+    fn load(
+        conn: &Connection,
+        provider_id: &str,
+        discovered: &[DiscoveredModel],
+        normalized_ids: &[String],
+    ) -> Self {
+        let mut by_exact: HashMap<String, ModelsDevMeta> = HashMap::new();
+        let mut by_norm: HashMap<String, ModelsDevMeta> = HashMap::new();
+
+        let table_present = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'model_capabilities_sync'",
+                [],
+                |r| r.get::<_, i64>(0).map(|n| n != 0),
+            )
+            .unwrap_or(false);
+        if !table_present {
+            return Self { by_exact, by_norm };
+        }
+
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT model_id, modalities_input, modalities_output, vision \
+             FROM model_capabilities_sync WHERE provider_id = ?1",
+        ) && let Ok(mut rows) = stmt.query([provider_id])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(model_id) = row.get::<_, String>(0) {
+                    by_exact.insert(
+                        model_id,
+                        ModelsDevMeta {
+                            modalities_input: row.get(1).ok().flatten(),
+                            modalities_output: row.get(2).ok().flatten(),
+                            vision: row.get::<_, Option<i64>>(3).ok().flatten().map(|v| v != 0),
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut seen_pending: HashSet<&str> = HashSet::new();
+        let pending_norms: Vec<&str> = discovered
+            .iter()
+            .zip(normalized_ids.iter())
+            .filter(|(d, _)| !by_exact.contains_key(d.model_id.as_str()))
+            .filter_map(|(_, norm)| {
+                let s = norm.as_str();
+                seen_pending.insert(s).then_some(s)
+            })
+            .collect();
+
+        for chunk in pending_norms.chunks(NORM_LOOKUP_BATCH_SIZE) {
+            let mut sql = String::with_capacity(140 + chunk.len() * 2);
+            sql.push_str(
+                "SELECT model_id_normalized, modalities_input, modalities_output, vision                  FROM model_capabilities_sync                  WHERE modalities_input IS NOT NULL AND model_id_normalized IN (",
+            );
+            for idx in 0..chunk.len() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+
+            if let Ok(mut stmt) = conn.prepare(&sql)
+                && let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))
+            {
+                while let Ok(Some(row)) = rows.next() {
+                    if let Ok(norm) = row.get::<_, String>(0)
+                        && !by_norm.contains_key(&norm)
+                    {
+                        by_norm.insert(
+                            norm,
+                            ModelsDevMeta {
+                                modalities_input: row.get(1).ok().flatten(),
+                                modalities_output: row.get(2).ok().flatten(),
+                                vision: row.get::<_, Option<i64>>(3).ok().flatten().map(|v| v != 0),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        Self { by_exact, by_norm }
+    }
+
+    fn get(&self, model_id: &str, normalized: &str) -> Option<&ModelsDevMeta> {
+        self.by_exact
+            .get(model_id)
+            .or_else(|| self.by_norm.get(normalized))
+    }
 }
 
 /// Apply models.dev's vision verdict on top of the capabilities discovery
@@ -143,6 +252,13 @@ pub fn execute_sync_transaction(
     diff: &SyncDiff,
     ttl: Duration,
 ) -> Result<SyncTransactionResult> {
+    let normalized_ids: Vec<String> = discovered
+        .iter()
+        .map(|d| crate::model_normalize::normalize_model_id(d.model_id.as_str()))
+        .collect();
+    let dev_meta_cache =
+        ModelsDevMetaCache::load(conn, provider.as_str(), discovered, &normalized_ids);
+
     openproxy_db::error::with_busy_retry("execute_sync_transaction", || {
         let mut total = 0usize;
         let mut new_model_ids: Vec<crate::ids::ModelId> = Vec::new();
@@ -160,27 +276,12 @@ pub fn execute_sync_transaction(
                 .map(|n| n.model_id.as_str())
                 .collect();
 
-            let capabilities_table_present: bool = tx
-                .query_row(
-                    "SELECT COUNT(*) > 0 FROM sqlite_master \
-                     WHERE type = 'table' AND name = 'model_capabilities_sync'",
-                    [],
-                    |r| r.get::<_, i64>(0).map(|n| n != 0),
-                )
-                .unwrap_or(false);
-            let mut dev_meta_stmt = if capabilities_table_present {
-                tx.prepare(MODELS_DEV_META_SQL).ok()
-            } else {
-                None
-            };
-
             let mut stmt = tx
-                .prepare(DISCOVERED_MODEL_UPSERT_SQL)
+                .prepare(DIFF_AWARE_DISCOVERED_MODEL_UPSERT_SQL)
                 .map_err(openproxy_db::error::map_db_error)?;
 
-            for d in discovered {
+            for (d, normalized) in discovered.iter().zip(normalized_ids.iter()) {
                 let model_id_str = d.model_id.as_str();
-                let normalized = crate::model_normalize::normalize_model_id(model_id_str);
                 // models.dev is the curated authority on what a model accepts.
                 // The OpenAI-compatible discovery path fabricates modalities
                 // from the model name (`build_discovered_model_full`), and this
@@ -189,13 +290,15 @@ pub fn execute_sync_transaction(
                 // `step-5-preview` has no vision keyword in its name, the
                 // inference answers `["text"]`, and vision is silently lost.
                 // An explicit upstream declaration still wins over models.dev.
-                let dev = dev_meta_stmt.as_mut().and_then(|s| {
-                    load_models_dev_meta(s, provider.as_str(), model_id_str, &normalized)
-                });
-                let (dev_vision, dev_mod_in, dev_mod_out) = match dev {
-                    Some(m) => (m.vision, m.modalities_input, m.modalities_output),
-                    None => (None, None, None),
-                };
+                let (dev_vision, dev_mod_in, dev_mod_out) =
+                    match dev_meta_cache.get(model_id_str, normalized) {
+                        Some(m) => (
+                            m.vision,
+                            m.modalities_input.clone(),
+                            m.modalities_output.clone(),
+                        ),
+                        None => (None, None, None),
+                    };
                 let caps = merge_capabilities(
                     d.capabilities.clone().unwrap_or_else(|| {
                         openproxy_types::capabilities::infer_capabilities(model_id_str)
@@ -255,7 +358,7 @@ pub fn execute_sync_transaction(
                         inferred_type,              // 10. model_type
                         inferred_family.as_deref(), // 11. family
                         caps_json,                  // 12. capabilities_json
-                        &normalized,                // 13. model_id_normalized
+                        normalized.as_str(),        // 13. model_id_normalized
                     ])
                     .map_err(openproxy_db::error::map_db_error)?;
                 total += changed;

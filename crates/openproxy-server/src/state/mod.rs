@@ -74,6 +74,7 @@ pub struct AppStateInner {
     models_refreshed_tx:
         tokio::sync::broadcast::Sender<openproxy_types::models::ModelsRefreshedEvent>,
     record_bodies_and_headers: Arc<AtomicBool>,
+    recording_dirty: Arc<AtomicBool>,
     timeouts_cell: Arc<RwLock<openproxy_types::config::TimeoutsConfig>>,
     compression_mode_cell: Arc<RwLock<openproxy_compression::CompressionMode>>,
     recording_ttl_secs_cell: Arc<RwLock<i64>>,
@@ -81,7 +82,7 @@ pub struct AppStateInner {
     oauth_provider_registry: Arc<openproxy_core::oauth::OAuthProviderRegistry>,
     idle_chunk_retryable_cell: Arc<AtomicBool>,
     quota_protection_cell: Arc<parking_lot::RwLock<openproxy_types::config::QuotaProtectionConfig>>,
-    pii_config_cell: Arc<parking_lot::RwLock<openproxy_types::config::PiiConfig>>,
+    pii_state_cell: Arc<parking_lot::RwLock<PiiRuntimeState>>,
     modality_routing_cell: Arc<parking_lot::RwLock<openproxy_types::config::ModalityRoutingConfig>>,
     error_masking_cell: Arc<parking_lot::RwLock<openproxy_types::config::TargetErrorMaskingConfig>>,
     notifications_enabled_cell: Arc<AtomicBool>,
@@ -103,6 +104,23 @@ pub struct AppStateInner {
     admin_limiter: Arc<crate::handlers::admin::auth::AdminAuthLimiter>,
     public_auth_limiter: Arc<crate::middleware::auth_throttle::AuthFailureLimiter>,
     oauth_states: Arc<crate::handlers::admin::oauth::OAuthStateStore>,
+}
+
+pub(super) struct PiiRuntimeState {
+    config: Arc<openproxy_types::config::PiiConfig>,
+    engine: Option<Arc<openproxy_pipeline::PiiEngine>>,
+}
+
+impl PiiRuntimeState {
+    pub(super) fn from_config(config: openproxy_types::config::PiiConfig) -> Self {
+        let engine = config
+            .pii_enabled
+            .then(|| Arc::new(openproxy_pipeline::PiiEngine::from_config(&config)));
+        Self {
+            config: Arc::new(config),
+            engine,
+        }
+    }
 }
 
 /// VACUUM status reported to the dashboard.
@@ -437,7 +455,11 @@ impl AppState {
 
     pub fn set_recording(&self, enabled: bool) {
         self.record_bodies_and_headers
-            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        if enabled {
+            self.recording_dirty
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub fn recording_ttl_secs(&self) -> i64 {
@@ -484,13 +506,21 @@ impl AppState {
     }
 
     pub fn pii_config(&self) -> openproxy_types::config::PiiConfig {
-        self.pii_config_cell.read().clone()
+        (*self.pii_state_cell.read().config).clone()
+    }
+
+    pub fn pii_config_arc(&self) -> Arc<openproxy_types::config::PiiConfig> {
+        Arc::clone(&self.pii_state_cell.read().config)
+    }
+
+    pub fn pii_engine(&self) -> Option<Arc<openproxy_pipeline::PiiEngine>> {
+        self.pii_state_cell.read().engine.as_ref().map(Arc::clone)
     }
 
     pub fn set_pii_config(&self, mut config: openproxy_types::config::PiiConfig) {
         let mut seen = std::collections::HashSet::with_capacity(config.pii_entities.len());
         config.pii_entities.retain(|e| seen.insert(*e));
-        *self.pii_config_cell.write() = config;
+        *self.pii_state_cell.write() = PiiRuntimeState::from_config(config);
     }
 
     pub fn modality_routing(&self) -> openproxy_types::config::ModalityRoutingConfig {

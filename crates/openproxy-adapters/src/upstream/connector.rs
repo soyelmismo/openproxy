@@ -363,7 +363,7 @@ pub(crate) async fn dial_phase(
                 last_err = Some(e);
             }
             Err(_) => {
-                tracing::warn!(addr = %addr, "dial attempt timed out; trying next IP");
+                tracing::debug!(addr = %addr, "dial attempt timed out; trying next IP");
                 saw_timeout = true;
                 last_err = Some(io::Error::new(
                     io::ErrorKind::TimedOut,

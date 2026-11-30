@@ -62,14 +62,19 @@ fn configure_allocator() {
         libmimalloc_sys::mi_option_set(5 /* mi_option_purge_decommits */, 1);
         // Disable eager commit for arenas.
         libmimalloc_sys::mi_option_set(4 /* mi_option_arena_eager_commit */, 0);
-        // Purge delay of 10 ms for OS segments.
-        libmimalloc_sys::mi_option_set(15 /* mi_option_purge_delay */, 10);
+        // Immediate purge (0 ms delay) so freed OS segments return promptly.
+        libmimalloc_sys::mi_option_set(15 /* mi_option_purge_delay */, 0);
         // Reduce initial arena reservation to 16 MiB (in KiB) as fallback.
         libmimalloc_sys::mi_option_set(23 /* mi_option_arena_reserve */, 16 * 1024);
         // No extra purge delay multiplier for arenas.
         libmimalloc_sys::mi_option_set(24 /* mi_option_arena_purge_mult */, 1);
+        // Collect thread heaps more frequently (every 1000 generic allocations).
+        libmimalloc_sys::mi_option_set(34 /* mi_option_generic_collect */, 1000);
         // Do not retain full small pages per size class.
         libmimalloc_sys::mi_option_set(36 /* mi_option_page_full_retain */, 0);
+        // Cap abandoned page reclamation per size class (same-thread and cross-thread).
+        libmimalloc_sys::mi_option_set(41 /* mi_option_page_max_reclaim */, 2);
+        libmimalloc_sys::mi_option_set(42 /* mi_option_page_cross_thread_max_reclaim */, 2);
         // Disable Transparent Huge Pages to prevent 2 MiB RSS inflation.
         libmimalloc_sys::mi_option_set(43 /* mi_option_allow_thp */, 0);
         // Minimal purge granularity: 64 KiB.

@@ -208,18 +208,50 @@ pub struct ComboSummary {
 /// later reject. Results are id-ascending for a stable list.
 pub fn list_valid_sub_combos(conn: &Connection, combo_id: ComboId) -> Result<Vec<ComboSummary>> {
     let all = combos::list_combos(conn)?;
+
+    // Build reverse adjacency (`sub_combo_id -> parent combo_ids`) in a single
+    // query, then run one bounded reverse BFS from `combo_id` to find every
+    // combo from which `combo_id` is reachable within `MAX_SUB_COMBO_DEPTH` hops.
+    let mut reverse_edges: std::collections::HashMap<i64, Vec<i64>> =
+        std::collections::HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT combo_id, sub_combo_id FROM combo_targets WHERE sub_combo_id IS NOT NULL",
+            )
+            .map_err(openproxy_db::error::map_db_error)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(openproxy_db::error::map_db_error)?;
+        for row in rows {
+            let (parent_id, sub_id) = row.map_err(openproxy_db::error::map_db_error)?;
+            reverse_edges.entry(sub_id).or_default().push(parent_id);
+        }
+    }
+
+    let mut excluded = std::collections::HashSet::new();
+    excluded.insert(combo_id.0);
+    let mut frontier = vec![combo_id.0];
+    for _ in 0..openproxy_types::combos::MAX_SUB_COMBO_DEPTH {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next_frontier = Vec::new();
+        for node in frontier {
+            if let Some(parents) = reverse_edges.get(&node) {
+                for &parent in parents {
+                    if excluded.insert(parent) {
+                        next_frontier.push(parent);
+                    }
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+
     let mut out = Vec::with_capacity(all.len());
     for c in all {
-        if c.id == combo_id {
-            continue;
-        }
-        // adding `c` closes a cycle iff `combo_id` is already reachable from `c`
-        if combos::combo_in_chain(
-            conn,
-            combo_id,
-            c.id,
-            openproxy_types::combos::MAX_SUB_COMBO_DEPTH,
-        )? {
+        if excluded.contains(&c.id.0) {
             continue;
         }
         out.push(ComboSummary {

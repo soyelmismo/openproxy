@@ -80,8 +80,8 @@ fn test_systemone_gemini_incompatible_rubric_falls_back_without_upstream_call() 
     crate::run_with_big_stack(|| async {
         let harness = public_gemini_combo().await;
         let mut payload = public_gemini_payload();
-        // Valid native SystemOne shorthand, but Gemini requires two options.
-        payload["questions"]["urgency"]["options"] = json!(["normal"]);
+        // Valid native SystemOne shorthand, but Gemini score criteria require at least two options.
+        payload["questions"]["impact"]["options"] = json!(["low"]);
         let (status, response) = harness.client_systemone_call(payload).await;
         assert_eq!(
             status,

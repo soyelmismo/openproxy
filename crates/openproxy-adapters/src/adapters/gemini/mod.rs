@@ -191,17 +191,38 @@ impl ProviderAdapter for GeminiAdapter {
         resolved_target: &openproxy_types::context::ResolvedTarget,
     ) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError> {
         let supports_thinking = gemini_model_supports_thinking(model.as_str());
-        let sig_scope = crate::adapters::thought_signature_cache::scope_for_target(resolved_target);
-        crate::adapters::traits::patch_json_request_body(body, |obj| {
-            if !supports_thinking {
-                if let Some(gen_cfg) = obj
-                    .get_mut("generationConfig")
+        if !supports_thinking {
+            if !body
+                .windows(b"\"thinkingConfig\"".len())
+                .any(|w| w == b"\"thinkingConfig\"")
+            {
+                return Ok(body);
+            }
+            return crate::adapters::traits::patch_json_request_body_if_changed(body, |obj| {
+                obj.get_mut("generationConfig")
                     .and_then(|v| v.as_object_mut())
-                {
-                    gen_cfg.remove("thinkingConfig");
-                }
-            } else if let Some(contents) = obj.get_mut("contents").and_then(|v| v.as_array_mut()) {
+                    .is_some_and(|gen_cfg| gen_cfg.remove("thinkingConfig").is_some())
+            });
+        }
+        if !body
+            .windows(b"thought_signature".len())
+            .any(|w| w == b"thought_signature")
+            && !body
+                .windows(b"functionCall".len())
+                .any(|w| w == b"functionCall")
+            && !body
+                .windows(b"function_call".len())
+                .any(|w| w == b"function_call")
+        {
+            return Ok(body);
+        }
+        let sig_scope = crate::adapters::thought_signature_cache::scope_for_target(resolved_target);
+        crate::adapters::traits::patch_json_request_body_if_changed(body, |obj| {
+            if let Some(contents) = obj.get_mut("contents").and_then(|v| v.as_array_mut()) {
                 inject_gemini_thought_signatures_scoped(contents, &sig_scope);
+                true
+            } else {
+                false
             }
         })
     }

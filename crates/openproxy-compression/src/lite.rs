@@ -557,13 +557,231 @@ fn try_collapse_separator_runs(s: &str) -> Option<String> {
 /// trailing-whitespace and 3+ newline collapsing, repeated 80-char separator
 /// shrinking, multiline JSON minification, duplicate system-prompt removal and
 /// consecutive duplicate message removal.
+#[derive(Default)]
+struct LiteTextFlags {
+    has_unicode: bool,
+    has_ansi: bool,
+    has_ws: bool,
+    has_sep: bool,
+    has_json_hint: bool,
+}
+
+impl LiteTextFlags {
+    #[inline]
+    const fn is_clean(&self) -> bool {
+        !(self.has_unicode || self.has_ansi || self.has_ws || self.has_sep || self.has_json_hint)
+    }
+}
+
+/// Single-pass byte pre-scan detecting whether a message text needs any of the
+/// 5 per-message lite normalizations (zero allocations on already-clean text).
+fn scan_lite_text_flags(s: &str) -> LiteTextFlags {
+    let bytes = s.as_bytes();
+    let mut flags = LiteTextFlags::default();
+    let mut newline_run = 0usize;
+    let mut line_has_trailing_ws = false;
+    let mut sep_prev = 0u8;
+    let mut sep_run = 0usize;
+    let mut has_newline_or_double_space = false;
+    let mut prev_space = false;
+
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        // 1. Invisible unicode / BOM / CR / NUL
+        if !flags.has_unicode
+            && (b == 0
+                || b == b'\r'
+                || (b == 0xE2
+                    && i + 2 < bytes.len()
+                    && bytes[i + 1] == 0x80
+                    && (0x8B..=0x8D).contains(&bytes[i + 2]))
+                || (b == 0xEF
+                    && i + 2 < bytes.len()
+                    && bytes[i + 1] == 0xBB
+                    && bytes[i + 2] == 0xBF))
+        {
+            flags.has_unicode = true;
+        }
+
+        // 2. ANSI ESC
+        if b == 0x1B {
+            flags.has_ansi = true;
+        }
+
+        // 3. Whitespace (3+ newlines or trailing space/tab before newline)
+        if !flags.has_ws {
+            if b == b'\n' {
+                if line_has_trailing_ws || newline_run >= 2 {
+                    flags.has_ws = true;
+                }
+                newline_run += 1;
+            } else {
+                newline_run = 0;
+                line_has_trailing_ws = b == b' ' || b == b'\t';
+            }
+        }
+
+        // 4. Long decorative ASCII separator run (>= 12)
+        if !flags.has_sep {
+            if b == sep_prev && is_separator_byte(b) {
+                sep_run += 1;
+                if sep_run >= 12 {
+                    flags.has_sep = true;
+                }
+            } else {
+                sep_prev = b;
+                sep_run = 1;
+            }
+        }
+
+        // 5. Multiline / double-space JSON hint
+        if !has_newline_or_double_space {
+            if b == b'\n' || (b == b' ' && prev_space) {
+                has_newline_or_double_space = true;
+            }
+            prev_space = b == b' ';
+        }
+
+        i += 1;
+    }
+
+    if line_has_trailing_ws {
+        flags.has_ws = true;
+    }
+    if has_newline_or_double_space {
+        let trimmed = s.trim();
+        flags.has_json_hint = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    }
+
+    flags
+}
+
+fn apply_lite_text_passes_into(msgs: &mut Messages, applied: &mut Vec<&'static str>) {
+    for msg in msgs.iter_mut() {
+        let mut hit_unicode = false;
+        let mut hit_ansi = false;
+        let mut hit_ws = false;
+        let mut hit_sep = false;
+        let mut hit_json = false;
+
+        mutate_message_text(msg, |text| {
+            let flags = scan_lite_text_flags(text);
+            if flags.is_clean() {
+                return None;
+            }
+
+            let mut cur = Cow::Borrowed(text);
+            let mut mutated_early = false;
+
+            if flags.has_unicode
+                && let Some(cleaned) = clean_text_unicode(&cur)
+            {
+                cur = Cow::Owned(cleaned);
+                hit_unicode = true;
+                mutated_early = true;
+            }
+
+            if flags.has_ansi
+                && let Cow::Owned(stripped) = crate::text_search::strip_ansi_csi(&cur)
+            {
+                cur = Cow::Owned(stripped);
+                hit_ansi = true;
+                mutated_early = true;
+            }
+
+            if (flags.has_ws || mutated_early)
+                && let Cow::Owned(normalized) = normalize_message_whitespace(&cur)
+            {
+                cur = Cow::Owned(normalized);
+                hit_ws = true;
+            }
+
+            if (flags.has_sep || mutated_early)
+                && let Some(collapsed) = try_collapse_separator_runs(&cur)
+            {
+                cur = Cow::Owned(collapsed);
+                hit_sep = true;
+            }
+
+            if (flags.has_json_hint || mutated_early)
+                && let Some(minified) = try_compact_json_text(&cur)
+            {
+                cur = Cow::Owned(minified);
+                hit_json = true;
+            }
+
+            match cur {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(s) => Some(s),
+            }
+        });
+
+        for (hit, name) in [
+            (hit_unicode, "lite::clean_unicode"),
+            (hit_ansi, "lite::strip_ansi"),
+            (hit_ws, "lite::collapse_whitespace"),
+            (hit_sep, "lite::collapse_separators"),
+            (hit_json, "lite::compact_json"),
+        ] {
+            if hit {
+                applied.push(name);
+            }
+        }
+    }
+}
+
+fn message_needs_lite_text(msg: &OpenAIMessage) -> bool {
+    match &msg.content {
+        Some(serde_json::Value::String(s)) => !scan_lite_text_flags(s).is_clean(),
+        Some(serde_json::Value::Array(parts)) => parts.iter().any(|part| match part {
+            serde_json::Value::Object(obj) => obj
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| obj.get("content").and_then(serde_json::Value::as_str))
+                .is_some_and(|s| !scan_lite_text_flags(s).is_clean()),
+            serde_json::Value::String(s) => !scan_lite_text_flags(s).is_clean(),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Fast zero-allocation pre-check returning `true` only if `apply_lite` may
+/// modify at least one message. Used to skip BPE tokenization on clean prompts.
+pub(crate) fn needs_any_lite_compression(msgs: &[OpenAIMessage]) -> bool {
+    if msgs.iter().any(message_needs_lite_text)
+        || msgs
+            .windows(2)
+            .any(|w| messages_are_redundant_duplicates(&w[0], &w[1]))
+    {
+        return true;
+    }
+    if msgs.iter().filter(|m| m.role == "system").count() <= 1 {
+        return false;
+    }
+    let mut seen: Vec<(u64, usize)> = Vec::new();
+    for (idx, msg) in msgs.iter().enumerate() {
+        if msg.role != "system" {
+            seen.clear();
+        } else if let Some(h) = system_content_hash(msg) {
+            if seen
+                .iter()
+                .any(|&(ph, i)| ph == h && system_content_eq(&msgs[i], msg))
+            {
+                return true;
+            }
+            seen.push((h, idx));
+        }
+    }
+    false
+}
+
 pub fn apply_lite(msgs: &mut Messages) -> Vec<&'static str> {
     let mut all: Vec<&'static str> = Vec::new();
-    clean_invisible_unicode_into(msgs, &mut all);
-    strip_ansi_escapes_into(msgs, &mut all);
-    collapse_whitespace_into(msgs, &mut all);
-    collapse_ascii_separators_into(msgs, &mut all);
-    compact_json_into(msgs, &mut all);
+    apply_lite_text_passes_into(msgs, &mut all);
     dedup_system_prompt_into(msgs, &mut all);
     remove_redundant_content_into(msgs, &mut all);
     all

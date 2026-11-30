@@ -44,7 +44,7 @@ pub(crate) fn map_usage_row(row: &Row<'_>) -> rusqlite::Result<RecentUsageRow> {
     let client_response: i64 = row.get(27)?;
     let prompt_tokens_estimated: i64 = row.get(28)?;
     let completion_tokens_estimated: i64 = row.get(29)?;
-    let endpoint_kind_str: String = row.get(30)?;
+    let endpoint_kind = row.get_ref(30)?.as_str()?.parse().unwrap_or_default();
     let proxy_url: Option<String> = row.get(31)?;
     let proxy_status: Option<String> = row.get(32)?;
     let is_proxy_rotated: i64 = row.get(33)?;
@@ -70,7 +70,6 @@ pub(crate) fn map_usage_row(row: &Row<'_>) -> rusqlite::Result<RecentUsageRow> {
         completion_tokens_estimated: completion_tokens_estimated != 0,
         is_proxy_rotated: is_proxy_rotated != 0,
     });
-    let endpoint_kind = endpoint_kind_str.parse().unwrap_or_default();
     let cached_tokens = cached_tokens.and_then(|v| u32::try_from(v).ok());
     Ok(RecentUsageRow {
         id: UsageId(id),

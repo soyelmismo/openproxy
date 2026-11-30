@@ -20,6 +20,12 @@ use openproxy_types::OpenAIMessage;
 pub trait TextCompressor {
     /// Compresses `messages` in-place and returns the list of technique identifiers applied.
     fn compress(&self, messages: &mut Vec<OpenAIMessage>) -> Vec<String>;
+
+    /// Fast zero-allocation pre-check returning `false` when `compress` is
+    /// guaranteed to be a no-op, allowing `measure_compression` to skip BPE.
+    fn may_compress(&self, _messages: &[OpenAIMessage]) -> bool {
+        true
+    }
 }
 
 pub struct LiteCompressor;
@@ -29,6 +35,10 @@ impl TextCompressor for LiteCompressor {
             .into_iter()
             .map(std::string::ToString::to_string)
             .collect()
+    }
+
+    fn may_compress(&self, messages: &[OpenAIMessage]) -> bool {
+        lite::needs_any_lite_compression(messages)
     }
 }
 
@@ -76,25 +86,79 @@ impl TextCompressor for CompressionMode {
         };
         compressor.compress(messages)
     }
+
+    fn may_compress(&self, messages: &[OpenAIMessage]) -> bool {
+        match self {
+            CompressionMode::Off => false,
+            CompressionMode::Lite => lite::needs_any_lite_compression(messages),
+            CompressionMode::Rtk | CompressionMode::LiteRtk => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContentIdentity {
+    String {
+        ptr: usize,
+        len: usize,
+    },
+    Array {
+        ptr: usize,
+        len: usize,
+        parts_hash: u64,
+    },
+}
+
+fn hash_array_parts(parts: &[serde_json::Value]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    for part in parts {
+        match part {
+            serde_json::Value::Object(obj) => {
+                1u8.hash(&mut hasher);
+                obj.len().hash(&mut hasher);
+                if let Some(s) = obj.get("text").and_then(serde_json::Value::as_str) {
+                    (s.as_ptr() as usize, s.len()).hash(&mut hasher);
+                } else if let Some(s) = obj.get("content").and_then(serde_json::Value::as_str) {
+                    (s.as_ptr() as usize, s.len()).hash(&mut hasher);
+                }
+            }
+            serde_json::Value::String(s) => {
+                2u8.hash(&mut hasher);
+                (s.as_ptr() as usize, s.len()).hash(&mut hasher);
+            }
+            _ => 3u8.hash(&mut hasher),
+        }
+    }
+    hasher.finish()
 }
 
 #[inline]
-fn string_content_identity(msg: &OpenAIMessage) -> Option<(usize, usize)> {
+fn content_identity(msg: &OpenAIMessage) -> Option<ContentIdentity> {
     match &msg.content {
-        Some(serde_json::Value::String(s)) => Some((s.as_ptr() as usize, s.len())),
+        Some(serde_json::Value::String(s)) => Some(ContentIdentity::String {
+            ptr: s.as_ptr() as usize,
+            len: s.len(),
+        }),
+        Some(serde_json::Value::Array(parts)) => Some(ContentIdentity::Array {
+            ptr: parts.as_ptr() as usize,
+            len: parts.len(),
+            parts_hash: hash_array_parts(parts),
+        }),
         _ => None,
     }
 }
 
 struct PreSnapshot {
-    id: (usize, usize),
+    id: ContentIdentity,
     chars: usize,
     tokens: usize,
 }
 
 fn find_snapshot(
     pre_snapshots: &[Option<PreSnapshot>],
-    id: (usize, usize),
+    id: ContentIdentity,
     cursor: &mut usize,
 ) -> Option<(usize, usize)> {
     if let Some(Some(snap)) = pre_snapshots.get(*cursor)
@@ -127,12 +191,17 @@ pub fn measure_compression<C: TextCompressor>(
     messages: &mut Vec<OpenAIMessage>,
     compressor: &C,
 ) -> CompressionStats {
+    if !compressor.may_compress(messages) {
+        let original_chars = count_content_chars(messages);
+        return CompressionStats::new(original_chars, original_chars, 0, 0, Vec::new());
+    }
+
     let mut pre_snapshots: Vec<Option<PreSnapshot>> = Vec::with_capacity(messages.len());
     let mut original_chars = 0usize;
     let mut original_tokens = 0usize;
 
     for msg in messages.iter() {
-        let id = string_content_identity(msg);
+        let id = content_identity(msg);
         let cow = msg.extract_text_cow();
         let chars = cow.len();
         let tokens =
@@ -157,7 +226,7 @@ pub fn measure_compression<C: TextCompressor>(
     let mut compressed_tokens = 0usize;
     let mut cursor = 0usize;
     for msg in messages.iter() {
-        if let Some(id) = string_content_identity(msg)
+        if let Some(id) = content_identity(msg)
             && let Some((chars, tokens)) = find_snapshot(&pre_snapshots, id, &mut cursor)
         {
             compressed_chars += chars;

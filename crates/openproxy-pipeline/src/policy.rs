@@ -79,6 +79,23 @@ impl EffectiveTargetPolicy {
     ///   client-provided effort (`reasoning_effort`, `reasoningEffort`, `thinking_effort`, or the
     ///   `reasoning` object). A combo chain that passes the client's effort through a parent
     ///   (passthrough) must still be able to pin a final value at the leaf target.
+    ///
+    /// Computes lightweight scalar overrides without cloning `OpenAIRequest`
+    /// (messages, tools, extra). Formatters that support borrowed views apply
+    /// these directly during serialization.
+    pub(crate) fn request_overrides(&self, req: &OpenAIRequest) -> PolicyRequestOverrides<'_> {
+        let client_has_max = req.max_tokens.is_some()
+            || req.extra.contains_key("max_completion_tokens")
+            || req.extra.contains_key("max_tokens");
+        let max_tokens = (!client_has_max)
+            .then_some(self.max_output_tokens)
+            .flatten();
+        PolicyRequestOverrides {
+            max_tokens,
+            thinking_effort: self.thinking_effort.as_deref(),
+        }
+    }
+
     pub fn normalize_request(&self, req: &Arc<OpenAIRequest>) -> Arc<OpenAIRequest> {
         let client_has_max = req.max_tokens.is_some()
             || req.extra.contains_key("max_completion_tokens")
@@ -113,6 +130,21 @@ impl EffectiveTargetPolicy {
         }
 
         Arc::new(patched)
+    }
+}
+
+/// Borrowed scalar overrides produced by [`EffectiveTargetPolicy::request_overrides`]
+/// so hot-path formatters never deep-clone `OpenAIRequest` + `messages` + `tools`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PolicyRequestOverrides<'a> {
+    pub(crate) max_tokens: Option<u32>,
+    pub(crate) thinking_effort: Option<&'a str>,
+}
+
+impl PolicyRequestOverrides<'_> {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.max_tokens.is_none() && self.thinking_effort.is_none()
     }
 }
 

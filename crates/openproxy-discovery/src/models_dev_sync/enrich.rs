@@ -1,222 +1,398 @@
-//! Capability and metadata enrichment from the model_capabilities_sync table.
+//! Capability and metadata enrichment from the `model_capabilities_sync` table.
 
 use super::backfill::backfill_model_id_normalized;
 use crate::error::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
+use std::collections::HashMap;
 
-#[derive(Clone, Copy)]
-enum ScalarColumn {
-    ContextLength,
-    MaxOutputTokens,
+struct SyncCapRow {
+    provider_id: String,
+    context_length: Option<i64>,
+    max_output_tokens: Option<i64>,
+    vision: Option<i64>,
+    tool_call: Option<i64>,
+    reasoning: Option<i64>,
+    structured_output: Option<i64>,
+    modalities_input: Option<String>,
+    modalities_output: Option<String>,
+    family: Option<String>,
 }
 
-impl ScalarColumn {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::ContextLength => "context_length",
-            Self::MaxOutputTokens => "max_output_tokens",
+struct ModelRow {
+    provider_id: String,
+    model_id: String,
+    custom: i64,
+    model_id_normalized: Option<String>,
+    context_length: Option<i64>,
+    max_output_tokens: Option<i64>,
+    capabilities_json: Option<String>,
+    family: Option<String>,
+    input_modalities_json: Option<String>,
+    output_modalities_json: Option<String>,
+    model_type: String,
+    target_format: String,
+}
+
+#[inline]
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[inline]
+fn has_video_modality(row: &SyncCapRow) -> bool {
+    row.modalities_input
+        .as_deref()
+        .is_some_and(|s| contains_ci(s, "\"video\""))
+        || row
+            .modalities_output
+            .as_deref()
+            .is_some_and(|s| contains_ci(s, "\"video\""))
+}
+
+#[inline]
+fn has_any_capability(row: &SyncCapRow) -> bool {
+    row.vision.is_some()
+        || row.tool_call.is_some()
+        || row.reasoning.is_some()
+        || row.structured_output.is_some()
+        || has_video_modality(row)
+}
+
+fn pick_best<'a, F>(rows: &'a [SyncCapRow], provider_id: &str, pred: F) -> Option<&'a SyncCapRow>
+where
+    F: Fn(&SyncCapRow) -> bool,
+{
+    let mut fallback: Option<&'a SyncCapRow> = None;
+    for row in rows {
+        if !pred(row) {
+            continue;
+        }
+        if row.provider_id == provider_id {
+            return Some(row);
+        }
+        if fallback.is_none() {
+            fallback = Some(row);
         }
     }
+    fallback
 }
 
-fn enrich_scalar_column(conn: &Connection, column: ScalarColumn) -> Result<usize> {
-    let col = column.as_str();
-    let sql = format!(
-        "UPDATE models SET {col} = COALESCE(
-        (SELECT s.{col} FROM model_capabilities_sync s
-         WHERE s.model_id_normalized = models.model_id_normalized
-           AND s.{col} IS NOT NULL
-         ORDER BY CASE WHEN s.provider_id = models.provider_id THEN 0 ELSE 1 END
-         LIMIT 1),
-        models.{col}
-     )
-     WHERE models.custom = 0
-       AND models.model_id_normalized IS NOT NULL
-       AND EXISTS (
-         SELECT 1 FROM model_capabilities_sync s
-         WHERE s.model_id_normalized = models.model_id_normalized
-           AND s.{col} IS NOT NULL
-       )"
-    );
-    conn.execute(&sql, [])
-        .map_err(openproxy_db::error::map_db_error)
+/// Apply an RFC 7396 JSON merge patch matching SQLite's `json_patch`.
+fn patch_capabilities_json(base_json: Option<&str>, sync_row: &SyncCapRow) -> Option<String> {
+    let mut map = base_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| match v {
+            serde_json::Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let video = if has_video_modality(sync_row) {
+        Some(1i64)
+    } else {
+        None
+    };
+
+    for (key, val) in [
+        ("vision", sync_row.vision),
+        ("tool_calling", sync_row.tool_call),
+        ("reasoning", sync_row.reasoning),
+        ("structured_output", sync_row.structured_output),
+        ("video", video),
+    ] {
+        match val {
+            Some(v) => {
+                map.insert(key.to_string(), serde_json::Value::from(v));
+            }
+            None => {
+                map.remove(key);
+            }
+        }
+    }
+
+    serde_json::to_string(&serde_json::Value::Object(map)).ok()
 }
 
-fn enrich_capabilities(conn: &Connection) -> Result<usize> {
-    // 'video' is not a dedicated models.dev flag: it is translated from the
-    // synced modality lists (`modalities_input`/`modalities_output`), which
-    // carry strings like ["text","image","video"]. The CASE yields an
-    // integer flag matching the boolean columns the ModelCapabilities
-    // deserializer accepts, or NULL so json_patch leaves the key absent.
-    conn.execute(
-        "UPDATE models SET capabilities_json = (
-        SELECT json_patch(
-            coalesce(models.capabilities_json, '{}'),
-            json_object(
-                'vision',            s.vision,
-                'tool_calling',      s.tool_call,
-                'reasoning',         s.reasoning,
-                'structured_output', s.structured_output,
-                'video',             CASE
-                    WHEN s.modalities_input LIKE '%\"video\"%'
-                      OR s.modalities_output LIKE '%\"video\"%' THEN 1
-                    ELSE NULL
-                END
-            )
+fn infer_enriched_model_type(norm: &str, rows: &[SyncCapRow], current: &str) -> String {
+    let has_embed_mod = rows
+        .iter()
+        .any(|s| s.modalities_output.as_deref() == Some(r#"["embedding"]"#));
+    if contains_ci(norm, "embed") || contains_ci(norm, "bge-") || has_embed_mod {
+        return "embedding".to_string();
+    }
+
+    let has_video_only = rows.iter().any(|s| {
+        s.modalities_output
+            .as_deref()
+            .is_some_and(|o| contains_ci(o, "\"video\"") && !contains_ci(o, "\"text\""))
+    });
+    if has_video_only {
+        return "video".to_string();
+    }
+
+    let has_image_mod = rows
+        .iter()
+        .any(|s| s.modalities_output.as_deref() == Some(r#"["image"]"#));
+    let image_candidate = contains_ci(norm, "dall-e")
+        || contains_ci(norm, "sdxl")
+        || contains_ci(norm, "stable-diffusion")
+        || contains_ci(norm, "midjourney")
+        || has_image_mod;
+    let image_excluded = contains_ci(norm, "gemini")
+        || contains_ci(norm, "gpt-")
+        || contains_ci(norm, "claude")
+        || contains_ci(norm, "diffusiongemma");
+    if image_candidate && !image_excluded {
+        return "image".to_string();
+    }
+
+    let has_audio_only = rows.iter().any(|s| {
+        s.modalities_output.as_deref() == Some(r#"["audio"]"#)
+            && !s
+                .modalities_input
+                .as_deref()
+                .is_some_and(|i| contains_ci(i, "\"text\""))
+    });
+    let audio_candidate = contains_ci(norm, "whisper")
+        || contains_ci(norm, "tts")
+        || contains_ci(norm, "elevenlabs")
+        || contains_ci(norm, "melotts")
+        || has_audio_only;
+    let audio_excluded = contains_ci(norm, "gemini")
+        || contains_ci(norm, "gpt-")
+        || contains_ci(norm, "claude")
+        || contains_ci(norm, "qwen");
+    if audio_candidate && !audio_excluded {
+        return "audio".to_string();
+    }
+
+    let chat_candidate = contains_ci(norm, "gemini")
+        || contains_ci(norm, "gpt-")
+        || contains_ci(norm, "claude")
+        || contains_ci(norm, "qwen")
+        || contains_ci(norm, "llama")
+        || contains_ci(norm, "mistral")
+        || contains_ci(norm, "deepseek")
+        || contains_ci(norm, "gemma");
+    let chat_excluded = contains_ci(norm, "whisper")
+        || contains_ci(norm, "tts")
+        || contains_ci(norm, "dall-e")
+        || contains_ci(norm, "imagen");
+    if chat_candidate && !chat_excluded {
+        return "chat".to_string();
+    }
+
+    current.to_string()
+}
+
+type SyncIndex = (
+    HashMap<String, Vec<SyncCapRow>>,
+    HashMap<(String, String), String>,
+);
+
+fn load_sync_index(conn: &Connection) -> Result<SyncIndex> {
+    let mut by_norm: HashMap<String, Vec<SyncCapRow>> = HashMap::new();
+    let mut routing_by_exact: HashMap<(String, String), String> = HashMap::new();
+
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT provider_id, model_id, model_id_normalized,                     context_length, max_output_tokens,                     vision, tool_call, reasoning, structured_output,                     modalities_input, modalities_output, family, routing_format              FROM model_capabilities_sync",
         )
-        FROM model_capabilities_sync s
-        WHERE s.model_id_normalized = models.model_id_normalized
-          AND (s.vision IS NOT NULL OR s.tool_call IS NOT NULL
-               OR s.reasoning IS NOT NULL OR s.structured_output IS NOT NULL
-               OR s.modalities_input LIKE '%\"video\"%'
-               OR s.modalities_output LIKE '%\"video\"%')
-        ORDER BY CASE WHEN s.provider_id = models.provider_id THEN 0 ELSE 1 END
-        LIMIT 1
-     )
-     WHERE models.custom = 0
-       AND models.model_id_normalized IS NOT NULL
-       AND EXISTS (
-         SELECT 1 FROM model_capabilities_sync s
-         WHERE s.model_id_normalized = models.model_id_normalized
-           AND (s.vision IS NOT NULL OR s.tool_call IS NOT NULL
-                OR s.reasoning IS NOT NULL OR s.structured_output IS NOT NULL
-                OR s.modalities_input LIKE '%\"video\"%'
-                OR s.modalities_output LIKE '%\"video\"%')
-       )",
-        [],
-    )
-    .map_err(openproxy_db::error::map_db_error)
+        .map_err(openproxy_db::error::map_db_error)?;
+
+    let mut rows = stmt.query([]).map_err(openproxy_db::error::map_db_error)?;
+    while let Some(row) = rows.next().map_err(openproxy_db::error::map_db_error)? {
+        let provider_id: String = row.get(0).map_err(openproxy_db::error::map_db_error)?;
+        let model_id: String = row.get(1).map_err(openproxy_db::error::map_db_error)?;
+        let norm: Option<String> = row.get(2).map_err(openproxy_db::error::map_db_error)?;
+        let routing_format: Option<String> =
+            row.get(12).map_err(openproxy_db::error::map_db_error)?;
+
+        if matches!(provider_id.as_str(), "opencode-zen" | "opencode-go")
+            && let Some(rf) = routing_format
+        {
+            routing_by_exact
+                .entry((provider_id.clone(), model_id))
+                .or_insert(rf);
+        }
+
+        if let Some(norm_key) = norm {
+            let cap = SyncCapRow {
+                provider_id,
+                context_length: row.get(3).map_err(openproxy_db::error::map_db_error)?,
+                max_output_tokens: row.get(4).map_err(openproxy_db::error::map_db_error)?,
+                vision: row.get(5).map_err(openproxy_db::error::map_db_error)?,
+                tool_call: row.get(6).map_err(openproxy_db::error::map_db_error)?,
+                reasoning: row.get(7).map_err(openproxy_db::error::map_db_error)?,
+                structured_output: row.get(8).map_err(openproxy_db::error::map_db_error)?,
+                modalities_input: row.get(9).map_err(openproxy_db::error::map_db_error)?,
+                modalities_output: row.get(10).map_err(openproxy_db::error::map_db_error)?,
+                family: row.get(11).map_err(openproxy_db::error::map_db_error)?,
+            };
+            by_norm.entry(norm_key).or_default().push(cap);
+        }
+    }
+
+    Ok((by_norm, routing_by_exact))
 }
 
-fn enrich_metadata(conn: &Connection) -> Result<usize> {
-    conn.execute(
-        "UPDATE models SET
-            family = COALESCE(
-                (SELECT s.family FROM model_capabilities_sync s
-                 WHERE s.model_id_normalized = models.model_id_normalized
-                   AND s.family IS NOT NULL
-                 ORDER BY CASE WHEN s.provider_id = models.provider_id THEN 0 ELSE 1 END
-                 LIMIT 1),
-                models.family
-            ),
-            input_modalities_json = COALESCE(
-                (SELECT s.modalities_input FROM model_capabilities_sync s
-                 WHERE s.model_id_normalized = models.model_id_normalized
-                   AND s.modalities_input IS NOT NULL
-                 ORDER BY CASE WHEN s.provider_id = models.provider_id THEN 0 ELSE 1 END
-                 LIMIT 1),
-                models.input_modalities_json
-            ),
-            output_modalities_json = CASE
-                WHEN models.model_id_normalized LIKE '%embed%' OR models.model_id_normalized LIKE '%bge-%'
-                    THEN '[\"embedding\"]'
-                ELSE COALESCE(
-                    (SELECT s.modalities_output FROM model_capabilities_sync s
-                     WHERE s.model_id_normalized = models.model_id_normalized
-                       AND s.modalities_output IS NOT NULL
-                     ORDER BY CASE WHEN s.provider_id = models.provider_id THEN 0 ELSE 1 END
-                     LIMIT 1),
-                    models.output_modalities_json
-                )
-            END,
-            model_type = CASE
-                WHEN (models.model_id_normalized LIKE '%embed%'
-                  OR models.model_id_normalized LIKE '%bge-%'
-                  OR EXISTS (
-                    SELECT 1 FROM model_capabilities_sync s
-                    WHERE s.model_id_normalized = models.model_id_normalized
-                      AND s.modalities_output = '[\"embedding\"]'
-                  )) THEN 'embedding'
-                WHEN EXISTS (
-                    SELECT 1 FROM model_capabilities_sync s
-                    WHERE s.model_id_normalized = models.model_id_normalized
-                      AND s.modalities_output LIKE '%\"video\"%'
-                      AND s.modalities_output NOT LIKE '%\"text\"%'
-                  ) THEN 'video'
-                WHEN (models.model_id_normalized LIKE '%dall-e%'
-                  OR models.model_id_normalized LIKE '%sdxl%'
-                  OR models.model_id_normalized LIKE '%stable-diffusion%'
-                  OR models.model_id_normalized LIKE '%midjourney%'
-                  OR EXISTS (
-                    SELECT 1 FROM model_capabilities_sync s
-                    WHERE s.model_id_normalized = models.model_id_normalized
-                      AND s.modalities_output = '[\"image\"]'
-                  ))
-                  AND NOT (models.model_id_normalized LIKE '%gemini%'
-                           OR models.model_id_normalized LIKE '%gpt-%'
-                           OR models.model_id_normalized LIKE '%claude%'
-                           OR models.model_id_normalized LIKE '%diffusiongemma%')
-                  THEN 'image'
-                WHEN (models.model_id_normalized LIKE '%whisper%'
-                  OR models.model_id_normalized LIKE '%tts%'
-                  OR models.model_id_normalized LIKE '%elevenlabs%'
-                  OR models.model_id_normalized LIKE '%melotts%'
-                  OR EXISTS (
-                    SELECT 1 FROM model_capabilities_sync s
-                    WHERE s.model_id_normalized = models.model_id_normalized
-                      AND s.modalities_output = '[\"audio\"]'
-                      AND s.modalities_input NOT LIKE '%\"text\"%'
-                  ))
-                  AND NOT (models.model_id_normalized LIKE '%gemini%'
-                           OR models.model_id_normalized LIKE '%gpt-%'
-                           OR models.model_id_normalized LIKE '%claude%'
-                           OR models.model_id_normalized LIKE '%qwen%')
-                  THEN 'audio'
-                WHEN (models.model_id_normalized LIKE '%gemini%'
-                  OR models.model_id_normalized LIKE '%gpt-%'
-                  OR models.model_id_normalized LIKE '%claude%'
-                  OR models.model_id_normalized LIKE '%qwen%'
-                  OR models.model_id_normalized LIKE '%llama%'
-                  OR models.model_id_normalized LIKE '%mistral%'
-                  OR models.model_id_normalized LIKE '%deepseek%'
-                  OR models.model_id_normalized LIKE '%gemma%')
-                  AND NOT (models.model_id_normalized LIKE '%whisper%'
-                           OR models.model_id_normalized LIKE '%tts%'
-                           OR models.model_id_normalized LIKE '%dall-e%'
-                           OR models.model_id_normalized LIKE '%imagen%')
-                  THEN 'chat'
-                ELSE models.model_type
-            END
-         WHERE models.custom = 0
-           AND models.model_id_normalized IS NOT NULL
-           AND EXISTS (
-             SELECT 1 FROM model_capabilities_sync s
-             WHERE s.model_id_normalized = models.model_id_normalized
-           )",
-        [],
-    )
-    .map_err(openproxy_db::error::map_db_error)
+fn load_candidate_models(conn: &Connection) -> Result<Vec<ModelRow>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT provider_id, model_id, custom, model_id_normalized,                     context_length, max_output_tokens, capabilities_json,                     family, input_modalities_json, output_modalities_json,                     model_type, target_format              FROM models              WHERE (custom = 0 AND model_id_normalized IS NOT NULL)                 OR provider_id IN ('opencode-zen', 'opencode-go')",
+        )
+        .map_err(openproxy_db::error::map_db_error)?;
+
+    let mut rows = stmt.query([]).map_err(openproxy_db::error::map_db_error)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(openproxy_db::error::map_db_error)? {
+        out.push(ModelRow {
+            provider_id: row.get(0).map_err(openproxy_db::error::map_db_error)?,
+            model_id: row.get(1).map_err(openproxy_db::error::map_db_error)?,
+            custom: row.get(2).map_err(openproxy_db::error::map_db_error)?,
+            model_id_normalized: row.get(3).map_err(openproxy_db::error::map_db_error)?,
+            context_length: row.get(4).map_err(openproxy_db::error::map_db_error)?,
+            max_output_tokens: row.get(5).map_err(openproxy_db::error::map_db_error)?,
+            capabilities_json: row.get(6).map_err(openproxy_db::error::map_db_error)?,
+            family: row.get(7).map_err(openproxy_db::error::map_db_error)?,
+            input_modalities_json: row.get(8).map_err(openproxy_db::error::map_db_error)?,
+            output_modalities_json: row.get(9).map_err(openproxy_db::error::map_db_error)?,
+            model_type: row.get(10).map_err(openproxy_db::error::map_db_error)?,
+            target_format: row.get(11).map_err(openproxy_db::error::map_db_error)?,
+        });
+    }
+    Ok(out)
 }
 
-fn enrich_routing_format(conn: &Connection) -> Result<usize> {
-    conn.execute(
-        "UPDATE models SET target_format = (
-            SELECT s.routing_format FROM model_capabilities_sync s
-            WHERE s.provider_id = models.provider_id
-              AND s.model_id = models.model_id
-              AND s.routing_format IS NOT NULL
-            LIMIT 1
-         )
-         WHERE models.provider_id IN ('opencode-zen', 'opencode-go')
-           AND EXISTS (
-             SELECT 1 FROM model_capabilities_sync s
-             WHERE s.provider_id = models.provider_id
-               AND s.model_id = models.model_id
-               AND s.routing_format IS NOT NULL
-           )",
-        [],
-    )
-    .map_err(openproxy_db::error::map_db_error)
+const ENRICH_UPDATE_SQL: &str = "UPDATE models SET     context_length = ?1,     max_output_tokens = ?2,     capabilities_json = ?3,     family = ?4,     input_modalities_json = ?5,     output_modalities_json = ?6,     model_type = ?7,     target_format = ?8  WHERE provider_id = ?9 AND model_id = ?10    AND (context_length IS NOT ?1         OR max_output_tokens IS NOT ?2         OR capabilities_json IS NOT ?3         OR family IS NOT ?4         OR input_modalities_json IS NOT ?5         OR output_modalities_json IS NOT ?6         OR model_type IS NOT ?7         OR target_format IS NOT ?8)";
+
+fn run_enrich_inner(conn: &Connection) -> Result<usize> {
+    let (by_norm, routing_by_exact) = load_sync_index(conn)?;
+    if by_norm.is_empty() && routing_by_exact.is_empty() {
+        return Ok(0);
+    }
+
+    let models = load_candidate_models(conn)?;
+    if models.is_empty() {
+        return Ok(0);
+    }
+
+    let mut update_stmt = conn
+        .prepare_cached(ENRICH_UPDATE_SQL)
+        .map_err(openproxy_db::error::map_db_error)?;
+    let mut touched = 0usize;
+
+    for m in &models {
+        let mut new_ctx = m.context_length;
+        let mut new_max_out = m.max_output_tokens;
+        let mut new_caps = m.capabilities_json.clone();
+        let mut new_family = m.family.clone();
+        let mut new_in_mods = m.input_modalities_json.clone();
+        let mut new_out_mods = m.output_modalities_json.clone();
+        let mut new_model_type = m.model_type.clone();
+        let mut new_target_format = m.target_format.clone();
+
+        if m.custom == 0
+            && let Some(norm) = m.model_id_normalized.as_deref()
+            && let Some(sync_rows) = by_norm.get(norm)
+        {
+            if let Some(best) = pick_best(sync_rows, &m.provider_id, |s| s.context_length.is_some())
+            {
+                new_ctx = best.context_length;
+            }
+            if let Some(best) =
+                pick_best(sync_rows, &m.provider_id, |s| s.max_output_tokens.is_some())
+            {
+                new_max_out = best.max_output_tokens;
+            }
+            if let Some(best) = pick_best(sync_rows, &m.provider_id, has_any_capability)
+                && let Some(patched) = patch_capabilities_json(m.capabilities_json.as_deref(), best)
+            {
+                new_caps = Some(patched);
+            }
+            if let Some(best) = pick_best(sync_rows, &m.provider_id, |s| s.family.is_some()) {
+                new_family = best.family.clone();
+            }
+            if let Some(best) =
+                pick_best(sync_rows, &m.provider_id, |s| s.modalities_input.is_some())
+            {
+                new_in_mods = best.modalities_input.clone();
+            }
+            if contains_ci(norm, "embed") || contains_ci(norm, "bge-") {
+                new_out_mods = Some(r#"["embedding"]"#.to_string());
+            } else if let Some(best) =
+                pick_best(sync_rows, &m.provider_id, |s| s.modalities_output.is_some())
+            {
+                new_out_mods = best.modalities_output.clone();
+            }
+            new_model_type = infer_enriched_model_type(norm, sync_rows, &m.model_type);
+        }
+
+        if matches!(m.provider_id.as_str(), "opencode-zen" | "opencode-go")
+            && let Some(rf) = routing_by_exact.get(&(m.provider_id.clone(), m.model_id.clone()))
+        {
+            new_target_format = rf.clone();
+        }
+
+        let changed = new_ctx != m.context_length
+            || new_max_out != m.max_output_tokens
+            || new_caps != m.capabilities_json
+            || new_family != m.family
+            || new_in_mods != m.input_modalities_json
+            || new_out_mods != m.output_modalities_json
+            || new_model_type != m.model_type
+            || new_target_format != m.target_format;
+
+        if changed {
+            touched += update_stmt
+                .execute(params![
+                    new_ctx,
+                    new_max_out,
+                    new_caps,
+                    new_family,
+                    new_in_mods,
+                    new_out_mods,
+                    new_model_type,
+                    new_target_format,
+                    &m.provider_id,
+                    &m.model_id,
+                ])
+                .map_err(openproxy_db::error::map_db_error)?;
+        }
+    }
+
+    Ok(touched)
 }
 
 /// After a sync, refresh `models.context_length`, `max_output_tokens`,
-/// `capabilities_json`, and routing formats from the `model_capabilities_sync` table.
+/// `capabilities_json`, metadata, and routing formats from `model_capabilities_sync`
+/// in a single transaction with one sequential preload instead of correlated subqueries.
 pub fn enrich_models_from_sync(conn: &Connection) -> Result<usize> {
     backfill_model_id_normalized(conn)?;
-    let ctx = enrich_scalar_column(conn, ScalarColumn::ContextLength)?;
-    let tok = enrich_scalar_column(conn, ScalarColumn::MaxOutputTokens)?;
-    let cap = enrich_capabilities(conn)?;
-    let meta = enrich_metadata(conn)?;
-    let routing = enrich_routing_format(conn)?;
-    Ok(ctx + tok + cap + meta + routing)
+    let is_in_tx = !conn.is_autocommit();
+    if !is_in_tx {
+        conn.execute("BEGIN", ())
+            .map_err(openproxy_db::error::map_db_error)?;
+    }
+
+    match run_enrich_inner(conn) {
+        Ok(touched) => {
+            if !is_in_tx {
+                conn.execute("COMMIT", ())
+                    .map_err(openproxy_db::error::map_db_error)?;
+            }
+            Ok(touched)
+        }
+        Err(e) => {
+            if !is_in_tx {
+                let _ = conn.execute("ROLLBACK", ());
+            }
+            Err(e)
+        }
+    }
 }

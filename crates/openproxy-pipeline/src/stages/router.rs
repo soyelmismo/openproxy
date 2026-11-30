@@ -7,15 +7,98 @@ use openproxy_types::error::CoreError;
 #[derive(Clone, Copy)]
 pub struct RouterStage;
 
-async fn resolve_initial_targets(
+async fn route_and_resolve_single_blocking(
     ctx: &PipelineContext,
-    combo: &openproxy_types::combos::Combo,
-) -> Result<Vec<ComboTarget>, CoreError> {
-    let targets = ctx
+) -> Result<
+    (
+        openproxy_types::combos::Combo,
+        Vec<crate::context::ResolvedTarget>,
+    ),
+    CoreError,
+> {
+    let combo_override = ctx.req.combo_override.clone();
+    let combo_id = ctx.req.combo_id;
+    let targets_override = ctx.req.targets_override.clone();
+    let attempt = ctx.attempt;
+    let rr_counters = std::sync::Arc::clone(&ctx.pipeline.rr_counters);
+    let selection_registry = std::sync::Arc::clone(&ctx.pipeline.selection_registry);
+    let circuit_breaker = ctx.pipeline.circuit_breaker.clone();
+    let master_key = std::sync::Arc::clone(&ctx.pipeline.config.master_key);
+    let oauth_registry = ctx
         .pipeline
-        .resolve_targets(combo, ctx.req.targets_override.as_deref())
-        .await?;
-    ctx.pipeline.flatten_targets(&combo.id, targets).await
+        .config
+        .oauth_provider_registry
+        .as_ref()
+        .map(std::sync::Arc::clone);
+    let defaults = crate::execution::CooldownConfigDefaults {
+        cooldown_secs: ctx.pipeline.config.cooldown_secs,
+        cooldown_max_secs: ctx.pipeline.config.cooldown_max_secs,
+        cooldown_factor: ctx.pipeline.config.cooldown_factor,
+    };
+
+    ctx.pipeline
+        .async_repo()
+        .run(move |repo| {
+            let combo = match combo_override {
+                Some(c) => c,
+                None => repo
+                    .load_combo(combo_id)?
+                    .ok_or(CoreError::ComboNotFound(combo_id.0))?,
+            };
+            let targets = crate::execution::resolve_targets_blocking(
+                repo,
+                &combo,
+                targets_override.clone(),
+                &rr_counters,
+                &selection_registry,
+            )?;
+            let flat_targets = if targets.iter().any(|t| t.sub_combo_id.is_some()) {
+                crate::execution::flatten_sub_combos(repo, combo.id, targets)?
+            } else {
+                targets
+            };
+            let mut eligible =
+                partition_healthy_targets(&circuit_breaker, flat_targets, combo.id.0);
+
+            if eligible.is_empty()
+                && attempt == 1
+                && crate::execution::do_auto_populate(repo, combo.id, &combo.name)? > 0
+            {
+                let repop_targets = crate::execution::resolve_targets_blocking(
+                    repo,
+                    &combo,
+                    targets_override,
+                    &rr_counters,
+                    &selection_registry,
+                )?;
+                let repop_flat = if repop_targets.iter().any(|t| t.sub_combo_id.is_some()) {
+                    crate::execution::flatten_sub_combos(repo, combo.id, repop_targets)?
+                } else {
+                    repop_targets
+                };
+                eligible = repop_flat
+                    .into_iter()
+                    .filter(|t| circuit_breaker.is_target_healthy(t))
+                    .collect();
+            }
+
+            if eligible.is_empty() {
+                return Err(CoreError::NoHealthyTargets(combo.id.0));
+            }
+
+            let resolved = crate::execution::resolve_combo_targets_full_blocking(
+                repo,
+                eligible,
+                master_key.as_ref(),
+                oauth_registry.as_deref(),
+                defaults,
+            );
+            if resolved.is_empty() {
+                return Err(CoreError::NoHealthyTargets(combo.id.0));
+            }
+            Ok((combo, resolved))
+        })
+        .await
 }
 
 fn partition_healthy_targets(
@@ -51,49 +134,14 @@ fn partition_healthy_targets(
     combined
 }
 
-async fn try_repopulate_targets(
-    ctx: &PipelineContext,
-    combo: &openproxy_types::combos::Combo,
-) -> Result<Vec<ComboTarget>, CoreError> {
-    if ctx.attempt != 1 || ctx.pipeline.auto_populate_if_empty(combo).await? == 0 {
-        return Ok(Vec::new());
-    }
-    let targets = ctx
-        .pipeline
-        .resolve_targets(combo, ctx.req.targets_override.as_deref())
-        .await?;
-    let flat_targets = ctx.pipeline.flatten_targets(&combo.id, targets).await?;
-    Ok(flat_targets
-        .into_iter()
-        .filter(|t| ctx.pipeline.circuit_breaker.is_target_healthy(t))
-        .collect())
-}
-
 impl PipelineStage for RouterStage {
     async fn execute(
         &self,
         ctx: &mut PipelineContext,
         next: crate::stage::PipelineNext<'_>,
     ) -> Result<PipelineResult, CoreError> {
-        let combo = ctx.pipeline.load_combo(&ctx.req).await?;
+        let (combo, mut resolved) = route_and_resolve_single_blocking(ctx).await?;
         ctx.combo = Some(combo.clone());
-
-        let flat_targets = resolve_initial_targets(ctx, &combo).await?;
-        let mut eligible =
-            partition_healthy_targets(&ctx.pipeline.circuit_breaker, flat_targets, combo.id.0);
-
-        if eligible.is_empty() {
-            eligible = try_repopulate_targets(ctx, &combo).await?;
-        }
-
-        if eligible.is_empty() {
-            return Err(CoreError::NoHealthyTargets(combo.id.0));
-        }
-
-        let mut resolved = ctx.pipeline.resolve_combo_targets_full(eligible).await;
-        if resolved.is_empty() {
-            return Err(CoreError::NoHealthyTargets(combo.id.0));
-        }
 
         // Modality gate: a combo advertises the union of its leaves'
         // capabilities, so a media request must not be routed to a text-only
@@ -126,8 +174,7 @@ impl PipelineStage for RouterStage {
         if is_decision_mode {
             let should_reset =
                 crate::session_affinity::SessionAffinityRegistry::should_reset(&ctx.req);
-            session_hash =
-                crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&ctx.req);
+            session_hash = ctx.session_hash();
 
             let mut current_pinned_id = None;
             if !should_reset && let Some(hash) = session_hash {

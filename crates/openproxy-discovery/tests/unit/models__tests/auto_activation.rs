@@ -39,7 +39,7 @@ fn apply_auto_activation_does_not_affect_old_re_upserted_model() {
         Duration::from_hours(1),
     )
     .expect("refresh");
-    assert_eq!(n2.touched, 1);
+    assert_eq!(n2.touched, 0, "unchanged re-upsert must not rewrite row");
     let m = list_all(&conn).unwrap().pop().unwrap();
     assert_eq!(m.discovered_at, pre_discovered);
     assert_eq!(

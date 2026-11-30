@@ -310,8 +310,7 @@ pub(super) async fn run_target_with_retries(
             && let Some(ceiling_ms) = ctx.ttft_ceiling_ms
             && *ms < ceiling_ms
         {
-            let session_hash =
-                crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&ctx.req);
+            let session_hash = ctx.session_hash();
             ctx.pipeline.latency_budget.note_censored(
                 target.target.provider_id.as_str(),
                 target.model.row_id,

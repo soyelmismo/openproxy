@@ -214,7 +214,7 @@ pub fn summary(conn: &Connection, f: &UsageFilter) -> Result<UsageSummary> {
             w.sql
         );
         (summary.reference_cost_rows, summary.reference_cost_usd) = conn
-            .prepare_cached(&sql)
+            .prepare(&sql)
             .and_then(|mut stmt| {
                 stmt.query_row(params_from_iter(&w.params), |row| {
                     Ok((as_u64(row.get(0)?, "reference_cost_rows")?, row.get(1)?))
@@ -480,7 +480,8 @@ pub struct ByComboRow {
 /// "the combo retried and recovered" from "the combo never covered it".
 pub fn by_combo(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByComboRow>> {
     let w = BuiltWhere::from_filter(f);
-    let where_clause = w.and_clause("request_id IS NOT NULL");
+    let where_clause =
+        w.and_clause("request_id IS NOT NULL AND combo_id IS NOT NULL AND combo_id > 0");
     let sql = format!(
         "WITH req AS ( \
              SELECT request_id, combo_id, \
@@ -502,7 +503,6 @@ pub fn by_combo(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByComboRow>> {
                 AVG(CASE WHEN r.ok = 0 THEN r.waited_ms END) AS avg_error_ms \
          FROM req r \
          LEFT JOIN combos c ON c.id = r.combo_id \
-         WHERE r.combo_id IS NOT NULL AND r.combo_id > 0 \
          GROUP BY r.combo_id, c.name \
          ORDER BY requests DESC, r.combo_id ASC"
     );

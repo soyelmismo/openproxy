@@ -33,20 +33,7 @@ pub(crate) fn estimate_single_message_tokens_with_text(
     family: ModelFamily,
 ) -> u32 {
     let mut total: u32 = 0;
-    let has_tool_args = msg.tool_calls.as_ref().is_some_and(|calls| {
-        calls.iter().any(|tc| {
-            tc.get("function")
-                .and_then(|f| f.get("arguments"))
-                .and_then(serde_json::Value::as_str)
-                .is_some()
-        })
-    });
-    if has_tool_args {
-        let text = message_content_to_text(msg);
-        if !text.is_empty() {
-            total = total.saturating_add(tokenizer::count_tokens_for_family(family, &text));
-        }
-    } else if !extracted_text.is_empty() {
+    if !extracted_text.is_empty() {
         total = total.saturating_add(tokenizer::count_tokens_for_family(family, extracted_text));
     }
     if let Some(name) = &msg.name {
@@ -70,6 +57,13 @@ pub(crate) fn estimate_single_message_tokens_with_text(
                 .and_then(serde_json::Value::as_str)
             {
                 total = total.saturating_add(tokenizer::count_tokens_for_family(family, name));
+            }
+            if let Some(args) = call
+                .pointer("/function/arguments")
+                .and_then(serde_json::Value::as_str)
+                && !args.is_empty()
+            {
+                total = total.saturating_add(tokenizer::count_tokens_for_family(family, args));
             }
         }
     }

@@ -3,7 +3,6 @@
 //! the manual UI endpoint.
 
 use crate::AppConfig;
-use crate::accounts;
 use crate::ids::AccountId;
 use crate::oauth::OAuthProviderRegistry;
 use crate::quota::AccountQuota;
@@ -133,25 +132,23 @@ fn get_supported_providers(adapters: &Arc<RwLock<Arc<Vec<ProviderAdapterEnum>>>>
 
 async fn fetch_accounts_to_sync(
     db_pool: &Arc<DbPool>,
-    master_key: &Arc<MasterKey>,
     supported_providers: Vec<String>,
 ) -> Vec<AccountId> {
     let db_pool = Arc::clone(db_pool);
-    let master_key = Arc::clone(master_key);
     tokio::task::spawn_blocking(move || {
         let conn = db_pool.reader();
         let mut target_accounts = Vec::new();
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT id FROM accounts              WHERE provider_id = ?1                AND (health_status != 'unhealthy'                     OR provider_id IN ('claude-code', 'claude', 'antigravity'))",
+        ) else {
+            return target_accounts;
+        };
         for provider_str in &supported_providers {
-            let pid = crate::ids::ProviderId::new(provider_str.as_str());
-            if let Ok(accs) = accounts::list(&conn, Some(&pid), &master_key) {
-                for acc in accs {
-                    let is_local_cli = matches!(
-                        acc.provider_id.as_str(),
-                        "claude-code" | "claude" | "antigravity"
-                    );
-                    if acc.health_status != accounts::HealthStatus::Unhealthy || is_local_cli {
-                        target_accounts.push(acc.id);
-                    }
+            if let Ok(rows) = stmt.query_map(rusqlite::params![provider_str.as_str()], |r| {
+                r.get::<_, i64>(0)
+            }) {
+                for id in rows.flatten() {
+                    target_accounts.push(AccountId(id));
                 }
             }
         }
@@ -192,8 +189,7 @@ async fn run_quota_sync_cycle(
         return;
     }
 
-    let accounts_to_sync =
-        fetch_accounts_to_sync(db_pool, master_key, supported_providers.clone()).await;
+    let accounts_to_sync = fetch_accounts_to_sync(db_pool, supported_providers.clone()).await;
 
     let delay_ms = config.quota_sync.delay_between_accounts_ms;
     let supported_refs: Vec<&str> = supported_providers

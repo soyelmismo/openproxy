@@ -54,6 +54,27 @@ pub(super) fn install_cache_hooks(
     }
 }
 
+/// Tune SQLite's per-connection lookaside allocator before any SQL executes.
+///
+/// Must be called on a freshly opened connection (before any statement or
+/// PRAGMA runs), otherwise SQLite returns `SQLITE_BUSY` if lookaside slots
+/// are in use. Passing `(0, 0)` disables lookaside completely (probe);
+/// `(128, 64)` caps reader lookaside at 8 KiB instead of SQLite's ~150 KiB default.
+fn configure_lookaside(conn: &Connection, slot_size: std::ffi::c_int, slot_count: std::ffi::c_int) {
+    // SAFETY: `conn.handle()` returns the valid `sqlite3*` owned by `conn`.
+    // `SQLITE_DBCONFIG_LOOKASIDE` takes `(void* buf, int sz, int cnt)`; passing
+    // NULL lets SQLite manage the buffer (or disable lookaside when 0).
+    unsafe {
+        let _ = rusqlite::ffi::sqlite3_db_config(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_DBCONFIG_LOOKASIDE,
+            std::ptr::null_mut::<std::ffi::c_void>(),
+            slot_size,
+            slot_count,
+        );
+    }
+}
+
 pub(super) fn open_and_configure_reader(
     path: &Path,
     flags: OpenFlags,
@@ -64,6 +85,7 @@ pub(super) fn open_and_configure_reader(
     let reader = Connection::open_with_flags(path, flags).map_err(
         crate::error::map_db_error_ctx(format!("{verb} reader {idx} for {}", path.display())),
     )?;
+    configure_lookaside(&reader, 128, 64);
     configure_connection(&reader, false, synchronous)?;
     Ok(reader)
 }
@@ -74,7 +96,11 @@ pub(super) fn open_and_configure_probe(
     synchronous: SqliteSynchronous,
     verb: &str,
 ) -> Result<Connection> {
-    let probe = open_and_configure_reader(path, flags, usize::MAX, synchronous, verb)?;
+    let probe = Connection::open_with_flags(path, flags).map_err(
+        crate::error::map_db_error_ctx(format!("{verb} probe for {}", path.display())),
+    )?;
+    configure_lookaside(&probe, 0, 0);
+    configure_connection(&probe, false, synchronous)?;
     probe
         .execute_batch("PRAGMA cache_size = -16;")
         .map_err(crate::error::map_db_error)?;

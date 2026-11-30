@@ -162,7 +162,7 @@ impl DbPool {
         let readers = if reader_count == 0 {
             std::thread::available_parallelism()
                 .map_or(2, std::num::NonZeroUsize::get)
-                .clamp(2, 8)
+                .clamp(2, 4)
         } else {
             reader_count
         };

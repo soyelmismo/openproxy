@@ -494,7 +494,6 @@ fn test_usage_prefers_official_input_total_including_zero() {
     assert!(matches!(overflow, Err(CoreError::Parse(_))));
 }
 
-
 #[test]
 fn test_prepare_system_one_single_choice_pads_sentinel_and_restores() {
     let adapter = GeminiAdapter::new();
@@ -539,6 +538,12 @@ fn test_prepare_system_one_single_choice_pads_sentinel_and_restores() {
             }
         }))
         .expect("translate");
-    prepared.response_context.restore(&mut resp).expect("restore");
-    assert_eq!(resp.answers["which_skill"].choice.as_deref(), Some("__none__"));
+    prepared
+        .response_context
+        .restore(&mut resp)
+        .expect("restore");
+    assert_eq!(
+        resp.answers["which_skill"].choice.as_deref(),
+        Some("__none__")
+    );
 }

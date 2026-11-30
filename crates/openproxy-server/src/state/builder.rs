@@ -5,7 +5,7 @@ use super::background::{
     spawn_rate_limiter_cleanup, start_discovery_scheduler,
 };
 use super::init::{BootOverrides, init_database, run_database_maintenance};
-use super::{AppState, AppStateInner, BackfillStatus, VacuumStatus};
+use super::{AppState, AppStateInner, BackfillStatus, PiiRuntimeState, VacuumStatus};
 use openproxy_adapters::adapters;
 use openproxy_adapters::upstream::UpstreamClient;
 use openproxy_core::{AppConfig, discovery_scheduler, oauth, usage};
@@ -38,11 +38,15 @@ impl AppState {
         let models_refreshed_tx = openproxy_core::models::init_models_refreshed_broadcast();
         openproxy_core::notifications::init_broadcast();
 
+        let record_bodies_and_headers = Arc::new(AtomicBool::new(false));
+        let recording_dirty = Arc::new(AtomicBool::new(false));
         let recording_ttl_secs_cell = Arc::new(RwLock::new(args.recording_ttl_secs));
         let idle_chunk_retryable_cell = Arc::new(AtomicBool::new(args.idle_chunk_retryable));
         let compression_mode_cell = Arc::new(RwLock::new(args.compression_mode));
         let quota_protection_cell = Arc::new(RwLock::new(args.config.quota_protection.clone()));
-        let pii_config_cell = Arc::new(RwLock::new(args.config.pii.clone()));
+        let pii_state_cell = Arc::new(RwLock::new(PiiRuntimeState::from_config(
+            args.config.pii.clone(),
+        )));
         let modality_routing_cell = Arc::new(RwLock::new(args.config.modality_routing));
         let error_masking_cell = Arc::new(RwLock::new(args.config.error_masking));
         let notifications_enabled_cell = Arc::new(AtomicBool::new(args.notifications_enabled));
@@ -60,6 +64,8 @@ impl AppState {
                 db_pool: Arc::clone(&args.db_pool),
                 config: args.config.clone(),
                 recording_ttl_secs_cell: Arc::clone(&recording_ttl_secs_cell),
+                record_bodies_and_headers: Arc::clone(&record_bodies_and_headers),
+                recording_dirty: Arc::clone(&recording_dirty),
                 maintenance_cell: Arc::clone(&maintenance_cell),
                 vacuum_status: Arc::clone(&vacuum_status),
                 backfill_status: Arc::clone(&backfill_status),
@@ -193,7 +199,8 @@ impl AppState {
             usage_tx,
             stage_tx,
             models_refreshed_tx,
-            record_bodies_and_headers: Arc::new(AtomicBool::new(false)),
+            record_bodies_and_headers,
+            recording_dirty,
             timeouts_cell: Arc::new(RwLock::new(timeouts_initial)),
             compression_mode_cell,
             recording_ttl_secs_cell,
@@ -201,7 +208,7 @@ impl AppState {
             oauth_provider_registry,
             idle_chunk_retryable_cell,
             quota_protection_cell,
-            pii_config_cell,
+            pii_state_cell,
             modality_routing_cell,
             error_masking_cell,
             notifications_enabled_cell,

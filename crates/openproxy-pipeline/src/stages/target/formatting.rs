@@ -93,23 +93,7 @@ impl PipelineStage for FormattingStage {
         );
         let effective_model = policy.apply_to_model(&current.model);
 
-        let mut req_override;
-        let req_ref = if current.target.thinking_effort.is_some()
-            || (ctx.req.openai_request.max_tokens.is_none()
-                && !ctx
-                    .req
-                    .openai_request
-                    .extra
-                    .contains_key("max_completion_tokens")
-                && policy.max_output_tokens.is_some())
-        {
-            req_override = ctx.req.clone();
-            req_override.openai_request = policy.normalize_request(&ctx.req.openai_request);
-            &req_override
-        } else {
-            &ctx.req
-        };
-
+        let policy_overrides = policy.request_overrides(&ctx.req.openai_request);
         let formatter = crate::formatting::get_formatter(target_format);
         let (effective_messages_ref, synthetic_thread_header) =
             crate::message_threads::resolve_synthetic_thread_plan(
@@ -120,12 +104,13 @@ impl PipelineStage for FormattingStage {
             );
 
         let body_bytes = match formatter
-            .format_request(
-                req_ref,
+            .format_request_with_overrides(
+                &ctx.req,
                 &effective_model,
                 effective_messages_ref,
                 stream,
                 &adapter,
+                policy_overrides,
             )
             .and_then(|body| {
                 if let Some(thread_obj) = synthetic_thread_header.as_ref() {
@@ -221,6 +206,9 @@ pub(super) fn enforce_stream_body(
         // the RPC has no stream flag (the endpoint is always server-streaming).
         return Ok(body);
     }
+    if stream_body_already_conforms(&body, format, stream) {
+        return Ok(body);
+    }
     openproxy_adapters::adapters::traits::patch_json_request_body(body, |obj| {
         if format == TargetFormat::CommandCodeGo {
             if let Some(params) = obj.get_mut("params").and_then(Value::as_object_mut) {
@@ -268,4 +256,225 @@ pub(super) fn stream_request_url(url: String, stream: bool) -> String {
     } else {
         format!("{base}?{query}")
     }
+}
+
+/// Zero-DOM single-pass root-object JSON scanner for [`enforce_stream_body`].
+///
+/// Inspects only top-level keys `"stream"`, `"stream_options"`, and `"messages"`
+/// while tracking `{}`/`[]` nesting depth and string escape sequences, tolerating
+/// standard JSON ASCII whitespace. Returns `false` on any malformed or ambiguous
+/// input so the caller falls back safely to `patch_json_request_body`.
+fn stream_body_already_conforms(
+    body: &[u8],
+    format: openproxy_types::TargetFormat,
+    stream: bool,
+) -> bool {
+    use openproxy_types::TargetFormat;
+
+    if format == TargetFormat::CommandCodeGo {
+        return false;
+    }
+
+    let mut i = skip_json_ws(body, 0);
+    if body.get(i) != Some(&b'{') {
+        return false;
+    }
+    i += 1;
+
+    let mut seen_stream: Option<bool> = None;
+    let mut has_stream_options = false;
+    let mut stream_options_include_usage = false;
+    let mut has_messages_array = false;
+
+    loop {
+        i = skip_json_ws(body, i);
+        if body.get(i) == Some(&b'}') {
+            i += 1;
+            break;
+        }
+        let Some((k_start, k_end, after_key)) = parse_json_string_span(body, i) else {
+            return false;
+        };
+        let key = &body[k_start..k_end];
+        if key.contains(&b'\\') {
+            return false;
+        }
+        i = skip_json_ws(body, after_key);
+        if body.get(i) != Some(&b':') {
+            return false;
+        }
+        i = skip_json_ws(body, i + 1);
+        let Some(v_end) = skip_json_value(body, i) else {
+            return false;
+        };
+
+        match key {
+            b"stream" => match &body[i..v_end] {
+                b"true" => seen_stream = Some(true),
+                b"false" => seen_stream = Some(false),
+                _ => return false,
+            },
+            b"stream_options" => {
+                has_stream_options = true;
+                stream_options_include_usage =
+                    stream_options_has_include_usage_true(&body[i..v_end]);
+            }
+            b"messages" => {
+                has_messages_array = body.get(i) == Some(&b'[');
+            }
+            _ => {}
+        }
+
+        i = skip_json_ws(body, v_end);
+        match body.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b'}') => {
+                i += 1;
+                break;
+            }
+            _ => return false,
+        }
+    }
+
+    if skip_json_ws(body, i) != body.len() {
+        return false;
+    }
+
+    if seen_stream != Some(stream) {
+        return false;
+    }
+    if !stream {
+        return !has_stream_options;
+    }
+    if format == TargetFormat::Openai && has_messages_array {
+        return has_stream_options && stream_options_include_usage;
+    }
+    true
+}
+
+#[inline]
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(&b) = bytes.get(i) {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Parses a JSON string literal starting at `start` (pointing at `"`).
+/// Returns `(inner_start, inner_end, next_index_after_closing_quote)`.
+fn parse_json_string_span(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\\' {
+            i += 2;
+            if i > bytes.len() {
+                return None;
+            }
+            continue;
+        }
+        if b == b'"' {
+            return Some((start + 1, i, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Advances past one JSON value starting at `start` (after whitespace),
+/// returning the exclusive end index of the value.
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    match first {
+        b'"' => parse_json_string_span(bytes, start).map(|(_, _, next)| next),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut i = start;
+            while let Some(&b) = bytes.get(i) {
+                match b {
+                    b'"' => {
+                        let (_, _, next) = parse_json_string_span(bytes, i)?;
+                        i = next;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        if depth == 0 {
+                            return Some(i + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while let Some(&b) = bytes.get(i) {
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']') {
+                    break;
+                }
+                i += 1;
+            }
+            (i > start).then_some(i)
+        }
+    }
+}
+
+/// Checks that a `stream_options` JSON value is an object whose top-level
+/// `"include_usage"` key is `true`.
+fn stream_options_has_include_usage_true(obj_bytes: &[u8]) -> bool {
+    let mut i = skip_json_ws(obj_bytes, 0);
+    if obj_bytes.get(i) != Some(&b'{') {
+        return false;
+    }
+    i += 1;
+    let mut include_usage: Option<bool> = None;
+    loop {
+        i = skip_json_ws(obj_bytes, i);
+        if obj_bytes.get(i) == Some(&b'}') {
+            i += 1;
+            break;
+        }
+        let Some((k_start, k_end, after_key)) = parse_json_string_span(obj_bytes, i) else {
+            return false;
+        };
+        let key = &obj_bytes[k_start..k_end];
+        if key.contains(&b'\\') {
+            return false;
+        }
+        i = skip_json_ws(obj_bytes, after_key);
+        if obj_bytes.get(i) != Some(&b':') {
+            return false;
+        }
+        i = skip_json_ws(obj_bytes, i + 1);
+        let Some(v_end) = skip_json_value(obj_bytes, i) else {
+            return false;
+        };
+        if key == b"include_usage" {
+            match &obj_bytes[i..v_end] {
+                b"true" => include_usage = Some(true),
+                b"false" => include_usage = Some(false),
+                _ => return false,
+            }
+        }
+        i = skip_json_ws(obj_bytes, v_end);
+        match obj_bytes.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b'}') => {
+                i += 1;
+                break;
+            }
+            _ => return false,
+        }
+    }
+    skip_json_ws(obj_bytes, i) == obj_bytes.len() && include_usage == Some(true)
 }

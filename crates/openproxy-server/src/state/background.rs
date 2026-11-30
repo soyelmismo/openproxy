@@ -14,6 +14,8 @@ pub(crate) struct SpawnBackgroundTasksArgs {
     pub(crate) db_pool: Arc<db::DbPool>,
     pub(crate) config: openproxy_core::AppConfig,
     pub(crate) recording_ttl_secs_cell: Arc<RwLock<i64>>,
+    pub(crate) record_bodies_and_headers: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) recording_dirty: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) maintenance_cell: Arc<RwLock<openproxy_types::config::MaintenanceConfig>>,
     pub(crate) vacuum_status: Arc<RwLock<super::VacuumStatus>>,
     pub(crate) backfill_status: Arc<RwLock<super::BackfillStatus>>,
@@ -37,6 +39,8 @@ pub(crate) fn spawn_background_tasks(
         db_pool,
         config,
         recording_ttl_secs_cell,
+        record_bodies_and_headers,
+        recording_dirty,
         maintenance_cell,
         vacuum_status,
         backfill_status,
@@ -92,6 +96,8 @@ pub(crate) fn spawn_background_tasks(
     supervisor.spawn(crate::background::RecordingTtlPrunerService {
         db_pool: Arc::clone(&db_pool),
         recording_ttl_secs_cell,
+        record_bodies_and_headers,
+        recording_dirty,
         interval: std::time::Duration::from_mins(1),
     });
 

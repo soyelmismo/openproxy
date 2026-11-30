@@ -102,11 +102,15 @@ pub async fn sync_all_providers(db_pool: Arc<DbPool>) -> crate::error::Result<Sy
                 [],
             );
             let _ = super::sources::purge_inactive_sources_proxies(w);
-            list_proxy_sources(w)
+            let before_count: i64 = w
+                .query_row("SELECT COUNT(*) FROM free_proxies", [], |r| r.get(0))
+                .unwrap_or(0);
+            let sources = list_proxy_sources(w)?;
+            Ok((before_count, sources))
         })
         .await;
 
-    if let Ok(custom_sources) = sources_res {
+    if let Ok((before_count, custom_sources)) = sources_res {
         use futures::StreamExt;
         const MAX_CONCURRENT_SOURCE_SYNCS: usize = 4;
         // Ephemeral client scoped strictly to this sync run (zero idle RSS).
@@ -123,19 +127,21 @@ pub async fn sync_all_providers(db_pool: Arc<DbPool>) -> crate::error::Result<Sy
                 continue;
             }
             fetched += list.len();
-            let delta = db_pool
-                .spawn_write(move |w| {
-                    let before: i64 = w
-                        .query_row("SELECT COUNT(*) FROM free_proxies", [], |r| r.get(0))
-                        .unwrap_or(0);
-                    upsert_scraped_proxies(w, &list)?;
-                    let after: i64 = w
-                        .query_row("SELECT COUNT(*) FROM free_proxies", [], |r| r.get(0))
-                        .unwrap_or(0);
-                    Ok(after.saturating_sub(before) as usize)
+            db_pool
+                .spawn_write(move |w| upsert_scraped_proxies(w, &list))
+                .await?;
+        }
+
+        if fetched > 0 {
+            let after_count: i64 = db_pool
+                .spawn_read(|r| {
+                    Ok(
+                        r.query_row("SELECT COUNT(*) FROM free_proxies", [], |row| row.get(0))
+                            .unwrap_or(0),
+                    )
                 })
                 .await?;
-            added += delta;
+            added = after_count.saturating_sub(before_count) as usize;
         }
     }
 

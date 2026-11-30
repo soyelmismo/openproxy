@@ -52,6 +52,9 @@ pub struct PrepareRequestParams<'a> {
     pub endpoint_kind: EndpointKind,
 }
 
+static EMPTY_REQUEST_HEADERS: std::sync::LazyLock<Arc<std::collections::BTreeMap<String, String>>> =
+    std::sync::LazyLock::new(|| Arc::new(std::collections::BTreeMap::new()));
+
 pub struct PipelineRunner;
 
 impl PipelineRunner {
@@ -98,7 +101,19 @@ impl PipelineRunner {
             compression_mode: state.compression_mode(),
             idle_chunk_retryable: state.idle_chunk_retryable(),
             quota_protection: state.quota_protection(),
-            pii_config: state.pii_config(),
+            pii_config: {
+                let pii_cfg = state.pii_config_arc();
+                if pii_cfg.pii_enabled {
+                    (*pii_cfg).clone()
+                } else {
+                    openproxy_types::config::PiiConfig {
+                        pii_enabled: false,
+                        pii_reversible: pii_cfg.pii_reversible,
+                        pii_redact_logs: pii_cfg.pii_redact_logs,
+                        pii_entities: Vec::new(),
+                    }
+                }
+            },
             modality_routing: state.modality_routing(),
             error_masking: state.error_masking(),
             background_tx: state.background_tx(),
@@ -190,7 +205,11 @@ impl PipelineRunner {
             api_key_id,
             combo_override,
             targets_override,
-            request_headers: Arc::new(redact_sensitive_headers(headers)),
+            request_headers: if state.is_recording() {
+                Arc::new(redact_sensitive_headers(headers))
+            } else {
+                Arc::clone(&EMPTY_REQUEST_HEADERS)
+            },
             request_body_json: state.is_recording().then_some(raw_request_body),
             race_cancelled: false,
             race_cancel: None,

@@ -81,7 +81,7 @@ fn open_creates_file_and_sets_pragmas() {
     let directory = crate::testing::TempDir::new("open-pragmas").expect("temp dir");
     let path = directory.path().join("db.sqlite");
     let pool = DbPool::open(&path).expect("open pool");
-    assert!((2..=8).contains(&pool.reader_count()));
+    assert!((2..=4).contains(&pool.reader_count()));
     assert_eq!(pool.synchronous(), SqliteSynchronous::Full);
     let conn = pool.writer();
 

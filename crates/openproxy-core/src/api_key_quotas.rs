@@ -28,8 +28,13 @@
 use crate::error::Result;
 use crate::ids::ApiKeyId;
 use chrono::{Datelike, Duration, Utc};
+use dashmap::DashMap;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 
 pub const WINDOW_WEEK: &str = "week";
 pub const WINDOW_FIVE_HOURS: &str = "5h";
@@ -331,18 +336,164 @@ pub enum QuotaCheck {
 
 type QuotaRow = (Option<f64>, Option<f64>, Option<String>, i64);
 
+const MAX_SPEND_CACHE_ENTRIES: usize = 4096;
+const SPEND_CACHE_EVICT_BATCH: usize = 512;
+const SPEND_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct CachedQuotaSpend {
+    week_start: Option<String>,
+    anchor_ts: Option<String>,
+    week_spent: f64,
+    five_hour_spent: f64,
+    loaded_at: Instant,
+}
+
+static SPEND_CACHE: LazyLock<DashMap<(u64, i64), CachedQuotaSpend>> =
+    LazyLock::new(|| DashMap::with_shard_amount(16));
+static SPEND_CACHE_LEN: AtomicUsize = AtomicUsize::new(0);
+static SPEND_CACHE_EVICTING: AtomicBool = AtomicBool::new(false);
+
+struct EvictGuard;
+
+impl Drop for EvictGuard {
+    fn drop(&mut self) {
+        SPEND_CACHE_EVICTING.store(false, Ordering::Release);
+    }
+}
+
+fn cache_key_for_conn(conn: &Connection, key_id: ApiKeyId) -> Option<(u64, i64)> {
+    // Only cache on file-backed DBs; `:memory:` connections bypass the shared
+    // cache so isolated unit tests observe immediate SQL writes deterministically.
+    let path = conn.path().filter(|p| !p.is_empty() && *p != ":memory:")?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    Some((hasher.finish(), key_id.0))
+}
+
+/// Evict any cached short-TTL spend snapshot for `key_id`.
+pub fn invalidate_quota_cache(key_id: ApiKeyId) {
+    let mut removed = 0usize;
+    SPEND_CACHE.retain(|&(_, kid), _| {
+        if kid == key_id.0 {
+            removed += 1;
+            false
+        } else {
+            true
+        }
+    });
+    if removed > 0 {
+        let _ = SPEND_CACHE_LEN.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(removed))
+        });
+    }
+}
+
+fn insert_spend_cache(key: (u64, i64), entry: CachedQuotaSpend) {
+    if SPEND_CACHE_LEN.load(Ordering::Relaxed) >= MAX_SPEND_CACHE_ENTRIES
+        && SPEND_CACHE_EVICTING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    {
+        let _guard = EvictGuard;
+        let now = Instant::now();
+        let mut kept = 0usize;
+        SPEND_CACHE.retain(|_, v| {
+            let alive = now.saturating_duration_since(v.loaded_at) < SPEND_CACHE_TTL;
+            if alive {
+                kept += 1;
+            }
+            alive
+        });
+        if kept >= MAX_SPEND_CACHE_ENTRIES {
+            let mut entries: Vec<(Instant, (u64, i64))> = SPEND_CACHE
+                .iter()
+                .map(|e| (e.value().loaded_at, *e.key()))
+                .collect();
+            let evict_count = SPEND_CACHE_EVICT_BATCH.min(entries.len());
+            if evict_count > 0 {
+                if evict_count < entries.len() {
+                    entries.select_nth_unstable_by_key(evict_count - 1, |(ts, _)| *ts);
+                }
+                let mut evicted = 0usize;
+                for &(_, k) in &entries[..evict_count] {
+                    if SPEND_CACHE.remove(&k).is_some() {
+                        evicted += 1;
+                    }
+                }
+                kept = kept.saturating_sub(evicted);
+            }
+        }
+        SPEND_CACHE_LEN.store(kept, Ordering::Relaxed);
+        if kept.saturating_mul(4) < SPEND_CACHE.capacity() {
+            SPEND_CACHE.shrink_to_fit();
+        }
+    }
+    if SPEND_CACHE.insert(key, entry).is_none() {
+        SPEND_CACHE_LEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn query_window_spend(
+    conn: &Connection,
+    key_id: ApiKeyId,
+    week_start: Option<&str>,
+    anchor_ts: Option<&str>,
+) -> Result<(f64, f64)> {
+    match (week_start, anchor_ts) {
+        (Some(ws), Some(anc)) => {
+            if anc >= ws {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT COALESCE(SUM(u.cost_usd), 0.0),                                 COALESCE(SUM(CASE WHEN u.created_at >= ?3 THEN u.cost_usd ELSE 0.0 END), 0.0)                          FROM usage u                          WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+                    )
+                    .map_err(openproxy_db::error::map_db_error)?;
+                stmt.query_row(params![key_id.0, ws, anc], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(openproxy_db::error::map_db_error)
+            } else {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT COALESCE(SUM(CASE WHEN u.created_at >= ?3 THEN u.cost_usd ELSE 0.0 END), 0.0),                                 COALESCE(SUM(u.cost_usd), 0.0)                          FROM usage u                          WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+                    )
+                    .map_err(openproxy_db::error::map_db_error)?;
+                stmt.query_row(params![key_id.0, anc, ws], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(openproxy_db::error::map_db_error)
+            }
+        }
+        (Some(ws), None) => {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u                      WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+                )
+                .map_err(openproxy_db::error::map_db_error)?;
+            let week_spent: f64 = stmt
+                .query_row(params![key_id.0, ws], |r| r.get(0))
+                .map_err(openproxy_db::error::map_db_error)?;
+            Ok((week_spent, 0.0))
+        }
+        (None, Some(anc)) => {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u                      WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+                )
+                .map_err(openproxy_db::error::map_db_error)?;
+            let five_hour_spent: f64 = stmt
+                .query_row(params![key_id.0, anc], |r| r.get(0))
+                .map_err(openproxy_db::error::map_db_error)?;
+            Ok((0.0, five_hour_spent))
+        }
+        (None, None) => Ok((0.0, 0.0)),
+    }
+}
+
 /// Pre-flight check. Reads caps and 5h anchor state in one cached query
-/// (1-query early return for keys without quotas), skips `plan_status()` and
-/// `oldest_5h`, sums only enabled windows, and formats `resets_at` only on
-/// violation.
+/// (1-query early return for keys without quotas), unifies weekly + 5h sums
+/// into a single `usage` scan, caches per-key spend for 1s on file-backed DBs,
+/// and formats `resets_at` only on violation.
 pub fn check(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaCheck> {
     let row: Option<QuotaRow> = {
         let mut stmt = conn
             .prepare_cached(
-                "SELECT weekly_usd_cap, five_hour_usd_cap, five_hour_started_at, \
-                        five_hour_started_at IS NOT NULL \
-                            AND five_hour_started_at > datetime('now', '-5 hours') \
-                 FROM api_key_quotas WHERE api_key_id = ?1",
+                "SELECT weekly_usd_cap, five_hour_usd_cap, five_hour_started_at,                         five_hour_started_at IS NOT NULL                             AND five_hour_started_at > datetime('now', '-5 hours')                  FROM api_key_quotas WHERE api_key_id = ?1",
             )
             .map_err(openproxy_db::error::map_db_error)?;
         stmt.query_row(params![key_id.0], |r| {
@@ -358,47 +509,69 @@ pub fn check(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaCheck> {
         return Ok(QuotaCheck::Allow);
     }
 
-    if let Some(cap) = weekly_usd_cap {
-        let now = Utc::now();
-        let today = now.date_naive();
-        let days_from_monday = today.weekday().num_days_from_monday() as i64;
-        let week_start =
-            sqlite_ts(&(today - Duration::days(days_from_monday)).and_time(chrono::NaiveTime::MIN));
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u \
-                 WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
-            )
-            .map_err(openproxy_db::error::map_db_error)?;
-        let week_spent: f64 = stmt
-            .query_row(params![key_id.0, week_start], |r| r.get(0))
-            .map_err(openproxy_db::error::map_db_error)?;
-        if week_spent >= cap {
-            let next_monday =
-                (today + Duration::days(7 - days_from_monday)).and_time(chrono::NaiveTime::MIN);
-            return Ok(QuotaCheck::Violated(Box::new(QuotaViolation {
-                window: WINDOW_WEEK,
-                spent_usd: week_spent,
-                cap_usd: cap,
-                resets_at: Some(iso_ts(&next_monday)),
-            })));
+    let now = Utc::now();
+    let today = now.date_naive();
+    let days_from_monday = today.weekday().num_days_from_monday() as i64;
+    let week_start = weekly_usd_cap.map(|_| {
+        sqlite_ts(&(today - Duration::days(days_from_monday)).and_time(chrono::NaiveTime::MIN))
+    });
+    let live_anchor = if five_hour_usd_cap.is_some() {
+        anchor.filter(|_| anchor_live != 0)
+    } else {
+        None
+    };
+
+    let cache_key = cache_key_for_conn(conn, key_id);
+    let cached = cache_key.and_then(|ck| {
+        let entry = SPEND_CACHE.get(&ck)?;
+        if entry.loaded_at.elapsed() < SPEND_CACHE_TTL
+            && entry.week_start == week_start
+            && entry.anchor_ts == live_anchor
+        {
+            Some((entry.week_spent, entry.five_hour_spent))
+        } else {
+            None
         }
+    });
+
+    let (week_spent, five_hour_spent) = if let Some(pair) = cached {
+        pair
+    } else {
+        let (ws_spent, fh_spent) =
+            query_window_spend(conn, key_id, week_start.as_deref(), live_anchor.as_deref())?;
+        if let Some(ck) = cache_key {
+            insert_spend_cache(
+                ck,
+                CachedQuotaSpend {
+                    week_start,
+                    anchor_ts: live_anchor.clone(),
+                    week_spent: ws_spent,
+                    five_hour_spent: fh_spent,
+                    loaded_at: Instant::now(),
+                },
+            );
+        }
+        (ws_spent, fh_spent)
+    };
+
+    if let Some(cap) = weekly_usd_cap
+        && week_spent >= cap
+    {
+        let next_monday =
+            (today + Duration::days(7 - days_from_monday)).and_time(chrono::NaiveTime::MIN);
+        return Ok(QuotaCheck::Violated(Box::new(QuotaViolation {
+            window: WINDOW_WEEK,
+            spent_usd: week_spent,
+            cap_usd: cap,
+            resets_at: Some(iso_ts(&next_monday)),
+        })));
     }
 
     if let Some(cap) = five_hour_usd_cap {
-        let Some(anchor_ts) = anchor.filter(|_| anchor_live != 0) else {
+        let Some(anchor_ts) = live_anchor else {
             return Ok(QuotaCheck::ReanchorNeeded);
         };
-        let mut spend_stmt = conn
-            .prepare_cached(
-                "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u \
-                 WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
-            )
-            .map_err(openproxy_db::error::map_db_error)?;
-        let spent: f64 = spend_stmt
-            .query_row(params![key_id.0, &anchor_ts], |r| r.get(0))
-            .map_err(openproxy_db::error::map_db_error)?;
-        if spent >= cap {
+        if five_hour_spent >= cap {
             let reset = chrono::NaiveDateTime::parse_from_str(&anchor_ts, "%Y-%m-%d %H:%M:%S")
                 .map_or_else(
                     |_| iso_ts(&(Utc::now().naive_utc() + Duration::hours(5))),
@@ -406,7 +579,7 @@ pub fn check(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaCheck> {
                 );
             return Ok(QuotaCheck::Violated(Box::new(QuotaViolation {
                 window: WINDOW_FIVE_HOURS,
-                spent_usd: spent,
+                spent_usd: five_hour_spent,
                 cap_usd: cap,
                 resets_at: Some(reset),
             })));
@@ -431,6 +604,9 @@ pub fn anchor_five_hour_window(conn: &Connection, key_id: ApiKeyId) -> Result<bo
             params![key_id.0],
         )
         .map_err(openproxy_db::error::map_db_error)?;
+    if updated > 0 {
+        invalidate_quota_cache(key_id);
+    }
     Ok(updated > 0)
 }
 

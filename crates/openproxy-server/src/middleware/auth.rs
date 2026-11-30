@@ -536,20 +536,32 @@ pub async fn auth_middleware(
     // (`user`, Anthropic `metadata.user_id`) before the request is frozen
     // into its shared Arc and raw bytes, so formatters, translations and
     // recordings cannot leak what the messages redactor scrubbed.
-    let pii_sidecar_changed =
-        super::auth_sanitization::redact_pii_sidecar_fields(&mut parsed, &state.pii_config());
-    let bytes = if pii_sidecar_changed {
-        serde_json::to_vec(&parsed)
-            .map(bytes::Bytes::from)
-            .map_err(|e| {
-                // Internal failure (serializing our own redacted struct), not a
-                // client error: keep the detail in logs, answer the generic 500.
-                ApiError(CoreError::Internal(format!(
-                    "re-serialize redacted request: {e}"
-                )))
-            })?
+    let pii_sidecar_changed = if let Some(engine) = state.pii_engine() {
+        let pii_cfg = state.pii_config_arc();
+        super::auth_sanitization::redact_pii_sidecar_fields_with_engine(
+            &mut parsed,
+            &engine,
+            pii_cfg.pii_reversible,
+        )
     } else {
-        bytes
+        false
+    };
+    let bytes = if state.is_recording() {
+        if pii_sidecar_changed {
+            serde_json::to_vec(&parsed)
+                .map(bytes::Bytes::from)
+                .map_err(|e| {
+                    // Internal failure (serializing our own redacted struct), not a
+                    // client error: keep the detail in logs, answer the generic 500.
+                    ApiError(CoreError::Internal(format!(
+                        "re-serialize redacted request: {e}"
+                    )))
+                })?
+        } else {
+            bytes
+        }
+    } else {
+        bytes::Bytes::new()
     };
 
     if parsed.model.is_empty() && parts.uri.path().starts_with("/v1/images") {

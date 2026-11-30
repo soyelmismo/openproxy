@@ -6,7 +6,10 @@ static STAGE_SENDER: OnceLock<tokio::sync::broadcast::Sender<openproxy_types::us
     OnceLock::new();
 
 /// Default capacity of the global usage broadcast channel.
-const USAGE_BROADCAST_CAPACITY: usize = 256;
+const USAGE_BROADCAST_CAPACITY: usize = 64;
+
+/// Default capacity of the global stage broadcast channel.
+const STAGE_BROADCAST_CAPACITY: usize = 64;
 
 /// Maximum number of concurrent entries allowed in [`INFLIGHT_REGISTRY`]
 /// to prevent unbounded memory growth under non-terminal stage floods.
@@ -62,14 +65,12 @@ pub fn get_active_inflight_attempts() -> Vec<openproxy_types::usage::InflightAtt
         .unwrap_or_default()
         .as_millis() as u64;
 
-    // Descarta intentos de más de 5m (300s, alineado con MemoryCleanupService)
-    INFLIGHT_REGISTRY.retain(|_, v| now.saturating_sub(v.updated_at_ms) < INFLIGHT_TTL_MS);
-
     let cap = INFLIGHT_REGISTRY.len().min(MAX_INFLIGHT_SNAPSHOT);
     let mut list = Vec::with_capacity(cap);
     list.extend(
         INFLIGHT_REGISTRY
             .iter()
+            .filter(|r| now.saturating_sub(r.value().updated_at_ms) < INFLIGHT_TTL_MS)
             .take(MAX_INFLIGHT_SNAPSHOT)
             .map(|r| r.value().to_owned()),
     );
@@ -97,7 +98,7 @@ pub fn init_usage_broadcast() -> tokio::sync::broadcast::Sender<openproxy_types:
 
 pub fn init_stage_broadcast() -> tokio::sync::broadcast::Sender<openproxy_types::usage::StageEvent>
 {
-    let (tx, _rx) = tokio::sync::broadcast::channel(200);
+    let (tx, _rx) = tokio::sync::broadcast::channel(STAGE_BROADCAST_CAPACITY);
     let _ = STAGE_SENDER.set(tokio::sync::broadcast::Sender::clone(&tx));
     let _ = openproxy_types::usage::STAGE_EVENT_PUBLISHER.set(publish_stage_global);
     tx

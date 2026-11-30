@@ -30,7 +30,7 @@ pub(crate) fn should_mask_target_error(err: &CoreError, status_code: u16) -> boo
         && status_code != 499
 }
 
-fn flatten_sub_combos(
+pub(crate) fn flatten_sub_combos(
     repo: &dyn crate::repository::PipelineRepository,
     root_combo_id: ComboId,
     targets: Vec<ComboTarget>,
@@ -200,6 +200,7 @@ impl Pipeline {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn flatten_targets(
         &self,
         root_combo_id: &ComboId,
@@ -216,7 +217,7 @@ impl Pipeline {
     }
 }
 
-fn do_auto_populate(
+pub(crate) fn do_auto_populate(
     repo: &dyn crate::repository::PipelineRepository,
     combo_id: openproxy_types::ids::ComboId,
     combo_name: &str,
@@ -250,6 +251,65 @@ pub(crate) struct CooldownConfigDefaults {
     pub(crate) cooldown_secs: u64,
     pub(crate) cooldown_max_secs: u64,
     pub(crate) cooldown_factor: u32,
+}
+
+pub(crate) fn resolve_combo_targets_full_blocking(
+    repo: &dyn crate::repository::PipelineRepository,
+    eligible: Vec<ComboTarget>,
+    master_key: &openproxy_db::secrets::MasterKey,
+    oauth_registry: Option<&dyn crate::oauth::PipelineOAuthRegistry>,
+    defaults: CooldownConfigDefaults,
+) -> Vec<crate::context::ResolvedTarget> {
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+    let TargetIdCollections {
+        model_row_ids,
+        account_ids,
+        provider_ids_no_account,
+    } = collect_and_dedup_target_ids(&eligible);
+    let models_map = repo
+        .get_models_by_row_ids(&model_row_ids)
+        .unwrap_or_default();
+    let (accounts_map, kiro_map) = repo.get_accounts_meta(&account_ids).unwrap_or_default();
+    let providers_map = repo
+        .get_providers_auth_type(&provider_ids_no_account)
+        .unwrap_or_default();
+    let id_values: Vec<i64> = account_ids.iter().map(|a| a.0).collect();
+    let antigravity_map = repo
+        .get_antigravity_projects(master_key, &id_values)
+        .unwrap_or_default();
+
+    let combo_cache = load_candidate_combos(repo, &eligible, &providers_map);
+
+    let mut combo_names = std::collections::HashMap::with_capacity(combo_cache.len());
+    let mut active_cooldowns_cache = std::collections::HashMap::with_capacity(combo_cache.len());
+
+    for (cid, meta) in &combo_cache {
+        combo_names.insert(*cid, meta.name.clone());
+        if let Some(set) = &meta.active_cooldowns {
+            active_cooldowns_cache.insert(*cid, set.clone());
+        }
+    }
+
+    let (resolved, rejected) =
+        crate::credentials::CredentialManager::resolve_credentials_with_rejects(
+            eligible,
+            &crate::credentials::ResolutionMaps {
+                models_map: &models_map,
+                accounts_map: &accounts_map,
+                kiro_map: &kiro_map,
+                antigravity_map: &antigravity_map,
+                providers_map: &providers_map,
+            },
+            master_key,
+            oauth_registry,
+            Some(&combo_names),
+            Some(&active_cooldowns_cache),
+        );
+
+    record_missing_account_cooldowns(repo, rejected, combo_cache, defaults);
+    resolved
 }
 
 pub(crate) fn load_candidate_combos(
@@ -391,14 +451,6 @@ pub(crate) fn record_missing_account_cooldowns(
 }
 
 impl Pipeline {
-    pub(crate) async fn auto_populate_if_empty(&self, combo: &Combo) -> Result<usize> {
-        let combo_id = combo.id;
-        let combo_name = combo.name.clone();
-        self.async_repo()
-            .run(move |repo| do_auto_populate(repo, combo_id, &combo_name))
-            .await
-    }
-
     pub async fn resolve_combo_targets_full(
         &self,
         eligible: Vec<ComboTarget>,
@@ -406,12 +458,6 @@ impl Pipeline {
         if eligible.is_empty() {
             return Vec::new();
         }
-
-        let TargetIdCollections {
-            model_row_ids,
-            account_ids,
-            provider_ids_no_account,
-        } = collect_and_dedup_target_ids(&eligible);
 
         let master_key = Arc::clone(&self.config.master_key);
         let oauth_registry = self.config.oauth_provider_registry.as_ref().map(Arc::clone);
@@ -423,51 +469,13 @@ impl Pipeline {
 
         self.async_repo()
             .run(move |repo| {
-                let models_map = repo
-                    .get_models_by_row_ids(&model_row_ids)
-                    .unwrap_or_default();
-                let (accounts_map, kiro_map) =
-                    repo.get_accounts_meta(&account_ids).unwrap_or_default();
-                let providers_map = repo
-                    .get_providers_auth_type(&provider_ids_no_account)
-                    .unwrap_or_default();
-                let id_values: Vec<i64> = account_ids.iter().map(|a| a.0).collect();
-                let antigravity_map = repo
-                    .get_antigravity_projects(&master_key, &id_values)
-                    .unwrap_or_default();
-
-                let combo_cache = load_candidate_combos(repo, &eligible, &providers_map);
-
-                let mut combo_names = std::collections::HashMap::with_capacity(combo_cache.len());
-                let mut active_cooldowns_cache =
-                    std::collections::HashMap::with_capacity(combo_cache.len());
-
-                for (cid, meta) in &combo_cache {
-                    combo_names.insert(*cid, meta.name.clone());
-                    if let Some(set) = &meta.active_cooldowns {
-                        active_cooldowns_cache.insert(*cid, set.clone());
-                    }
-                }
-
-                let (resolved, rejected) =
-                    crate::credentials::CredentialManager::resolve_credentials_with_rejects(
-                        eligible,
-                        &crate::credentials::ResolutionMaps {
-                            models_map: &models_map,
-                            accounts_map: &accounts_map,
-                            kiro_map: &kiro_map,
-                            antigravity_map: &antigravity_map,
-                            providers_map: &providers_map,
-                        },
-                        master_key.as_ref(),
-                        oauth_registry.as_deref(),
-                        Some(&combo_names),
-                        Some(&active_cooldowns_cache),
-                    );
-
-                record_missing_account_cooldowns(repo, rejected, combo_cache, defaults);
-
-                Ok(resolved)
+                Ok(resolve_combo_targets_full_blocking(
+                    repo,
+                    eligible,
+                    master_key.as_ref(),
+                    oauth_registry.as_deref(),
+                    defaults,
+                ))
             })
             .await
             .unwrap_or_default()
@@ -599,7 +607,7 @@ impl Pipeline {
             trace_id: ctx.trace_id,
             stage: "started",
             elapsed_ms: 0,
-            session_hash: crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&ctx.req),
+            session_hash: ctx.session_hash(),
             provider_id: resolved_target.target.provider_id.to_string(),
             upstream_model_id: resolved_target.model.model_id.as_str(),
             timestamp: String::new(),
@@ -645,22 +653,9 @@ impl Pipeline {
             }
         }
     }
-
-    pub(crate) async fn load_combo(&self, req: &PipelineRequest) -> Result<Combo> {
-        if let Some(combo) = req.combo_override.as_ref() {
-            return Ok(combo.clone());
-        }
-        let combo_id = req.combo_id;
-        self.async_repo()
-            .run(move |repo| {
-                repo.load_combo(combo_id)?
-                    .ok_or(CoreError::ComboNotFound(combo_id.0))
-            })
-            .await
-    }
 }
 
-fn resolve_targets_blocking(
+pub(crate) fn resolve_targets_blocking(
     repo: &dyn crate::repository::PipelineRepository,
     combo: &Combo,
     overrides: Option<Vec<ComboTarget>>,
@@ -685,28 +680,6 @@ fn resolve_targets_blocking(
 }
 
 impl Pipeline {
-    pub(crate) async fn resolve_targets(
-        &self,
-        combo: &Combo,
-        targets_override: Option<&[ComboTarget]>,
-    ) -> Result<Vec<ComboTarget>> {
-        let combo_clone = combo.clone();
-        let overrides = targets_override.map(<[openproxy_types::ComboTarget]>::to_vec);
-        let rr_counters = Arc::clone(&self.rr_counters);
-        let selection_registry = Arc::clone(&self.selection_registry);
-        self.async_repo()
-            .run(move |repo| {
-                resolve_targets_blocking(
-                    repo,
-                    &combo_clone,
-                    overrides,
-                    &rr_counters,
-                    &selection_registry,
-                )
-            })
-            .await
-    }
-
     pub(crate) fn failure(err: CoreError, attempts: u8, _phase: ErrorPhase) -> PipelineResult {
         PipelineResult {
             status_code: err.http_status(),

@@ -156,7 +156,7 @@ pub async fn run_warmup_cycle_with_strategies(
             let p_id = provider_id.clone();
             let strategy_clone = strategy.clone();
             tokio::task::spawn_blocking(move || {
-                let conn = db_pool.writer();
+                let conn = db_pool.reader();
                 let accounts = match accounts::list(&conn, Some(&p_id), &master_key) {
                     Ok(accs) => accs,
                     Err(e) => {

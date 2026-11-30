@@ -112,19 +112,38 @@ pub fn patch_json_request_body<F>(
 where
     F: FnOnce(&mut serde_json::Map<String, serde_json::Value>),
 {
+    patch_json_request_body_if_changed(body, |obj| {
+        patcher(obj);
+        true
+    })
+}
+
+/// Like [`patch_json_request_body`], but skips re-serializing and returns the
+/// original `Bytes` buffer untouched when `patcher` reports no mutation (`false`).
+pub fn patch_json_request_body_if_changed<F>(
+    body: bytes::Bytes,
+    patcher: F,
+) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError>
+where
+    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> bool,
+{
+    use bytes::BufMut as _;
+
     if body.is_empty() {
         return Ok(body);
     }
     let mut val: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| openproxy_types::error::CoreError::Parse(e.to_string()))?;
 
-    if let Some(obj) = val.as_object_mut() {
-        patcher(obj);
+    let changed = val.as_object_mut().is_some_and(patcher);
+    if !changed {
+        return Ok(body);
     }
 
-    let new_body = serde_json::to_vec(&val)
+    let mut writer = bytes::BytesMut::with_capacity(body.len().saturating_add(64)).writer();
+    serde_json::to_writer(&mut writer, &val)
         .map_err(|e| openproxy_types::error::CoreError::Parse(e.to_string()))?;
-    Ok(bytes::Bytes::from(new_body))
+    Ok(writer.into_inner().freeze())
 }
 
 /// Resolves the wire format a provider speaks.

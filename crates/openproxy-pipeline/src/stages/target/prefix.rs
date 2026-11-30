@@ -5,8 +5,59 @@
 
 use crate::context::PipelineContext;
 use openproxy_types::OpenAIMessage;
+use openproxy_types::combos::ComboTargetSystemPrefix;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::{Duration, Instant};
+
+const PREFIX_CACHE_TTL: Duration = Duration::from_secs(5);
+
+type PrefixCacheEntry = (
+    Weak<parking_lot::Mutex<Connection>>,
+    Instant,
+    Arc<[ComboTargetSystemPrefix]>,
+);
+
+static SYSTEM_PREFIX_CACHE: LazyLock<dashmap::DashMap<(usize, i64), PrefixCacheEntry>> =
+    LazyLock::new(|| dashmap::DashMap::with_shard_amount(16));
+
+async fn cached_active_target_system_prefixes(
+    ctx: &PipelineContext,
+    target_id: openproxy_types::ids::ComboTargetId,
+) -> Option<Arc<[ComboTargetSystemPrefix]>> {
+    let conn = &ctx.pipeline.conn;
+    let key = (Arc::as_ptr(conn) as usize, target_id.0);
+    let now = Instant::now();
+
+    if let Some(entry) = SYSTEM_PREFIX_CACHE.get(&key) {
+        let (weak, loaded_at, prefixes) = entry.value();
+        if weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, conn))
+            && now.saturating_duration_since(*loaded_at) < PREFIX_CACHE_TTL
+        {
+            return Some(Arc::clone(prefixes));
+        }
+    }
+
+    let fetched = ctx
+        .pipeline
+        .read_db(move |c| openproxy_db::combos::list_active_target_system_prefixes(c, target_id))
+        .await
+        .ok()?;
+    let shared: Arc<[ComboTargetSystemPrefix]> = Arc::from(fetched);
+
+    if SYSTEM_PREFIX_CACHE.len() >= 128 {
+        SYSTEM_PREFIX_CACHE.retain(|_, (weak, loaded_at, _)| {
+            weak.strong_count() > 0 && now.saturating_duration_since(*loaded_at) < PREFIX_CACHE_TTL
+        });
+        if SYSTEM_PREFIX_CACHE.capacity() > SYSTEM_PREFIX_CACHE.len().saturating_mul(4) {
+            SYSTEM_PREFIX_CACHE.shrink_to_fit();
+        }
+    }
+    SYSTEM_PREFIX_CACHE.insert(key, (Arc::downgrade(conn), now, Arc::clone(&shared)));
+    Some(shared)
+}
 /// Resolves which system prefix to inject for the chosen target.
 /// - Checks `target_id` first; if empty and `inherited_parent_id` is present, checks the parent target.
 /// - 0 active prefixes: returns None (no prefix injected).
@@ -18,24 +69,12 @@ pub(super) async fn resolve_system_prefix_for_target(
     target_id: openproxy_types::ids::ComboTargetId,
     inherited_parent_id: Option<openproxy_types::ids::ComboTargetId>,
 ) -> Option<String> {
-    let mut prefixes = ctx
-        .pipeline
-        .read_db(move |conn| {
-            openproxy_db::combos::list_active_target_system_prefixes(conn, target_id)
-        })
-        .await
-        .ok()?;
+    let mut prefixes = cached_active_target_system_prefixes(ctx, target_id).await?;
 
     let effective_target_id = if prefixes.is_empty()
         && let Some(parent_id) = inherited_parent_id
     {
-        let parent_prefixes = ctx
-            .pipeline
-            .read_db(move |conn| {
-                openproxy_db::combos::list_active_target_system_prefixes(conn, parent_id)
-            })
-            .await
-            .ok()?;
+        let parent_prefixes = cached_active_target_system_prefixes(ctx, parent_id).await?;
         if !parent_prefixes.is_empty() {
             tracing::debug!(
                 target_id = target_id.0,
@@ -198,12 +237,14 @@ pub(crate) fn prepare_messages_for_formatting(
         // here — before the formatter is even selected — is what makes the
         // translation matrix work for every client/target pair instead of only
         // for the OpenAI target, whose formatter happens to normalise.
-        let media_needs_canonicalisation = ctx
-            .req
-            .openai_request
-            .messages
-            .iter()
-            .any(|m| matches!(&m.content, Some(serde_json::Value::Array(_))));
+        let media_needs_canonicalisation = ctx.req.openai_request.messages.iter().any(|m| {
+            let Some(serde_json::Value::Array(parts)) = &m.content else {
+                return false;
+            };
+            parts
+                .iter()
+                .any(|part| part.get("type").and_then(Value::as_str) != Some("text"))
+        });
 
         if !pii_enabled && !compression_needed && !media_needs_canonicalisation {
             *ctx.req.compression_stats.lock() =

@@ -116,11 +116,49 @@ async fn fetch_models_dev_once(
     Ok(body)
 }
 
+type PayloadDigest = (usize, u64, u64);
+
+static LAST_SYNC_PAYLOAD: parking_lot::Mutex<Option<(std::path::PathBuf, PayloadDigest)>> =
+    parking_lot::Mutex::new(None);
+
+/// Compute a fast 128-bit content digest (length + FNV-1a + SipHash) to skip
+/// re-parsing and SQLite transactions when models.dev returns an identical payload.
+fn payload_digest(body: &[u8]) -> PayloadDigest {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in body {
+        fnv ^= u64::from(b);
+        fnv = fnv.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut sip = DefaultHasher::new();
+    body.hash(&mut sip);
+    (body.len(), fnv, sip.finish())
+}
+
 fn process_models_dev_sync_payload(db_pool: &openproxy_db::DbPool, body: bytes::Bytes) -> usize {
+    let db_path = db_pool.path().to_path_buf();
+    let digest = payload_digest(&body);
+    {
+        let guard = LAST_SYNC_PAYLOAD.lock();
+        if let Some((last_path, last_digest)) = guard.as_ref()
+            && *last_path == db_path
+            && *last_digest == digest
+        {
+            drop(guard);
+            drop(body);
+            tracing::debug!("models.dev sync: payload unchanged since last sync, skipping");
+            crate::discovery_scheduler::runner::trim_allocator();
+            return 0;
+        }
+    }
+
+    let mut upsert_ok = false;
     let count = {
         let conn = db_pool.writer();
         match upsert_models_dev(&body, &conn) {
             Ok(n) => {
+                upsert_ok = true;
                 tracing::info!("models.dev sync: {} rows upserted", n);
                 n
             }
@@ -131,6 +169,10 @@ fn process_models_dev_sync_payload(db_pool: &openproxy_db::DbPool, body: bytes::
         }
     };
     drop(body);
+
+    if upsert_ok {
+        *LAST_SYNC_PAYLOAD.lock() = Some((db_path, digest));
+    }
 
     if count > 0 {
         let conn = db_pool.writer();

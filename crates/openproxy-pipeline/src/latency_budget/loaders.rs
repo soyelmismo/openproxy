@@ -105,13 +105,19 @@ pub(super) fn load_censored_max_for_phases(
         ),
         None => (format!("-{HISTORY_WINDOW_DAYS} days"), ""),
     };
+    // Filter first on `error_msg IS NOT NULL` inside a bounded recent window
+    // (timeouts may record `status_code` 0/NULL) so SQLite never
+    // runs an unbounded `LIKE '%...%'` full-table scan over the entire `usage`
+    // table.
     let sql = format!(
-        "SELECT error_msg FROM usage \
-         WHERE provider_id = ?1 AND model_row_id = ?2 \
-           AND {like_clause} \
-           AND created_at >= datetime('now', ?3) \
-           {session_filter} \
-         ORDER BY id DESC LIMIT ?4"
+        "SELECT error_msg FROM (\
+             SELECT id, error_msg FROM usage \
+             WHERE provider_id = ?1 AND model_row_id = ?2 \
+               AND error_msg IS NOT NULL \
+               AND created_at >= datetime('now', ?3) \
+               {session_filter} \
+             ORDER BY id DESC LIMIT ?4\
+         ) WHERE {like_clause}"
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return 0;

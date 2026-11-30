@@ -84,8 +84,7 @@ pub async fn run_refresh_scheduler(
         _ = tick.tick() => {}
     }
 
-    let mut failure_counts: HashMap<i64, u32> = HashMap::new();
-    let mut last_refresh_attempts: HashMap<i64, chrono::DateTime<chrono::Utc>> = HashMap::new();
+    let mut tracking = RefreshTrackingState::default();
 
     loop {
         tokio::select! {
@@ -105,8 +104,7 @@ pub async fn run_refresh_scheduler(
             &master_key,
             &upstream_client,
             &registry,
-            &mut failure_counts,
-            &mut last_refresh_attempts,
+            &mut tracking,
             &cancel,
         )
         .await;
@@ -188,20 +186,36 @@ async fn backfill_missing_expiries(
     }
 }
 
+const TRACKING_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+
+#[derive(Default)]
+struct RefreshTrackingState {
+    failure_counts: HashMap<i64, u32>,
+    last_refresh_attempts: HashMap<i64, chrono::DateTime<chrono::Utc>>,
+    last_prune_at: Option<std::time::Instant>,
+}
+
 async fn tick_refresh_cycle(
     db_pool: &Arc<openproxy_db::DbPool>,
     master_key: &Arc<MasterKey>,
     upstream_client: &Arc<UpstreamClient>,
     registry: &Arc<OAuthProviderRegistry>,
-    failure_counts: &mut HashMap<i64, u32>,
-    last_refresh_attempts: &mut HashMap<i64, chrono::DateTime<chrono::Utc>>,
+    tracking: &mut RefreshTrackingState,
     cancel: &CancellationToken,
 ) {
+    let failure_counts = &mut tracking.failure_counts;
+    let last_refresh_attempts = &mut tracking.last_refresh_attempts;
     let accounts = fetch_expiring_oauth_accounts(db_pool, master_key).await;
     let accounts = filter_accounts_due(accounts);
     if accounts.is_empty() {
         if !failure_counts.is_empty() || !last_refresh_attempts.is_empty() {
-            prune_stale_tracking_entries(db_pool, failure_counts, last_refresh_attempts).await;
+            let should_prune = tracking
+                .last_prune_at
+                .is_none_or(|t| t.elapsed() >= TRACKING_PRUNE_INTERVAL);
+            if should_prune {
+                prune_stale_tracking_entries(db_pool, failure_counts, last_refresh_attempts).await;
+                tracking.last_prune_at = Some(std::time::Instant::now());
+            }
         } else {
             shrink_tracking_maps_if_needed(failure_counts, last_refresh_attempts);
         }

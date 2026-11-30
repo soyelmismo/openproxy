@@ -614,15 +614,12 @@ pub(crate) async fn read_request_body_capped(
 ///
 /// Returns `true` when any value changed, so the caller can re-serialize the
 /// raw body bytes to keep them consistent with the redacted parse.
-pub(crate) fn redact_pii_sidecar_fields(
+pub(crate) fn redact_pii_sidecar_fields_with_engine(
     parsed: &mut openproxy_types::OpenAIRequest,
-    pii_config: &openproxy_types::config::PiiConfig,
+    engine: &openproxy_pipeline::PiiEngine,
+    pii_reversible: bool,
 ) -> bool {
-    if !pii_config.pii_enabled {
-        return false;
-    }
-    let engine = openproxy_pipeline::PiiEngine::from_config(pii_config);
-    let mut session = openproxy_pipeline::PiiSession::new(pii_config.pii_reversible);
+    let mut session = openproxy_pipeline::PiiSession::new(pii_reversible);
     let mut changed = false;
 
     if let Some(user) = parsed.user.as_mut() {
@@ -646,6 +643,18 @@ pub(crate) fn redact_pii_sidecar_fields(
     }
 
     changed
+}
+
+#[cfg(test)]
+pub(crate) fn redact_pii_sidecar_fields(
+    parsed: &mut openproxy_types::OpenAIRequest,
+    pii_config: &openproxy_types::config::PiiConfig,
+) -> bool {
+    if !pii_config.pii_enabled {
+        return false;
+    }
+    let engine = openproxy_pipeline::PiiEngine::from_config(pii_config);
+    redact_pii_sidecar_fields_with_engine(parsed, &engine, pii_config.pii_reversible)
 }
 
 #[cfg(test)]

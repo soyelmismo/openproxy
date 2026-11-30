@@ -280,26 +280,29 @@ pub(crate) fn fetch_background_test_proxies_with_limit(
     conn: &Connection,
     limit: usize,
 ) -> Vec<ProxyTestCandidate> {
+    let now = chrono::Utc::now();
+    let alive_cutoff = (now - chrono::Duration::minutes(30)).to_rfc3339();
+    let dead_cutoff = (now - chrono::Duration::hours(24)).to_rfc3339();
     let mut stmt = match conn.prepare_cached(
         "
         SELECT id, type, host, port, username, password, status, last_validated FROM free_proxies
-        WHERE 
-            status = 'unknown' 
-            OR (status = 'alive' AND (last_validated IS NULL OR datetime(last_validated) < datetime('now', '-30 minutes')))
-            OR (status = 'dead' AND (last_validated IS NULL OR datetime(last_validated) < datetime('now', '-2 hours')))
-        ORDER BY 
-            CASE 
-                WHEN status = 'alive' AND last_validated IS NOT NULL AND datetime(last_validated) < datetime('now', '-30 minutes') THEN 1
+        WHERE
+            status = 'unknown'
+            OR (status = 'alive' AND (last_validated IS NULL OR last_validated < ?1))
+            OR (status = 'dead' AND (last_validated IS NULL OR last_validated < ?2))
+        ORDER BY
+            CASE
+                WHEN status = 'alive' AND last_validated IS NOT NULL AND last_validated < ?1 THEN 1
                 WHEN status = 'unknown' THEN 2
                 WHEN status = 'alive' AND last_validated IS NULL THEN 3
-                WHEN status = 'dead' AND last_validated IS NOT NULL AND datetime(last_validated) < datetime('now', '-2 hours') THEN 4
+                WHEN status = 'dead' AND last_validated IS NOT NULL AND last_validated < ?2 THEN 4
                 WHEN status = 'alive' THEN 5
                 ELSE 6
             END ASC,
             priority DESC,
             CASE WHEN last_validated IS NULL THEN 0 ELSE 1 END ASC,
-            datetime(last_validated) ASC
-        LIMIT ?1
+            last_validated ASC
+        LIMIT ?3
     ",
     ) {
         Ok(s) => s,
@@ -308,7 +311,10 @@ pub(crate) fn fetch_background_test_proxies_with_limit(
             return Vec::new();
         }
     };
-    let rows = match stmt.query_map(rusqlite::params![limit as i64], map_candidate) {
+    let rows = match stmt.query_map(
+        rusqlite::params![alive_cutoff, dead_cutoff, limit as i64],
+        map_candidate,
+    ) {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("Failed to query list in background test: {}", e);
@@ -368,8 +374,8 @@ pub async fn test_all_proxies(db_pool: Arc<DbPool>) {
 
     let _guard = ActiveGuard;
 
-    const CONCURRENT_PROBES: usize = 60;
-    const MAX_BATCHES: usize = 30;
+    const CONCURRENT_PROBES: usize = 12;
+    const MAX_BATCHES: usize = 8;
 
     let raw_test_url = match db_pool
         .spawn_read(|r| {

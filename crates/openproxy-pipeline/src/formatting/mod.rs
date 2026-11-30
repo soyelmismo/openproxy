@@ -5,6 +5,7 @@ use openproxy_types::models::Model;
 use openproxy_types::{OpenAIMessage, OpenAIRequestView, TargetFormat};
 use serde_json::Value;
 
+mod anthropic_cache;
 pub mod media;
 pub mod responses;
 pub use responses::ResponsesFormatter;
@@ -18,17 +19,48 @@ pub trait TargetFormatter: Send + Sync {
         stream: bool,
         adapter: &openproxy_adapters::adapters::ProviderAdapterEnum,
     ) -> Result<bytes::Bytes, CoreError>;
-}
 
-pub struct OpenaiFormatter;
-impl TargetFormatter for OpenaiFormatter {
-    fn format_request(
+    /// Formats a request applying scalar policy overrides without deep-cloning
+    /// `OpenAIRequest` when the formatter supports borrowed views.
+    fn format_request_with_overrides(
         &self,
         req: &PipelineRequest,
         model: &Model,
         messages_ref: &[OpenAIMessage],
         stream: bool,
         adapter: &openproxy_adapters::adapters::ProviderAdapterEnum,
+        overrides: crate::policy::PolicyRequestOverrides<'_>,
+    ) -> Result<bytes::Bytes, CoreError> {
+        if overrides.is_empty() {
+            return self.format_request(req, model, messages_ref, stream, adapter);
+        }
+        let mut patched_req = req.clone();
+        let mut openai = (*req.openai_request).clone();
+        if let Some(max_tokens) = overrides.max_tokens {
+            openai.max_tokens = Some(max_tokens);
+        }
+        if let Some(effort) = overrides.thinking_effort {
+            openai
+                .extra
+                .insert("reasoning_effort".to_string(), serde_json::json!(effort));
+            openai.extra.remove("thinking_effort");
+            openai.extra.remove("reasoningEffort");
+            openai.extra.remove("reasoning");
+        }
+        patched_req.openai_request = std::sync::Arc::new(openai);
+        self.format_request(&patched_req, model, messages_ref, stream, adapter)
+    }
+}
+
+pub struct OpenaiFormatter;
+impl OpenaiFormatter {
+    fn format_request_inner(
+        req: &PipelineRequest,
+        model: &Model,
+        messages_ref: &[OpenAIMessage],
+        stream: bool,
+        adapter: &openproxy_adapters::adapters::ProviderAdapterEnum,
+        overrides: crate::policy::PolicyRequestOverrides<'_>,
     ) -> Result<bytes::Bytes, CoreError> {
         let mut view = OpenAIRequestView::new(
             &req.openai_request,
@@ -36,6 +68,19 @@ impl TargetFormatter for OpenaiFormatter {
             messages_ref,
             stream,
         );
+        if let Some(max_tokens) = overrides.max_tokens {
+            view.max_tokens = Some(max_tokens);
+        }
+        if let Some(effort) = overrides.thinking_effort {
+            let extra = view.extra.to_mut();
+            extra.insert(
+                "reasoning_effort".to_string(),
+                Value::String(effort.to_string()),
+            );
+            extra.remove("thinking_effort");
+            extra.remove("reasoningEffort");
+            extra.remove("reasoning");
+        }
         let needs_normalization = view.messages.iter().any(message_needs_openai_normalization);
         if needs_normalization {
             view.messages = std::borrow::Cow::Owned(
@@ -78,7 +123,8 @@ impl TargetFormatter for OpenaiFormatter {
         if !matches!(
             adapter,
             openproxy_adapters::adapters::ProviderAdapterEnum::Custom(_)
-        ) && let Some(reasoning_val) = view.extra.to_mut().remove("reasoning")
+        ) && view.extra.contains_key("reasoning")
+            && let Some(reasoning_val) = view.extra.to_mut().remove("reasoning")
             && let Some(effort) = reasoning_val.get("effort").and_then(Value::as_str)
             && !view.extra.contains_key("reasoning_effort")
         {
@@ -90,7 +136,7 @@ impl TargetFormatter for OpenaiFormatter {
         // If the client omitted max_tokens/max_completion_tokens, raise it to the
         // model's declared output ceiling (or combo's effective ceiling) so backends
         // don't truncate on small 4096 defaults.
-        let client_has_max = req.openai_request.max_tokens.is_some()
+        let client_has_max = view.max_tokens.is_some()
             || view.extra.contains_key("max_completion_tokens")
             || view.extra.contains_key("max_tokens");
         if !client_has_max
@@ -101,10 +147,65 @@ impl TargetFormatter for OpenaiFormatter {
         {
             view.max_tokens = Some(ceiling);
         }
+        // Emit `stream_options.include_usage = true` directly during serialization
+        // (or drop `stream_options` when non-streaming) so `enforce_stream_body`
+        // hits its zero-DOM fast path in the common case.
+        if stream {
+            let already_has_usage = view
+                .extra
+                .get("stream_options")
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("include_usage"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if !already_has_usage {
+                let extra = view.extra.to_mut();
+                let mut options = match extra.remove("stream_options") {
+                    Some(Value::Object(obj)) => obj,
+                    _ => serde_json::Map::new(),
+                };
+                options.insert("include_usage".to_string(), Value::Bool(true));
+                extra.insert("stream_options".to_string(), Value::Object(options));
+            }
+        } else if view.extra.contains_key("stream_options") {
+            view.extra.to_mut().remove("stream_options");
+        }
         adapter.normalize_openai_request(&mut view);
         serde_json::to_vec(&view)
             .map(bytes::Bytes::from)
             .ctx_parse("serialize openai request")
+    }
+}
+
+impl TargetFormatter for OpenaiFormatter {
+    fn format_request(
+        &self,
+        req: &PipelineRequest,
+        model: &Model,
+        messages_ref: &[OpenAIMessage],
+        stream: bool,
+        adapter: &openproxy_adapters::adapters::ProviderAdapterEnum,
+    ) -> Result<bytes::Bytes, CoreError> {
+        Self::format_request_inner(
+            req,
+            model,
+            messages_ref,
+            stream,
+            adapter,
+            crate::policy::PolicyRequestOverrides::default(),
+        )
+    }
+
+    fn format_request_with_overrides(
+        &self,
+        req: &PipelineRequest,
+        model: &Model,
+        messages_ref: &[OpenAIMessage],
+        stream: bool,
+        adapter: &openproxy_adapters::adapters::ProviderAdapterEnum,
+        overrides: crate::policy::PolicyRequestOverrides<'_>,
+    ) -> Result<bytes::Bytes, CoreError> {
+        Self::format_request_inner(req, model, messages_ref, stream, adapter, overrides)
     }
 }
 
@@ -415,6 +516,54 @@ fn normalize_openai_message(m: &OpenAIMessage) -> OpenAIMessage {
     patched
 }
 pub struct AnthropicFormatter;
+impl AnthropicFormatter {
+    fn format_request_inner(
+        req: &PipelineRequest,
+        model: &Model,
+        messages_ref: &[OpenAIMessage],
+        stream: bool,
+        max_tokens_override: Option<u32>,
+    ) -> Result<bytes::Bytes, CoreError> {
+        let mut anthro = crate::translation::openai_to_anthropic(
+            &req.openai_request,
+            model.model_id.as_str(),
+            messages_ref,
+            stream,
+        );
+        if let Some(max_tokens) = max_tokens_override {
+            anthro.max_tokens = max_tokens;
+        }
+        let client_supplied_max_tokens = max_tokens_override.is_some()
+            || req.openai_request.max_tokens.is_some()
+            || req
+                .openai_request
+                .extra
+                .get("max_completion_tokens")
+                .and_then(Value::as_u64)
+                .is_some();
+
+        // Anthropic makes max_tokens mandatory, so the translator falls back to
+        // DEFAULT_MAX_TOKENS (4096) when the client omits it. When the model row
+        // declares its true ceiling and the client didn't pin one, raise the
+        // emitted max_tokens to it directly on the typed struct.
+        if !client_supplied_max_tokens
+            && let Some(ceiling) = model
+                .max_output_tokens
+                .filter(|&v| v > 0)
+                .map(|v| v.min(i64::from(u32::MAX)) as u32)
+            && anthro.max_tokens < ceiling
+        {
+            anthro.max_tokens = ceiling;
+        }
+
+        anthropic_cache::apply_typed_anthropic_cache_control(&mut anthro, 4);
+
+        serde_json::to_vec(&anthro)
+            .map(bytes::Bytes::from)
+            .ctx_parse("serialize anthropic request")
+    }
+}
+
 impl TargetFormatter for AnthropicFormatter {
     fn format_request(
         &self,
@@ -424,44 +573,42 @@ impl TargetFormatter for AnthropicFormatter {
         stream: bool,
         _adapter: &openproxy_adapters::adapters::ProviderAdapterEnum,
     ) -> Result<bytes::Bytes, CoreError> {
-        let anthro = crate::translation::openai_to_anthropic(
-            &req.openai_request,
-            model.model_id.as_str(),
-            messages_ref,
-            stream,
-        );
-        let client_supplied_max_tokens = req.openai_request.max_tokens.is_some()
-            || req
-                .openai_request
-                .extra
-                .get("max_completion_tokens")
-                .and_then(|v| v.as_u64())
-                .is_some();
-        let mut val = serde_json::to_value(&anthro).ctx_parse("serialize anthropic request")?;
+        Self::format_request_inner(req, model, messages_ref, stream, None)
+    }
 
-        // Anthropic makes max_tokens mandatory, so the translator falls back to
-        // DEFAULT_MAX_TOKENS (4096) when the client omits it. That floor is far
-        // below every real model's output ceiling and burns out on always-thinking
-        // models (thinking tokens count toward max_tokens). When the model row
-        // declares its true ceiling and the client didn't pin one, raise the
-        // emitted max_tokens to it. Anthropic rejects values above the model's
-        // cap, so never exceed the declared ceiling.
-        if !client_supplied_max_tokens
-            && let Some(ceiling) = model
-                .max_output_tokens
-                .filter(|&v| v > 0)
-                .map(|v| v.min(i64::from(u32::MAX)) as u32)
-            && anthro.max_tokens < ceiling
-            && let Some(obj) = val.as_object_mut()
-        {
-            obj.insert("max_tokens".to_string(), serde_json::json!(ceiling));
+    fn format_request_with_overrides(
+        &self,
+        req: &PipelineRequest,
+        model: &Model,
+        messages_ref: &[OpenAIMessage],
+        stream: bool,
+        adapter: &openproxy_adapters::adapters::ProviderAdapterEnum,
+        overrides: crate::policy::PolicyRequestOverrides<'_>,
+    ) -> Result<bytes::Bytes, CoreError> {
+        if overrides.thinking_effort.is_none() {
+            return Self::format_request_inner(
+                req,
+                model,
+                messages_ref,
+                stream,
+                overrides.max_tokens,
+            );
         }
-
-        openproxy_adapters::anthropic_cache::ensure_anthropic_cache_control(&mut val);
-        openproxy_adapters::anthropic_cache::enforce_cache_control_limit(&mut val, 4);
-
-        let body_bytes = serde_json::to_vec(&val).ctx_parse("serialize anthropic request")?;
-        Ok(bytes::Bytes::from(body_bytes))
+        let mut patched_req = req.clone();
+        let mut openai = (*req.openai_request).clone();
+        if let Some(max_tokens) = overrides.max_tokens {
+            openai.max_tokens = Some(max_tokens);
+        }
+        if let Some(effort) = overrides.thinking_effort {
+            openai
+                .extra
+                .insert("reasoning_effort".to_string(), serde_json::json!(effort));
+            openai.extra.remove("thinking_effort");
+            openai.extra.remove("reasoningEffort");
+            openai.extra.remove("reasoning");
+        }
+        patched_req.openai_request = std::sync::Arc::new(openai);
+        self.format_request(&patched_req, model, messages_ref, stream, adapter)
     }
 }
 

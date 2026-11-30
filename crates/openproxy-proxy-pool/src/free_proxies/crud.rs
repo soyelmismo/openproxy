@@ -462,7 +462,13 @@ WHERE free_proxies.source != 'custom' \
        OR (free_proxies.username IS NULL AND excluded.username IS NULL \
            AND (excluded.priority > free_proxies.priority \
                 OR (excluded.priority = free_proxies.priority \
-                    AND excluded.source < free_proxies.source))))";
+                    AND excluded.source < free_proxies.source)))) \
+  AND (free_proxies.source IS NOT excluded.source \
+       OR free_proxies.type IS NOT excluded.type \
+       OR COALESCE(excluded.country_code, free_proxies.country_code) IS NOT free_proxies.country_code \
+       OR free_proxies.username IS NOT excluded.username \
+       OR free_proxies.password IS NOT excluded.password \
+       OR free_proxies.priority IS NOT excluded.priority)";
 
 pub fn upsert_scraped_proxies(
     conn: &mut Connection,

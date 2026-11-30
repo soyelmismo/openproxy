@@ -655,3 +655,88 @@ fn session_window_forgets_the_previous_regime() {
 }
 
 // ----------
+
+#[test]
+fn negative_miss_caches_empty_entry_and_respects_short_negative_ttl() {
+    let mconn = shared_conn(test_conn());
+    let budget = Arc::new(LatencyBudget::new());
+
+    // Target with zero history in `usage` returns None and caches CacheEntry::Empty.
+    assert!(budget_of(&budget, &mconn, "neg_miss", 99, 5_000, 60_000).is_none());
+    {
+        let cache = budget.shared.cache.lock();
+        assert!(
+            matches!(
+                cache.get(&BudgetKey::global("neg_miss", 99)),
+                Some(CacheEntry::Empty { .. })
+            ),
+            "empty history lookup must populate negative CacheEntry::Empty"
+        );
+    }
+
+    // Insert enough valid rows right after: during the negative TTL window
+    // (30s global), the cache must short-circuit without re-querying SQLite.
+    {
+        let c = mconn.lock();
+        for _ in 0..15 {
+            insert(&c, "neg_miss", 99, 2_000, 5_000);
+        }
+    }
+    assert!(
+        budget_of(&budget, &mconn, "neg_miss", 99, 5_000, 60_000).is_none(),
+        "negative cache hit must avoid re-querying SQLite while within negative TTL"
+    );
+
+    // Verify short negative TTL expiry on a session key: once expired, fresh
+    // samples become visible immediately rather than waiting for full TTL.
+    let mut short_budget = LatencyBudget::new();
+    short_budget.session_ttl = Duration::from_millis(25);
+    let short_budget = Arc::new(short_budget);
+
+    assert!(
+        budget_of_sess(
+            &short_budget,
+            &mconn,
+            "neg_sess",
+            100,
+            Some(42),
+            5_000,
+            60_000
+        )
+        .is_none()
+    );
+    {
+        let c = mconn.lock();
+        for _ in 0..15 {
+            insert_sess(&c, "neg_sess", 100, 42, 2_000, 5_000);
+        }
+    }
+    assert!(
+        budget_of_sess(
+            &short_budget,
+            &mconn,
+            "neg_sess",
+            100,
+            Some(42),
+            5_000,
+            60_000
+        )
+        .is_none(),
+        "session negative miss must be served from cache before expiry"
+    );
+
+    std::thread::sleep(Duration::from_millis(40));
+    let resolved = budget_of_sess(
+        &short_budget,
+        &mconn,
+        "neg_sess",
+        100,
+        Some(42),
+        5_000,
+        60_000,
+    );
+    assert!(
+        resolved.is_some(),
+        "expired negative entry must reload fresh samples once negative TTL elapses"
+    );
+}

@@ -125,15 +125,20 @@ pub fn pipeline_token_needs_refresh(
 // Per-provider refresh lead times
 // =====================================================================
 
+static LEAD_TIMES: std::sync::LazyLock<std::collections::HashMap<Box<str>, u64>> =
+    std::sync::LazyLock::new(|| {
+        openproxy_adapters::adapters::builtin_adapters()
+            .into_iter()
+            .filter_map(|adapter| {
+                let lead = adapter.metadata().oauth_refresh_lead_seconds?;
+                Some((Box::<str>::from(adapter.id().as_str()), lead))
+            })
+            .collect()
+    });
+
 /// Returns the refresh lead time in seconds for a given provider.
 pub fn refresh_lead_seconds(provider_id: &str) -> u64 {
-    let adapters = openproxy_adapters::adapters::builtin_adapters();
-    if let Some(adapter) = adapters.iter().find(|a| a.id().as_str() == provider_id)
-        && let Some(lead) = adapter.metadata().oauth_refresh_lead_seconds
-    {
-        return lead;
-    }
-    900 // 15 minutes default
+    LEAD_TIMES.get(provider_id).copied().unwrap_or(900)
 }
 
 /// Returns whether the account's recorded `expires_at` is within the provider's refresh lead window.

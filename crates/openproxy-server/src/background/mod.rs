@@ -10,11 +10,13 @@ pub mod client_contract;
 mod codebuddy_contract;
 #[cfg(feature = "payments")]
 pub mod credits_watcher;
+mod maintenance;
 pub mod runner;
 pub mod supervisor;
 // Factories del refresco de contratos de cliente (wiring en state/background.rs).
 pub(crate) use claude_profile::claude_refresh_service;
 pub(crate) use codebuddy_contract::codebuddy_refresh_service;
+pub(crate) use maintenance::{execute_vacuum_cycle, prune_usage_and_dead_proxies};
 pub use runner::{DriverContractJob, RefreshableDriver, run_capture_round, run_refresh_round};
 pub use supervisor::BackgroundSupervisor;
 
@@ -121,6 +123,8 @@ impl BackgroundService for CooldownPrunerService {
 pub struct RecordingTtlPrunerService {
     pub db_pool: Arc<openproxy_db::DbPool>,
     pub recording_ttl_secs_cell: Arc<RwLock<i64>>,
+    pub record_bodies_and_headers: Arc<std::sync::atomic::AtomicBool>,
+    pub recording_dirty: Arc<std::sync::atomic::AtomicBool>,
     pub interval: Duration,
 }
 
@@ -130,18 +134,55 @@ impl BackgroundService for RecordingTtlPrunerService {
     }
 
     async fn run(&self, cancel: CancellationToken) {
+        use std::sync::atomic::Ordering;
+
+        let had_pending = std::sync::atomic::AtomicBool::new(true);
         run_periodic(self.interval, true, None, cancel, || async {
+            let is_recording = self.record_bodies_and_headers.load(Ordering::Acquire);
+            if is_recording || self.recording_dirty.swap(false, Ordering::AcqRel) {
+                had_pending.store(true, Ordering::Release);
+            } else if !had_pending.load(Ordering::Acquire) {
+                return true;
+            }
             let ttl = *self.recording_ttl_secs_cell.read();
             let pool = Arc::clone(&self.db_pool);
-            if let Err(e) = tokio::task::spawn_blocking(move || {
-                let _ = openproxy_core::usage::prune_expired_recording_bodies(&pool.writer(), ttl);
+            match tokio::task::spawn_blocking(move || {
+                let w = pool.writer();
+                let pruned = openproxy_core::usage::prune_expired_recording_bodies(&w, ttl)?;
+                let has_remaining = if pruned == 0 && !is_recording {
+                    w.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM usage                          WHERE request_body_json IS NOT NULL                             OR response_body_json IS NOT NULL                             OR request_headers IS NOT NULL                             OR response_headers IS NOT NULL)",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(1)
+                        != 0
+                } else {
+                    true
+                };
+                Ok::<_, openproxy_types::CoreError>((pruned, has_remaining))
             })
             .await
             {
-                tracing::warn!(
-                    service = "recording_ttl_pruner",
-                    "prune task join failed: {e}"
-                );
+                Ok(Ok((0, false)))
+                    if !is_recording && !self.recording_dirty.load(Ordering::Acquire) =>
+                {
+                    had_pending.store(false, Ordering::Release);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        service = "recording_ttl_pruner",
+                        error = %e,
+                        "prune expired recording bodies failed"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        service = "recording_ttl_pruner",
+                        "prune task join failed: {e}"
+                    );
+                }
             }
             true
         })
@@ -224,6 +265,9 @@ impl MemoryCleanupService {
                 unsafe {
                     libmimalloc_sys::mi_collect(force_collect);
                 }
+                // Hold the worker thread briefly so Tokio does not reuse the
+                // same LIFO slot across multiple fan-out tasks.
+                std::thread::sleep(Duration::from_millis(1));
             }));
         }
         for handle in handles {
@@ -321,7 +365,10 @@ impl BackgroundService for MaintenanceVacuumService {
     }
 
     async fn run(&self, cancel: CancellationToken) {
-        let mut prune_tick = tokio::time::interval(Duration::from_hours(1));
+        let mut prune_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(300),
+            Duration::from_secs(3600),
+        );
         // Initialize vacuum_counter to fire on the very first hour tick after startup
         let mut vacuum_counter: u32 = u32::MAX;
         loop {
@@ -578,7 +625,7 @@ impl BackgroundService for FreeProxiesValidatorService {
         let interval_secs: u64 = std::env::var("OPENPROXY_PROXIES_VALIDATION_INTERVAL_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(120)
+            .unwrap_or(1800)
             .max(30);
 
         // Stagger after FreeProxiesSyncService's 20s startup tick so both do
@@ -590,7 +637,11 @@ impl BackgroundService for FreeProxiesValidatorService {
         }
 
         loop {
-            if db_exists(&self.db_pool, "SELECT EXISTS(SELECT 1 FROM free_proxies)").await
+            if db_exists(
+                &self.db_pool,
+                "SELECT EXISTS(SELECT 1 FROM free_proxies)                  AND (EXISTS(SELECT 1 FROM proxy_sources WHERE active = 1)                       OR EXISTS(SELECT 1 FROM providers WHERE use_proxies = 1))",
+            )
+            .await
                 && let Ok(_guard) = self.validation_lock.try_lock()
             {
                 tokio::select! {
@@ -658,121 +709,6 @@ impl BackgroundService for ModelsDevSyncService {
             cancel,
         )
         .await;
-    }
-}
-
-pub(crate) fn prune_usage_and_dead_proxies(
-    prune_pool: &Arc<openproxy_db::DbPool>,
-    retention_days: u32,
-) {
-    if retention_days > 0 {
-        if let Some(w) = prune_pool.try_writer_for(std::time::Duration::from_secs(5)) {
-            match openproxy_core::usage::prune_expired_usage_rows(&w, i64::from(retention_days)) {
-                Ok(deleted) if deleted > 0 => {
-                    tracing::info!(deleted, retention_days, "pruned expired usage records");
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(error = %e, "usage prune failed");
-                }
-            }
-        } else {
-            tracing::warn!("prune_usage_and_dead_proxies: writer lock contention, skipping tick");
-            return;
-        }
-    }
-    if let Some(w) = prune_pool.try_writer_for(std::time::Duration::from_secs(5)) {
-        let _ = openproxy_core::free_proxies::prune_dead_proxies(&w);
-    } else {
-        tracing::warn!(
-            "prune_usage_and_dead_proxies: writer lock contention, skipping dead-proxy prune"
-        );
-    }
-    // W1 retention: notifications older than 1 day are deleted only when
-    // they are archived or read — unread active rows are never touched.
-    // Runs on the same hourly maintenance tick as usage pruning.
-    if let Some(w) = prune_pool.try_writer_for(std::time::Duration::from_secs(5)) {
-        match openproxy_db::notifications::prune(&w) {
-            Ok(deleted) if deleted > 0 => {
-                tracing::info!(deleted, "pruned stale notifications (retention 1 day)");
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "notification prune failed");
-            }
-        }
-    } else {
-        tracing::warn!(
-            "prune_usage_and_dead_proxies: writer lock contention, skipping notification prune"
-        );
-    }
-}
-
-pub(crate) fn execute_vacuum_cycle(
-    prune_pool: &Arc<openproxy_db::DbPool>,
-    vac_status: &RwLock<crate::state::VacuumStatus>,
-    interval_hours: u32,
-    auto_vacuum: bool,
-) {
-    {
-        let mut st = vac_status.write();
-        st.in_progress = true;
-    }
-    // Reopen DB connections to refresh page cache before vacuum cycle
-    let _ = prune_pool.reopen();
-
-    let vacuum_result = match prune_pool.try_writer_for(std::time::Duration::from_secs(30)) {
-        Some(w) => {
-            let _ = w.pragma_update(None, "auto_vacuum", "INCREMENTAL");
-            // Check how many free pages SQLite currently has
-            let free_pages: i64 = w
-                .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
-                .unwrap_or(0);
-
-            if free_pages > 0 {
-                // Perform incremental vacuum for up to free_pages (or chunks of 5000)
-                let pages_to_vacuum = free_pages.min(5000);
-                match w.pragma_update(None, "incremental_vacuum", pages_to_vacuum) {
-                    Ok(()) => {
-                        let _ = w.pragma_update(None, "wal_checkpoint", "TRUNCATE");
-                        Ok(())
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "incremental_vacuum failed, falling back to full VACUUM");
-                        w.execute_batch("VACUUM;")
-                    }
-                }
-            } else {
-                Ok(())
-            }
-        }
-        None => {
-            tracing::warn!("execute_vacuum_cycle: writer lock contention, skipping cycle");
-            Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                Some("writer lock contention".into()),
-            ))
-        }
-    };
-    let now = chrono::Utc::now().to_rfc3339();
-    let result_str = match vacuum_result {
-        Ok(()) => {
-            let _ = prune_pool.reopen();
-            "ok".to_string()
-        }
-        Err(e) => e.to_string(),
-    };
-    {
-        let mut st = vac_status.write();
-        st.in_progress = false;
-        st.last_run = Some(now);
-        st.last_result = Some(result_str);
-        if auto_vacuum {
-            let next = chrono::Utc::now() + chrono::Duration::hours(i64::from(interval_hours));
-            st.next_scheduled = Some(next.to_rfc3339());
-        } else {
-            st.next_scheduled = None;
-        }
     }
 }
 

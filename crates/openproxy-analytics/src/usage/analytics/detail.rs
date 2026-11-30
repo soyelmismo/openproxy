@@ -351,7 +351,7 @@ fn row_to_usage_detail(row: &Row<'_>) -> rusqlite::Result<UsageDetailRow> {
     let client_response: i64 = row.get(31)?;
     let prompt_tokens_estimated: i64 = row.get(32)?;
     let completion_tokens_estimated: i64 = row.get(33)?;
-    let endpoint_kind_str: String = row.get(34)?;
+    let endpoint_kind = row.get_ref(34)?.as_str()?.parse().unwrap_or_default();
     let proxy_url: Option<String> = row.get(35)?;
     let proxy_status: Option<String> = row.get(36)?;
     let is_proxy_rotated: i64 = row.get(37)?;
@@ -364,7 +364,6 @@ fn row_to_usage_detail(row: &Row<'_>) -> rusqlite::Result<UsageDetailRow> {
     let charged_units: Option<i64> = row.get(42)?;
     let credits_debited: i64 = row.get(43)?;
     let cost_usd: Option<f64> = row.get(44)?;
-    let endpoint_kind = endpoint_kind_str.parse().unwrap_or_default();
 
     let flags = pack_usage_flags(&UsageFlagBits {
         race_lost: race_lost != 0,
@@ -472,19 +471,25 @@ pub fn detail_by_trace_id(conn: &Connection, trace_id: &str) -> Result<Option<Us
 
 pub fn prune_expired_recording_bodies(conn: &Connection, ttl_secs: i64) -> Result<usize> {
     let ttl_secs = ttl_secs.max(0);
-    let n = conn
-        .execute(
+    let mut stmt = conn
+        .prepare_cached(
             "UPDATE usage \
              SET request_body_json = NULL, \
                  response_body_json = NULL, \
                  request_headers = NULL, \
                  response_headers = NULL \
-             WHERE created_at <= datetime(?1, ?2)",
-            params![
-                chrono::Utc::now().to_rfc3339(),
-                format!("-{ttl_secs} seconds")
-            ],
+             WHERE created_at <= datetime(?1, ?2) \
+               AND (request_body_json IS NOT NULL \
+                    OR response_body_json IS NOT NULL \
+                    OR request_headers IS NOT NULL \
+                    OR response_headers IS NOT NULL)",
         )
+        .map_err(openproxy_db::error::map_db_error)?;
+    let n = stmt
+        .execute(params![
+            chrono::Utc::now().to_rfc3339(),
+            format!("-{ttl_secs} seconds")
+        ])
         .map_err(openproxy_db::error::map_db_error)?;
     Ok(n)
 }

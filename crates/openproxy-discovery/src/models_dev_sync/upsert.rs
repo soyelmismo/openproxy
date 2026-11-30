@@ -307,7 +307,23 @@ fn prepare_upsert_capabilities_stmt(conn: &Connection) -> Result<rusqlite::State
           model_id_normalized = coalesce(excluded.model_id_normalized, model_capabilities_sync.model_id_normalized),\
           routing_format = coalesce(excluded.routing_format, model_capabilities_sync.routing_format),\
           pricing_model_key = excluded.pricing_model_key,\
-          fetched_at    = strftime('%Y-%m-%dT%H:%M:%SZ','now')",
+          fetched_at    = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+         WHERE coalesce(excluded.context_length, model_capabilities_sync.context_length) IS NOT model_capabilities_sync.context_length \
+            OR coalesce(excluded.max_output_tokens, model_capabilities_sync.max_output_tokens) IS NOT model_capabilities_sync.max_output_tokens \
+            OR coalesce(excluded.pricing_input_per_1m, model_capabilities_sync.pricing_input_per_1m) IS NOT model_capabilities_sync.pricing_input_per_1m \
+            OR coalesce(excluded.pricing_output_per_1m, model_capabilities_sync.pricing_output_per_1m) IS NOT model_capabilities_sync.pricing_output_per_1m \
+            OR coalesce(excluded.pricing_cached_per_1m, model_capabilities_sync.pricing_cached_per_1m) IS NOT model_capabilities_sync.pricing_cached_per_1m \
+            OR coalesce(excluded.tool_call, model_capabilities_sync.tool_call) IS NOT model_capabilities_sync.tool_call \
+            OR coalesce(excluded.reasoning, model_capabilities_sync.reasoning) IS NOT model_capabilities_sync.reasoning \
+            OR coalesce(excluded.vision, model_capabilities_sync.vision) IS NOT model_capabilities_sync.vision \
+            OR coalesce(excluded.structured_output, model_capabilities_sync.structured_output) IS NOT model_capabilities_sync.structured_output \
+            OR coalesce(excluded.modalities_input, model_capabilities_sync.modalities_input) IS NOT model_capabilities_sync.modalities_input \
+            OR coalesce(excluded.modalities_output, model_capabilities_sync.modalities_output) IS NOT model_capabilities_sync.modalities_output \
+            OR coalesce(excluded.family, model_capabilities_sync.family) IS NOT model_capabilities_sync.family \
+            OR coalesce(excluded.status, model_capabilities_sync.status) IS NOT model_capabilities_sync.status \
+            OR coalesce(excluded.model_id_normalized, model_capabilities_sync.model_id_normalized) IS NOT model_capabilities_sync.model_id_normalized \
+            OR coalesce(excluded.routing_format, model_capabilities_sync.routing_format) IS NOT model_capabilities_sync.routing_format \
+            OR excluded.pricing_model_key IS NOT model_capabilities_sync.pricing_model_key",
     )
     .map_err(openproxy_db::error::map_db_error)
 }

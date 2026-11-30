@@ -194,8 +194,30 @@ impl BudgetKey {
 /// Shared in-memory cache for [`LatencyBudget`] with zero strong references
 /// to `DbPool` or `Connection`, safe to hold in process-wide caches without
 /// pinning database lifetimes.
+#[derive(Clone)]
+enum CacheEntry {
+    Stats(Arc<TargetStats>),
+    Empty { loaded_at: Instant },
+}
+
+impl CacheEntry {
+    fn loaded_at(&self) -> Instant {
+        match self {
+            Self::Stats(stats) => stats.loaded_at,
+            Self::Empty { loaded_at } => *loaded_at,
+        }
+    }
+
+    fn as_stats(&self) -> Option<&Arc<TargetStats>> {
+        match self {
+            Self::Stats(stats) => Some(stats),
+            Self::Empty { .. } => None,
+        }
+    }
+}
+
 pub(crate) struct LatencyBudgetCache {
-    cache: Mutex<HashMap<BudgetKey, Arc<TargetStats>>>,
+    cache: Mutex<HashMap<BudgetKey, CacheEntry>>,
     /// Keys with a background refresh in flight (prevents stampedes).
     inflight: Mutex<HashSet<BudgetKey>>,
 }
@@ -326,13 +348,18 @@ impl LatencyBudget {
     ) {
         let cache = self.shared.cache.lock();
         if let Some(hash) = session_hash
-            && let Some(stats) = cache.get(&BudgetKey::session(provider, model_row_id.0, hash))
+            && let Some(stats) = cache
+                .get(&BudgetKey::session(provider, model_row_id.0, hash))
+                .and_then(CacheEntry::as_stats)
         {
             stats
                 .censored_max_ms
                 .fetch_max(waited_ms, Ordering::Relaxed);
         }
-        if let Some(stats) = cache.get(&BudgetKey::global(provider, model_row_id.0)) {
+        if let Some(stats) = cache
+            .get(&BudgetKey::global(provider, model_row_id.0))
+            .and_then(CacheEntry::as_stats)
+        {
             stats
                 .censored_max_ms
                 .fetch_max(waited_ms, Ordering::Relaxed);
@@ -347,25 +374,41 @@ impl LatencyBudget {
         }
     }
 
+    fn ttl_for_entry(&self, key: &BudgetKey, entry: &CacheEntry) -> Duration {
+        const NEGATIVE_GLOBAL_TTL: Duration = Duration::from_secs(30);
+        const NEGATIVE_SESSION_TTL: Duration = Duration::from_secs(15);
+        match entry {
+            CacheEntry::Stats(_) => self.ttl_for(key),
+            CacheEntry::Empty { .. } => {
+                if key.is_session() {
+                    self.session_ttl.min(NEGATIVE_SESSION_TTL)
+                } else {
+                    self.global_ttl.min(NEGATIVE_GLOBAL_TTL)
+                }
+            }
+        }
+    }
+
     /// Cache lookup with background refresh and serve-stale (correction 4).
     fn snapshot(
         self: &Arc<Self>,
         key: &BudgetKey,
         sync_conn: Option<&parking_lot::Mutex<Connection>>,
     ) -> Option<Arc<TargetStats>> {
-        let ttl = self.ttl_for(key);
         let existing = self.shared.cache.lock().get(key).cloned();
-        if let Some(stats) = &existing
-            && stats.loaded_at.elapsed() < ttl
+        if let Some(entry) = &existing
+            && entry.loaded_at().elapsed() < self.ttl_for_entry(key, entry)
         {
-            return Some(Arc::clone(stats));
+            return entry.as_stats().cloned();
         }
         if self.pool.is_some() {
             self.kick_background_refresh(key.clone());
             // Serve stale while the refresh lands; past the stale horizon
             // answer without prediction (the refresh will repopulate soon).
-            let stale_horizon = ttl * STALE_SERVE_MULT;
-            return existing.filter(|s| s.loaded_at.elapsed() < stale_horizon);
+            let stale_horizon = self.ttl_for(key) * STALE_SERVE_MULT;
+            return existing
+                .filter(|e| e.loaded_at().elapsed() < stale_horizon)
+                .and_then(|e| e.as_stats().cloned());
         }
         // Sync mode (no pool): refresh inline on the caller's connection.
         let guard = sync_conn?.lock();
@@ -407,7 +450,15 @@ impl LatencyBudget {
     /// Returns the new stats, also landing them in the cache. Called inline
     /// (sync mode / tests) or from the background refresh task.
     pub(crate) fn load_sync(&self, conn: &Connection, key: BudgetKey) -> Option<Arc<TargetStats>> {
-        let successes = load_success_rows(conn, &key)?;
+        let Some(successes) = load_success_rows(conn, &key) else {
+            self.insert_and_purge(
+                key,
+                CacheEntry::Empty {
+                    loaded_at: Instant::now(),
+                },
+            );
+            return None;
+        };
         let censored_max_ms = load_censored_max(conn, &key);
         let half_life_h = if key.is_session() {
             SESSION_HALF_LIFE_H
@@ -424,7 +475,7 @@ impl LatencyBudget {
             gap_stats,
             chunk_censored_max_ms: AtomicU64::new(chunk_censored_max_ms),
         });
-        self.insert_and_purge(key, Arc::clone(&stats));
+        self.insert_and_purge(key, CacheEntry::Stats(Arc::clone(&stats)));
         Some(stats)
     }
 
@@ -449,23 +500,29 @@ impl LatencyBudget {
         );
     }
 
-    fn insert_and_purge(&self, key: BudgetKey, stats: Arc<TargetStats>) {
+    fn insert_and_purge(&self, key: BudgetKey, entry: CacheEntry) {
         let mut cache = self.shared.cache.lock();
         // Session snapshots are ephemeral by design: drop the ones past
         // their stale horizon so conversations never accumulate until the
         // LRU cap and evict a live target norm.
         let stale_horizon = self.session_ttl * STALE_SERVE_MULT;
-        cache.retain(|k, v| !k.is_session() || v.loaded_at.elapsed() < stale_horizon);
+        cache.retain(|k, v| match v {
+            CacheEntry::Stats(_) => !k.is_session() || v.loaded_at().elapsed() < stale_horizon,
+            CacheEntry::Empty { loaded_at } => loaded_at.elapsed() < self.ttl_for_entry(k, v),
+        });
         if cache.len() >= self.cache_cap && !cache.contains_key(&key) {
             let mut oldest: Vec<(BudgetKey, Instant)> = cache
                 .iter()
-                .map(|(k, v)| (k.clone(), v.loaded_at))
+                .map(|(k, v)| (k.clone(), v.loaded_at()))
                 .collect();
             oldest.sort_by_key(|(_, at)| *at);
             for (k, _) in oldest.into_iter().take(self.cache_evict) {
                 cache.remove(&k);
             }
         }
-        cache.insert(key, stats);
+        cache.insert(key, entry);
+        if cache.capacity() > cache.len().saturating_mul(4) {
+            cache.shrink_to_fit();
+        }
     }
 }

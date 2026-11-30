@@ -112,7 +112,9 @@ impl Predicate for TransportCompressionPredicate {
 
 /// Creates a [`CompressionLayer`] configured with [`TransportCompressionPredicate`].
 pub fn transport_compression_layer() -> CompressionLayer<TransportCompressionPredicate> {
-    CompressionLayer::new().compress_when(TransportCompressionPredicate)
+    CompressionLayer::new()
+        .quality(tower_http::CompressionLevel::Fastest)
+        .compress_when(TransportCompressionPredicate)
 }
 
 #[cfg(test)]

@@ -33,6 +33,8 @@ use tracing_subscriber::{Layer, layer::Context};
 /// Maximum entries kept; older ones are evicted. 1000 × ~500 B ≈ 500 KB.
 const BUFFER_CAPACITY: usize = 1000;
 const FILE_LOG_CAPACITY: usize = 1000;
+const FILE_WRITE_BUF_INIT_CAP: usize = 8 * 1024;
+const FILE_WRITE_BUF_MAX_RETAINED: usize = 128 * 1024;
 
 /// A single captured tracing event, serialized to the dashboard via
 /// `GET /admin/debug/logs`.
@@ -141,61 +143,95 @@ fn spawn_file_logger_task(
         };
 
         let mut written_since_rotation: u64 = 0;
+        let mut dirty = false;
+        let mut write_buf: Vec<u8> = Vec::with_capacity(FILE_WRITE_BUF_INIT_CAP);
         let mut rotation_interval = tokio::time::interval(std::time::Duration::from_hours(12));
         rotation_interval.tick().await;
+        let mut flush_interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        flush_interval.tick().await;
 
         loop {
             tokio::select! {
                 _ = rotation_interval.tick() => {
+                    if dirty {
+                        let _ = file.flush().await;
+                        dirty = false;
+                    }
                     written_since_rotation = 0;
                     if let Some(new_file) = reopen_debug_log(&path).await {
                         file = new_file;
                     }
                 }
+                _ = flush_interval.tick() => {
+                    if dirty {
+                        let _ = file.flush().await;
+                        dirty = false;
+                    }
+                }
                 msg_opt = rx.recv() => {
                     match msg_opt {
                         Some(entry) => {
-                            let mut batch = vec![entry];
+                            let mut batch = Vec::with_capacity(50);
+                            batch.push(entry);
                             while batch.len() < 50 {
                                 match rx.try_recv() {
                                     Ok(e) => batch.push(e),
                                     Err(_) => break,
                                 }
                             }
-                            // Serialize first: the byte cap applies per line
-                            // below and needs the final JSON length.
-                            let mut lines: Vec<String> = Vec::with_capacity(batch.len());
-                            for item in batch {
-                                if let Ok(mut json) = serde_json::to_string(item.as_ref()) {
-                                    json.push('\n');
-                                    lines.push(json);
-                                }
-                            }
                             // Security (audit H-12): rotate on SIZE, not only
                             // on the 12 h tick — the warn loop that fills the
-                            // shared disk is bounded by this cap. The guard is
-                            // per LINE, not per batch: when a slow consumer
-                            // (coverage instrumentation, busy disk) lets a
-                            // batch pile up past the cap, truncating once and
-                            // then writing the whole batch would still blow
-                            // the cap by the full batch. Line-by-line the file
-                            // never exceeds max_bytes + one line under any
-                            // scheduling.
-                            for line in lines {
-                                let line_len = line.len() as u64;
-                                if written_since_rotation.saturating_add(line_len) > max_bytes
-                                    && let Some(new_file) = reopen_debug_log(&path).await
-                                {
-                                    file = new_file;
-                                    written_since_rotation = 0;
+                            // shared disk is bounded by this cap. Accumulate
+                            // each batch into a single reusable buffer so the
+                            // common path issues 1 write_all per batch while
+                            // still rotating before any single line overflows
+                            // `max_bytes`.
+                            write_buf.clear();
+                            for item in batch {
+                                let start = write_buf.len();
+                                if serde_json::to_writer(&mut write_buf, item.as_ref()).is_err() {
+                                    write_buf.truncate(start);
+                                    continue;
                                 }
-                                let _ = file.write_all(line.as_bytes()).await;
-                                written_since_rotation =
-                                    written_since_rotation.saturating_add(line_len);
+                                write_buf.push(b'\n');
+                                let line_len = write_buf.len() - start;
+                                let projected = written_since_rotation
+                                    .saturating_add(write_buf.len() as u64);
+                                if projected > max_bytes {
+                                    if start > 0 {
+                                        let _ = file.write_all(&write_buf[..start]).await;
+                                        dirty = true;
+                                    }
+                                    if dirty {
+                                        let _ = file.flush().await;
+                                        dirty = false;
+                                    }
+                                    if let Some(new_file) = reopen_debug_log(&path).await {
+                                        file = new_file;
+                                        written_since_rotation = 0;
+                                    }
+                                    write_buf.copy_within(start.., 0);
+                                    write_buf.truncate(line_len);
+                                }
                             }
-                            let _ = file.flush().await;
+                            if !write_buf.is_empty() {
+                                let _ = file.write_all(&write_buf).await;
+                                written_since_rotation = written_since_rotation
+                                    .saturating_add(write_buf.len() as u64);
+                                dirty = true;
+                                write_buf.clear();
+                            }
+                            if write_buf.capacity() > FILE_WRITE_BUF_MAX_RETAINED {
+                                write_buf.shrink_to(FILE_WRITE_BUF_MAX_RETAINED);
+                            }
                         }
-                        None => break,
+                        None => {
+                            if dirty {
+                                let _ = file.flush().await;
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -292,18 +328,16 @@ where
         // tracing-subscriber 0.3.x. The pipeline instead stamps them on each
         // `tracing::event!` call (`info!(request_id = %rid, …)`), which
         // `MessageVisitor` captures from the event's own fields.
-        let mut span_path_parts: Vec<String> = Vec::new();
+        let mut span_path = String::new();
         if let Some(scope) = ctx.event_scope(event) {
             for span in scope.from_root() {
-                span_path_parts.push(span.name().to_string());
+                if !span_path.is_empty() {
+                    span_path.push('/');
+                }
+                span_path.push_str(span.name());
             }
         }
-
-        let span_path = if span_path_parts.is_empty() {
-            None
-        } else {
-            Some(span_path_parts.join("/"))
-        };
+        let span_path = (!span_path.is_empty()).then_some(span_path);
 
         let entry = DebugLogEntry {
             seq: 0, // filled in by `push`
@@ -335,7 +369,7 @@ where
 /// directly on the event (span-level ones are not available — see `on_event`).
 #[derive(Default)]
 struct MessageVisitor {
-    parts: Vec<(String, String)>,
+    parts: String,
     message: Option<String>,
     request_id: Option<String>,
     trace_id: Option<String>,
@@ -346,21 +380,31 @@ impl Visit for MessageVisitor {
         let name = field.name();
         // `%value` syntax routes through `DisplayValue`, whose `Debug` wraps the
         // string in quotes; strip them so the value matches what the caller passed.
-        let value_str = format!("{value:?}");
-        let cleaned = strip_debug_quotes(&value_str);
         match name {
-            "message" => self.message = Some(cleaned.to_string()),
+            "message" => {
+                let value_str = format!("{value:?}");
+                self.message = Some(strip_debug_quotes(&value_str).to_string());
+            }
             "request_id" => {
                 if self.request_id.is_none() {
-                    self.request_id = Some(cleaned.to_string());
+                    let value_str = format!("{value:?}");
+                    self.request_id = Some(strip_debug_quotes(&value_str).to_string());
                 }
             }
             "trace_id" => {
                 if self.trace_id.is_none() {
-                    self.trace_id = Some(cleaned.to_string());
+                    let value_str = format!("{value:?}");
+                    self.trace_id = Some(strip_debug_quotes(&value_str).to_string());
                 }
             }
-            _ => self.parts.push((name.to_string(), value_str)),
+            _ => {
+                if !self.parts.is_empty() {
+                    self.parts.push(' ');
+                }
+                self.parts.push_str(name);
+                self.parts.push('=');
+                let _ = std::fmt::Write::write_fmt(&mut self.parts, format_args!("{value:?}"));
+            }
         }
     }
 
@@ -378,7 +422,14 @@ impl Visit for MessageVisitor {
                     self.trace_id = Some(value.to_string());
                 }
             }
-            _ => self.parts.push((name.to_string(), value.to_string())),
+            _ => {
+                if !self.parts.is_empty() {
+                    self.parts.push(' ');
+                }
+                self.parts.push_str(name);
+                self.parts.push('=');
+                self.parts.push_str(value);
+            }
         }
     }
 }
@@ -395,21 +446,16 @@ fn strip_debug_quotes(s: &str) -> &str {
     }
 }
 
-fn format_parts(parts: &[(String, String)]) -> String {
-    parts
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 impl MessageVisitor {
     fn into_message(self) -> String {
-        let formatted_parts = format_parts(&self.parts);
-        match (self.message, !formatted_parts.is_empty()) {
-            (Some(msg), true) => format!("{msg}  {formatted_parts}"),
+        match (self.message, !self.parts.is_empty()) {
+            (Some(mut msg), true) => {
+                msg.push_str("  ");
+                msg.push_str(&self.parts);
+                msg
+            }
             (Some(msg), false) => msg,
-            (None, true) => formatted_parts,
+            (None, true) => self.parts,
             (None, false) => "(no fields)".to_string(),
         }
     }

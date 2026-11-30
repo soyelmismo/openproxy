@@ -70,11 +70,11 @@ crate::adapters::derive_default_from_new!(MiniMaxAdapter);
 fn patch_minimax_thinking_object(
     obj: &mut serde_json::Map<String, serde_json::Value>,
     effort: Option<&str>,
-) {
+) -> bool {
     // Only rewrite when the translator actually produced a thinking block;
     // otherwise leave the request untouched (MiniMax applies its own default).
     if !obj.contains_key("thinking") {
-        return;
+        return false;
     }
     obj.insert(
         "thinking".to_string(),
@@ -90,6 +90,7 @@ fn patch_minimax_thinking_object(
             *output_cfg = serde_json::json!({"effort": effort});
         }
     }
+    true
 }
 
 impl ProviderAdapter for MiniMaxAdapter {
@@ -158,11 +159,15 @@ impl ProviderAdapter for MiniMaxAdapter {
         _model: &ModelId,
         resolved_target: &openproxy_types::context::ResolvedTarget,
     ) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError> {
-        if target_format != TargetFormat::Anthropic {
+        if target_format != TargetFormat::Anthropic
+            || !body
+                .windows(b"\"thinking\"".len())
+                .any(|w| w == b"\"thinking\"")
+        {
             return Ok(body);
         }
         let effort = resolved_target.target.thinking_effort.as_deref();
-        crate::adapters::traits::patch_json_request_body(body, |obj| {
+        crate::adapters::traits::patch_json_request_body_if_changed(body, |obj| {
             patch_minimax_thinking_object(obj, effort)
         })
     }

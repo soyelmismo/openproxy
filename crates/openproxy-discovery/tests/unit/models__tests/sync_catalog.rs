@@ -142,7 +142,7 @@ fn test_sync_calls_shared_prune_obsolete_models() {
         Duration::from_hours(1),
     )
     .expect("sync next");
-    assert_eq!(res.touched, 1);
+    assert_eq!(res.touched, 0, "unchanged keep_me should not be rewritten");
 
     let (keep_exists, remove_gone): (bool, bool) = conn
         .query_row(

@@ -152,3 +152,228 @@ fn quota_check_layout_size_guard() {
         std::mem::size_of::<QuotaCheck>()
     );
 }
+
+static SNAP_CONTRACT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn single_reader_pool(prefix: &str) -> (openproxy_db::testing::TempDir, openproxy_db::DbPool) {
+    let dir = openproxy_db::testing::TempDir::new(prefix).expect("create temp dir");
+    let db_path = dir.path().join("test.db");
+    let pool = openproxy_db::DbPool::open_with_readers(&db_path, 1).expect("open 1-reader pool");
+    {
+        let mut conn = pool.writer();
+        openproxy_db::migrations::run(&mut conn).expect("run migrations");
+    }
+    (dir, pool)
+}
+
+fn seed_routing_fixture(
+    pool: &openproxy_db::DbPool,
+    provider_id: &str,
+    model_id: &str,
+    combo_name: &str,
+) -> (i64, i64) {
+    let conn = pool.writer();
+    openproxy_core::providers::create(
+        &conn,
+        openproxy_core::providers::NewProvider {
+            id: &openproxy_types::ProviderId::new(provider_id),
+            name: provider_id,
+            base_url: "https://example.com",
+            auth_type: openproxy_core::providers::AuthType::Bearer,
+            format: openproxy_core::providers::ProviderFormat::Openai,
+            extra_headers_json: None,
+            auto_activate_keyword: None,
+            rate_limit_scope: openproxy_types::RateLimitScope::Account,
+        },
+    )
+    .expect("seed provider");
+    conn.execute(
+        "INSERT INTO accounts(provider_id, api_key_encrypted, health_status) VALUES (?1, X'00', 'healthy')",
+        rusqlite::params![provider_id],
+    )
+    .expect("seed healthy account");
+    conn.execute(
+        "INSERT INTO models(provider_id, model_id, target_format) VALUES (?1, ?2, 'openai')",
+        rusqlite::params![provider_id, model_id],
+    )
+    .expect("seed model");
+    let model_row_id: i64 = conn
+        .query_row(
+            "SELECT id FROM models WHERE provider_id = ?1 AND model_id = ?2",
+            rusqlite::params![provider_id, model_id],
+            |r| r.get(0),
+        )
+        .expect("read model row id");
+    let combo_id = openproxy_db::combos::create_combo(
+        &conn,
+        combo_name,
+        openproxy_types::combos::Strategy::Priority,
+        1,
+    )
+    .expect("create combo");
+    conn.execute(
+        "INSERT INTO combo_targets(combo_id, provider_id, model_row_id, priority_order) VALUES (?1, ?2, ?3, 0)",
+        rusqlite::params![combo_id.0, provider_id, model_row_id],
+    )
+    .expect("insert combo target");
+    let target_id: i64 = conn
+        .query_row(
+            "SELECT id FROM combo_targets WHERE combo_id = ?1 LIMIT 1",
+            rusqlite::params![combo_id.0],
+            |r| r.get(0),
+        )
+        .expect("read combo target id");
+    (model_row_id, target_id)
+}
+
+#[test]
+fn snapshot_lookup_model_by_row_id_no_deadlock_while_holding_reader() {
+    let _guard = SNAP_CONTRACT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, pool) = single_reader_pool("openproxy-snap-nodl");
+    let (model_row_id, _target_id) =
+        seed_routing_fixture(&pool, "openrouter", "gpt-4o-mini", "nodl-combo");
+
+    // Warm the decoupled RoutingSnapshot before resolving unary targets.
+    let plan_fresh = openproxy_core::routing::snapshot::resolve_with_options_snap(
+        &pool,
+        "combo:nodl-combo",
+        None,
+        None,
+    )
+    .expect("warm snapshot");
+    let plan_stale = openproxy_core::routing::snapshot::resolve_with_options_snap(
+        &pool,
+        "combo:nodl-combo",
+        None,
+        None,
+    )
+    .expect("second plan");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker_pool = pool;
+    std::thread::spawn(move || {
+        // Fresh epoch: resolve_unary_targets holds the sole ReaderGuard while calling
+        // routing::snapshot::lookup_model_by_row_id -> must hit cache without deadlocking.
+        let targets_fresh = openproxy_core::unary::resolve_unary_targets(
+            &worker_pool,
+            plan_fresh,
+            "combo:nodl-combo",
+            openproxy_types::EndpointKind::Embedding,
+            None,
+            std::time::Instant::now(),
+        )
+        .expect("fresh resolve_unary_targets");
+        assert_eq!(targets_fresh.len(), 1);
+        assert_eq!(targets_fresh[0].upstream_model, "gpt-4o-mini");
+
+        // Bump routing_config_epoch via a model metadata update so the cached snapshot
+        // becomes stale. resolve_unary_targets again holds the sole ReaderGuard;
+        // lookup_model_by_row_id must return None without calling pool.reader() and
+        // cleanly fall back to models::get_by_row_id on the already-held reader.
+        {
+            let conn = worker_pool.writer();
+            conn.execute(
+                "UPDATE models SET display_name = 'stale-epoch-check' WHERE id = ?1",
+                rusqlite::params![model_row_id],
+            )
+            .expect("bump config epoch via model update");
+        }
+        let targets_stale = openproxy_core::unary::resolve_unary_targets(
+            &worker_pool,
+            plan_stale,
+            "combo:nodl-combo",
+            openproxy_types::EndpointKind::Embedding,
+            None,
+            std::time::Instant::now(),
+        )
+        .expect("stale resolve_unary_targets");
+        assert_eq!(targets_stale.len(), 1);
+        assert_eq!(targets_stale[0].upstream_model, "gpt-4o-mini");
+        let _ = tx.send(());
+    });
+
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("resolve_unary_targets deadlocked on 1-reader DbPool");
+}
+
+#[test]
+fn snapshot_cooldown_bump_preserves_catalog_without_full_rebuild() {
+    let _guard = SNAP_CONTRACT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, pool) = single_reader_pool("openproxy-snap-cd");
+    let (_model_row_id, target_id) =
+        seed_routing_fixture(&pool, "openrouter", "m-cool-int", "cool-combo");
+
+    // Warm catalog + cooldown overlay.
+    let before = openproxy_core::routing::snapshot::resolve_with_options_snap(
+        &pool,
+        "combo:cool-combo",
+        None,
+        None,
+    )
+    .expect("initial snapshot resolve");
+    let openproxy_core::routing::RoutingPlan::Combo {
+        targets: before_targets,
+        ..
+    } = before
+    else {
+        panic!("expected combo plan before cooldown");
+    };
+    assert_eq!(before_targets.len(), 1, "target should be active initially");
+
+    let config_epoch_before = openproxy_db::routing_config_epoch();
+    let cooldown_epoch_before = openproxy_db::routing_cooldown_epoch();
+
+    // Insert a cooldown row: bumps ONLY routing_cooldown_epoch, NOT routing_config_epoch.
+    {
+        let conn = pool.writer();
+        conn.execute(
+            "INSERT INTO target_cooldowns(combo_target_id, cooldown_until) VALUES (?1, '2999-01-01 00:00:00')",
+            rusqlite::params![target_id],
+        )
+        .expect("insert cooldown");
+    }
+    assert!(
+        openproxy_db::routing_cooldown_epoch() > cooldown_epoch_before,
+        "target_cooldowns insert must advance routing_cooldown_epoch"
+    );
+    assert_eq!(
+        openproxy_db::routing_config_epoch(),
+        config_epoch_before,
+        "target_cooldowns insert must not bump routing_config_epoch"
+    );
+
+    // Wait past the 50ms cooldown overlay debounce so the overlay refreshes.
+    std::thread::sleep(Duration::from_millis(75));
+
+    let after = openproxy_core::routing::snapshot::resolve_with_options_snap(
+        &pool,
+        "combo:cool-combo",
+        None,
+        None,
+    )
+    .expect("post-cooldown snapshot resolve");
+    let openproxy_core::routing::RoutingPlan::Combo {
+        targets: after_targets,
+        ..
+    } = after
+    else {
+        panic!("expected combo plan to remain resolvable from preserved catalog");
+    };
+    assert!(
+        after_targets.is_empty(),
+        "cooldown overlay refresh must filter out the cooled-down target"
+    );
+
+    // Direct model lookup must still resolve from the preserved catalog.
+    let direct = openproxy_core::routing::snapshot::resolve_with_options_snap(
+        &pool,
+        "openrouter/m-cool-int",
+        None,
+        None,
+    )
+    .expect("direct model resolve after cooldown");
+    assert!(
+        matches!(direct, openproxy_core::routing::RoutingPlan::Combo { .. }),
+        "catalog must remain intact after cooldown-only refresh"
+    );
+}

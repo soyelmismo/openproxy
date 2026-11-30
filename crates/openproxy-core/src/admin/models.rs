@@ -10,12 +10,73 @@ use serde::{Deserialize, Serialize};
 /// every row in the `models` table.
 pub fn list_models(conn: &Connection, provider: Option<&ProviderId>) -> Result<Vec<models::Model>> {
     match provider {
-        Some(p) => Ok(models::list_all(conn)?
-            .into_iter()
-            .filter(|m| &m.provider_id == p)
-            .collect()),
+        Some(p) => list_models_by_provider(conn, p),
         None => models::list_all(conn),
     }
+}
+
+fn list_models_by_provider(conn: &Connection, provider: &ProviderId) -> Result<Vec<models::Model>> {
+    use openproxy_types::{ClientProfile, TargetFormat};
+
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, provider_id, model_id, display_name, target_format,                     discovered_at, expires_at, timeout_overrides_json, active,                     last_test_status, last_test_at, custom,                     context_length, max_output_tokens, capabilities_json,                     family, model_type, input_modalities_json,                     output_modalities_json, manually_disabled_at, client_profile              FROM models WHERE provider_id = ?1",
+        )
+        .map_err(openproxy_db::error::map_db_error)?;
+    let rows = stmt
+        .query_map(rusqlite::params![provider.as_str()], |row| {
+            let fmt_raw: String = row.get(4)?;
+            let target_format = TargetFormat::parse(&fmt_raw).unwrap_or(TargetFormat::Openai);
+            let model_type_opt: Option<String> = row.get(16)?;
+            let client_profile_raw: Option<String> = row.get(20)?;
+            Ok(models::Model {
+                row_id: ModelRowId(row.get(0)?),
+                provider_id: ProviderId::new(row.get::<_, String>(1)?),
+                model_id: ModelId::new(row.get::<_, String>(2)?),
+                display_name: row.get::<_, Option<String>>(3)?.map(String::into_boxed_str),
+                target_format,
+                discovered_at: row.get::<_, String>(5)?.into_boxed_str(),
+                expires_at: row.get::<_, Option<String>>(6)?.map(String::into_boxed_str),
+                timeout_overrides_json: row
+                    .get::<_, Option<String>>(7)?
+                    .map(String::into_boxed_str),
+                active: row.get::<_, i64>(8)? != 0,
+                last_test_status: row.get(9)?,
+                last_test_at: row
+                    .get::<_, Option<String>>(10)?
+                    .map(String::into_boxed_str),
+                custom: row.get::<_, i64>(11)? != 0,
+                context_length: row.get(12)?,
+                max_output_tokens: row.get(13)?,
+                capabilities_json: row
+                    .get::<_, Option<String>>(14)?
+                    .map(String::into_boxed_str),
+                family: row
+                    .get::<_, Option<String>>(15)?
+                    .map(String::into_boxed_str),
+                model_type: model_type_opt
+                    .unwrap_or_else(|| "chat".to_string())
+                    .into_boxed_str(),
+                input_modalities_json: row
+                    .get::<_, Option<String>>(17)?
+                    .map(String::into_boxed_str),
+                output_modalities_json: row
+                    .get::<_, Option<String>>(18)?
+                    .map(String::into_boxed_str),
+                manually_disabled_at: row
+                    .get::<_, Option<String>>(19)?
+                    .map(String::into_boxed_str),
+                client_profile: client_profile_raw
+                    .as_deref()
+                    .and_then(|s| s.parse::<ClientProfile>().ok()),
+            })
+        })
+        .map_err(openproxy_db::error::map_db_error)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(openproxy_db::error::map_db_error)?);
+    }
+    Ok(out)
 }
 
 /// Inputs for [`create_custom_model`], distinct from the adapter-driven

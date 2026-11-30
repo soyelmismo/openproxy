@@ -234,7 +234,7 @@ fn upsert_many_deletes_models_dropped_by_upstream() {
         )
         .unwrap()
         .touched,
-        2
+        0
     );
     let ids: Vec<String> = list_all(&conn)
         .unwrap()

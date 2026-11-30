@@ -161,6 +161,7 @@ pub struct TimeoutResolutionStage;
 /// targets get cut promptly when they hang. The predictor only shortens:
 /// model overrides and provider floors act as hard ceilings, and cuts relax
 /// the next budget by 1.5x (anti-starvation, see the executor retry loop).
+#[cfg(test)]
 pub(crate) fn apply_predictive_ttft_budget(
     pipeline: &crate::Pipeline,
     req: &crate::PipelineRequest,
@@ -168,9 +169,30 @@ pub(crate) fn apply_predictive_ttft_budget(
     provider_str: &str,
     target: &openproxy_types::combos::ComboTarget,
     model: &openproxy_types::models::Model,
+    resolved: crate::timeouts::Timeouts,
+) -> crate::timeouts::Timeouts {
+    let session_hash = crate::session_affinity::SessionAffinityRegistry::extract_session_hash(req);
+    apply_predictive_ttft_budget_with_session(
+        pipeline,
+        req,
+        (attempt_trace.0, attempt_trace.1, session_hash),
+        provider_str,
+        target,
+        model,
+        resolved,
+    )
+}
+
+fn apply_predictive_ttft_budget_with_session(
+    pipeline: &crate::Pipeline,
+    req: &crate::PipelineRequest,
+    attempt_trace: (&str, u64, Option<u64>),
+    provider_str: &str,
+    target: &openproxy_types::combos::ComboTarget,
+    model: &openproxy_types::models::Model,
     mut resolved: crate::timeouts::Timeouts,
 ) -> crate::timeouts::Timeouts {
-    let (trace_id, attempt_elapsed_ms) = attempt_trace;
+    let (trace_id, attempt_elapsed_ms, session_hash) = attempt_trace;
     // TTFT prediction only needs the logarithmic prompt-size bucket, not a
     // billing-grade count. Borrow the effective messages (no deep clone) and
     // use the allocation-free bucket hint instead of running a BPE tokenizer
@@ -185,7 +207,6 @@ pub(crate) fn apply_predictive_ttft_budget(
             effective_messages,
         )
         .max(1);
-    let session_hash = crate::session_affinity::SessionAffinityRegistry::extract_session_hash(req);
     let budget_ms = pipeline.latency_budget.ttft_budget_ms(
         provider_str,
         model.row_id,
@@ -206,7 +227,7 @@ pub(crate) fn apply_predictive_ttft_budget(
             stage: "predictive_ttft_budget",
             elapsed_ms: attempt_elapsed_ms,
             api_key_id: req.api_key_id,
-            session_hash: crate::session_affinity::SessionAffinityRegistry::extract_session_hash(req),
+            session_hash: session_hash,
             provider_id: provider_str.to_string(),
             upstream_model_id: model.model_id.as_str().to_string(),
         );
@@ -240,7 +261,7 @@ pub(crate) fn apply_predictive_ttft_budget(
             stage: "predictive_idle_chunk_budget",
             elapsed_ms: attempt_elapsed_ms,
             api_key_id: req.api_key_id,
-            session_hash: crate::session_affinity::SessionAffinityRegistry::extract_session_hash(req),
+            session_hash: session_hash,
             provider_id: provider_str.to_string(),
             upstream_model_id: model.model_id.as_str().to_string(),
         );
@@ -292,12 +313,13 @@ impl PipelineStage for TimeoutResolutionStage {
         // retry bump (anti-flapping, correction 8) can cap itself.
         ctx.ttft_ceiling_ms = Some(resolved_timeouts.ttft.as_millis() as u64);
 
-        resolved_timeouts = apply_predictive_ttft_budget(
+        resolved_timeouts = apply_predictive_ttft_budget_with_session(
             &ctx.pipeline,
             &ctx.req,
             (
                 &ctx.trace_id,
                 ctx.started.map_or(0, |s| s.elapsed().as_millis() as u64),
+                ctx.session_hash(),
             ),
             provider_str,
             &current.target,

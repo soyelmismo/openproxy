@@ -12,7 +12,12 @@
 //! WARN events such as discovery-tick failures behind an upstream 404.
 
 use openproxy_core::config::{LogFormat, LoggingConfig};
-use tracing_subscriber::{EnvFilter, filter::LevelFilter, fmt, prelude::*};
+use tracing_subscriber::{
+    EnvFilter,
+    filter::{LevelFilter, Targets},
+    fmt,
+    prelude::*,
+};
 
 /// Initialize the global subscriber. Idempotent in the sense that calling
 /// it twice is a no-op the second time, but in practice `main` is the
@@ -45,7 +50,10 @@ pub fn init(config: &LoggingConfig) -> anyhow::Result<()> {
     // inferable at the construction point, so building it once before the match
     // commits to the JSON arm's `S` and the Text arm cannot unify
     // (`DefaultFields`+`Format<Compact>` vs `JsonFields`+`Format<Json>`).
-    let debug_filter = LevelFilter::WARN;
+    let debug_filter = Targets::new().with_default(LevelFilter::WARN).with_target(
+        "openproxy_adapters::upstream::connector",
+        LevelFilter::ERROR,
+    );
     let ansi = !no_color_requested() && std::io::IsTerminal::is_terminal(&std::io::stdout());
 
     match config.format {

@@ -36,6 +36,9 @@ pub struct PipelineContext {
     pub body_bytes: Option<bytes::Bytes>,
     pub(crate) zai_route: Option<crate::stages::zai::ZaiPreparedRoute>,
     pub is_streaming: Option<bool>,
+    /// Memoized session fingerprint hash shared across clones of this context
+    /// (retries, races, stages) so `extract_session_hash` runs at most once.
+    pub(crate) session_hash: Arc<std::sync::OnceLock<Option<u64>>>,
 }
 
 impl PipelineContext {
@@ -61,7 +64,17 @@ impl PipelineContext {
             body_bytes: None,
             zai_route: None,
             is_streaming: None,
+            session_hash: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Returns the cached 64-bit session fingerprint hash for this request,
+    /// computing it once on first access.
+    #[inline]
+    pub(crate) fn session_hash(&self) -> Option<u64> {
+        *self.session_hash.get_or_init(|| {
+            crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&self.req)
+        })
     }
 }
 

@@ -357,9 +357,9 @@ pub async fn usage_recent(
         // fan out PII to every dashboard subscriber. The detail
         // endpoint reads them straight from the database on demand.
         let rows = if since_id == 0 {
-            core_usage::recent_desc(&r, limit)?
+            core_usage::recent_desc_light(&r, limit)?
         } else {
-            core_usage::recent(&r, since_id, limit)?
+            core_usage::recent_light(&r, since_id, limit)?
         };
         let rows: Vec<_> = rows
             .into_iter()

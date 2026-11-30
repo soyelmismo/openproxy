@@ -86,10 +86,13 @@ fn test_allocator_options_configured() {
         assert_eq!(libmimalloc_sys::mi_option_get(26), 1);
         assert_eq!(libmimalloc_sys::mi_option_get(5), 1);
         assert_eq!(libmimalloc_sys::mi_option_get(4), 0);
-        assert_eq!(libmimalloc_sys::mi_option_get(15), 10);
+        assert_eq!(libmimalloc_sys::mi_option_get(15), 0);
         assert_eq!(libmimalloc_sys::mi_option_get(23), 16 * 1024);
         assert_eq!(libmimalloc_sys::mi_option_get(24), 1);
+        assert_eq!(libmimalloc_sys::mi_option_get(34), 1000);
         assert_eq!(libmimalloc_sys::mi_option_get(36), 0);
+        assert_eq!(libmimalloc_sys::mi_option_get(41), 2);
+        assert_eq!(libmimalloc_sys::mi_option_get(42), 2);
         assert_eq!(libmimalloc_sys::mi_option_get(43), 0);
         assert_eq!(libmimalloc_sys::mi_option_get(44), 64);
     }
