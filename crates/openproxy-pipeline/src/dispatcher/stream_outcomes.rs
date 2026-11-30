@@ -2,8 +2,8 @@
 
 use super::UpstreamDispatcher;
 use super::types::{
-    DispatchContext, StreamDispatchParams, StreamFailureContext, StreamingNon2xxArgs,
-    StreamingSuccessArgs,
+    DispatchContext, Non2xxResponseArgs, StreamDispatchParams, StreamFailureContext,
+    StreamingNon2xxArgs, StreamingSuccessArgs,
 };
 use crate::PipelineResult;
 use openproxy_types::combos::{Combo, ComboTarget};
@@ -240,16 +240,17 @@ impl UpstreamDispatcher {
             _ => String::new(),
         };
         self.handle_non_2xx_response(
-            args.status_code,
-            retry_after_header,
-            body_str,
-            args.req,
-            args.combo,
-            args.target,
-            args.model,
+            Non2xxResponseArgs {
+                status_code: args.status_code,
+                retry_after_header,
+                body_str,
+                req: args.req,
+                combo: args.combo,
+                target: args.target,
+                connect_and_send_ms: args.connect_and_send_ms,
+                ttft_ms: None,
+            },
             dctx,
-            args.connect_and_send_ms,
-            None,
         )
         .await
     }

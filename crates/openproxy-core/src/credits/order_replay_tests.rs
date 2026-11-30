@@ -33,11 +33,7 @@ fn retry_after_mint_and_ack_keeps_original_anonymous_target() {
     matcher::apply_payment(
         &conn,
         &master,
-        "replay-paid-fixture",
-        0,
-        100,
-        first.amount_units,
-        None,
+        matcher::PaymentTransfer::now("replay-paid-fixture", 0, 100, first.amount_units, None),
         250_000,
     )
     .unwrap();
@@ -66,11 +62,7 @@ fn minted_ciphertext_sweeps_after_ttl_and_reveal_dies_with_it() {
     matcher::apply_payment(
         &conn,
         &master,
-        "replay-ttl-fixture",
-        0,
-        100,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("replay-ttl-fixture", 0, 100, order.amount_units, None),
         250_000,
     )
     .unwrap();

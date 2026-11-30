@@ -150,16 +150,16 @@ pub async fn run_proxy_race(
 
     let default_err = CoreError::NoHealthyTargets(combo.id.0);
 
-    match crate::racing::wait_for_race_winner(
+    match crate::racing::wait_for_race_winner(crate::racing::RaceWaitHandle {
         winner,
         running,
         all_done,
         worker_tokens,
         last_err,
         set,
-        pipeline.config.racing.abort_grace_ms,
+        abort_grace_ms: pipeline.config.racing.abort_grace_ms,
         default_err,
-    )
+    })
     .await
     {
         Ok((result, win_proxy_id)) if result.error.is_none() => {

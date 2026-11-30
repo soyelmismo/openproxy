@@ -41,7 +41,7 @@ pub enum ImageMultipartKind {
 }
 
 pub use crate::unary::sanitize_header_token;
-use crate::unary::{MultipartFilePart, call_unary_multipart_upstream};
+use crate::unary::{MultipartFilePart, MultipartUpstreamPayload, call_unary_multipart_upstream};
 
 #[must_use]
 pub(crate) fn effective_delivered_images(requested: Option<u32>, actual_len: usize) -> Option<u32> {
@@ -75,9 +75,11 @@ pub async fn dispatch_image_multipart_request(
         upstream_url,
         api_key,
         upstream_model_id,
-        &body.form_fields,
-        &parts,
-        false,
+        MultipartUpstreamPayload {
+            form_fields: &body.form_fields,
+            files: &parts,
+            inject_model_field: false,
+        },
     )
     .await
 }

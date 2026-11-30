@@ -43,18 +43,27 @@ pub fn resolve_system_one_targets(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SystemOneDispatchCtx<'a> {
+    db_pool: &'a DbPool,
+    upstream_client: &'a Arc<UpstreamClient>,
+    circuit_breaker: &'a CircuitBreakerRegistry,
+    master_key: &'a MasterKey,
+}
+
 async fn dispatch_single_system_one(
-    db_pool: &DbPool,
-    upstream_client: &Arc<UpstreamClient>,
-    circuit_breaker: &CircuitBreakerRegistry,
-    master_key: &MasterKey,
+    ctx: &SystemOneDispatchCtx<'_>,
     adapter: &ProviderAdapterEnum,
     target: &UnaryTarget,
     req: &SystemOneRequest,
     local_executor: Option<openproxy_adapters::adapters::LocalSystemOneExecutor>,
     upstream_error_status: &mut Option<u16>,
 ) -> Result<(SystemOneResponse, u16)> {
+    let SystemOneDispatchCtx {
+        db_pool,
+        upstream_client,
+        circuit_breaker,
+        master_key,
+    } = *ctx;
     if let Some(execute) = local_executor {
         let mut req_clone = req.clone();
         req_clone.model = Some(target.upstream_model.clone());
@@ -224,11 +233,14 @@ pub async fn execute_system_one(
         };
         emit("attempt_started", None, None);
         let mut upstream_error_status = None;
-        match dispatch_single_system_one(
+        let dispatch_ctx = SystemOneDispatchCtx {
             db_pool,
             upstream_client,
             circuit_breaker,
             master_key,
+        };
+        match dispatch_single_system_one(
+            &dispatch_ctx,
             adapter,
             &target,
             &req,

@@ -12,7 +12,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::harness::TestHarness;
-use openproxy_core::credits::{PaymentOutcome, apply_payment};
+use openproxy_core::credits::{PaymentOutcome, PaymentTransfer, apply_payment};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -101,7 +101,12 @@ async fn anonymous_buy_pay_reveal_and_history_e2e() {
     let outcome = h
         .db_pool
         .spawn_write(move |w| {
-            apply_payment(w, mk.as_ref(), "0xstray", 0, 100, stray, None, 250_000)
+            apply_payment(
+                w,
+                mk.as_ref(),
+                PaymentTransfer::now("0xstray", 0, 100, stray, None),
+                250_000,
+            )
         })
         .await
         .expect("apply stray");
@@ -115,11 +120,7 @@ async fn anonymous_buy_pay_reveal_and_history_e2e() {
             apply_payment(
                 w,
                 mk.as_ref(),
-                "0xpay1",
-                0,
-                100,
-                amount_units,
-                None,
+                PaymentTransfer::now("0xpay1", 0, 100, amount_units, None),
                 250_000,
             )
         })
@@ -146,11 +147,7 @@ async fn anonymous_buy_pay_reveal_and_history_e2e() {
             apply_payment(
                 w,
                 mk.as_ref(),
-                "0xpay1",
-                0,
-                100,
-                amount_units,
-                None,
+                PaymentTransfer::now("0xpay1", 0, 100, amount_units, None),
                 250_000,
             )
         })
@@ -282,13 +279,23 @@ async fn concurrent_orders_stress_no_leaks_no_duplicates() {
         handles.push(tokio::task::spawn(async move {
             let first = pool
                 .spawn_write(move |w| {
-                    apply_payment(w, mk1.as_ref(), &tx1, 0, 100, amount, None, 250_000)
+                    apply_payment(
+                        w,
+                        mk1.as_ref(),
+                        PaymentTransfer::now(&tx1, 0, 100, amount, None),
+                        250_000,
+                    )
                 })
                 .await
                 .expect("first delivery");
             let second = pool
                 .spawn_write(move |w| {
-                    apply_payment(w, mk2.as_ref(), &tx2, 0, 100, amount, None, 250_000)
+                    apply_payment(
+                        w,
+                        mk2.as_ref(),
+                        PaymentTransfer::now(&tx2, 0, 100, amount, None),
+                        250_000,
+                    )
                 })
                 .await
                 .expect("replay delivery");
@@ -502,7 +509,12 @@ async fn reveal_with_receipt_is_retryable_until_ack_e2e() {
     let outcome = h
         .db_pool
         .spawn_write(move |w| {
-            apply_payment(w, mk.as_ref(), "0xreceipt", 0, 100, amount, None, 250_000)
+            apply_payment(
+                w,
+                mk.as_ref(),
+                PaymentTransfer::now("0xreceipt", 0, 100, amount, None),
+                250_000,
+            )
         })
         .await
         .expect("apply payment");
@@ -552,7 +564,12 @@ async fn reveal_without_receipt_cannot_consume_the_key_e2e() {
     let outcome = h
         .db_pool
         .spawn_write(move |w| {
-            apply_payment(w, mk.as_ref(), "0xnoheader", 0, 100, amount, None, 250_000)
+            apply_payment(
+                w,
+                mk.as_ref(),
+                PaymentTransfer::now("0xnoheader", 0, 100, amount, None),
+                250_000,
+            )
         })
         .await
         .expect("apply payment");

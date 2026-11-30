@@ -72,14 +72,16 @@ fn delayed_scan_uses_block_time_and_does_not_credit_newer_order() {
     let result = matcher::apply_payment_at(
         &conn,
         &master,
-        "old-chain-fixture",
-        0,
-        matcher::PaymentBlock {
-            number: 100,
-            timestamp: then,
+        matcher::PaymentTransfer {
+            tx_hash: "old-chain-fixture",
+            log_index: 0,
+            block: matcher::PaymentBlock {
+                number: 100,
+                timestamp: then,
+            },
+            amount_units: old.amount_units,
+            from_address: None,
         },
-        old.amount_units,
-        None,
         250_000,
     )
     .unwrap();
@@ -96,11 +98,7 @@ fn delayed_scan_uses_block_time_and_does_not_credit_newer_order() {
     let result = matcher::apply_payment(
         &conn,
         &master,
-        "new-chain-fixture",
-        0,
-        101,
-        old.amount_units,
-        None,
+        matcher::PaymentTransfer::now("new-chain-fixture", 0, 101, old.amount_units, None),
         250_000,
     )
     .unwrap();
@@ -130,11 +128,7 @@ fn ambiguous_legacy_amount_is_unmatched_not_assigned_to_first_row() {
         matcher::apply_payment(
             &conn,
             &master,
-            "ambiguous-fixture",
-            0,
-            100,
-            amount_matches,
-            None,
+            matcher::PaymentTransfer::now("ambiguous-fixture", 0, 100, amount_matches, None),
             250_000
         )
         .unwrap(),
@@ -177,11 +171,7 @@ fn receipt_retries_lost_response_until_ack_and_excludes_other_receipts() {
     matcher::apply_payment(
         &conn,
         &master,
-        "delivery-fixture",
-        0,
-        100,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("delivery-fixture", 0, 100, order.amount_units, None),
         250_000,
     )
     .unwrap();
@@ -247,11 +237,7 @@ fn plan_switch_replaces_contract_and_prevents_free_grant_after_purchase() {
     matcher::apply_payment(
         &conn,
         &master,
-        "switch-fixture",
-        0,
-        100,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("switch-fixture", 0, 100, order.amount_units, None),
         250_000,
     )
     .unwrap();
@@ -297,11 +283,7 @@ fn deleting_paid_key_preserves_reconciliation_and_cancels_pending_purchase() {
     matcher::apply_payment(
         &conn,
         &master,
-        "retained-fixture",
-        0,
-        100,
-        paid.amount_units,
-        None,
+        matcher::PaymentTransfer::now("retained-fixture", 0, 100, paid.amount_units, None),
         250_000,
     )
     .unwrap();
@@ -324,11 +306,7 @@ fn deleting_paid_key_preserves_reconciliation_and_cancels_pending_purchase() {
         matcher::apply_payment(
             &conn,
             &master,
-            "cancelled-fixture",
-            0,
-            101,
-            pending.amount_units,
-            None,
+            matcher::PaymentTransfer::now("cancelled-fixture", 0, 101, pending.amount_units, None),
             250_000
         )
         .unwrap(),

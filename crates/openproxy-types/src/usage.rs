@@ -104,9 +104,12 @@ impl UsageInput {
 mod session_hash_wire {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    #[allow(clippy::ref_option)]
-    pub fn serialize<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
-        match value {
+    pub fn serialize<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        T: std::borrow::Borrow<Option<u64>>,
+        S: Serializer,
+    {
+        match *value.borrow() {
             Some(h) => h.to_string().serialize(serializer),
             None => serializer.serialize_none(),
         }

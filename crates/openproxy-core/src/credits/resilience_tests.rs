@@ -47,11 +47,7 @@ fn failed_settlement_rolls_back_and_same_log_can_retry() {
         matcher::apply_payment(
             &conn,
             &master,
-            "failure-fixture",
-            0,
-            100,
-            order.amount_units,
-            None,
+            matcher::PaymentTransfer::now("failure-fixture", 0, 100, order.amount_units, None),
             250_000
         )
         .is_err()
@@ -73,11 +69,7 @@ fn failed_settlement_rolls_back_and_same_log_can_retry() {
     let result = matcher::apply_payment(
         &conn,
         &master,
-        "failure-fixture",
-        0,
-        100,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("failure-fixture", 0, 100, order.amount_units, None),
         250_000,
     )
     .unwrap();
@@ -92,11 +84,7 @@ fn anonymous_order_links_its_minted_key() {
     let result = matcher::apply_payment(
         &conn,
         &master,
-        "mint-fixture",
-        0,
-        100,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("mint-fixture", 0, 100, order.amount_units, None),
         250_000,
     )
     .unwrap();
@@ -133,11 +121,7 @@ fn leveraged_payment_reconciles_credit_not_charge() {
     matcher::apply_payment(
         &conn,
         &master,
-        "leverage-fixture",
-        0,
-        100,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("leverage-fixture", 0, 100, order.amount_units, None),
         250_000,
     )
     .unwrap();
@@ -158,11 +142,7 @@ fn missing_existing_key_does_not_receive_or_burn_payment() {
         matcher::apply_payment(
             &conn,
             &master,
-            "deleted-key-fixture",
-            0,
-            100,
-            order.amount_units,
-            None,
+            matcher::PaymentTransfer::now("deleted-key-fixture", 0, 100, order.amount_units, None),
             250_000
         )
         .unwrap(),
@@ -179,11 +159,7 @@ fn missing_existing_key_does_not_receive_or_burn_payment() {
         matcher::apply_payment(
             &conn,
             &master,
-            "deleted-key-fixture",
-            0,
-            100,
-            order.amount_units,
-            None,
+            matcher::PaymentTransfer::now("deleted-key-fixture", 0, 100, order.amount_units, None),
             250_000
         )
         .unwrap(),

@@ -1,10 +1,7 @@
-use crate::sse::UpstreamSseChunk;
+use crate::sse::{MAX_TOOL_CALLS, UpstreamSseChunk};
 use openproxy_adapters::adapters::kiro::{KiroEventType, KiroFrameEvent};
 use serde_json::Value;
 use std::collections::HashMap;
-
-/// Maximum distinct tool calls tracked per Kiro stream (DoS guard).
-pub(crate) const MAX_TOOL_CALLS: usize = 128;
 
 #[derive(Default)]
 pub(crate) struct KiroStreamState {

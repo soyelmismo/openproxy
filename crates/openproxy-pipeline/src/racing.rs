@@ -13,17 +13,28 @@ pub(crate) struct RaceOutcome {
     pub failed_models: HashSet<ModelRowId>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn wait_for_race_winner<T>(
-    winner: Arc<parking_lot::Mutex<Option<T>>>,
-    running: Arc<std::sync::atomic::AtomicUsize>,
-    all_done: Arc<tokio::sync::Notify>,
-    worker_tokens: Vec<openproxy_adapters::upstream::CancellationToken>,
-    last_err: Arc<parking_lot::Mutex<Option<CoreError>>>,
-    set: tokio::task::JoinSet<()>,
-    abort_grace_ms: u64,
-    default_err: CoreError,
-) -> Result<T, CoreError> {
+pub(crate) struct RaceWaitHandle<T> {
+    pub winner: Arc<parking_lot::Mutex<Option<T>>>,
+    pub running: Arc<std::sync::atomic::AtomicUsize>,
+    pub all_done: Arc<tokio::sync::Notify>,
+    pub worker_tokens: Vec<openproxy_adapters::upstream::CancellationToken>,
+    pub last_err: Arc<parking_lot::Mutex<Option<CoreError>>>,
+    pub set: tokio::task::JoinSet<()>,
+    pub abort_grace_ms: u64,
+    pub default_err: CoreError,
+}
+
+pub(crate) async fn wait_for_race_winner<T>(handle: RaceWaitHandle<T>) -> Result<T, CoreError> {
+    let RaceWaitHandle {
+        winner,
+        running,
+        all_done,
+        worker_tokens,
+        last_err,
+        set,
+        abort_grace_ms,
+        default_err,
+    } = handle;
     loop {
         if let Some(result) = winner.lock().take() {
             for token in &worker_tokens {
@@ -256,16 +267,16 @@ pub(crate) async fn run_race(
 
     let default_err = CoreError::NoHealthyTargets(combo.id.0);
 
-    let (result, failed_targets, failed_models) = match wait_for_race_winner(
+    let (result, failed_targets, failed_models) = match wait_for_race_winner(RaceWaitHandle {
         winner,
         running,
         all_done,
         worker_tokens,
         last_err,
         set,
-        pipeline.config.racing.abort_grace_ms,
+        abort_grace_ms: pipeline.config.racing.abort_grace_ms,
         default_err,
-    )
+    })
     .await
     {
         Ok(result) => (result, HashSet::new(), HashSet::new()),

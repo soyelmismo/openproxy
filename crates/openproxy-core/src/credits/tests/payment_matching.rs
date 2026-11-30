@@ -18,11 +18,7 @@ fn late_confirmed_payment_within_grace_still_credits() {
     let outcome = matcher::apply_payment(
         &conn,
         &mk,
-        "0xlate",
-        0,
-        10,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("0xlate", 0, 10, order.amount_units, None),
         250_000,
     )
     .expect("apply");
@@ -53,8 +49,13 @@ fn a_transfer_short_by_the_exchange_fee_still_pays_the_order() {
         order.amount_units,
     );
 
-    let outcome = matcher::apply_payment(&conn, &mk, "0xshort", 0, 10, received, None, 250_000)
-        .expect("apply");
+    let outcome = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xshort", 0, 10, received, None),
+        250_000,
+    )
+    .expect("apply");
     match outcome {
         PaymentOutcome::Credited {
             order_code,
@@ -85,8 +86,13 @@ fn a_transfer_short_beyond_tolerance_stays_unmatched() {
     let order = paid_order(&conn, key, 5, 15);
     let received = order.amount_units - 300_000; // 0.3 short, tol 0.25
 
-    let outcome = matcher::apply_payment(&conn, &mk, "0xtooshort", 0, 10, received, None, 250_000)
-        .expect("apply");
+    let outcome = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xtooshort", 0, 10, received, None),
+        250_000,
+    )
+    .expect("apply");
     assert!(matches!(outcome, PaymentOutcome::Unmatched { .. }));
     assert_eq!(ledger::balance_units(&conn, key).unwrap(), 0);
 }
@@ -114,8 +120,13 @@ fn an_ambiguous_short_payment_between_two_live_orders_stays_unmatched() {
     .expect("pin b");
     let received = (5 * USD + 9_217) - 200_000; // b minus the exchange fee
 
-    let outcome =
-        matcher::apply_payment(&conn, &mk, "0xtie", 0, 10, received, None, 250_000).expect("apply");
+    let outcome = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xtie", 0, 10, received, None),
+        250_000,
+    )
+    .expect("apply");
     assert!(
         matches!(outcome, PaymentOutcome::Unmatched { .. }),
         "two candidates must never guess a buyer, got {outcome:?}"
@@ -154,9 +165,13 @@ fn an_exact_payment_wins_even_when_another_order_sits_in_the_window() {
     )
     .expect("pin b");
 
-    let outcome =
-        matcher::apply_payment(&conn, &mk, "0xexact", 0, 10, 5 * USD + 9_217, None, 250_000)
-            .expect("apply");
+    let outcome = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xexact", 0, 10, 5 * USD + 9_217, None),
+        250_000,
+    )
+    .expect("apply");
     match outcome {
         PaymentOutcome::Credited { order_code, .. } => {
             assert_eq!(order_code, b.order_code);
@@ -177,8 +192,13 @@ fn a_fee_short_payment_credits_when_plan_prices_separate_the_windows() {
     let dear = paid_order(&conn, key, 20, 15);
     let received = cheap.amount_units - 200_000;
 
-    let outcome = matcher::apply_payment(&conn, &mk, "0xshort5", 0, 10, received, None, 250_000)
-        .expect("apply");
+    let outcome = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xshort5", 0, 10, received, None),
+        250_000,
+    )
+    .expect("apply");
     match outcome {
         PaymentOutcome::Credited { order_code, .. } => {
             assert_eq!(order_code, cheap.order_code);
@@ -207,8 +227,13 @@ fn overpaid_payment_within_tolerance_credits() {
     let order = paid_order(&conn, key, 5, 15);
     let received = order.amount_units + 100_000; // 0.1 over
 
-    let outcome = matcher::apply_payment(&conn, &mk, "0xover", 0, 10, received, None, 250_000)
-        .expect("apply");
+    let outcome = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xover", 0, 10, received, None),
+        250_000,
+    )
+    .expect("apply");
     assert!(matches!(outcome, PaymentOutcome::Credited { .. }));
     assert_eq!(ledger::balance_units(&conn, key).unwrap(), 5 * USD);
 }
@@ -222,12 +247,22 @@ fn zero_tolerance_restores_exact_only_matching() {
     let mk = mk();
     let order = paid_order(&conn, key, 5, 15);
 
-    let short = matcher::apply_payment(&conn, &mk, "0xs", 0, 10, order.amount_units - 1, None, 0)
-        .expect("apply short");
+    let short = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xs", 0, 10, order.amount_units - 1, None),
+        0,
+    )
+    .expect("apply short");
     assert!(matches!(short, PaymentOutcome::Unmatched { .. }));
 
-    let exact = matcher::apply_payment(&conn, &mk, "0xe", 0, 11, order.amount_units, None, 0)
-        .expect("apply exact");
+    let exact = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xe", 0, 11, order.amount_units, None),
+        0,
+    )
+    .expect("apply exact");
     assert!(matches!(exact, PaymentOutcome::Credited { .. }));
 }
 
@@ -261,11 +296,7 @@ fn the_same_fee_short_log_credits_once_under_concurrent_delivery() {
                 match matcher::apply_payment(
                     &conn,
                     &mk,
-                    "0xshortdup",
-                    0,
-                    500,
-                    short_amount,
-                    None,
+                    matcher::PaymentTransfer::now("0xshortdup", 0, 500, short_amount, None),
                     250_000,
                 ) {
                     Ok(PaymentOutcome::Credited { .. }) => {
@@ -352,11 +383,13 @@ fn stress_fee_short_payments_amid_many_live_orders_never_miscredit() {
                 match matcher::apply_payment(
                     &conn,
                     &mk,
-                    &format!("0xflood{t}-{n}"),
-                    0,
-                    500,
-                    *amount,
-                    None,
+                    matcher::PaymentTransfer::now(
+                        &format!("0xflood{t}-{n}"),
+                        0,
+                        500,
+                        *amount,
+                        None,
+                    ),
                     250_000,
                 ) {
                     Ok(PaymentOutcome::Unmatched { .. }) => {
@@ -447,11 +480,13 @@ fn stress_exact_payments_amid_many_live_orders_all_credit_their_order() {
                 match matcher::apply_payment(
                     &conn,
                     &mk,
-                    &format!("0xexactflood{t}-{n}"),
-                    0,
-                    500,
-                    *amount,
-                    None,
+                    matcher::PaymentTransfer::now(
+                        &format!("0xexactflood{t}-{n}"),
+                        0,
+                        500,
+                        *amount,
+                        None,
+                    ),
                     250_000,
                 ) {
                     Ok(PaymentOutcome::Credited { .. }) => {
@@ -519,11 +554,7 @@ fn concurrent_duplicate_payments_credit_once() {
                 match matcher::apply_payment(
                     &conn,
                     &mk,
-                    "0xsamelog",
-                    0,
-                    500,
-                    order_amount,
-                    None,
+                    matcher::PaymentTransfer::now("0xsamelog", 0, 500, order_amount, None),
                     250_000,
                 ) {
                     Ok(PaymentOutcome::Credited { .. }) => {

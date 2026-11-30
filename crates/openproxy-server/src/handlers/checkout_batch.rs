@@ -109,7 +109,7 @@ impl<T: Send + 'static> GroupCommitQueue<T> {
         let collect_window = self.collect_window;
         let sender = self.sender.get_or_init(|| {
             let (sender, mut receiver) = mpsc::channel::<T>(queue_depth);
-            let _ = handle.spawn(async move {
+            drop(handle.spawn(async move {
                 loop {
                     let Some(first) = receiver.recv().await else {
                         return;
@@ -133,7 +133,7 @@ impl<T: Send + 'static> GroupCommitQueue<T> {
                         return;
                     }
                 }
-            });
+            }));
             sender
         });
         Ok(sender.clone())

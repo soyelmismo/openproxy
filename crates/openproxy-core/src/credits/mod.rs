@@ -36,7 +36,8 @@ pub use delivery::{
 };
 pub use ledger::{BalanceView, ExpiringLot, SpendOutcome, TxRow};
 pub use matcher::{
-    PaymentOutcome, acknowledge_minted_key, apply_payment, reveal_minted_key_with_receipt,
+    PaymentBlock, PaymentOutcome, PaymentTransfer, acknowledge_minted_key, apply_payment,
+    reveal_minted_key_with_receipt,
 };
 pub use orders::{
     CreateOrderRequest, CreditOrder, create_order, create_order_with_receipt,

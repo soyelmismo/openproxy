@@ -72,20 +72,25 @@ pub(crate) fn verify_digest(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ArtifactDownloadConfig<'a> {
+    pub auto_download_env: &'a str,
+    pub disabled_msg: &'a str,
+    pub engine_label: &'a str,
+    pub revision: &'a str,
+    pub err_prefix: &'a str,
+}
+
 #[cfg(feature = "upstream-hyper")]
-#[allow(clippy::too_many_arguments)] // 8 params: all semantically distinct, grouping would obscure the call sites
 pub(crate) async fn download_artifact(
     path: &Path,
     artifact: &Artifact,
     remote_url: String,
-    auto_download_env: &str,
-    disabled_msg: &str,
-    engine_label: &str,
-    revision: &str,
-    err_prefix: &str,
+    cfg: &ArtifactDownloadConfig<'_>,
 ) -> Result<(), CoreError> {
-    if std::env::var(auto_download_env).is_ok_and(|v| v == "0" || v == "false") {
-        return Err(artifact_error(err_prefix, disabled_msg));
+    let err_prefix = cfg.err_prefix;
+    if std::env::var(cfg.auto_download_env).is_ok_and(|v| v == "0" || v == "false") {
+        return Err(artifact_error(err_prefix, cfg.disabled_msg));
     }
     let parent = path
         .parent()
@@ -105,8 +110,9 @@ pub(crate) async fn download_artifact(
         .map_err(|e| artifact_error(err_prefix, e))?;
     tracing::info!(
         artifact = artifact.name,
-        revision = revision,
-        "Downloading {engine_label} on demand"
+        revision = cfg.revision,
+        "Downloading {} on demand",
+        cfg.engine_label
     );
     tokio::time::timeout(Duration::from_secs(600), async {
         let mut response = fetch_artifact_stream(remote_url, err_prefix).await?;
@@ -151,14 +157,16 @@ pub(crate) async fn download_artifact(
     _path: &Path,
     _artifact: &Artifact,
     _remote_url: String,
-    _auto_download_env: &str,
-    _disabled_msg: &str,
-    _engine_label: &str,
-    _revision: &str,
-    err_prefix: &str,
+    cfg: &ArtifactDownloadConfig<'_>,
 ) -> Result<(), CoreError> {
+    let _ = (
+        cfg.auto_download_env,
+        cfg.disabled_msg,
+        cfg.engine_label,
+        cfg.revision,
+    );
     Err(artifact_error(
-        err_prefix,
+        cfg.err_prefix,
         "automatic downloads require upstream-hyper",
     ))
 }

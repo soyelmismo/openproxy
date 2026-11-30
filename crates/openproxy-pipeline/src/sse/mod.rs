@@ -39,6 +39,8 @@ pub const MAX_SSE_LINE_BYTES: usize = 4_194_304;
 /// "content_block_delta"). Prevents unbounded memory allocation from malformed
 /// upstream event: lines.
 pub const MAX_SSE_EVENT_TYPE_BYTES: usize = 1024;
+/// Maximum distinct tool calls tracked per upstream stream (DoS guard).
+pub(crate) const MAX_TOOL_CALLS: usize = 128;
 
 pub fn skip_leading_spaces(bytes: &[u8]) -> &[u8] {
     let pos = bytes.iter().position(|&b| b != b' ').unwrap_or(bytes.len());

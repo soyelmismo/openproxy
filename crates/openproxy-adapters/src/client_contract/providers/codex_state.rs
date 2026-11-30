@@ -239,7 +239,6 @@ impl ContractValidator<CodexProfile> for CodexContractValidator {
         CODEX_RUNTIME_EXTRACTOR_VERSION
     }
 
-    #[allow(clippy::too_many_lines)]
     fn validate(
         &self,
         candidate: &Candidate<CodexProfile>,

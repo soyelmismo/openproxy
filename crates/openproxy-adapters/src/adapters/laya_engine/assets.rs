@@ -2,7 +2,7 @@
 use super::{CoreError, lifecycle::Settings};
 #[cfg(any(feature = "upstream-hyper", test))]
 use crate::adapters::native_engine_common::{
-    Artifact, artifact_error, download_artifact, verify_artifact,
+    Artifact, ArtifactDownloadConfig, artifact_error, download_artifact, verify_artifact,
 };
 use std::path::Path;
 
@@ -84,11 +84,13 @@ async fn download(path: &Path, artifact: &Artifact) -> Result<(), CoreError> {
         path,
         artifact,
         remote_url,
-        "OPENPROXY_LAYA_AUTO_DOWNLOAD",
-        "automatic downloads disabled; install Laya files manually",
-        "Laya",
-        REVISION,
-        ERR_PREFIX,
+        &ArtifactDownloadConfig {
+            auto_download_env: "OPENPROXY_LAYA_AUTO_DOWNLOAD",
+            disabled_msg: "automatic downloads disabled; install Laya files manually",
+            engine_label: "Laya",
+            revision: REVISION,
+            err_prefix: ERR_PREFIX,
+        },
     )
     .await
 }

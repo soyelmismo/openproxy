@@ -102,7 +102,6 @@ impl UpstreamDispatcher {
                         req,
                         combo,
                         target,
-                        model,
                         connect_and_send_ms,
                     },
                     &dctx,

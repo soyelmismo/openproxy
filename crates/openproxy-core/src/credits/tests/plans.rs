@@ -209,9 +209,13 @@ fn leveraged_plan_charges_less_than_it_credits() {
     );
     assert!(order.amount_units >= USD && order.amount_units < 2 * USD);
 
-    let outcome =
-        matcher::apply_payment(&conn, &mk, "0xlev", 0, 1, order.amount_units, None, 250_000)
-            .expect("apply");
+    let outcome = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xlev", 0, 1, order.amount_units, None),
+        250_000,
+    )
+    .expect("apply");
     let credited = match outcome {
         PaymentOutcome::Credited { credited_units, .. } => credited_units,
         other => panic!("expected credited, got {other:?}"),

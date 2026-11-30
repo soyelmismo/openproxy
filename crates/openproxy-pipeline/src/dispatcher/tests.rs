@@ -9,7 +9,7 @@ use super::stream_tests::{
     build_dispatcher_for_stream_test, make_stream_pipeline_request, make_stream_test_entities,
     seed_stream_provider,
 };
-use super::types::DispatchContext;
+use super::types::{DispatchContext, Non2xxResponseArgs};
 
 /// DB+pool pair compatible con `UpstreamDispatcher::new`.
 pub(super) fn fresh_pool() -> (
@@ -57,16 +57,17 @@ async fn handle_non_2xx_response_wires_is_hard_skip_for_validation_required() {
     // 403 + VALIDATION_REQUIRED no debe penalizar la cuenta.
     let result = dispatcher
         .handle_non_2xx_response(
-            403,
-            None,
-            r#"{"error":{"code":"VALIDATION_REQUIRED"}}"#.to_string(),
-            req,
-            &combo,
-            &target,
-            &model,
+            Non2xxResponseArgs {
+                status_code: 403,
+                retry_after_header: None,
+                body_str: r#"{"error":{"code":"VALIDATION_REQUIRED"}}"#.to_string(),
+                req,
+                combo: &combo,
+                target: &target,
+                connect_and_send_ms: 42,
+                ttft_ms: Some(10),
+            },
             &dctx,
-            42,
-            Some(10),
         )
         .await;
 

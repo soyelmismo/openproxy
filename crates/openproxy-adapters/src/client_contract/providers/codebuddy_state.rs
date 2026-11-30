@@ -179,7 +179,6 @@ impl ContractValidator<CodeBuddyProfile> for CodeBuddyContractValidator {
         Some(candidate.payload.catalog_models)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn validate(
         &self,
         candidate: &Candidate<CodeBuddyProfile>,

@@ -80,7 +80,7 @@ pub fn resolve_audio_targets(
 }
 
 pub use crate::unary::sanitize_header_token;
-use crate::unary::{MultipartFilePart, call_unary_multipart_upstream};
+use crate::unary::{MultipartFilePart, MultipartUpstreamPayload, call_unary_multipart_upstream};
 
 pub async fn dispatch_audio_request(
     upstream_client: &Arc<UpstreamClient>,
@@ -105,9 +105,11 @@ pub async fn dispatch_audio_request(
         upstream_url,
         api_key,
         upstream_model_id,
-        &body.form_fields,
-        &[file_part],
-        true,
+        MultipartUpstreamPayload {
+            form_fields: &body.form_fields,
+            files: &[file_part],
+            inject_model_field: true,
+        },
     )
     .await
 }

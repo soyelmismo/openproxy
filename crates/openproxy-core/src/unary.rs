@@ -459,19 +459,28 @@ pub struct MultipartFilePart<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Form fields and file parts for [`call_unary_multipart_upstream`].
+pub struct MultipartUpstreamPayload<'a> {
+    pub form_fields: &'a [(String, String)],
+    pub files: &'a [MultipartFilePart<'a>],
+    pub inject_model_field: bool,
+}
+
 /// Build and send a `multipart/form-data` upstream request shared by audio and
 /// image edit/variation endpoints.
-#[allow(clippy::too_many_arguments)] // 8 params: all semantically distinct, grouping would obscure the call sites
 pub async fn call_unary_multipart_upstream(
     upstream_client: &Arc<UpstreamClient>,
     adapter: &ProviderAdapterEnum,
     upstream_url: &str,
     api_key: &str,
     upstream_model_id: &str,
-    form_fields: &[(String, String)],
-    files: &[MultipartFilePart<'_>],
-    inject_model_field: bool,
+    payload: MultipartUpstreamPayload<'_>,
 ) -> Result<UpstreamResponse> {
+    let MultipartUpstreamPayload {
+        form_fields,
+        files,
+        inject_model_field,
+    } = payload;
     let boundary = format!("----OpenProxyFormBoundary{}", uuid::Uuid::new_v4().simple());
     let mut body = Vec::new();
 

@@ -38,23 +38,33 @@ pub struct Price {
     pub audio_per_hour: Option<f64>,
 }
 
+const fn catalog_price(input_per_1m: f64, output_per_1m: f64, kind: PriceKind) -> Price {
+    Price {
+        input_per_1m,
+        output_per_1m,
+        cached_per_1m: None,
+        kind,
+        audio_per_hour: None,
+    }
+}
+
 macro_rules! pricing_catalog {
     ($( ($provider:literal, $model:literal) => ($inp:expr, $out:expr $(, $kind:expr)? ) ),* $(,)?) => {{
         let mut table: HashMap<(&'static str, &'static str), Price> = HashMap::new();
         $(
-            #[allow(clippy::redundant_field_names)]
             table.insert(
                 ($provider, $model),
-                Price {
-                    input_per_1m: $inp,
-                    output_per_1m: $out,
-                    $(kind: $kind,)?
-                    ..Default::default()
-                },
+                catalog_price($inp, $out, pricing_catalog!(@kind $($kind)?)),
             );
         )*
         table
     }};
+    (@kind) => {
+        PriceKind::Chat
+    };
+    (@kind $kind:expr) => {
+        $kind
+    };
 }
 
 /// Model-keyed audio pricing catalog: USD per **hour** of audio.

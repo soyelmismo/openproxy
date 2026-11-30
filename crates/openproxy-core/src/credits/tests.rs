@@ -162,11 +162,7 @@ fn payment_credits_exactly_once_and_is_idempotent() {
     let first = matcher::apply_payment(
         &conn,
         &mk,
-        "0xdeadbeef",
-        3,
-        1000,
-        order.amount_units,
-        Some("0xbuyer"),
+        matcher::PaymentTransfer::now("0xdeadbeef", 3, 1000, order.amount_units, Some("0xbuyer")),
         250_000,
     )
     .expect("apply");
@@ -187,11 +183,7 @@ fn payment_credits_exactly_once_and_is_idempotent() {
     let again = matcher::apply_payment(
         &conn,
         &mk,
-        "0xdeadbeef",
-        3,
-        1000,
-        order.amount_units,
-        Some("0xbuyer"),
+        matcher::PaymentTransfer::now("0xdeadbeef", 3, 1000, order.amount_units, Some("0xbuyer")),
         250_000,
     )
     .expect("apply again");
@@ -208,11 +200,7 @@ fn payment_credits_exactly_once_and_is_idempotent() {
     let other_tx = matcher::apply_payment(
         &conn,
         &mk,
-        "0xfeedface",
-        0,
-        1001,
-        order.amount_units,
-        Some("0xbuyer"),
+        matcher::PaymentTransfer::now("0xfeedface", 0, 1001, order.amount_units, Some("0xbuyer")),
         250_000,
     )
     .expect("apply other");
@@ -231,12 +219,22 @@ fn one_amount_pays_one_order_only() {
     let b = paid_order(&conn, key, 7, 15);
     assert_ne!(a.amount_units, b.amount_units);
 
-    matcher::apply_payment(&conn, &mk, "0xaaa", 0, 10, a.amount_units, None, 250_000)
-        .expect("pay a");
+    matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xaaa", 0, 10, a.amount_units, None),
+        250_000,
+    )
+    .expect("pay a");
     assert_eq!(ledger::balance_units(&conn, key).unwrap(), 5 * USD);
 
-    matcher::apply_payment(&conn, &mk, "0xbbb", 0, 11, b.amount_units, None, 250_000)
-        .expect("pay b");
+    matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xbbb", 0, 11, b.amount_units, None),
+        250_000,
+    )
+    .expect("pay b");
     assert_eq!(ledger::balance_units(&conn, key).unwrap(), 12 * USD);
 }
 
@@ -259,11 +257,7 @@ fn expired_order_is_not_paid() {
     let outcome = matcher::apply_payment(
         &conn,
         &mk,
-        "0xlate",
-        0,
-        10,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("0xlate", 0, 10, order.amount_units, None),
         250_000,
     )
     .expect("apply");
@@ -282,11 +276,21 @@ fn spend_is_fifo_by_expiry_and_cannot_overdraw() {
     let mk = mk();
     // Two lots: $3 expiring in 1 day, $5 expiring in 30.
     let soon = paid_order(&conn, key, 3, 1);
-    matcher::apply_payment(&conn, &mk, "0xsoon", 0, 1, soon.amount_units, None, 250_000)
-        .expect("pay soon");
+    matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xsoon", 0, 1, soon.amount_units, None),
+        250_000,
+    )
+    .expect("pay soon");
     let late = paid_order(&conn, key, 5, 30);
-    matcher::apply_payment(&conn, &mk, "0xlate", 0, 2, late.amount_units, None, 250_000)
-        .expect("pay late");
+    matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xlate", 0, 2, late.amount_units, None),
+        250_000,
+    )
+    .expect("pay late");
     assert_eq!(ledger::balance_units(&conn, key).unwrap(), 8 * USD);
 
     // Spend $4: takes the whole $3 lot, then $1 from the $5 lot.
@@ -313,8 +317,13 @@ fn expiry_kills_remaining_without_refund() {
     let key = seed_key(&conn, "exp1");
     let mk = mk();
     let order = paid_order(&conn, key, 10, 15);
-    matcher::apply_payment(&conn, &mk, "0xexp", 0, 1, order.amount_units, None, 250_000)
-        .expect("pay");
+    matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xexp", 0, 1, order.amount_units, None),
+        250_000,
+    )
+    .expect("pay");
     record_spend(&conn, key, 4 * USD).expect("spend");
     assert_eq!(ledger::balance_units(&conn, key).unwrap(), 6 * USD);
 
@@ -364,11 +373,7 @@ fn history_exposes_the_on_chain_pointer() {
     matcher::apply_payment(
         &conn,
         &mk,
-        "0xaudit",
-        7,
-        999,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("0xaudit", 7, 999, order.amount_units, None),
         250_000,
     )
     .expect("pay");
@@ -391,11 +396,7 @@ fn balance_view_reports_lots_and_credit_based() {
     matcher::apply_payment(
         &conn,
         &mk,
-        "0xview",
-        0,
-        1,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("0xview", 0, 1, order.amount_units, None),
         250_000,
     )
     .expect("pay");
@@ -429,11 +430,7 @@ fn anonymous_payment_mints_a_chat_key_with_the_credited_balance() {
     let outcome = matcher::apply_payment(
         &conn,
         &mk,
-        "0xanon",
-        0,
-        42,
-        order.amount_units,
-        Some("0xbuyer"),
+        matcher::PaymentTransfer::now("0xanon", 0, 42, order.amount_units, Some("0xbuyer")),
         250_000,
     )
     .expect("apply");
@@ -470,11 +467,7 @@ fn session_order_credits_the_existing_key_without_minting() {
     let outcome = matcher::apply_payment(
         &conn,
         &mk,
-        "0xsess",
-        0,
-        1,
-        order.amount_units,
-        None,
+        matcher::PaymentTransfer::now("0xsess", 0, 1, order.amount_units, None),
         250_000,
     )
     .expect("apply");

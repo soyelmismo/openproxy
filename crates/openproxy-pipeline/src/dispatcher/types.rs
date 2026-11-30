@@ -131,8 +131,19 @@ pub(crate) struct StreamingNon2xxArgs<'a> {
     pub req: PipelineRequest,
     pub combo: &'a openproxy_types::combos::Combo,
     pub target: &'a openproxy_types::combos::ComboTarget,
-    pub model: &'a Model,
     pub connect_and_send_ms: u64,
+}
+
+/// Parámetros para manejar una respuesta HTTP non-2xx ya leída (unary o streaming).
+pub(crate) struct Non2xxResponseArgs<'a> {
+    pub status_code: u16,
+    pub retry_after_header: Option<&'a str>,
+    pub body_str: String,
+    pub req: PipelineRequest,
+    pub combo: &'a openproxy_types::combos::Combo,
+    pub target: &'a openproxy_types::combos::ComboTarget,
+    pub connect_and_send_ms: u64,
+    pub ttft_ms: Option<u64>,
 }
 
 /// Tras consumir el stream completo.

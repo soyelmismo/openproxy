@@ -2,7 +2,9 @@
 //! responses, including retry preconditions and empty-response handling.
 //! Split from `dispatcher/unary.rs` to keep each file under the LOC invariant.
 
-use super::super::types::{DispatchContext, DispatchParams, NonStreamingSuccessArgs};
+use super::super::types::{
+    DispatchContext, DispatchParams, Non2xxResponseArgs, NonStreamingSuccessArgs,
+};
 use super::super::{Dispatcher, UpstreamDispatcher};
 use crate::PipelineResult;
 use crate::inline_tools::extract_inline_tools_from_response;
@@ -152,16 +154,17 @@ impl UpstreamDispatcher {
             let body_str = String::from_utf8_lossy(&body_bytes).to_string();
             return self
                 .handle_non_2xx_response(
-                    status_code,
-                    retry_after_header,
-                    body_str,
-                    params.req,
-                    params.combo,
-                    params.target,
-                    params.model,
+                    Non2xxResponseArgs {
+                        status_code,
+                        retry_after_header,
+                        body_str,
+                        req: params.req,
+                        combo: params.combo,
+                        target: params.target,
+                        connect_and_send_ms,
+                        ttft_ms: Some(ttft_ms),
+                    },
                     &dctx,
-                    connect_and_send_ms,
-                    Some(ttft_ms),
                 )
                 .await;
         }

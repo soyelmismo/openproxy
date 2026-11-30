@@ -241,8 +241,7 @@ fn translate_anthropic_content_block_start(
         acc.arguments.push_str(&serialized);
         inline_args = serialized;
     }
-    const MAX_CONCURRENT_TOOL_USES: usize = 128;
-    if tool_use_acc.len() < MAX_CONCURRENT_TOOL_USES || tool_use_acc.contains_key(&block_index) {
+    if tool_use_acc.len() < crate::sse::MAX_TOOL_CALLS || tool_use_acc.contains_key(&block_index) {
         tool_use_acc.insert(block_index, acc);
     }
 

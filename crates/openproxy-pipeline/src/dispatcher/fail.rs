@@ -4,11 +4,10 @@
 //! trace_id, con partial-params).
 
 use super::UpstreamDispatcher;
-use super::types::DispatchContext;
+use super::types::{DispatchContext, Non2xxResponseArgs};
 use crate::{FailureContext, PipelineRequest, PipelineResult, parse_retry_after_ms};
 use openproxy_adapters::upstream::UpstreamError;
 use openproxy_types::CancelReason;
-use openproxy_types::Model;
 use openproxy_types::combos::{Combo, ComboTarget};
 use openproxy_types::error::CoreError;
 use std::sync::Arc;
@@ -296,20 +295,21 @@ impl UpstreamDispatcher {
     /// `live_limited` si el body trae `RESOURCE_EXHAUSTED`, y
     /// clasificación con `is_hard_skip` para que el circuit breaker no
     /// penalice errores de forma del request.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_non_2xx_response(
         &self,
-        status_code: u16,
-        retry_after_header: Option<&str>,
-        body_str: String,
-        req: PipelineRequest,
-        combo: &Combo,
-        target: &ComboTarget,
-        _model: &Model,
+        args: Non2xxResponseArgs<'_>,
         dctx: &DispatchContext<'_>,
-        connect_and_send_ms: u64,
-        ttft_ms: Option<u64>,
     ) -> PipelineResult {
+        let Non2xxResponseArgs {
+            status_code,
+            retry_after_header,
+            body_str,
+            req,
+            combo,
+            target,
+            connect_and_send_ms,
+            ttft_ms,
+        } = args;
         let retry_after_ms = retry_after_header.and_then(parse_retry_after_ms);
         let is_rate_limited_status = status_code == 429 || status_code == 408 || status_code == 503;
         let retry_ms = retry_after_ms.unwrap_or(300_000);

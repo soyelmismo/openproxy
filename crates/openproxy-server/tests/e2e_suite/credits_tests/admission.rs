@@ -120,7 +120,14 @@ async fn retried_create_with_same_receipt_reuses_the_order_e2e() {
     let amount = first["amount_units"].as_i64().unwrap();
     let mk = Arc::clone(&h.master_key);
     h.db_pool
-        .spawn_write(move |w| apply_payment(w, &mk, "replayed-mint", 0, 100, amount, None, 250_000))
+        .spawn_write(move |w| {
+            apply_payment(
+                w,
+                &mk,
+                PaymentTransfer::now("replayed-mint", 0, 100, amount, None),
+                250_000,
+            )
+        })
         .await
         .unwrap();
     let (status, paid_retry) = create_anonymous_order(&h, plan, receipt).await;
@@ -154,7 +161,12 @@ async fn order_code_alone_cannot_claim_a_receipt_bound_key_e2e() {
     let outcome = h
         .db_pool
         .spawn_write(move |w| {
-            apply_payment(w, mk.as_ref(), "0xleaked", 0, 100, amount, None, 250_000)
+            apply_payment(
+                w,
+                mk.as_ref(),
+                PaymentTransfer::now("0xleaked", 0, 100, amount, None),
+                250_000,
+            )
         })
         .await
         .expect("apply payment");

@@ -4,14 +4,12 @@
 //! into OpenAI-format SSE chunks and supports unary SSE accumulation.
 
 use super::{
-    UpstreamSseChunk, make_text_delta, make_tool_call_delta, make_tool_call_start,
+    MAX_TOOL_CALLS, UpstreamSseChunk, make_text_delta, make_tool_call_delta, make_tool_call_start,
     parse_provider_json,
 };
 use openproxy_types::OpenAIUsage;
 use openproxy_types::error::{CoreError, Result};
 use serde_json::{Value, json};
-
-pub(crate) const MAX_COMMANDCODE_TOOL_CALLS: usize = 128;
 
 #[derive(Default, Debug)]
 pub struct CommandCodeSseState {
@@ -119,7 +117,7 @@ pub fn parse_commandcode_sse_line(
                 )));
             }
 
-            if state.tool_call_ids.len() >= MAX_COMMANDCODE_TOOL_CALLS {
+            if state.tool_call_ids.len() >= MAX_TOOL_CALLS {
                 tracing::warn!("CommandCodeSseState: tool_calls limit reached");
                 return Ok(None);
             }
@@ -150,7 +148,7 @@ pub fn parse_commandcode_sse_line(
                 .iter()
                 .position(|i| i == id)
                 .unwrap_or_else(|| {
-                    if state.tool_call_ids.len() < MAX_COMMANDCODE_TOOL_CALLS {
+                    if state.tool_call_ids.len() < MAX_TOOL_CALLS {
                         state.tool_call_ids.push(id.to_string());
                         state.tool_calls_streamed.push(true);
                         state.tool_call_ids.len() - 1
@@ -218,7 +216,7 @@ pub fn parse_commandcode_sse_line(
                 )));
             }
 
-            if state.tool_call_ids.len() >= MAX_COMMANDCODE_TOOL_CALLS {
+            if state.tool_call_ids.len() >= MAX_TOOL_CALLS {
                 tracing::warn!("CommandCodeSseState: tool_calls limit reached");
                 return Ok(None);
             }

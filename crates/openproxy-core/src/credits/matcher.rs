@@ -63,6 +63,59 @@ pub struct PaymentBlock {
     pub timestamp: i64,
 }
 
+impl PaymentBlock {
+    /// Block coordinates stamped with the current UTC wall-clock timestamp.
+    #[must_use]
+    pub fn now(number: i64) -> Self {
+        Self {
+            number,
+            timestamp: chrono::Utc::now().timestamp(),
+        }
+    }
+}
+
+/// Borrowed coordinates of one verified on-chain USDC `Transfer` log.
+#[derive(Debug, Clone, Copy)]
+pub struct PaymentTransfer<'a> {
+    pub tx_hash: &'a str,
+    pub log_index: i64,
+    pub block: PaymentBlock,
+    pub amount_units: i64,
+    pub from_address: Option<&'a str>,
+}
+
+impl<'a> PaymentTransfer<'a> {
+    /// Build a transfer stamped with the current UTC timestamp.
+    #[must_use]
+    pub fn now(
+        tx_hash: &'a str,
+        log_index: i64,
+        block_number: i64,
+        amount_units: i64,
+        from_address: Option<&'a str>,
+    ) -> Self {
+        Self {
+            tx_hash,
+            log_index,
+            block: PaymentBlock::now(block_number),
+            amount_units,
+            from_address,
+        }
+    }
+
+    /// Borrow a [`PaymentInput`] as a [`PaymentTransfer`].
+    #[must_use]
+    pub fn from_input(input: &'a PaymentInput) -> Self {
+        Self {
+            tx_hash: &input.tx_hash,
+            log_index: input.log_index,
+            block: input.block,
+            amount_units: input.amount_units,
+            from_address: input.from_address.as_deref(),
+        }
+    }
+}
+
 /// Process one USDC `Transfer` log. See the module docs for the guarantees.
 ///
 /// # Errors
@@ -71,26 +124,10 @@ pub struct PaymentBlock {
 pub fn apply_payment(
     conn: &Connection,
     master_key: &MasterKey,
-    tx_hash: &str,
-    log_index: i64,
-    block_number: i64,
-    amount_units: i64,
-    from_address: Option<&str>,
+    transfer: PaymentTransfer<'_>,
     tolerance_units: i64,
 ) -> Result<PaymentOutcome> {
-    apply_payment_at(
-        conn,
-        master_key,
-        tx_hash,
-        log_index,
-        PaymentBlock {
-            number: block_number,
-            timestamp: chrono::Utc::now().timestamp(),
-        },
-        amount_units,
-        from_address,
-        tolerance_units,
-    )
+    apply_payment_at(conn, master_key, transfer, tolerance_units)
 }
 
 /// Settle using the inclusion timestamp, not the watcher's processing time.
@@ -99,27 +136,14 @@ pub fn apply_payment(
 pub fn apply_payment_at(
     conn: &Connection,
     master_key: &MasterKey,
-    tx_hash: &str,
-    log_index: i64,
-    block: PaymentBlock,
-    amount_units: i64,
-    from_address: Option<&str>,
+    transfer: PaymentTransfer<'_>,
     tolerance_units: i64,
 ) -> Result<PaymentOutcome> {
     // The pool serializes writers but does NOT start a SQL transaction.
     // Own the transaction here so every caller gets rollback on any failure.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(openproxy_db::error::map_db_error)?;
-    let outcome = settle_and_record(
-        &tx,
-        master_key,
-        tx_hash,
-        log_index,
-        block,
-        amount_units,
-        from_address,
-        tolerance_units,
-    )?;
+    let outcome = settle_and_record(&tx, master_key, transfer, tolerance_units)?;
     tx.commit().map_err(openproxy_db::error::map_db_error)?;
     Ok(outcome)
 }
@@ -157,11 +181,7 @@ pub fn apply_payments_batch(
             outcomes.push(settle_and_record(
                 &tx,
                 master,
-                &p.tx_hash,
-                p.log_index,
-                p.block,
-                p.amount_units,
-                p.from_address.as_deref(),
+                PaymentTransfer::from_input(p),
                 tolerance_units,
             )?);
         }
@@ -173,23 +193,13 @@ pub fn apply_payments_batch(
 fn settle_and_record(
     conn: &Connection,
     master_key: &MasterKey,
-    tx_hash: &str,
-    log_index: i64,
-    block: PaymentBlock,
-    amount_units: i64,
-    from_address: Option<&str>,
+    transfer: PaymentTransfer<'_>,
     tolerance_units: i64,
 ) -> Result<PaymentOutcome> {
-    let outcome = settle_payment(
-        conn,
-        master_key,
-        tx_hash,
-        log_index,
-        block,
-        amount_units,
-        from_address,
-        tolerance_units,
-    )?;
+    let outcome = settle_payment(conn, master_key, transfer, tolerance_units)?;
+    let PaymentTransfer {
+        tx_hash, log_index, ..
+    } = transfer;
     let (kind, code) = match &outcome {
         PaymentOutcome::Credited { order_code, .. } => ("credited", Some(order_code.as_str())),
         PaymentOutcome::Unmatched { .. } => ("unmatched", None),
@@ -220,13 +230,16 @@ struct PayableOrder {
 fn settle_payment(
     conn: &Connection,
     master_key: &MasterKey,
-    tx_hash: &str,
-    log_index: i64,
-    block: PaymentBlock,
-    amount_units: i64,
-    from_address: Option<&str>,
+    transfer: PaymentTransfer<'_>,
     tolerance_units: i64,
 ) -> Result<PaymentOutcome> {
+    let PaymentTransfer {
+        tx_hash,
+        log_index,
+        block,
+        amount_units,
+        from_address,
+    } = transfer;
     let block_number = block.number;
     if amount_units <= 0 || block_number < 0 || log_index < 0 || block.timestamp < 0 {
         return Err(crate::error::CoreError::Validation(

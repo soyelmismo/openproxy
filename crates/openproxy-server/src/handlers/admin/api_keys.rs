@@ -80,15 +80,21 @@ fn reject_quota_unsupported(body: &serde_json::Value) -> Result<(), ApiError> {
 /// `Some(Some(caps))`. Each cap must be a positive number or null; unknown
 /// keys are rejected so a typo cannot silently disable a cap.
 #[cfg(feature = "payments")]
-fn parse_quota_field(
-    body: &serde_json::Value,
-) -> Result<Option<Option<openproxy_core::api_key_quotas::QuotaCaps>>, ApiError> {
+#[derive(Debug, Clone, PartialEq)]
+enum QuotaPatch {
+    Unchanged,
+    Clear,
+    Set(openproxy_core::api_key_quotas::QuotaCaps),
+}
+
+#[cfg(feature = "payments")]
+fn parse_quota_field(body: &serde_json::Value) -> Result<QuotaPatch, ApiError> {
     use openproxy_core::api_key_quotas::QuotaCaps;
     let Some(v) = body.get("quota") else {
-        return Ok(None);
+        return Ok(QuotaPatch::Unchanged);
     };
     if v.is_null() {
-        return Ok(Some(None));
+        return Ok(QuotaPatch::Clear);
     }
     let obj = v.as_object().ok_or_else(|| {
         ApiError(CoreError::Validation(
@@ -120,10 +126,10 @@ fn parse_quota_field(
             ))));
         }
     }
-    Ok(Some(Some(QuotaCaps {
+    Ok(QuotaPatch::Set(QuotaCaps {
         weekly_usd_cap: cap("weekly_usd_cap")?,
         five_hour_usd_cap: cap("five_hour_usd_cap")?,
-    })))
+    }))
 }
 
 pub async fn list_api_keys(
@@ -185,7 +191,7 @@ pub async fn create_api_key(
         .spawn_write(move |w| core_api_keys::create(w, input, "admin"))
         .await?;
     #[cfg(feature = "payments")]
-    if let Some(Some(caps)) = quota_request {
+    if let QuotaPatch::Set(caps) = quota_request {
         let key_id = key.id;
         s.db_pool()
             .spawn_write(move |w| openproxy_core::api_key_quotas::upsert(w, key_id, &caps))
@@ -245,7 +251,7 @@ pub async fn update_api_key(
     // Validate BEFORE any write: a rejected quota+link request must not leave
     // the tier linked (and its credit granted) behind a 400.
     #[cfg(feature = "payments")]
-    if quota_request.is_some() && matches!(tier_request, Some(Some(_))) {
+    if !matches!(quota_request, QuotaPatch::Unchanged) && matches!(tier_request, Some(Some(_))) {
         return Err(ApiError(CoreError::Validation(
             "quota cannot be set while linking a plan: the tier owns the caps. \
              Detach the plan first (tier_id: null) to set custom caps."
@@ -310,7 +316,7 @@ pub async fn update_api_key(
     // detach+caps handover must not split — a failed quota write must not
     // leave a detached key carrying the plan's stale caps).
     #[cfg(feature = "payments")]
-    if tier_request.is_some() || quota_request.is_some() {
+    if tier_request.is_some() || !matches!(quota_request, QuotaPatch::Unchanged) {
         pool.spawn_write(move |w| {
             if let Some(request) = tier_request {
                 match request {
@@ -334,7 +340,7 @@ pub async fn update_api_key(
                     }
                 }
             }
-            if let Some(quota) = quota_request {
+            if !matches!(quota_request, QuotaPatch::Unchanged) {
                 // Read the tier link as Option<Option<i64>>: outer None = the
                 // key does not exist (clean 404 instead of the FK violation an
                 // upsert against a missing key would raise); inner None = the
@@ -360,9 +366,12 @@ pub async fn update_api_key(
                             .into(),
                     ));
                 }
-                match &quota {
-                    Some(caps) => openproxy_core::api_key_quotas::upsert(w, ApiKeyId(id), caps)?,
-                    None => openproxy_core::api_key_quotas::clear(w, ApiKeyId(id))?,
+                match &quota_request {
+                    QuotaPatch::Set(caps) => {
+                        openproxy_core::api_key_quotas::upsert(w, ApiKeyId(id), caps)?
+                    }
+                    QuotaPatch::Clear => openproxy_core::api_key_quotas::clear(w, ApiKeyId(id))?,
+                    QuotaPatch::Unchanged => {}
                 }
             }
             Ok(())
@@ -550,11 +559,13 @@ mod quota_field_tests {
 
     #[test]
     fn absent_quota_is_a_noop() {
-        assert!(parse_quota_field(&serde_json::json!({})).unwrap().is_none());
-        assert!(
-            parse_quota_field(&serde_json::json!({"label": "x"}))
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            parse_quota_field(&serde_json::json!({})).unwrap(),
+            QuotaPatch::Unchanged
+        );
+        assert_eq!(
+            parse_quota_field(&serde_json::json!({"label": "x"})).unwrap(),
+            QuotaPatch::Unchanged
         );
     }
 
@@ -562,7 +573,7 @@ mod quota_field_tests {
     fn null_quota_requests_a_clear() {
         assert_eq!(
             parse_quota_field(&serde_json::json!({"quota": null})).unwrap(),
-            Some(None)
+            QuotaPatch::Clear
         );
     }
 
@@ -574,10 +585,10 @@ mod quota_field_tests {
         .unwrap();
         assert_eq!(
             out,
-            Some(Some(QuotaCaps {
+            QuotaPatch::Set(QuotaCaps {
                 weekly_usd_cap: Some(7.5),
                 five_hour_usd_cap: None,
-            }))
+            })
         );
     }
 
