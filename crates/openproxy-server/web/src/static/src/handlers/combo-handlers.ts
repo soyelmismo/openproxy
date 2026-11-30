@@ -42,9 +42,12 @@ export function priorityModeOptions(selected: PriorityMode): TemplateResult {
 }
 
 /** Render the cooldown-mode `<option>`s with `value` preselected. */
-export function cooldownModeOptions(selected: CooldownMode): TemplateResult {
+export function cooldownModeOptions(
+  selected: CooldownMode,
+  labels: Record<CooldownMode, string> = COOLDOWN_MODE_LABELS,
+): TemplateResult {
   const modes: CooldownMode[] = ["flat", "exponential", "none"];
-  return html`${modes.map((m) => html`<option value=${m} ?selected=${m === selected}>${COOLDOWN_MODE_LABELS[m]}</option>`)}`;
+  return html`${modes.map((m) => html`<option value=${m} ?selected=${m === selected}>${labels[m]}</option>`)}`;
 }
 
 function createComboTemplate(wrapper: HTMLElement): TemplateResult {

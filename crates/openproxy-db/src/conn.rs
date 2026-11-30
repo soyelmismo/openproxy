@@ -16,7 +16,13 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+mod setup;
+
 use crate::error::with_busy_retry;
+use setup::{
+    configure_connection, configure_temp_dir, install_cache_hooks, open_and_configure_reader,
+    restrict_db_file_permissions,
+};
 
 /// Alias for the writer guard returned by [`DbPool::writer`].
 pub type WriterGuard<'a> = parking_lot::MutexGuard<'a, Connection>;
@@ -206,13 +212,13 @@ impl DbPool {
         // high-throughput API endpoints.
         let mut readers = Vec::with_capacity(num_readers);
         for i in 0..num_readers {
-            let reader = open_and_configure_reader(path, flags, i, synchronous)?;
+            let reader = open_and_configure_reader(path, flags, i, synchronous, "open")?;
             readers.push(Arc::new(Mutex::new(reader)));
         }
 
         // External-commit probe. If it cannot be opened the pool still
         // works; the caches just fall back to the mtime heuristic.
-        let probe = open_and_configure_reader(path, flags, usize::MAX, synchronous)
+        let probe = open_and_configure_reader(path, flags, usize::MAX, synchronous, "open")
             .ok()
             .map(|c| Arc::new(Mutex::new(c)));
 
@@ -334,10 +340,10 @@ impl DbPool {
         *spins = spins.saturating_add(1);
     }
 
-    /// Acquire the serialized reader with an owned guard backed by Arc. Scans
-    /// readers non-blockingly with adaptive backoff, so a busy reader cannot
-    /// cause Head-of-Line blocking or a deadlock.
-    pub fn reader_guard(&self) -> ArcReaderGuard {
+    fn acquire_reader<'a, G>(
+        &'a self,
+        mut try_acquire: impl FnMut(&'a Arc<Mutex<Connection>>) -> Option<G>,
+    ) -> G {
         #[cfg(feature = "sql-profile")]
         let start = std::time::Instant::now();
         let n = self.readers.len();
@@ -346,7 +352,7 @@ impl DbPool {
             let start_idx = self.get_reader_idx();
             for offset in 0..n {
                 let idx = (start_idx + offset) % n;
-                if let Some(guard) = self.readers[idx].try_lock_arc() {
+                if let Some(guard) = try_acquire(&self.readers[idx]) {
                     #[cfg(feature = "sql-profile")]
                     crate::sql_profile::record_lock_wait(
                         crate::sql_profile::LockKind::Reader,
@@ -359,29 +365,18 @@ impl DbPool {
         }
     }
 
+    /// Acquire the serialized reader with an owned guard backed by Arc. Scans
+    /// readers non-blockingly with adaptive backoff, so a busy reader cannot
+    /// cause Head-of-Line blocking or a deadlock.
+    pub fn reader_guard(&self) -> ArcReaderGuard {
+        self.acquire_reader(Mutex::try_lock_arc)
+    }
+
     /// Acquire the serialized reader. Blocks until a reader is released.
     /// Performs an opportunistic non-blocking scan across readers with adaptive
     /// backoff to prevent Head-of-Line blocking or deadlocks on busy readers.
     pub fn reader(&self) -> ReaderGuard<'_> {
-        #[cfg(feature = "sql-profile")]
-        let start = std::time::Instant::now();
-        let n = self.readers.len();
-        let mut spins = 0u32;
-        loop {
-            let start_idx = self.get_reader_idx();
-            for offset in 0..n {
-                let idx = (start_idx + offset) % n;
-                if let Some(guard) = self.readers[idx].try_lock() {
-                    #[cfg(feature = "sql-profile")]
-                    crate::sql_profile::record_lock_wait(
-                        crate::sql_profile::LockKind::Reader,
-                        start.elapsed(),
-                    );
-                    return guard;
-                }
-            }
-            Self::reader_backoff(&mut spins, None);
-        }
+        self.acquire_reader(|m| m.try_lock())
     }
 
     /// Try to acquire the reader lock for at most `timeout` (blocking).
@@ -558,11 +553,12 @@ impl DbPool {
 
         let mut new_readers = Vec::with_capacity(self.readers.len());
         for (i, _) in self.readers.iter().enumerate() {
-            new_readers.push(reopen_and_configure_reader(
+            new_readers.push(open_and_configure_reader(
                 &self.path,
                 flags,
                 i,
                 self.synchronous,
+                "reopen",
             )?);
         }
 
@@ -574,7 +570,7 @@ impl DbPool {
         // it too so post-VACUUM probes keep working.
         if let Some(probe) = &self.probe
             && let Ok(new_probe) =
-                open_and_configure_reader(&self.path, flags, usize::MAX, self.synchronous)
+                open_and_configure_reader(&self.path, flags, usize::MAX, self.synchronous, "reopen")
         {
             *probe.lock() = new_probe;
         }
@@ -616,159 +612,5 @@ impl DbPool {
     }
 }
 
-fn configure_temp_dir(conn: &Connection, path: &Path) {
-    if let Some(parent) = path.parent() {
-        let p_str = parent.to_string_lossy();
-        if !p_str.is_empty() {
-            let _ = conn.pragma_update(None, "temp_store_directory", &*p_str);
-        }
-    }
-}
-
-/// Install the commit + update hooks that keep read-side caches (routing
-/// snapshot, account cache) in sync with the writer. Called at pool open
-/// AND inside `reopen()` — a reopened `Connection` is a fresh SQLite handle
-/// and loses every hook installed on the old one, so skipping this would
-/// silently freeze the caches after a VACUUM/repair reopen.
-fn install_cache_hooks(writer: &mut Connection, epoch: &Arc<std::sync::atomic::AtomicU64>) {
-    {
-        let epoch = Arc::clone(epoch);
-        if let Err(e) = writer.commit_hook(Some(move || {
-            epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            false
-        })) {
-            debug_assert!(false, "commit_hook install failed: {e}");
-        }
-    }
-
-    // Update hook bumps per-surface epochs by table name, covering every
-    // write path — including raw `execute` calls that bypass the helper
-    // functions. `accounts` feeds the pipeline's get_account cache; the
-    // routing tables feed the in-memory routing snapshot. A rolled-back
-    // transaction still bumps (harmless extra rebuild, never staleness).
-    fn table_epoch_hook(_action: rusqlite::hooks::Action, _db: &str, table: &str, _rowid: i64) {
-        match table {
-            "accounts" => crate::accounts::bump_epoch(),
-            "target_cooldowns" => bump_routing_cooldown_epoch(),
-            "models" | "providers" | "combos" | "combo_targets" => bump_routing_config_epoch(),
-            _ => {}
-        }
-    }
-    if let Err(e) = writer.update_hook(Some(table_epoch_hook)) {
-        debug_assert!(false, "update_hook install failed: {e}");
-    }
-}
-
-fn open_and_configure_reader(
-    path: &Path,
-    flags: OpenFlags,
-    idx: usize,
-    synchronous: SqliteSynchronous,
-) -> Result<Connection> {
-    let reader = Connection::open_with_flags(path, flags).map_err(
-        crate::error::map_db_error_ctx(format!("open reader {idx} for {}", path.display())),
-    )?;
-    configure_connection(&reader, false, synchronous)?;
-    Ok(reader)
-}
-
-fn reopen_and_configure_reader(
-    path: &Path,
-    flags: OpenFlags,
-    idx: usize,
-    synchronous: SqliteSynchronous,
-) -> Result<Connection> {
-    let r = Connection::open_with_flags(path, flags).map_err(crate::error::map_db_error_ctx(
-        format!("reopen reader {idx} for {}", path.display()),
-    ))?;
-    configure_connection(&r, false, synchronous)?;
-    Ok(r)
-}
-
-/// Apply the standard pragmas required by spec §8/§9.
-///
-/// # Durability Note
-/// In WAL mode, `PRAGMA synchronous = FULL` issues an fsync on each transaction
-/// commit as well as on WAL checkpoints, significantly reducing the risk of
-/// journal corruption or lost committed transactions during ungraceful power loss
-/// or OS crashes. However, no software setting can guarantee absolute power-loss
-/// immunity: durability is ultimately bounded by the underlying storage device
-/// honoring fsync/flush commands (e.g. disk drive write caches).
-/// `PRAGMA synchronous = NORMAL` skips fsync on regular WAL commits (syncing only
-/// during checkpoints), providing higher throughput at the expense of potential
-/// loss of the most recent transactions if power fails before a checkpoint completes.
-fn configure_connection(
-    conn: &Connection,
-    is_writer: bool,
-    synchronous: SqliteSynchronous,
-) -> Result<()> {
-    let _ = conn.pragma_update(None, "auto_vacuum", "INCREMENTAL");
-    let _ = conn.pragma_update(None, "journal_mode", "WAL");
-    let sync_val = synchronous.as_pragma_str();
-    if is_writer {
-        conn.execute_batch(&format!(
-            "PRAGMA foreign_keys = ON; \
-             PRAGMA busy_timeout = 5000; \
-             PRAGMA synchronous = {sync_val}; \
-             PRAGMA wal_autocheckpoint = 1000; \
-             PRAGMA mmap_size = 0; \
-             PRAGMA cache_size = -512; \
-             PRAGMA temp_store = FILE;",
-        ))
-    } else {
-        conn.execute_batch(&format!(
-            "PRAGMA foreign_keys = ON; \
-             PRAGMA busy_timeout = 5000; \
-             PRAGMA synchronous = {sync_val}; \
-             PRAGMA wal_autocheckpoint = 1000; \
-             PRAGMA mmap_size = 0; \
-             PRAGMA cache_size = -256; \
-             PRAGMA temp_store = FILE;",
-        ))
-    }
-    .map_err(crate::error::map_db_error)?;
-    #[cfg(feature = "sql-profile")]
-    crate::sql_profile::install(conn);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;
-
-/// Tighten the payment database and its WAL/SHM sidecars to owner-only
-/// permissions (0600), mirroring the master key file rule.
-///
-/// ROOT FIX (audit A6-03): SQLite creates these files with the process
-/// umask (typically 0644 — verified: db AND wal were world-readable while
-/// holding payer emails, amounts, tx hashes, receipt hashes and minted-key
-/// ciphertexts). Failures are logged, never fatal: a read-only filesystem
-/// or an exotic platform must not prevent the server from starting.
-#[cfg(unix)]
-fn restrict_db_file_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let mut candidates = vec![path.to_path_buf()];
-    if let Some(stem) = path.file_name().and_then(|n| n.to_str()) {
-        candidates.push(path.with_file_name(format!("{stem}-wal")));
-        candidates.push(path.with_file_name(format!("{stem}-shm")));
-    }
-    for candidate in candidates {
-        let Ok(meta) = std::fs::metadata(&candidate) else {
-            continue;
-        };
-        let mode = meta.permissions().mode();
-        if mode & 0o077 != 0 {
-            let mut perms = meta.permissions();
-            perms.set_mode(mode & 0o600);
-            if let Err(e) = std::fs::set_permissions(&candidate, perms) {
-                tracing::warn!(
-                    path = %candidate.display(),
-                    error = %e,
-                    "could not restrict database file permissions to 0600"
-                );
-            }
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn restrict_db_file_permissions(_path: &Path) {}

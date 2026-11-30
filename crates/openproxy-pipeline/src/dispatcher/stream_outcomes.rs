@@ -44,6 +44,37 @@ impl UpstreamDispatcher {
         .await
     }
 
+    fn extract_inline_upstream_error(
+        fctx: &StreamFailureContext<'_>,
+        elapsed_ms: Option<u64>,
+        reason_label: &str,
+    ) -> Option<(CoreError, u16)> {
+        let (code, message) = fctx
+            .acc
+            .as_ref()
+            .and_then(|a| a.extract_upstream_error_from_raw())?;
+        tracing::warn!(
+            combo_id = fctx.combo.id.0,
+            target_id = fctx.target.id.0,
+            provider = %fctx.target.provider_id,
+            model = %fctx.model.model_id.as_str(),
+            elapsed_ms = ?elapsed_ms,
+            inline_error_code = code,
+            inline_error_message = %message,
+            "{reason_label} (code={code})",
+        );
+        let class = crate::error_classification::classify_upstream_error(code, &message);
+        let err = CoreError::upstream_error_classified(
+            code,
+            fctx.target.provider_id.to_string(),
+            fctx.model_name,
+            message,
+            false,
+            class,
+        );
+        Some((err, code))
+    }
+
     /// Un error inline del upstream (chunk SSE con code+msg) emitido antes
     /// de la desconexión se atribuye al upstream. Sin él, es cancel del cliente
     /// (status 499) conservando la acumulación parcial para usage/cost tracking,
@@ -61,29 +92,11 @@ impl UpstreamDispatcher {
             let err = CoreError::Cancelled(openproxy_types::CancelReason::WatchdogTimeout);
             return self.fail_stream_with_error(err, fctx, Some(504)).await;
         }
-        let inline_err = fctx
-            .acc
-            .as_ref()
-            .and_then(|a| a.extract_upstream_error_from_raw());
-        if let Some((code, message)) = inline_err {
-            tracing::warn!(
-                combo_id = fctx.combo.id.0,
-                target_id = fctx.target.id.0,
-                provider = %fctx.target.provider_id,
-                model = %fctx.model.model_id.as_str(),
-                inline_error_code = code,
-                inline_error_message = %message,
-                "client disconnected but upstream had sent inline SSE error (code={code}); attributing to upstream error",
-            );
-            let class = crate::error_classification::classify_upstream_error(code, &message);
-            let err = CoreError::upstream_error_classified(
-                code,
-                fctx.target.provider_id.to_string(),
-                fctx.model_name,
-                message,
-                false,
-                class,
-            );
+        if let Some((err, code)) = Self::extract_inline_upstream_error(
+            &fctx,
+            None,
+            "client disconnected but upstream had sent inline SSE error; attributing to upstream error",
+        ) {
             return self.fail_stream_with_error(err, fctx, Some(code)).await;
         }
 
@@ -133,30 +146,11 @@ impl UpstreamDispatcher {
         }
 
         let elapsed = fctx.started.elapsed().as_millis() as u64;
-        let inline_err = fctx
-            .acc
-            .as_ref()
-            .and_then(|a| a.extract_upstream_error_from_raw());
-        if let Some((code, message)) = inline_err {
-            tracing::warn!(
-                combo_id = fctx.combo.id.0,
-                target_id = fctx.target.id.0,
-                provider = %fctx.target.provider_id,
-                model = %fctx.model.model_id.as_str(),
-                elapsed_ms = elapsed,
-                inline_error_code = code,
-                inline_error_message = %message,
-                "sink closed after upstream sent inline SSE error (code={code}, elapsed={elapsed}ms)",
-            );
-            let class = crate::error_classification::classify_upstream_error(code, &message);
-            let err = CoreError::upstream_error_classified(
-                code,
-                fctx.target.provider_id.to_string(),
-                fctx.model_name,
-                message,
-                false,
-                class,
-            );
+        if let Some((err, code)) = Self::extract_inline_upstream_error(
+            &fctx,
+            Some(elapsed),
+            "sink closed after upstream sent inline SSE error",
+        ) {
             return self.fail_stream_with_error(err, fctx, Some(code)).await;
         }
 
@@ -463,26 +457,12 @@ impl UpstreamDispatcher {
                 response_body_json
             };
 
-        if let Some(registry) = self.message_threads.as_ref()
-            && params.target.provider_id.as_str() == "claude-code"
-            && params.req.active_system_prefix.is_none()
-        {
-            let canonical = crate::stages::target_headers::session::resolve_canonical_session(
-                &params.req.request_headers,
-                &params.req.openai_request,
-            );
-            let message_id_to_record = args
-                .state
-                .upstream_message_id
-                .as_deref()
-                .unwrap_or(args.chunk_id);
-            registry.record_success(
-                &canonical,
-                Some(params.target.id),
-                &params.req.openai_request.messages,
-                message_id_to_record,
-            );
-        }
+        let message_id_to_record = args
+            .state
+            .upstream_message_id
+            .as_deref()
+            .unwrap_or(args.chunk_id);
+        self.record_claude_message_thread(&params.req, params.target, message_id_to_record);
 
         let usage_tuple = match crate::usage_tracker::UsageRecordBuilder::new(
             &self.tracker,

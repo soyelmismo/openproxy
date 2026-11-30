@@ -14,6 +14,7 @@ import { requestUpdate } from "../state/reactive.js";
 import { showToast } from "../components/toast.js";
 import { subscribeOAuthCode } from "./oauth-code-listener.js";
 import { safeOAuthUrl } from "../lib/url.js";
+import { parseOAuthManualCallback } from "../lib/oauth-callback.js";
 
 interface AuthData {
   authorization_url: string;
@@ -121,31 +122,7 @@ export const OAuthLogin: OAuthLoginShape = {
     const authData = this._currentAuth;
     if (!authData) { showToast("No OAuth flow in progress", "error"); return; }
     if (!input) { showToast("Please paste the callback URL or API key", "error"); return; }
-    let code: string | null = null;
-    let callbackState: string | null = null;
-    let parsedAsUrl = false;
-    try {
-      const url = new URL(input);
-      parsedAsUrl = true;
-      code = url.searchParams.get("code") || url.searchParams.get("apiKey") || url.searchParams.get("token") || url.searchParams.get("key");
-      callbackState = url.searchParams.get("state") || url.hash.replace(/^#/, "") || null;
-    } catch {
-      // Not a full URL - treat as raw key or fragment
-    }
-
-    // Same guard as oauth-tab.ts: a parsed URL with no code param (e.g. an
-    // authorize URL pasted by mistake) is rejected instead of being shipped
-    // to the token endpoint as the code itself.
-    if (!code && !parsedAsUrl) {
-      const keyMatch = input.match(/(cmd_[a-zA-Z0-9_-]+|user_[a-zA-Z0-9_-]+)/);
-      if (keyMatch) {
-        code = keyMatch[1] ?? null;
-      } else if (input.startsWith("cmd_") || input.startsWith("user_") || input.length >= 16) {
-        const parts = input.split("#", 2);
-        code = parts[0] || null;
-        callbackState = parts[1] || null;
-      }
-    }
+    const { code, state: callbackState } = parseOAuthManualCallback(input);
 
     if (!code) {
       showToast("No authorization code found. Copy the API key from the callback page and paste it here.", "error");

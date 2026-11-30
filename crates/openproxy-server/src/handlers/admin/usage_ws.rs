@@ -125,24 +125,13 @@ pub async fn usage_stream(
         &s.config().server.trusted_proxies,
     )
     .unwrap_or_else(|| addr.ip());
-    if s.admin_limiter().is_blocked(client_ip) {
-        // Delegates to validate_key_record via shared is_cached_key_valid_for_scope helper.
-        let known_good_key = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim)
-            .is_some_and(|token| {
-                crate::middleware::auth::is_cached_key_valid_for_scope(&s, token, "manage")
-            });
-        if !known_good_key {
-            return crate::error::ApiError(openproxy_types::CoreError::RateLimited {
-                provider: "admin_auth_throttle".into(),
-                retry_after_ms: 60_000,
-                is_proxy_rotated: false,
-            })
-            .into_response();
-        }
+    if !super::auth::admin_throttle_allows(&s, &headers, client_ip) {
+        return crate::error::ApiError(openproxy_types::CoreError::RateLimited {
+            provider: "admin_auth_throttle".into(),
+            retry_after_ms: 60_000,
+            is_proxy_rotated: false,
+        })
+        .into_response();
     }
 
     match authenticate_admin_ws(&s, &headers, q.ticket.as_deref(), Some(&addr)).await {

@@ -54,18 +54,6 @@ pub fn list_for_combo(
     )
 }
 
-pub fn index_for_combo(
-    conn: &rusqlite::Connection,
-    combo_id: ComboId,
-) -> openproxy_types::error::Result<std::collections::HashMap<i64, Cooldown>> {
-    let list = list_for_combo(conn, combo_id)?;
-    let mut map = std::collections::HashMap::new();
-    for c in list {
-        map.insert(c.combo_target_id.0, c);
-    }
-    Ok(map)
-}
-
 pub fn get_for_target(
     conn: &rusqlite::Connection,
     target_id: ComboTargetId,

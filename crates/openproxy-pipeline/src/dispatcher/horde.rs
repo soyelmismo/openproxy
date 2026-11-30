@@ -66,7 +66,7 @@ impl UpstreamDispatcher {
         };
 
         let send_start = Instant::now();
-        let cancel_token = super::unary::send::build_unary_cancel_token(&req);
+        let cancel_token = super::build_request_cancel_token(&req);
         let api_key = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("apikey"))

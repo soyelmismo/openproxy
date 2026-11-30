@@ -135,6 +135,24 @@ fn is_plain_lowercase_word(val: &str) -> bool {
     !val.is_empty() && val.bytes().all(|b| b.is_ascii_lowercase())
 }
 
+fn push_regex_secret_matches<'a>(
+    text: &'a str,
+    regex: &regex::Regex,
+    syntax_protected: &[Range<usize>],
+    candidates: &mut Vec<Candidate<'a>>,
+) {
+    for m in regex.find_iter(text) {
+        if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
+            candidates.push(Candidate {
+                start: m.start(),
+                end: m.end(),
+                entity: PiiEntity::Secret,
+                matched_text: m.as_str(),
+            });
+        }
+    }
+}
+
 pub(crate) fn collect_secret_candidates<'a>(
     text: &'a str,
     syntax_protected: &[Range<usize>],
@@ -160,112 +178,36 @@ pub(crate) fn collect_secret_candidates<'a>(
         }
     }
     if text.contains("AKIA") || text.contains("ASIA") || text.contains("AROA") {
-        for m in REGEX_SECRET_AWS.find_iter(text) {
-            if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-                candidates.push(Candidate {
-                    start: m.start(),
-                    end: m.end(),
-                    entity: PiiEntity::Secret,
-                    matched_text: m.as_str(),
-                });
-            }
-        }
+        push_regex_secret_matches(text, &REGEX_SECRET_AWS, syntax_protected, candidates);
     }
     if text.contains("sk-") {
-        for m in REGEX_SECRET_OPENAI.find_iter(text) {
-            if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-                candidates.push(Candidate {
-                    start: m.start(),
-                    end: m.end(),
-                    entity: PiiEntity::Secret,
-                    matched_text: m.as_str(),
-                });
-            }
-        }
+        push_regex_secret_matches(text, &REGEX_SECRET_OPENAI, syntax_protected, candidates);
         if text.contains("sk-ant-") {
-            for m in REGEX_SECRET_ANTHROPIC.find_iter(text) {
-                if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-                    candidates.push(Candidate {
-                        start: m.start(),
-                        end: m.end(),
-                        entity: PiiEntity::Secret,
-                        matched_text: m.as_str(),
-                    });
-                }
-            }
+            push_regex_secret_matches(text, &REGEX_SECRET_ANTHROPIC, syntax_protected, candidates);
         }
     }
     if text.contains("gh") || text.contains("github_pat_") {
-        for m in REGEX_SECRET_GITHUB.find_iter(text) {
-            if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-                candidates.push(Candidate {
-                    start: m.start(),
-                    end: m.end(),
-                    entity: PiiEntity::Secret,
-                    matched_text: m.as_str(),
-                });
-            }
-        }
+        push_regex_secret_matches(text, &REGEX_SECRET_GITHUB, syntax_protected, candidates);
     }
     if text.contains("xox") {
-        for m in REGEX_SECRET_SLACK.find_iter(text) {
-            if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-                candidates.push(Candidate {
-                    start: m.start(),
-                    end: m.end(),
-                    entity: PiiEntity::Secret,
-                    matched_text: m.as_str(),
-                });
-            }
-        }
+        push_regex_secret_matches(text, &REGEX_SECRET_SLACK, syntax_protected, candidates);
     }
     if text.contains("AIzaSy") {
-        for m in REGEX_SECRET_GOOGLE.find_iter(text) {
-            if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-                candidates.push(Candidate {
-                    start: m.start(),
-                    end: m.end(),
-                    entity: PiiEntity::Secret,
-                    matched_text: m.as_str(),
-                });
-            }
-        }
+        push_regex_secret_matches(text, &REGEX_SECRET_GOOGLE, syntax_protected, candidates);
     }
     if text.contains("cf") {
-        for m in REGEX_SECRET_CLOUDFLARE.find_iter(text) {
-            if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-                candidates.push(Candidate {
-                    start: m.start(),
-                    end: m.end(),
-                    entity: PiiEntity::Secret,
-                    matched_text: m.as_str(),
-                });
-            }
-        }
+        push_regex_secret_matches(text, &REGEX_SECRET_CLOUDFLARE, syntax_protected, candidates);
     }
     if text.contains(':') {
-        for m in REGEX_SECRET_TELEGRAM.find_iter(text) {
-            if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-                candidates.push(Candidate {
-                    start: m.start(),
-                    end: m.end(),
-                    entity: PiiEntity::Secret,
-                    matched_text: m.as_str(),
-                });
-            }
-        }
+        push_regex_secret_matches(text, &REGEX_SECRET_TELEGRAM, syntax_protected, candidates);
     }
     if text.contains("PRIVATE") || text.contains("PuTTY") {
-        for m in REGEX_SECRET_PRIVATE_KEY_PEM.find_iter(text) {
-            if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-                candidates.push(Candidate {
-                    start: m.start(),
-                    end: m.end(),
-                    entity: PiiEntity::Secret,
-                    matched_text: m.as_str(),
-                });
-            }
-        }
+        push_regex_secret_matches(
+            text,
+            &REGEX_SECRET_PRIVATE_KEY_PEM,
+            syntax_protected,
+            candidates,
+        );
     }
     for cap in REGEX_SECRET_LABELED.captures_iter(text) {
         let Some(key_m) = cap.get(1).or_else(|| cap.get(5)) else {
@@ -375,16 +317,7 @@ pub(crate) fn collect_secret_candidates<'a>(
         }
     }
     if text.contains("eyJ") {
-        for m in REGEX_SECRET_JWT.find_iter(text) {
-            if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-                candidates.push(Candidate {
-                    start: m.start(),
-                    end: m.end(),
-                    entity: PiiEntity::Secret,
-                    matched_text: m.as_str(),
-                });
-            }
-        }
+        push_regex_secret_matches(text, &REGEX_SECRET_JWT, syntax_protected, candidates);
     }
     if text.contains("://") {
         for cap in REGEX_URI_USERINFO_PASSWORD.captures_iter(text) {
@@ -455,16 +388,12 @@ pub(crate) fn collect_secret_candidates<'a>(
             }
         }
     }
-    for m in REGEX_SECRET_AI_CLOUD_PLATFORMS.find_iter(text) {
-        if !is_in_protected_range(syntax_protected, m.start(), m.end()) {
-            candidates.push(Candidate {
-                start: m.start(),
-                end: m.end(),
-                entity: PiiEntity::Secret,
-                matched_text: m.as_str(),
-            });
-        }
-    }
+    push_regex_secret_matches(
+        text,
+        &REGEX_SECRET_AI_CLOUD_PLATFORMS,
+        syntax_protected,
+        candidates,
+    );
     if text.contains("-p") || text.contains("-u") {
         for cap in REGEX_SECRET_CLI_FLAGS.captures_iter(text) {
             let m = cap.get(1).or_else(|| cap.get(2));

@@ -62,7 +62,7 @@ impl UpstreamDispatcher {
                 .await;
         }
 
-        let cancel_token = build_unary_cancel_token(&params.req);
+        let cancel_token = super::super::build_request_cancel_token(&params.req);
         let result = self
             .config
             .upstream_client
@@ -452,21 +452,6 @@ impl UpstreamDispatcher {
     }
 }
 
-pub(crate) fn build_unary_cancel_token(
-    req: &crate::PipelineRequest,
-) -> openproxy_adapters::upstream::CancellationToken {
-    if let Some(rc) = req.race_cancel.as_ref() {
-        openproxy_adapters::upstream::CancellationToken::from_watch_and_token(
-            tokio::sync::watch::Receiver::clone(&req.client_disconnected),
-            rc,
-        )
-    } else {
-        openproxy_adapters::upstream::CancellationToken::from_watch(
-            tokio::sync::watch::Receiver::clone(&req.client_disconnected),
-        )
-    }
-}
-
 pub(crate) fn map_unary_sink_error(
     sink_err: crate::StreamSinkError,
     cancel_reason: Option<openproxy_types::CancelReason>,
@@ -508,7 +493,7 @@ mod tests {
         let race_token = openproxy_adapters::upstream::CancellationToken::new();
         req.race_cancel = Some(race_token.clone());
 
-        let token = build_unary_cancel_token(&req);
+        let token = crate::dispatcher::build_request_cancel_token(&req);
         assert!(!token.is_cancelled());
         race_token.cancel();
         tokio::time::timeout(std::time::Duration::from_millis(200), token.cancelled())

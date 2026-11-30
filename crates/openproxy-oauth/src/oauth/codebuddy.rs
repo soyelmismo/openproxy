@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use openproxy_db::secrets::MasterKey;
-use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::ids::AccountId;
@@ -60,9 +59,71 @@ pub(crate) fn read_envelope_code(val: &serde_json::Value) -> Option<i64> {
         .and_then(serde_json::Value::as_i64)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct CodeBuddyAccountMeta {
-    pub refresh_expires_in: Option<u64>,
+fn apply_codebuddy_no_auth_headers(req: &mut UpstreamRequest) {
+    req.headers.insert(
+        http::header::HeaderName::from_static("x-no-authorization"),
+        http::HeaderValue::from_static("true"),
+    );
+    req.headers.insert(
+        http::header::HeaderName::from_static("x-no-user-id"),
+        http::HeaderValue::from_static("true"),
+    );
+    req.headers.insert(
+        http::header::HeaderName::from_static("x-no-enterprise-id"),
+        http::HeaderValue::from_static("true"),
+    );
+    req.headers.insert(
+        http::header::HeaderName::from_static("x-no-department-info"),
+        http::HeaderValue::from_static("true"),
+    );
+    openproxy_adapters::apply_codebuddy_spoofing_headers(req);
+}
+
+fn parse_codebuddy_token_response(
+    data: &serde_json::Value,
+    access_token: &str,
+    fallback_refresh_token: Option<&str>,
+) -> TokenResponse {
+    let refresh_token = data
+        .get("refreshToken")
+        .or_else(|| data.get("refresh_token"))
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| fallback_refresh_token.map(ToString::to_string));
+
+    let raw_expires_in = data
+        .get("expiresIn")
+        .or_else(|| data.get("expires_in"))
+        .and_then(serde_json::Value::as_u64);
+    let raw_expires_at = data
+        .get("expiresAt")
+        .or_else(|| data.get("expires_at"))
+        .and_then(serde_json::Value::as_str);
+    let expires_in = super::parse_expires_in(raw_expires_in, raw_expires_at)
+        .map(|secs| secs.min(CODEBUDDY_MAX_EXPIRES_IN_SECS))
+        .or(Some(CODEBUDDY_MAX_EXPIRES_IN_SECS));
+
+    let token_type = data
+        .get("tokenType")
+        .or_else(|| data.get("token_type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Bearer")
+        .to_string();
+
+    let id_token = data
+        .get("idToken")
+        .or_else(|| data.get("id_token"))
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string);
+
+    TokenResponse {
+        access_token: access_token.to_string(),
+        token_type,
+        expires_in,
+        refresh_token,
+        scope: None,
+        id_token,
+    }
 }
 
 #[derive(Clone, Default)]
@@ -165,23 +226,7 @@ impl OAuthProvider for CodeBuddyOAuthProvider {
                 http::header::CONTENT_TYPE,
                 http::HeaderValue::from_static("application/json"),
             );
-            req.headers.insert(
-                http::header::HeaderName::from_static("x-no-authorization"),
-                http::HeaderValue::from_static("true"),
-            );
-            req.headers.insert(
-                http::header::HeaderName::from_static("x-no-user-id"),
-                http::HeaderValue::from_static("true"),
-            );
-            req.headers.insert(
-                http::header::HeaderName::from_static("x-no-enterprise-id"),
-                http::HeaderValue::from_static("true"),
-            );
-            req.headers.insert(
-                http::header::HeaderName::from_static("x-no-department-info"),
-                http::HeaderValue::from_static("true"),
-            );
-            openproxy_adapters::apply_codebuddy_spoofing_headers(&mut req);
+            apply_codebuddy_no_auth_headers(&mut req);
 
             let (status, body) =
                 match super::call_oauth(upstream_client, req, "codebuddy device state request")
@@ -257,23 +302,7 @@ impl OAuthProvider for CodeBuddyOAuthProvider {
             let url = format!("{trimmed_base}{CODEBUDDY_TOKEN_PATH}?state={encoded_state}");
 
             let mut req = UpstreamRequest::get_json(&url);
-            req.headers.insert(
-                http::header::HeaderName::from_static("x-no-authorization"),
-                http::HeaderValue::from_static("true"),
-            );
-            req.headers.insert(
-                http::header::HeaderName::from_static("x-no-user-id"),
-                http::HeaderValue::from_static("true"),
-            );
-            req.headers.insert(
-                http::header::HeaderName::from_static("x-no-enterprise-id"),
-                http::HeaderValue::from_static("true"),
-            );
-            req.headers.insert(
-                http::header::HeaderName::from_static("x-no-department-info"),
-                http::HeaderValue::from_static("true"),
-            );
-            openproxy_adapters::apply_codebuddy_spoofing_headers(&mut req);
+            apply_codebuddy_no_auth_headers(&mut req);
 
             let (status, body) = match super::call_oauth(
                 upstream_client,
@@ -338,45 +367,11 @@ impl OAuthProvider for CodeBuddyOAuthProvider {
                     ));
                 };
 
-                let refresh_token = data
-                    .get("refreshToken")
-                    .or_else(|| data.get("refresh_token"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToString::to_string);
-
-                let raw_expires_in = data
-                    .get("expiresIn")
-                    .or_else(|| data.get("expires_in"))
-                    .and_then(serde_json::Value::as_u64);
-                let raw_expires_at = data
-                    .get("expiresAt")
-                    .or_else(|| data.get("expires_at"))
-                    .and_then(serde_json::Value::as_str);
-                let expires_in = super::parse_expires_in(raw_expires_in, raw_expires_at)
-                    .map(|secs| secs.min(CODEBUDDY_MAX_EXPIRES_IN_SECS))
-                    .or(Some(CODEBUDDY_MAX_EXPIRES_IN_SECS));
-
-                let token_type = data
-                    .get("tokenType")
-                    .or_else(|| data.get("token_type"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Bearer")
-                    .to_string();
-
-                let id_token = data
-                    .get("idToken")
-                    .or_else(|| data.get("id_token"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToString::to_string);
-
-                return Ok(Some(TokenResponse {
-                    access_token: access_token.to_string(),
-                    token_type,
-                    expires_in,
-                    refresh_token,
-                    scope: None,
-                    id_token,
-                }));
+                return Ok(Some(parse_codebuddy_token_response(
+                    data,
+                    access_token,
+                    None,
+                )));
             }
 
             super::check_oauth_status(status, "codebuddy", &body)?;
@@ -490,46 +485,11 @@ impl OAuthProvider for CodeBuddyOAuthProvider {
                 continue;
             };
 
-            let new_refresh_token = data
-                .get("refreshToken")
-                .or_else(|| data.get("refresh_token"))
-                .and_then(serde_json::Value::as_str)
-                .map(ToString::to_string)
-                .or_else(|| Some(refresh_token.to_string()));
-
-            let raw_expires_in = data
-                .get("expiresIn")
-                .or_else(|| data.get("expires_in"))
-                .and_then(serde_json::Value::as_u64);
-            let raw_expires_at = data
-                .get("expiresAt")
-                .or_else(|| data.get("expires_at"))
-                .and_then(serde_json::Value::as_str);
-            let expires_in = super::parse_expires_in(raw_expires_in, raw_expires_at)
-                .map(|secs| secs.min(CODEBUDDY_MAX_EXPIRES_IN_SECS))
-                .or(Some(CODEBUDDY_MAX_EXPIRES_IN_SECS));
-
-            let token_type = data
-                .get("tokenType")
-                .or_else(|| data.get("token_type"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("Bearer")
-                .to_string();
-
-            let id_token = data
-                .get("idToken")
-                .or_else(|| data.get("id_token"))
-                .and_then(serde_json::Value::as_str)
-                .map(ToString::to_string);
-
-            return Ok(TokenResponse {
-                access_token: access_token.to_string(),
-                token_type,
-                expires_in,
-                refresh_token: new_refresh_token,
-                scope: None,
-                id_token,
-            });
+            return Ok(parse_codebuddy_token_response(
+                data,
+                access_token,
+                Some(refresh_token),
+            ));
         }
 
         Err(last_err.unwrap_or_else(|| {

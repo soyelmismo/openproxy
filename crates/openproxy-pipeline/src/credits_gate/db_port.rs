@@ -42,6 +42,30 @@ pub(super) enum UnaryPersistError {
     Journaled(CoreError),
 }
 
+pub(super) async fn post_unary_usage_on(
+    conn: Arc<parking_lot::Mutex<Connection>>,
+    pending: &PendingUnaryUsage,
+) -> std::result::Result<(), UnaryPersistError> {
+    let usage = pending.usage.clone();
+    match tokio::task::spawn_blocking(move || persist_unary_usage(&conn, &usage)).await {
+        Ok(result) => result,
+        Err(error) => Err(UnaryPersistError::Lost(CoreError::Internal(format!(
+            "unary usage persistence task failed to run: {error}"
+        )))),
+    }
+}
+
+pub(super) async fn drain_journal_on(
+    conn: Arc<parking_lot::Mutex<Connection>>,
+) -> openproxy_types::Result<()> {
+    match tokio::task::spawn_blocking(move || crate::worker::replay_pending(&conn)).await {
+        Ok(result) => result,
+        Err(error) => Err(CoreError::Internal(format!(
+            "credit journal drain failed to run: {error}"
+        ))),
+    }
+}
+
 impl CreditGateDb for Pipeline {
     fn db_id(&self) -> usize {
         self.credit_db_id()
@@ -89,14 +113,7 @@ impl CreditGateDb for Pipeline {
         &self,
         pending: &PendingUnaryUsage,
     ) -> std::result::Result<(), UnaryPersistError> {
-        let conn = Arc::clone(&self.conn);
-        let usage = pending.usage.clone();
-        match tokio::task::spawn_blocking(move || persist_unary_usage(&conn, &usage)).await {
-            Ok(result) => result,
-            Err(error) => Err(UnaryPersistError::Lost(CoreError::Internal(format!(
-                "unary usage persistence task failed to run: {error}"
-            )))),
-        }
+        post_unary_usage_on(Arc::clone(&self.conn), pending).await
     }
 
     async fn drain_journal(&self) -> openproxy_types::Result<()> {
@@ -151,23 +168,10 @@ impl CreditGateDb for DbPool {
         &self,
         pending: &PendingUnaryUsage,
     ) -> std::result::Result<(), UnaryPersistError> {
-        let conn = self.writer_arc();
-        let usage = pending.usage.clone();
-        match tokio::task::spawn_blocking(move || persist_unary_usage(&conn, &usage)).await {
-            Ok(result) => result,
-            Err(error) => Err(UnaryPersistError::Lost(CoreError::Internal(format!(
-                "unary usage persistence task failed to run: {error}"
-            )))),
-        }
+        post_unary_usage_on(self.writer_arc(), pending).await
     }
 
     async fn drain_journal(&self) -> openproxy_types::Result<()> {
-        let conn = self.writer_arc();
-        match tokio::task::spawn_blocking(move || crate::worker::replay_pending(&conn)).await {
-            Ok(result) => result,
-            Err(error) => Err(CoreError::Internal(format!(
-                "credit journal drain failed to run: {error}"
-            ))),
-        }
+        drain_journal_on(self.writer_arc()).await
     }
 }

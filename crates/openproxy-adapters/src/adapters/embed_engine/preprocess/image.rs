@@ -183,15 +183,15 @@ fn resize_bicubic_aa(
 /// row-major `[IMAGE_PATCHES, IMAGE_PATCH_PIXELS]`, `position_ids` is row-major
 /// `[IMAGE_PATCHES, 2]` with `-1` on padding, and `soft_tokens` is the number
 /// of real patches after 3x3 spatial pooling.
-pub fn image_tensors(
-    settings: ImageSettings,
+/// Validates RGB8 image dimensions and buffer byte length against the worker
+/// pixel and side limits, returning the expected byte length on success.
+pub fn validate_image_buffer(
     width: u32,
     height: u32,
-    rgb: &[u8],
-) -> Result<(Vec<f32>, Vec<i64>, usize), super::CoreError> {
+    rgb_len: usize,
+) -> Result<usize, super::CoreError> {
     use super::CoreError;
 
-    settings.validate()?;
     if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
         return Err(CoreError::Validation(format!(
             "image dimensions {width}x{height} outside 1..={MAX_IMAGE_SIDE}"
@@ -209,12 +209,24 @@ pub fn image_tensors(
         .ok()
         .and_then(|p| p.checked_mul(3))
         .ok_or_else(|| CoreError::Validation("image buffer size overflows address space".into()))?;
-    if rgb.len() != expected {
+    if rgb_len != expected {
         return Err(CoreError::Validation(format!(
-            "image buffer holds {} bytes, expected {expected} for {width}x{height} RGB",
-            rgb.len()
+            "image buffer holds {rgb_len} bytes, expected {expected} for {width}x{height} RGB"
         )));
     }
+    Ok(expected)
+}
+
+pub fn image_tensors(
+    settings: ImageSettings,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+) -> Result<(Vec<f32>, Vec<i64>, usize), super::CoreError> {
+    use super::CoreError;
+
+    settings.validate()?;
+    let expected = validate_image_buffer(width, height, rgb.len())?;
     let (target_height, target_width) = resized_dimensions(height, width, settings)?;
     let intermediate_floats = (height as usize)
         .saturating_mul(target_width as usize)

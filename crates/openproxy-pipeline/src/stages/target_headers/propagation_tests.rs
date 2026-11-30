@@ -55,3 +55,190 @@ fn opencode_headers_drop_credential_shaped_names() {
             .any(|(k, v)| k.eq_ignore_ascii_case("x-opencode-custom-flag") && v == "ok")
     );
 }
+
+#[test]
+fn test_propagate_codebuddy_headers() {
+    let mut headers = vec![
+        ("x-ide-type".into(), "CLI".into()),
+        ("x-product".into(), "SaaS".into()),
+        ("Authorization".into(), "Bearer secret".into()),
+    ];
+    let mut req_headers = std::collections::BTreeMap::new();
+    req_headers.insert("x-codebuddy-task-id".into(), "task-cb-42".into());
+    req_headers.insert("x-ide-version".into(), "2.160.0".into());
+    req_headers.insert("x-agent-intent".into(), "ask".into());
+    req_headers.insert("codebuddy-session".into(), "sess-1".into());
+    req_headers.insert(
+        "user-agent".into(),
+        "CodeBuddy/2.170.0 (Darwin; x64)".into(),
+    );
+    req_headers.insert("x-codebuddy-session-id".into(), "cb-sess-99".into());
+
+    let openai_req = openproxy_types::OpenAIRequest {
+        model: "hy3".into(),
+        messages: vec![],
+        temperature: None,
+        max_tokens: None,
+        top_p: None,
+        stop: None,
+        stream: false,
+        tools: None,
+        tool_choice: None,
+        extra: Default::default(),
+        top_k: None,
+        user: None,
+    };
+    propagate_codebuddy_headers(&mut headers, &req_headers, &openai_req);
+
+    let find = |key: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    };
+
+    assert_eq!(find("x-codebuddy-task-id"), Some("task-cb-42"));
+    assert_eq!(find("x-ide-version"), Some("2.160.0"));
+    assert_eq!(find("x-agent-intent"), Some("ask"));
+    assert_eq!(find("codebuddy-session"), Some("sess-1"));
+    assert_eq!(find("Authorization"), Some("Bearer secret"));
+    assert_eq!(find("User-Agent"), Some("CodeBuddy/2.170.0 (Darwin; x64)"));
+    assert_eq!(find("x-conversation-id"), Some("cb-sess-99"));
+
+    // Verify fallback derives stable deterministic UUID from root user message
+    let mut headers_fallback = vec![];
+    let empty_headers = std::collections::BTreeMap::new();
+    let openai_req_with_user = openproxy_types::OpenAIRequest {
+        model: "hy3".into(),
+        messages: vec![openproxy_types::OpenAIMessage {
+            role: "user".into(),
+            content: Some(serde_json::json!("Hello, analyze this repo")),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            extra: Default::default(),
+        }],
+        temperature: None,
+        max_tokens: None,
+        top_p: None,
+        stop: None,
+        stream: false,
+        tools: None,
+        tool_choice: None,
+        extra: Default::default(),
+        top_k: None,
+        user: None,
+    };
+    propagate_codebuddy_headers(&mut headers_fallback, &empty_headers, &openai_req_with_user);
+    let conv_id = headers_fallback
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-conversation-id"))
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert!(!conv_id.is_empty());
+
+    // Subsequent turn with same root user message produces the exact same X-Conversation-ID
+    let mut headers_turn2 = vec![];
+    let mut openai_req_turn2 = openai_req_with_user.clone();
+    openai_req_turn2
+        .messages
+        .push(openproxy_types::OpenAIMessage {
+            role: "assistant".into(),
+            content: Some(serde_json::json!("Here is the analysis")),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            extra: Default::default(),
+        });
+    openai_req_turn2
+        .messages
+        .push(openproxy_types::OpenAIMessage {
+            role: "user".into(),
+            content: Some(serde_json::json!("Now run tests")),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            extra: Default::default(),
+        });
+    propagate_codebuddy_headers(&mut headers_turn2, &empty_headers, &openai_req_turn2);
+    let conv_id_turn2 = headers_turn2
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-conversation-id"))
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert_eq!(
+        conv_id, conv_id_turn2,
+        "multi-turn conversation must share same X-Conversation-ID"
+    );
+}
+
+#[test]
+fn test_propagate_claude_headers() {
+    let mut headers = vec![
+        (
+            "anthropic-beta".into(),
+            "oauth-2025-04-20,claude-code-20250219".into(),
+        ),
+        ("x-claude-code-session-id".into(), "default-session".into()),
+    ];
+    let mut req_headers = std::collections::BTreeMap::new();
+    req_headers.insert(
+        "anthropic-beta".into(),
+        "claude-code-20250219,context-1m-2025-08-07".into(),
+    );
+    req_headers.insert(
+        "x-claude-code-session-id".into(),
+        "custom-session-123".into(),
+    );
+    req_headers.insert("x-client-request-id".into(), "client-req-456".into());
+    req_headers.insert(
+        "user-agent".into(),
+        "claude-cli/2.1.290 (external, cli)".into(),
+    );
+    req_headers.insert("x-app".into(), "cli".into());
+    req_headers.insert("x-stainless-package-version".into(), "0.115.0".into());
+    req_headers.insert("anthropic-version".into(), "2024-01-01".into());
+
+    propagate_claude_headers(&mut headers, &req_headers);
+
+    let find = |k: &str| {
+        headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.as_str())
+    };
+
+    assert_eq!(
+        find("anthropic-beta"),
+        Some("oauth-2025-04-20,claude-code-20250219,context-1m-2025-08-07")
+    );
+    assert_eq!(find("x-claude-code-session-id"), Some("custom-session-123"));
+    assert_eq!(find("x-client-request-id"), Some("client-req-456"));
+    assert_eq!(
+        find("user-agent"),
+        Some("claude-cli/2.1.290 (external, cli)")
+    );
+    assert_eq!(find("x-stainless-package-version"), Some("0.115.0"));
+    assert_eq!(find("anthropic-version"), Some("2024-01-01"));
+}
+
+#[test]
+fn non_native_sdk_headers_do_not_override_provider_profile() {
+    for user_agent in ["Hermes/1.0", "claude-cli/2.1.290 (external, cli)"] {
+        let mut headers = vec![
+            ("User-Agent".into(), "provider-profile".into()),
+            ("x-stainless-runtime".into(), "node".into()),
+            ("anthropic-version".into(), "2023-06-01".into()),
+            ("x-app".into(), "cli".into()),
+        ];
+        let request_headers = std::collections::BTreeMap::from([
+            ("user-agent".into(), user_agent.into()),
+            ("x-stainless-runtime".into(), "python".into()),
+            ("anthropic-version".into(), "invalid".into()),
+            ("x-app".into(), "unrelated-app".into()),
+        ]);
+        let expected = headers.clone();
+        propagate_claude_headers(&mut headers, &request_headers);
+        assert_eq!(headers, expected);
+    }
+}

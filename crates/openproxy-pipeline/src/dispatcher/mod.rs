@@ -168,4 +168,42 @@ impl UpstreamDispatcher {
         self.dispatch_by_stream_mode(params, dctx, upstream_request)
             .await
     }
+
+    pub(super) fn record_claude_message_thread(
+        &self,
+        req: &crate::PipelineRequest,
+        target: &openproxy_types::combos::ComboTarget,
+        message_id: &str,
+    ) {
+        if let Some(registry) = self.message_threads.as_ref()
+            && target.provider_id.as_str() == "claude-code"
+            && req.active_system_prefix.is_none()
+        {
+            let canonical = crate::stages::target_headers::session::resolve_canonical_session(
+                &req.request_headers,
+                &req.openai_request,
+            );
+            registry.record_success(
+                &canonical,
+                Some(target.id),
+                &req.openai_request.messages,
+                message_id,
+            );
+        }
+    }
+}
+
+pub(crate) fn build_request_cancel_token(
+    req: &crate::PipelineRequest,
+) -> openproxy_adapters::upstream::CancellationToken {
+    if let Some(rc) = req.race_cancel.as_ref() {
+        openproxy_adapters::upstream::CancellationToken::from_watch_and_token(
+            tokio::sync::watch::Receiver::clone(&req.client_disconnected),
+            rc,
+        )
+    } else {
+        openproxy_adapters::upstream::CancellationToken::from_watch(
+            tokio::sync::watch::Receiver::clone(&req.client_disconnected),
+        )
+    }
 }

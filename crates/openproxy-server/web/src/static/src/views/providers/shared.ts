@@ -7,6 +7,7 @@ import { ref } from 'lit-html/directives/ref.js';
 import { state } from '../../state/index.js';
 import { getToken } from '../../state/auth.js';
 import type { ModelSort } from '../../components/model-table.js';
+import { parseCapabilityKeys } from '../../lib/capabilities.js';
 import type { Provider } from '../../lib/types/api.js';
 
 
@@ -265,29 +266,8 @@ export function renderCapabilityBadges(
   if (modelType && modelType !== 'chat') {
     icons.push(html`<span class="cap-badge">${modelType}</span>`);
   }
-  if (json != null) {
-    let caps: unknown;
-    if (typeof json === 'string') {
-      try {
-        caps = JSON.parse(json) as unknown;
-      } catch {
-        // fall through with caps = undefined; handled below.
-      }
-    } else {
-      caps = json;
-    }
-    if (caps && typeof caps === 'object') {
-      const c = caps as Record<string, unknown>;
-      if (c['streaming'] === false) icons.push(capIcon(CAP_ICONS['unary']!));
-      if (c['streaming'] === true) icons.push(capIcon(CAP_ICONS['stream']!));
-      if (c['vision']) icons.push(capIcon(CAP_ICONS['vision']!));
-      if (c['tool_calling']) icons.push(capIcon(CAP_ICONS['tools']!));
-      if (c['reasoning']) icons.push(capIcon(CAP_ICONS['reasoning']!));
-      if (c['thinking']) icons.push(capIcon(CAP_ICONS['thinking']!));
-      if (c['structured_output']) icons.push(capIcon(CAP_ICONS['json']!));
-      if (c['attachment']) icons.push(capIcon(CAP_ICONS['attach']!));
-      if (c['decisions']) icons.push(capIcon(CAP_ICONS['decisions']!));
-    }
+  for (const key of parseCapabilityKeys(json)) {
+    icons.push(capIcon(CAP_ICONS[key]!));
   }
   return icons.length > 0 ? html`<span class="caps-row">${icons}</span>` : html`<span class="muted">—</span>`;
 }

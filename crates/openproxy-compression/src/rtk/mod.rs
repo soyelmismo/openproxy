@@ -75,15 +75,6 @@ pub fn apply_rtk(msgs: &mut [OpenAIMessage]) -> Vec<String> {
     all_techniques
 }
 
-/// Cuenta los chars totales del contenido de todos los mensajes.
-pub fn count_content_chars(msgs: &[OpenAIMessage]) -> usize {
-    msgs.iter()
-        .filter_map(|m| m.content.as_ref())
-        .filter_map(|c| c.as_str())
-        .map(str::len)
-        .sum()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

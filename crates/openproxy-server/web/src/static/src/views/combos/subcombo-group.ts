@@ -22,11 +22,8 @@ import {
   cooldownModeOptions,
   PARAM_TOOLTIPS,
 } from "../../handlers/combo-handlers.js";
+import { formatTokens } from "./combo-settings-bars.js";
 
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M";
-  return n >= 1_000 ? (n / 1_000).toFixed(0) + "k" : String(n);
-}
 
 export interface SubComboCacheEntry {
   combo: Combo | null;

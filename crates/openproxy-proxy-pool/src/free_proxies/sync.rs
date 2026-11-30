@@ -2,7 +2,7 @@
 
 use super::builtin::{BUILTIN_PROXY_SOURCES, BuiltinProxySourceDef};
 use super::crud::upsert_scraped_proxies;
-use super::models::{ProxySource, SHARED_PROXY_CLIENT, ScrapedProxy, SyncSummary};
+use super::models::{ProxySource, ScrapedProxy, SyncSummary};
 use super::scrapers::parse_custom_proxy_line;
 use super::sources::list_proxy_sources;
 use openproxy_db::DbPool;
@@ -13,7 +13,7 @@ pub async fn fetch_custom_proxy_source(
     url: &str,
     priority: i32,
 ) -> crate::error::Result<Vec<ScrapedProxy>> {
-    use openproxy_adapters::upstream::{TimeoutProfile, UpstreamRequest, is_private_or_reserved};
+    use openproxy_adapters::upstream::is_private_or_reserved;
 
     // Mitigación SSRF
     let uri: http::Uri = url.parse().map_err(|e| {
@@ -65,29 +65,7 @@ pub async fn fetch_custom_proxy_source(
         ));
     }
 
-    let client = &*SHARED_PROXY_CLIENT;
-    let req = UpstreamRequest::get(url);
-    let cancel = openproxy_adapters::upstream::CancellationToken::new();
-    let res = client
-        .call(req, TimeoutProfile::ModelDiscovery, cancel)
-        .await
-        .map_err(|e| {
-            crate::error::CoreError::Internal(format!("Custom proxy source HTTP error: {e:?}"))
-        })?;
-
-    if res.status != 200 {
-        return Err(crate::error::CoreError::Internal(format!(
-            "Custom proxy source HTTP status: {}",
-            res.status
-        )));
-    }
-
-    let body_bytes = super::scrapers::read_bounded_body(
-        res,
-        super::scrapers::MAX_FEED_BYTES,
-        "Custom proxy source",
-    )
-    .await?;
+    let body_bytes = super::scrapers::fetch_bounded_bytes(url, "Custom proxy source", &[]).await?;
     let text = String::from_utf8_lossy(&body_bytes);
     let list = text
         .lines()

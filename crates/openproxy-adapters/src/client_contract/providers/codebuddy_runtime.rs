@@ -47,6 +47,8 @@ use super::codebuddy::{
 };
 use super::codebuddy::{CODEBUDDY_PACKAGE, CODEBUDDY_VERSION, CodeBuddyCatalog, CodeBuddyContract};
 use super::codex_runtime::acquirer::{AcquirerCore, ReleaseInfra};
+pub use crate::client_contract::refresh::AcquiredSource as Acquired;
+use crate::client_contract::refresh::source_step;
 use crate::client_contract::{
     Candidate, ClientIdentity, ContractError, ContractId, ContractLimits, ContractTransport,
     EvidenceKind, IDENTITY_ORIGIN_OFFICIAL, SourceDescriptor, SourceRef, TransportCache,
@@ -157,42 +159,7 @@ fn step(
     evidence: EvidenceKind,
     revision: Option<String>,
 ) -> SourceDescriptor {
-    SourceDescriptor {
-        url,
-        accept: accept.to_string(),
-        auth_scope: "public".to_string(),
-        headers: Vec::new(),
-        evidence,
-        revision,
-    }
-}
-
-/// Una fuente adquirida, con su digest y procedencia.
-#[derive(Clone, Debug)]
-pub struct Acquired {
-    /// URL de la que salieron los bytes.
-    pub url: String,
-    /// Bytes utilizables (frescos o cacheados).
-    pub body: Vec<u8>,
-    /// SHA-256 hex de `body`.
-    pub digest: String,
-    /// Revisión fijada de la fuente, si la tiene.
-    pub revision: Option<String>,
-    /// Tipo de evidencia que los bytes representan.
-    pub evidence: EvidenceKind,
-}
-
-impl Acquired {
-    /// La referencia de procedencia de esta unidad.
-    #[must_use]
-    pub fn source_ref(&self) -> SourceRef {
-        SourceRef::pinned(
-            self.url.clone(),
-            self.revision.clone().unwrap_or_default(),
-            self.digest.clone(),
-            self.evidence,
-        )
-    }
+    source_step(url, accept, "public", evidence, revision)
 }
 
 /// Adquisidor condicional sobre la infraestructura compartida.
@@ -232,15 +199,7 @@ impl CodeBuddyReleaseAcquirer {
     /// # Errors
     /// Errores de transporte, de estado HTTP o de bytes cacheados ausentes.
     pub async fn acquire(&self, descriptor: &SourceDescriptor) -> Result<Acquired, ContractError> {
-        self.inner
-            .acquire(descriptor, |descriptor, body, digest| Acquired {
-                url: descriptor.url.clone(),
-                body,
-                digest,
-                revision: descriptor.revision.clone(),
-                evidence: descriptor.evidence,
-            })
-            .await
+        self.inner.acquire(descriptor).await
     }
 }
 

@@ -66,6 +66,76 @@ pub enum ResponsesInputItem {
     Unknown,
 }
 
+fn value_as_string(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_string)
+}
+
+fn parse_message_item(mut map: Map<String, Value>) -> ResponsesInputItem {
+    let role = map
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("user")
+        .to_string();
+    let content = map
+        .remove("content")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_else(|| ResponsesContent::Plain(String::new()));
+    ResponsesInputItem::Message { role, content }
+}
+
+fn parse_function_call_item(map: &Map<String, Value>) -> ResponsesInputItem {
+    let call_id = map
+        .get("call_id")
+        .or_else(|| map.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let name = map
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let arguments = map
+        .get("arguments")
+        .map(value_as_string)
+        .unwrap_or_default();
+    ResponsesInputItem::FunctionCall {
+        call_id,
+        name,
+        arguments,
+    }
+}
+
+fn parse_function_call_output_item(map: &Map<String, Value>) -> ResponsesInputItem {
+    let call_id = map
+        .get("call_id")
+        .or_else(|| map.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let output = map.get("output").map(value_as_string).unwrap_or_default();
+    ResponsesInputItem::FunctionCallOutput { call_id, output }
+}
+
+fn parse_reasoning_item(mut map: Map<String, Value>) -> ResponsesInputItem {
+    map.remove("type");
+    let id = map.remove("id").and_then(|v| match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    });
+    let content = map.remove("content");
+    let summary = map
+        .remove("summary")
+        .filter(|v| !v.is_null())
+        .or_else(|| Some(Value::Array(Vec::new())));
+    ResponsesInputItem::Reasoning {
+        id,
+        content,
+        summary,
+        extra: map,
+    }
+}
+
 impl<'de> Deserialize<'de> for ResponsesInputItem {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -77,163 +147,31 @@ impl<'de> Deserialize<'de> for ResponsesInputItem {
                 role: "user".to_string(),
                 content: ResponsesContent::Plain(s),
             },
-            Value::Object(mut map) => {
+            Value::Object(map) => {
                 let type_tag = map
                     .get("type")
-                    .and_then(|v| v.as_str())
+                    .and_then(Value::as_str)
                     .map(str::to_lowercase);
                 match type_tag.as_deref() {
-                    Some("message") => {
-                        let role = map
-                            .get("role")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("user")
-                            .to_string();
-                        let content = map
-                            .remove("content")
-                            .and_then(|v| serde_json::from_value(v).ok())
-                            .unwrap_or_else(|| ResponsesContent::Plain(String::new()));
-                        ResponsesInputItem::Message { role, content }
-                    }
-                    Some("function_call") => {
-                        let call_id = map
-                            .get("call_id")
-                            .or_else(|| map.get("id"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let name = map
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let arguments = map
-                            .get("arguments")
-                            .map(|v| {
-                                if let Some(s) = v.as_str() {
-                                    s.to_string()
-                                } else {
-                                    v.to_string()
-                                }
-                            })
-                            .unwrap_or_default();
-                        ResponsesInputItem::FunctionCall {
-                            call_id,
-                            name,
-                            arguments,
-                        }
-                    }
-                    Some("function_call_output") => {
-                        let call_id = map
-                            .get("call_id")
-                            .or_else(|| map.get("id"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let output = map
-                            .get("output")
-                            .map(|v| {
-                                if let Some(s) = v.as_str() {
-                                    s.to_string()
-                                } else {
-                                    v.to_string()
-                                }
-                            })
-                            .unwrap_or_default();
-                        ResponsesInputItem::FunctionCallOutput { call_id, output }
-                    }
-                    Some("reasoning") => {
-                        map.remove("type");
-                        let id = map.remove("id").and_then(|v| match v {
-                            Value::String(s) => Some(s),
-                            _ => None,
-                        });
-                        let content = map.remove("content");
-                        let summary = map
-                            .remove("summary")
-                            .filter(|v| !v.is_null())
-                            .or_else(|| Some(Value::Array(Vec::new())));
-                        ResponsesInputItem::Reasoning {
-                            id,
-                            content,
-                            summary,
-                            extra: map,
-                        }
-                    }
+                    Some("message") => parse_message_item(map),
+                    Some("function_call") => parse_function_call_item(&map),
+                    Some("function_call_output") => parse_function_call_output_item(&map),
+                    Some("reasoning") => parse_reasoning_item(map),
                     Some(_) => ResponsesInputItem::Unknown,
                     None => {
-                        if let Some(role_val) = map.get("role").and_then(|v| v.as_str()) {
-                            let role = role_val.to_string();
-                            let content = map
-                                .remove("content")
-                                .and_then(|v| serde_json::from_value(v).ok())
-                                .unwrap_or_else(|| ResponsesContent::Plain(String::new()));
-                            ResponsesInputItem::Message { role, content }
+                        if map.get("role").and_then(Value::as_str).is_some() {
+                            parse_message_item(map)
                         } else if map.contains_key("call_id") && map.contains_key("output") {
-                            let call_id = map
-                                .get("call_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            let output = map
-                                .get("output")
-                                .map(|v| {
-                                    if let Some(s) = v.as_str() {
-                                        s.to_string()
-                                    } else {
-                                        v.to_string()
-                                    }
-                                })
-                                .unwrap_or_default();
-                            ResponsesInputItem::FunctionCallOutput { call_id, output }
+                            parse_function_call_output_item(&map)
                         } else if (map.contains_key("call_id") || map.contains_key("id"))
                             && (map.contains_key("name") || map.contains_key("arguments"))
                         {
-                            let call_id = map
-                                .get("call_id")
-                                .or_else(|| map.get("id"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            let name = map
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            let arguments = map
-                                .get("arguments")
-                                .map(|v| {
-                                    if let Some(s) = v.as_str() {
-                                        s.to_string()
-                                    } else {
-                                        v.to_string()
-                                    }
-                                })
-                                .unwrap_or_default();
-                            ResponsesInputItem::FunctionCall {
-                                call_id,
-                                name,
-                                arguments,
-                            }
+                            parse_function_call_item(&map)
                         } else if map.contains_key("encrypted_content")
                             || (map.contains_key("summary")
                                 && (map.contains_key("content") || map.contains_key("id")))
                         {
-                            let id = map.remove("id").and_then(|v| match v {
-                                Value::String(s) => Some(s),
-                                _ => None,
-                            });
-                            let content = map.remove("content");
-                            let summary = map
-                                .remove("summary")
-                                .filter(|v| !v.is_null())
-                                .or_else(|| Some(Value::Array(Vec::new())));
-                            ResponsesInputItem::Reasoning {
-                                id,
-                                content,
-                                summary,
-                                extra: map,
-                            }
+                            parse_reasoning_item(map)
                         } else {
                             ResponsesInputItem::Unknown
                         }

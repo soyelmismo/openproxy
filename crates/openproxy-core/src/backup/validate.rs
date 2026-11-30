@@ -20,13 +20,6 @@ pub fn validate_backup(
 
     let mut warnings = Vec::new();
 
-    if bundle.version > BACKUP_FORMAT_VERSION {
-        warnings.push(format!(
-            "Backup was created by a newer version of OpenProxy (format v{}), some fields may not be supported.",
-            bundle.version
-        ));
-    }
-
     // Check account API keys
     let accounts_without_key = payload
         .accounts

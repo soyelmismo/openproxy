@@ -103,36 +103,7 @@ pub async fn catalog(
                 data.push(entry);
             }
             for c in &combo_rows {
-                let effective_cw = s
-                    .services()
-                    .combos
-                    .compute_effective_context_window(c.id)
-                    .ok()
-                    .flatten()
-                    .or(c.context_window);
-                let effective_mot = s
-                    .services()
-                    .combos
-                    .compute_effective_max_output_tokens(c.id)
-                    .ok()
-                    .flatten()
-                    .or(c.max_output_tokens);
-                let effective_caps = s
-                    .services()
-                    .combos
-                    .compute_effective_capabilities(c.id)
-                    .ok()
-                    .flatten();
-                // One entry per combo, under its bare routing name. The
-                // `combo:<name>` virtual id stays accepted by routing but is no
-                // longer advertised: listing both doubles every combo in the UI.
-                let mut entry = crate::handlers::models::build_combo_entry(
-                    c,
-                    Some(&c.name),
-                    effective_cw,
-                    effective_mot,
-                    effective_caps.as_ref(),
-                );
+                let mut entry = crate::handlers::models::build_enriched_combo_entry(&s, c);
                 // A combo with its own price is billed at that rate, so the
                 // catalog shows it instead of leaving the row unpriced.
                 if let (Some(input), Some(output)) =

@@ -64,18 +64,24 @@ fn propagate_matching_headers<P>(
     }
 }
 
+fn extract_explicit_session_id<'a>(
+    request_headers: &'a std::collections::BTreeMap<String, String>,
+    extra_keys: &[&str],
+) -> Option<&'a str> {
+    const BASE_KEYS: &[&str] = &["x-conversation-id", "x-session-id", "session-id"];
+    BASE_KEYS
+        .iter()
+        .chain(extra_keys.iter())
+        .find_map(|key| get_header_val(request_headers, key))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 pub fn propagate_opencode_headers(
     headers: &mut Vec<(String, String)>,
     request_headers: &std::collections::BTreeMap<String, String>,
     openai_req: &openproxy_types::OpenAIRequest,
 ) {
-    let get_header = |name: &str| -> Option<&str> {
-        request_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    };
-
     // 1. Session affinity: downstream session, or canonical derivation.
     let canonical = resolve_canonical_session(request_headers, openai_req);
     OpenCodeSessionTranslator.apply_session(headers, &canonical);
@@ -86,7 +92,8 @@ pub fn propagate_opencode_headers(
     //    inherited from a downstream client instead of synthesizing one.
     headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-opencode-request"));
 
-    if let Some(parent_session) = get_header("x-parent-session-id").filter(|s| !s.trim().is_empty())
+    if let Some(parent_session) =
+        get_header_val(request_headers, "x-parent-session-id").filter(|s| !s.trim().is_empty())
     {
         upsert_header(
             headers,
@@ -95,22 +102,24 @@ pub fn propagate_opencode_headers(
         );
     }
 
-    if let Some(beta) = get_header("anthropic-beta").filter(|s| !s.trim().is_empty()) {
+    if let Some(beta) =
+        get_header_val(request_headers, "anthropic-beta").filter(|s| !s.trim().is_empty())
+    {
         upsert_header(headers, "anthropic-beta", beta.trim().to_string());
     }
 
-    let client = get_header("x-opencode-client")
+    let client = get_header_val(request_headers, "x-opencode-client")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("cli");
     upsert_header(headers, "x-opencode-client", client.to_string());
 
-    let project = get_header("x-opencode-project")
+    let project = get_header_val(request_headers, "x-opencode-project")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("global");
     upsert_header(headers, "x-opencode-project", project.to_string());
 
     let cur_ua = openproxy_adapters::spoofer::current_opencode_ua();
-    let ua = get_header("user-agent")
+    let ua = get_header_val(request_headers, "user-agent")
         .filter(|u| has_valid_opencode_version(u))
         .unwrap_or(&cur_ua);
     upsert_header(headers, "User-Agent", ua.to_string());
@@ -158,12 +167,8 @@ pub fn propagate_minimax_headers(
             || starts_with_ignore_ascii_case(k, "minimax-")
     });
 
-    let session_val = get_header_val(request_headers, "x-conversation-id")
-        .or_else(|| get_header_val(request_headers, "x-session-id"))
-        .or_else(|| get_header_val(request_headers, "session-id"));
-
-    if let Some(session_id) = session_val.filter(|s| !s.trim().is_empty()) {
-        MiniMaxSessionTranslator.apply_session(headers, session_id.trim());
+    if let Some(session_id) = extract_explicit_session_id(request_headers, &[]) {
+        MiniMaxSessionTranslator.apply_session(headers, session_id);
     }
 }
 
@@ -257,12 +262,8 @@ pub fn propagate_kiro_headers(
             || k.eq_ignore_ascii_case("x-amz-user-agent")
     });
 
-    let session_val = get_header_val(request_headers, "x-conversation-id")
-        .or_else(|| get_header_val(request_headers, "x-session-id"))
-        .or_else(|| get_header_val(request_headers, "session-id"));
-
-    if let Some(session_id) = session_val.filter(|s| !s.trim().is_empty()) {
-        KiroSessionTranslator.apply_session(headers, session_id.trim());
+    if let Some(session_id) = extract_explicit_session_id(request_headers, &[]) {
+        KiroSessionTranslator.apply_session(headers, session_id);
     }
 }
 
@@ -286,15 +287,13 @@ pub fn propagate_commandcode_headers(
             || k.eq_ignore_ascii_case("x-session-affinity")
     });
 
-    let session_val = get_header_val(request_headers, "x-conversation-id")
-        .or_else(|| get_header_val(request_headers, "x-session-id"))
-        .or_else(|| get_header_val(request_headers, "session-id"))
-        .or_else(|| get_header_val(request_headers, "x-command-code-session-id"))
-        .or_else(|| get_header_val(request_headers, "x-commandcode-session-id"));
-
-    let session_id = session_val.filter(|s| !s.trim().is_empty()).map_or_else(
+    let session_id = extract_explicit_session_id(
+        request_headers,
+        &["x-command-code-session-id", "x-commandcode-session-id"],
+    )
+    .map_or_else(
         || derive_conversation_affinity(&openproxy_types::OpenAIRequest::default()),
-        |s| s.trim().to_string(),
+        str::to_string,
     );
 
     CommandCodeSessionTranslator.apply_session(headers, &session_id);

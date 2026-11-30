@@ -2,23 +2,10 @@
 
 use openproxy_types::Result;
 use openproxy_types::ids::{ProviderId, UsageId};
-use openproxy_types::usage::{
-    RecentUsageRow, USAGE_FLAG_CLIENT_RESPONSE, USAGE_FLAG_COMPLETION_ESTIMATED,
-    USAGE_FLAG_IS_STREAMING, USAGE_FLAG_PROMPT_ESTIMATED, USAGE_FLAG_PROXY_ROTATED,
-    USAGE_FLAG_RACE_LOST, USAGE_FLAG_STREAM_COMPLETE,
-};
+use openproxy_types::usage::RecentUsageRow;
 use rusqlite::{Connection, Row, params};
 
-use super::filter::collect_rows;
-
-#[derive(Debug)]
-struct SimpleErr(String);
-impl std::fmt::Display for SimpleErr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for SimpleErr {}
+use super::filter::{SimpleErr, UsageFlagBits, collect_rows, pack_usage_flags};
 
 /// Map a rusqlite Row to `RecentUsageRow`. Reads columns sequentially from
 /// col_idx 0. Used by `recent()`, `recent_desc()`, and `row_for_broadcast_by_id()`.
@@ -136,28 +123,15 @@ pub(crate) fn map_usage_row(row: &Row<'_>) -> rusqlite::Result<RecentUsageRow> {
     let completion_tokens = completion_tokens.and_then(|v| u32::try_from(v).ok());
     let race_total_u8 = u8::try_from(race_total).ok();
     let race_attempts_u8 = u8::try_from(race_attempts).ok();
-    let mut flags = 0u8;
-    if race_lost != 0 {
-        flags |= USAGE_FLAG_RACE_LOST;
-    }
-    if is_streaming != 0 {
-        flags |= USAGE_FLAG_IS_STREAMING;
-    }
-    if stream_complete != 0 {
-        flags |= USAGE_FLAG_STREAM_COMPLETE;
-    }
-    if client_response != 0 {
-        flags |= USAGE_FLAG_CLIENT_RESPONSE;
-    }
-    if prompt_tokens_estimated != 0 {
-        flags |= USAGE_FLAG_PROMPT_ESTIMATED;
-    }
-    if completion_tokens_estimated != 0 {
-        flags |= USAGE_FLAG_COMPLETION_ESTIMATED;
-    }
-    if is_proxy_rotated != 0 {
-        flags |= USAGE_FLAG_PROXY_ROTATED;
-    }
+    let flags = pack_usage_flags(&UsageFlagBits {
+        race_lost: race_lost != 0,
+        is_streaming: is_streaming != 0,
+        stream_complete: stream_complete != 0,
+        client_response: client_response != 0,
+        prompt_tokens_estimated: prompt_tokens_estimated != 0,
+        completion_tokens_estimated: completion_tokens_estimated != 0,
+        is_proxy_rotated: is_proxy_rotated != 0,
+    });
     let endpoint_kind = endpoint_kind_str.parse().unwrap_or_default();
     let cached_tokens = cached_tokens.and_then(|v| u32::try_from(v).ok());
     Ok(RecentUsageRow {

@@ -86,36 +86,11 @@ impl DirectSink {
         // held across an `await` makes this future !Send.
         let delivery = { self.delivery.lock().clone() };
         self.enqueue(chunk.clone()).await?;
-        if !chunk.is_empty()
-            && let Some(guard) = delivery
-            && let Err(error) = guard.record_delivered_frame(&chunk).await
-        {
-            tracing::error!(
-                %error,
-                "prepaid stream: delivered bytes could not be checkpointed"
-            );
-            // Before the first checkpoint nothing durable proves delivery, so
-            // the stream stops. After one, the already-checkpointed bytes stay
-            // billable and the real usage row remains authoritative.
-            if guard.reserved_units() == 0 {
-                return Err(StreamSinkError::DeliveryNotRecorded);
-            }
-        }
-        Ok(())
+        checkpoint_delivered_frame(delivery, &chunk, "prepaid stream").await
     }
 
     async fn flush_delivery(&self) -> Result<(), StreamSinkError> {
-        let delivery = { self.delivery.lock().clone() };
-        if let Some(guard) = delivery
-            && let Err(error) = guard.flush_delivery().await
-        {
-            tracing::error!(
-                %error,
-                "prepaid stream: final delivered-byte checkpoint failed"
-            );
-            return Err(StreamSinkError::DeliveryNotRecorded);
-        }
-        Ok(())
+        flush_delivery_guard(&self.delivery, "prepaid stream").await
     }
 }
 
@@ -304,20 +279,48 @@ impl RaceSink {
         };
         let guard = { delivery.lock().clone() };
         inner.enqueue(chunk.clone()).await?;
-        if !chunk.is_empty()
-            && let Some(guard) = guard
-            && let Err(error) = guard.record_delivered_frame(&chunk).await
-        {
-            tracing::error!(
-                %error,
-                "prepaid race stream: delivered bytes could not be checkpointed"
-            );
-            if guard.reserved_units() == 0 {
-                return Err(StreamSinkError::DeliveryNotRecorded);
-            }
-        }
-        Ok(())
+        checkpoint_delivered_frame(guard, &chunk, "prepaid race stream").await
     }
+}
+
+async fn checkpoint_delivered_frame(
+    delivery: Option<Arc<crate::credit_budget::CreditStreamGuard>>,
+    chunk: &[u8],
+    label: &str,
+) -> Result<(), StreamSinkError> {
+    if !chunk.is_empty()
+        && let Some(guard) = delivery
+        && let Err(error) = guard.record_delivered_frame(chunk).await
+    {
+        tracing::error!(
+            %error,
+            "{label}: delivered bytes could not be checkpointed"
+        );
+        // Before the first checkpoint nothing durable proves delivery, so
+        // the stream stops. After one, the already-checkpointed bytes stay
+        // billable and the real usage row remains authoritative.
+        if guard.reserved_units() == 0 {
+            return Err(StreamSinkError::DeliveryNotRecorded);
+        }
+    }
+    Ok(())
+}
+
+async fn flush_delivery_guard(
+    delivery: &parking_lot::Mutex<Option<Arc<crate::credit_budget::CreditStreamGuard>>>,
+    label: &str,
+) -> Result<(), StreamSinkError> {
+    let guard = { delivery.lock().clone() };
+    if let Some(guard) = guard
+        && let Err(error) = guard.flush_delivery().await
+    {
+        tracing::error!(
+            %error,
+            "{label}: final delivered-byte checkpoint failed"
+        );
+        return Err(StreamSinkError::DeliveryNotRecorded);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -337,17 +340,7 @@ impl RaceSinkHandle {
     }
 
     async fn flush_delivery(&self) -> Result<(), StreamSinkError> {
-        let guard = { self.delivery.lock().clone() };
-        if let Some(guard) = guard
-            && let Err(error) = guard.flush_delivery().await
-        {
-            tracing::error!(
-                %error,
-                "prepaid race stream: final delivered-byte checkpoint failed"
-            );
-            return Err(StreamSinkError::DeliveryNotRecorded);
-        }
-        Ok(())
+        flush_delivery_guard(&self.delivery, "prepaid race stream").await
     }
 }
 

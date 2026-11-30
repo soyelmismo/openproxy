@@ -110,31 +110,6 @@ fn template_environment() -> Result<&'static Environment<'static>, PromptRenderE
     }
 }
 
-fn is_media_part(part: &Value) -> bool {
-    if let Some(part_type) = part.get("type").and_then(Value::as_str)
-        && matches!(
-            part_type,
-            "image_url"
-                | "input_image"
-                | "image"
-                | "input_audio"
-                | "audio"
-                | "input_video"
-                | "video_url"
-                | "video"
-                | "file"
-                | "input_file"
-                | "document"
-        )
-    {
-        return true;
-    }
-    part.get("image_url").is_some()
-        || part.get("video_url").is_some()
-        || part.get("input_audio").is_some()
-        || part.get("file").is_some()
-}
-
 /// Text-only content for the template. Arrays are joined with `\n`; media
 /// parts make the render fail so the caller keeps the estimated fallback.
 fn content_for_template(
@@ -150,7 +125,7 @@ fn content_for_template(
         Some(Value::Array(parts)) => {
             let mut texts = Vec::with_capacity(parts.len());
             for part in parts {
-                if is_media_part(part) {
+                if openproxy_types::message::is_media_content_part(part) {
                     return Err(PromptRenderError::UnsupportedMedia);
                 }
                 if let Some(text) = part.get("text").and_then(Value::as_str) {

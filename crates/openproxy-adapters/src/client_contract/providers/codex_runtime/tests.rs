@@ -4,6 +4,7 @@ use super::*;
 use crate::client_contract::providers::codex_state::shared::test_support::{
     MapTransport, fixture_bytes, limits, ok_etag_json as ok_json, ok_etag_raw as ok_raw,
 };
+use crate::client_contract::{FetchResponse, TransportCacheKey};
 
 /// Commit del pin: `092d3acd6bec3e3a14bdc7e7a2810ab628ab759d`, el que el
 /// annotated tag `rust-v0.162.1` desreferencia (visible en

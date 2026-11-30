@@ -231,13 +231,6 @@ pub async fn apply_decision_routing(
     }
     let state_text = redact_state_text_if_pii(ctx, raw_state);
 
-    let mut criteria_map = HashMap::new();
-    let mut options_vec = Vec::new();
-    for (id, desc) in candidates {
-        criteria_map.insert(id.clone(), desc);
-        options_vec.push(id);
-    }
-
     let instructions = if let Some(pinned_id) = current_pinned {
         format!(
             "The current session is actively pinned to target ID '{pinned_id}'. \
@@ -250,32 +243,16 @@ pub async fn apply_decision_routing(
         "Select the most appropriate target ID to answer this query based on complexity, domain specialization, and requirements.".to_string()
     };
 
-    let question = SystemOneQuestion {
-        question_type: SystemOneQuestionType::Choice,
+    match query_system_one_choice(
+        ctx,
+        combo,
+        state_text,
+        "target_selection",
         instructions,
-        criteria: serde_json::to_value(&criteria_map).ok(),
-        options: Some(options_vec),
-    };
-
-    let mut questions = std::collections::BTreeMap::new();
-    questions.insert("target_selection".to_string(), question);
-
-    let decision_model = combo
-        .decision_model
-        .clone()
-        .unwrap_or_else(|| "jev-latest".to_string());
-
-    let sys_req = SystemOneRequest {
-        state: serde_json::Value::String(state_text),
-        model: Some(decision_model.clone()),
-        questions,
-    };
-
-    let timeout_ms = combo
-        .decision_timeout_ms
-        .unwrap_or(DEFAULT_DECISION_TIMEOUT_MS);
-
-    match execute_system_one_decision(ctx, &decision_model, &sys_req, timeout_ms).await {
+        candidates,
+    )
+    .await
+    {
         Ok(Some(answer)) => {
             let Some(chosen_target_id_str) = answer.choice.as_deref() else {
                 tracing::debug!(
@@ -484,6 +461,49 @@ pub async fn apply_decision_routing(
             );
         }
     }
+}
+
+pub(crate) async fn query_system_one_choice(
+    ctx: &PipelineContext,
+    combo: &Combo,
+    state_text: String,
+    question_key: &str,
+    instructions: String,
+    candidates: Vec<(String, String)>,
+) -> Result<Option<openproxy_types::systemone::SystemOneAnswer>, CoreError> {
+    let mut criteria_map = HashMap::new();
+    let mut options_vec = Vec::with_capacity(candidates.len());
+    for (id, desc) in candidates {
+        criteria_map.insert(id.clone(), desc);
+        options_vec.push(id);
+    }
+
+    let question = SystemOneQuestion {
+        question_type: SystemOneQuestionType::Choice,
+        instructions,
+        criteria: serde_json::to_value(&criteria_map).ok(),
+        options: Some(options_vec),
+    };
+
+    let mut questions = std::collections::BTreeMap::new();
+    questions.insert(question_key.to_string(), question);
+
+    let decision_model = combo
+        .decision_model
+        .clone()
+        .unwrap_or_else(|| "jev-latest".to_string());
+
+    let sys_req = SystemOneRequest {
+        state: serde_json::Value::String(state_text),
+        model: Some(decision_model.clone()),
+        questions,
+    };
+
+    let timeout_ms = combo
+        .decision_timeout_ms
+        .unwrap_or(DEFAULT_DECISION_TIMEOUT_MS);
+
+    execute_system_one_decision(ctx, &decision_model, &sys_req, timeout_ms).await
 }
 
 pub(crate) async fn execute_system_one_decision(

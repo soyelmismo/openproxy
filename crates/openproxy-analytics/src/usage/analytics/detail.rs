@@ -16,14 +16,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug)]
-struct SimpleErr(String);
-impl std::fmt::Display for SimpleErr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for SimpleErr {}
+use super::filter::{SimpleErr, UsageFlagBits, pack_usage_flags};
 
 /// Full `usage` row projection for live-log detail views.
 #[derive(Debug, Clone)]
@@ -216,28 +209,15 @@ impl<'de> Deserialize<'de> for UsageDetailRow {
         D: serde::Deserializer<'de>,
     {
         let shadow = UsageDetailRowSerde::deserialize(deserializer)?;
-        let mut flags = 0u8;
-        if shadow.race_lost {
-            flags |= USAGE_FLAG_RACE_LOST;
-        }
-        if shadow.is_streaming {
-            flags |= USAGE_FLAG_IS_STREAMING;
-        }
-        if shadow.stream_complete {
-            flags |= USAGE_FLAG_STREAM_COMPLETE;
-        }
-        if shadow.client_response {
-            flags |= USAGE_FLAG_CLIENT_RESPONSE;
-        }
-        if shadow.prompt_tokens_estimated {
-            flags |= USAGE_FLAG_PROMPT_ESTIMATED;
-        }
-        if shadow.completion_tokens_estimated {
-            flags |= USAGE_FLAG_COMPLETION_ESTIMATED;
-        }
-        if shadow.is_proxy_rotated {
-            flags |= USAGE_FLAG_PROXY_ROTATED;
-        }
+        let flags = pack_usage_flags(&UsageFlagBits {
+            race_lost: shadow.race_lost,
+            is_streaming: shadow.is_streaming,
+            stream_complete: shadow.stream_complete,
+            client_response: shadow.client_response,
+            prompt_tokens_estimated: shadow.prompt_tokens_estimated,
+            completion_tokens_estimated: shadow.completion_tokens_estimated,
+            is_proxy_rotated: shadow.is_proxy_rotated,
+        });
         Ok(UsageDetailRow {
             id: shadow.id,
             request_id: shadow.request_id,
@@ -374,28 +354,15 @@ fn row_to_usage_detail(row: &Row<'_>) -> rusqlite::Result<UsageDetailRow> {
     }
     let endpoint_kind = endpoint_kind_str.parse().unwrap_or_default();
 
-    let mut flags = 0u8;
-    if race_lost != 0 {
-        flags |= USAGE_FLAG_RACE_LOST;
-    }
-    if is_streaming != 0 {
-        flags |= USAGE_FLAG_IS_STREAMING;
-    }
-    if stream_complete != 0 {
-        flags |= USAGE_FLAG_STREAM_COMPLETE;
-    }
-    if client_response != 0 {
-        flags |= USAGE_FLAG_CLIENT_RESPONSE;
-    }
-    if prompt_tokens_estimated != 0 {
-        flags |= USAGE_FLAG_PROMPT_ESTIMATED;
-    }
-    if completion_tokens_estimated != 0 {
-        flags |= USAGE_FLAG_COMPLETION_ESTIMATED;
-    }
-    if is_proxy_rotated != 0 {
-        flags |= USAGE_FLAG_PROXY_ROTATED;
-    }
+    let flags = pack_usage_flags(&UsageFlagBits {
+        race_lost: race_lost != 0,
+        is_streaming: is_streaming != 0,
+        stream_complete: stream_complete != 0,
+        client_response: client_response != 0,
+        prompt_tokens_estimated: prompt_tokens_estimated != 0,
+        completion_tokens_estimated: completion_tokens_estimated != 0,
+        is_proxy_rotated: is_proxy_rotated != 0,
+    });
 
     Ok(UsageDetailRow {
         id: UsageId(id),

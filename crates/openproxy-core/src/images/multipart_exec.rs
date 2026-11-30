@@ -6,23 +6,22 @@ use openproxy_adapters::adapters::ProviderAdapterEnum;
 use openproxy_adapters::upstream::{
     CancellationToken, TimeoutProfile, UpstreamClient, UpstreamRequest, UpstreamResponse,
 };
-use openproxy_pipeline::circuit_breaker::CircuitBreakerKey;
 use openproxy_types::{
-    CoreError, EndpointKind, ImageGenerationRequest, ImageGenerationResponse, Result,
+    CoreError, ImageGenerationRequest, ImageGenerationResponse, Result,
     ids::{ApiKeyId, RequestId},
 };
 
-use crate::images::horde_poll::{HordePollContext, poll_horde_image_generation};
 use crate::images::multipart::{
     ImageMultipartKind, ImageServiceContext, ParsedImageMultipartBody,
     dispatch_image_multipart_request,
 };
 use crate::images::png_mask::extract_png_alpha_mask;
-use crate::routing;
-use crate::unary::{
-    UnaryCharge, UnaryCreditLease, UnaryUsageArgs, apply_adapter_headers,
-    map_upstream_status_error, resolve_api_key_async,
+use crate::images::shared::{
+    HordePollArgs, ImageAttemptContext, SettleImageUsageArgs, collect_and_parse_image_response,
+    effective_horde_model, settle_image_usage,
 };
+use crate::routing;
+use crate::unary::{UnaryCharge, UnaryCreditLease, apply_adapter_headers, resolve_api_key_async};
 
 pub(crate) fn select_horde_source_image(
     body: &ParsedImageMultipartBody,
@@ -267,20 +266,7 @@ pub(crate) async fn execute_image_multipart(
 
         // Horde: convierte multipart a JSON img2img
         let is_horde = target.provider.as_str() == "horde";
-        let effective_upstream_model = if is_horde {
-            let horde_models: Vec<&str> = targets
-                .iter()
-                .filter(|t| t.provider.as_str() == "horde" && t.account_id == target.account_id)
-                .map(|t| t.upstream_model.as_str())
-                .collect();
-            if horde_models.len() > 1 {
-                horde_models.join(",")
-            } else {
-                target.upstream_model.clone()
-            }
-        } else {
-            target.upstream_model.clone()
-        };
+        let effective_upstream_model = effective_horde_model(&targets, target);
 
         let (response, upstream_url) = if is_horde {
             let horde_result = dispatch_horde_img2img(
@@ -357,169 +343,55 @@ pub(crate) async fn execute_image_multipart(
             }
         };
 
-        let status_code = response.status.as_u16();
-        let body_bytes = match response.collect().await {
-            Ok(b) => b,
-            Err(e) => {
-                let err = CoreError::UpstreamConnection(format!("read body: {e:?}"));
-                crate::guarded_unary_target!(record_failure: ctx.circuit_breaker, target);
-                openproxy_types::emit_stage_event!(
-                    request_id: request_id,
-                    trace_id: trace_id,
-                    stage: "failed",
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    provider_id: target.provider.as_str(),
-                    upstream_model_id: target.upstream_model.clone(),
-                    status_code: status_code,
-                    error: format!("{err:?}"),
-                    endpoint_kind: openproxy_types::EndpointKind::Image,
-                );
-                tracing::warn!(
-                    "Image multipart body read failed: provider={}, error={:?}",
-                    target.provider,
-                    err
-                );
-                last_error = Some(err);
-                continue;
-            }
+        let response_format = body
+            .form_fields
+            .iter()
+            .find(|(k, _)| k == "response_format")
+            .map(|(_, v)| v.as_str());
+        let attempt_ctx = ImageAttemptContext {
+            request_id,
+            trace_id: &trace_id,
+            started,
+            target,
+            circuit_breaker: ctx.circuit_breaker,
+            log_prefix: "Image multipart",
+            horde_err_prefix: "horde img2img",
         };
-
-        if status_code >= 400 {
-            crate::guarded_unary_target!(record_failure: ctx.circuit_breaker, target);
-            let err_text = String::from_utf8_lossy(&body_bytes);
-            openproxy_types::emit_stage_event!(
-                request_id: request_id,
-                trace_id: trace_id,
-                stage: "failed",
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                provider_id: target.provider.as_str(),
-                upstream_model_id: target.upstream_model.clone(),
-                status_code: status_code,
-                error: err_text.to_string(),
-                endpoint_kind: openproxy_types::EndpointKind::Image,
-            );
-            tracing::warn!(
-                "Image multipart target returned error status: provider={}, status={}, body={}",
-                target.provider,
-                status_code,
-                err_text
-            );
-            let err = map_upstream_status_error(
-                status_code,
-                target.provider.as_str(),
-                &target.upstream_model,
-                &err_text,
-            );
-            last_error = Some(err);
-            continue;
-        }
-
-        // Horde requiere polling asíncrono
-        let parsed_response: ImageGenerationResponse = if is_horde || status_code == 202 {
-            let response_format = body
-                .form_fields
-                .iter()
-                .find(|(k, _)| k == "response_format")
-                .map(|(_, v)| v.as_str());
-            let poll_ctx = HordePollContext {
-                request_id: &request_id.to_string(),
-                trace_id: &trace_id,
-                started,
-                response_format,
-                has_alternatives,
+        let horde_args = HordePollArgs {
+            upstream_client: ctx.upstream_client,
+            adapter: &adapter,
+            api_key: &api_key,
+            response_format,
+            has_alternatives,
+        };
+        let (parsed_response, status_code) =
+            match collect_and_parse_image_response(response, &attempt_ctx, horde_args).await {
+                Ok(res) => res,
+                Err(err) => {
+                    last_error = Some(err);
+                    continue;
+                }
             };
-            match poll_horde_image_generation(
-                ctx.upstream_client,
-                &adapter,
-                &api_key,
-                &body_bytes,
-                poll_ctx,
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(e) => {
-                    let err = CoreError::UpstreamConnection(format!("horde img2img error: {e}"));
-                    crate::guarded_unary_target!(record_failure: ctx.circuit_breaker, target);
-                    openproxy_types::emit_stage_event!(
-                        request_id: request_id,
-                        trace_id: trace_id,
-                        stage: "failed",
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        provider_id: target.provider.as_str(),
-                        upstream_model_id: target.upstream_model.clone(),
-                        status_code: 504,
-                        error: format!("{err:?}"),
-                        endpoint_kind: openproxy_types::EndpointKind::Image,
-                    );
-                    tracing::warn!("Horde img2img polling failed: {err:?}");
-                    last_error = Some(err);
-                    continue;
-                }
-            }
-        } else {
-            match serde_json::from_slice(&body_bytes) {
-                Ok(res) => res,
-                Err(e) => {
-                    let err = CoreError::Parse(format!("failed to parse image response: {e}"));
-                    last_error = Some(err);
-                    continue;
-                }
-            }
-        };
-
-        if let Some(account_id) = target.account_id {
-            ctx.circuit_breaker
-                .record_success(CircuitBreakerKey::Account(account_id));
-        }
-
-        openproxy_types::emit_stage_event!(
-            request_id: request_id,
-            trace_id: trace_id,
-            stage: "completed",
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            provider_id: target.provider.as_str(),
-            upstream_model_id: target.upstream_model.clone(),
-            status_code: status_code,
-            endpoint_kind: openproxy_types::EndpointKind::Image,
-        );
 
         let total_ms = started.elapsed().as_millis() as u64;
         let resp_json = serde_json::to_value(&parsed_response).ok();
-        let delivered_images = crate::images::multipart::effective_delivered_images(
-            images,
-            parsed_response.data.len(),
-        );
-        let (prompt_tokens, completion_tokens) = match parsed_response.usage.as_ref() {
-            Some(u) if u.input_tokens.is_some() || u.output_tokens.is_some() => {
-                (u.input_tokens.or(delivered_images), u.output_tokens)
-            }
-            _ => (delivered_images, None),
-        };
-        let args = UnaryUsageArgs {
-            request_id,
-            attempt_meta: None,
-            api_key_id,
-            provider_id: &target.provider,
-            account_id: target.account_id,
-            combo_id: target.combo_id,
-            combo_target_id: target.combo_target_id,
-            model_row_id: target.model_row_id,
-            upstream_model_id: &target.upstream_model,
-            prompt_tokens,
-            completion_tokens,
-            status_code,
-            error_msg: None,
-            total_ms,
-            endpoint_kind: EndpointKind::Image,
-            request_body_json: None,
-            response_body_json: resp_json,
-            audio_ms: None,
-        };
-        // The debit rides on this row; persist it before releasing the key.
-        credit
-            .settle_quoted(ctx.db_pool, &args, bound.as_ref())
-            .await?;
+        settle_image_usage(
+            &mut credit,
+            ctx.db_pool,
+            &parsed_response,
+            SettleImageUsageArgs {
+                request_id,
+                api_key_id,
+                target,
+                status_code,
+                total_ms,
+                requested_images: images,
+                request_body_json: None,
+                response_body_json: resp_json,
+                bound: bound.as_ref(),
+            },
+        )
+        .await?;
 
         tracing::info!(
             "Image multipart request succeeded after {attempt} attempts, url={upstream_url}"

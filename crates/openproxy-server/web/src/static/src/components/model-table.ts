@@ -16,6 +16,7 @@ import { state } from "../state/index.js";
 import { statusPillClass } from "../lib/constants.js";
 import { icons } from "../lib/icons.js";
 import { formatContextBadge } from "../lib/format.js";
+import { parseCapabilityKeys, type CapabilityKey } from "../lib/capabilities.js";
 import {
   toggleModelSelection,
   testModel,
@@ -41,30 +42,28 @@ export function modelStatusPillClass(status: number | null): string {
 
 // Capability badges. Accepts the wire JSON string or a pre-parsed object.
 // Bad input renders as an em-dash rather than throwing.
+const CAP_BADGE_META: Record<CapabilityKey, { cls: string; title?: string }> = {
+  unary: { cls: "cap-badge warn", title: "Forced unary (non-streaming)" },
+  stream: { cls: "cap-badge", title: "Forced streaming (SSE)" },
+  vision: { cls: "cap-badge" },
+  tools: { cls: "cap-badge" },
+  reasoning: { cls: "cap-badge" },
+  thinking: { cls: "cap-badge" },
+  json: { cls: "cap-badge" },
+  attach: { cls: "cap-badge" },
+  decisions: { cls: "cap-badge" },
+};
+
 export function renderCapabilityBadges(json: string | null | undefined, modelType?: string | null): TemplateResult {
   const badges: TemplateResult[] = [];
   if (modelType && modelType !== "chat") {
     badges.push(html`<span class="cap-badge">${modelType}</span>`);
   }
-  if (json != null) {
-    let caps: unknown;
-    if (typeof json === "string") {
-      try { caps = JSON.parse(json) as unknown; } catch { caps = null; }
-    } else {
-      caps = json;
-    }
-    if (caps && typeof caps === "object") {
-      const c: Record<string, unknown> = caps as Record<string, unknown>;
-      if (c["streaming"] === false) badges.push(html`<span class="cap-badge warn" title="Forced unary (non-streaming)">unary</span>`);
-      if (c["streaming"] === true) badges.push(html`<span class="cap-badge" title="Forced streaming (SSE)">stream</span>`);
-      if (c["vision"]) badges.push(html`<span class="cap-badge">vision</span>`);
-      if (c["tool_calling"]) badges.push(html`<span class="cap-badge">tools</span>`);
-      if (c["reasoning"]) badges.push(html`<span class="cap-badge">reasoning</span>`);
-      if (c["thinking"]) badges.push(html`<span class="cap-badge">thinking</span>`);
-      if (c["structured_output"]) badges.push(html`<span class="cap-badge">json</span>`);
-      if (c["attachment"]) badges.push(html`<span class="cap-badge">attach</span>`);
-      if (c["decisions"]) badges.push(html`<span class="cap-badge">decisions</span>`);
-    }
+  for (const key of parseCapabilityKeys(json)) {
+    const meta = CAP_BADGE_META[key];
+    badges.push(meta.title
+      ? html`<span class=${meta.cls} title=${meta.title}>${key}</span>`
+      : html`<span class=${meta.cls}>${key}</span>`);
   }
   return badges.length > 0 ? html`${badges}` : html`<span class="muted">—</span>`;
 }

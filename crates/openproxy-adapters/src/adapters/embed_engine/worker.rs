@@ -34,34 +34,7 @@ pub(super) fn validate_request(req: &EmbedRequest) -> Result<(), CoreError> {
                 }
             }
             super::EmbedInput::Image { width, height, rgb } => {
-                let max_side = super::preprocess::MAX_IMAGE_SIDE;
-                if *width == 0 || *height == 0 || *width > max_side || *height > max_side {
-                    return Err(CoreError::Validation(format!(
-                        "image dimensions {width}x{height} outside 1..={max_side}"
-                    )));
-                }
-                let pixels = u64::from(*width)
-                    .checked_mul(u64::from(*height))
-                    .ok_or_else(|| {
-                        CoreError::Validation("image dimensions overflow pixel budget".into())
-                    })?;
-                if pixels > 64 * 1024 * 1024 {
-                    return Err(CoreError::Validation(
-                        "image exceeds the 64 megapixel budget".into(),
-                    ));
-                }
-                let expected = usize::try_from(pixels)
-                    .ok()
-                    .and_then(|p| p.checked_mul(3))
-                    .ok_or_else(|| {
-                        CoreError::Validation("image buffer size overflows address space".into())
-                    })?;
-                if rgb.len() != expected {
-                    return Err(CoreError::Validation(format!(
-                        "image buffer holds {} bytes, expected {expected}",
-                        rgb.len()
-                    )));
-                }
+                super::preprocess::validate_image_buffer(*width, *height, rgb.len())?;
             }
             super::EmbedInput::Audio { samples } => {
                 if samples.len() > super::preprocess::AUDIO_MAX_SAMPLES {

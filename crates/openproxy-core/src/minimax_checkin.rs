@@ -35,6 +35,40 @@ pub fn start_checkin_scheduler(
     Some(cancel)
 }
 
+/// Shared periodic check-in loop used by both MiniMax and AutoClaw check-in daemons.
+pub(crate) async fn run_periodic_checkin_scheduler<F, Fut>(
+    tag: &'static str,
+    initial_delay_secs: u64,
+    interval_secs: u64,
+    cancel: CancellationToken,
+    mut cycle_fn: F,
+) where
+    F: FnMut(CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        () = cancel.cancelled() => return,
+        () = sleep(Duration::from_secs(initial_delay_secs)) => {}
+    }
+
+    loop {
+        if cancel.is_cancelled() {
+            tracing::info!("[{tag}] Scheduler shutting down");
+            break;
+        }
+
+        cycle_fn(cancel.clone()).await;
+
+        tokio::select! {
+            () = cancel.cancelled() => {
+                tracing::info!("[{tag}] Scheduler shutting down");
+                break;
+            }
+            () = sleep(Duration::from_secs(interval_secs)) => {}
+        }
+    }
+}
+
 /// Asynchronous runner for the MiniMax daily check-in scheduler.
 pub async fn run_checkin_scheduler(
     db_pool: Arc<DbPool>,
@@ -42,27 +76,22 @@ pub async fn run_checkin_scheduler(
     master_key: Arc<MasterKey>,
     cancel: CancellationToken,
 ) {
-    tokio::select! {
-        () = cancel.cancelled() => return,
-        () = sleep(Duration::from_secs(45)) => {}
-    }
-
-    loop {
-        if cancel.is_cancelled() {
-            tracing::info!("[MiniMaxCheckin] Scheduler shutting down");
-            break;
-        }
-
-        run_checkin_cycle_with_cancel(&db_pool, &upstream_client, &master_key, Some(&cancel)).await;
-
-        tokio::select! {
-            () = cancel.cancelled() => {
-                tracing::info!("[MiniMaxCheckin] Scheduler shutting down");
-                break;
+    run_periodic_checkin_scheduler(
+        "MiniMaxCheckin",
+        45,
+        DEFAULT_CHECKIN_INTERVAL_SECS,
+        cancel,
+        move |c| {
+            let db_pool = Arc::clone(&db_pool);
+            let upstream_client = Arc::clone(&upstream_client);
+            let master_key = Arc::clone(&master_key);
+            async move {
+                run_checkin_cycle_with_cancel(&db_pool, &upstream_client, &master_key, Some(&c))
+                    .await;
             }
-            () = sleep(Duration::from_secs(DEFAULT_CHECKIN_INTERVAL_SECS)) => {}
-        }
-    }
+        },
+    )
+    .await;
 }
 
 /// Runs a single sweep over all MiniMax accounts and claims checkin for those not yet claimed today.

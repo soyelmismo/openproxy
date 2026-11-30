@@ -185,21 +185,7 @@ impl UpstreamDispatcher {
 
         let total_ms_now = params.started.elapsed().as_millis() as u64;
 
-        if let Some(registry) = self.message_threads.as_ref()
-            && params.target.provider_id.as_str() == "claude-code"
-            && params.req.active_system_prefix.is_none()
-        {
-            let canonical = crate::stages::target_headers::session::resolve_canonical_session(
-                &params.req.request_headers,
-                &params.req.openai_request,
-            );
-            registry.record_success(
-                &canonical,
-                Some(params.target.id),
-                &params.req.openai_request.messages,
-                &args.openai_response.id,
-            );
-        }
+        self.record_claude_message_thread(&params.req, params.target, &args.openai_response.id);
 
         let request_headers_btm = if self.tracker.is_recording() {
             Some(crate::redact::redact_btreemap_sensitive(

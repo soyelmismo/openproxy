@@ -18,19 +18,28 @@ fn append_quota_error(dst: &mut String, err: &str) {
     dst.push_str(err);
 }
 
-pub async fn fetch_codebuddy_quota_unified(
-    upstream: &Arc<UpstreamClient>,
-    token: &str,
-    provider_specific: Option<&str>,
-    proxy_url: Option<&str>,
-) -> Result<AccountQuota> {
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::Validation(
-            "missing OAuth access token for codebuddy quota".into(),
-        ));
-    }
+/// Outcome of probing CodeBuddy billing meter and accounts endpoints across
+/// [`codebuddy_candidate_origins`].
+pub(crate) enum CodeBuddyBillingProbe<T> {
+    Found(T),
+    NotFound { last_err: String },
+}
 
+/// Probes `/billing/meter/get-user-resource`, `/billing/meter/get-user-resource-summary`,
+/// and `/v2/accounts` across all candidate origins, invoking `parse_meter` / `parse_accounts`
+/// on each successful non-auth-error JSON payload.
+pub(crate) async fn probe_codebuddy_billing_endpoints<T, FMeter, FAccounts>(
+    upstream: &Arc<UpstreamClient>,
+    trimmed_token: &str,
+    proxy_url: Option<&str>,
+    fail_fast_on_auth: bool,
+    parse_meter: FMeter,
+    parse_accounts: FAccounts,
+) -> Result<CodeBuddyBillingProbe<T>>
+where
+    FMeter: Fn(&serde_json::Value) -> Option<T>,
+    FAccounts: Fn(&serde_json::Value) -> Option<T>,
+{
     let candidate_origins = codebuddy_candidate_origins();
     let mut last_err = String::new();
 
@@ -40,12 +49,12 @@ pub async fn fetch_codebuddy_quota_unified(
         let accounts_url = format!("{origin}/v2/accounts");
 
         for meter_url in [&resource_url, &summary_url] {
-            let req = build_codebuddy_resource_request(meter_url, trimmed, proxy_url);
+            let req = build_codebuddy_resource_request(meter_url, trimmed_token, proxy_url);
             let cancel = CancellationToken::new();
             match upstream.call(req, TimeoutProfile::Quota, cancel).await {
                 Ok(response) => {
                     let status = response.status;
-                    if status == http::StatusCode::UNAUTHORIZED {
+                    if fail_fast_on_auth && status == http::StatusCode::UNAUTHORIZED {
                         return Err(CoreError::UpstreamConnection(format!(
                             "{meter_url}: HTTP status 401 (token expired)"
                         )));
@@ -55,12 +64,15 @@ pub async fn fetch_codebuddy_quota_unified(
                         && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
                     {
                         if is_codebuddy_auth_error(&json) {
-                            return Err(CoreError::UpstreamConnection(format!(
-                                "{meter_url}: HTTP status 401 (token expired)"
-                            )));
+                            if fail_fast_on_auth {
+                                return Err(CoreError::UpstreamConnection(format!(
+                                    "{meter_url}: HTTP status 401 (token expired)"
+                                )));
+                            }
+                            continue;
                         }
-                        if let Some(quota) = parse_codebuddy_resource_quota(&json) {
-                            return Ok(quota);
+                        if let Some(parsed) = parse_meter(&json) {
+                            return Ok(CodeBuddyBillingProbe::Found(parsed));
                         }
                     }
                     append_quota_error(
@@ -75,7 +87,7 @@ pub async fn fetch_codebuddy_quota_unified(
         }
 
         let req_accounts =
-            build_codebuddy_accounts_request_with_url(&accounts_url, trimmed, proxy_url);
+            build_codebuddy_accounts_request_with_url(&accounts_url, trimmed_token, proxy_url);
         let cancel = CancellationToken::new();
         match upstream
             .call(req_accounts, TimeoutProfile::Quota, cancel)
@@ -83,7 +95,7 @@ pub async fn fetch_codebuddy_quota_unified(
         {
             Ok(response) => {
                 let status = response.status;
-                if status == http::StatusCode::UNAUTHORIZED {
+                if fail_fast_on_auth && status == http::StatusCode::UNAUTHORIZED {
                     return Err(CoreError::UpstreamConnection(format!(
                         "{accounts_url}: HTTP status 401 (token expired)"
                     )));
@@ -93,31 +105,16 @@ pub async fn fetch_codebuddy_quota_unified(
                     && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
                 {
                     if is_codebuddy_auth_error(&json) {
-                        return Err(CoreError::UpstreamConnection(format!(
-                            "{accounts_url}: HTTP status 401 (token expired)"
-                        )));
-                    }
-                    let mut quota = parse_codebuddy_accounts_quota(&json);
-                    if quota.session_limit.unwrap_or(0) == 0 {
-                        let (cached_bal, cached_tot) =
-                            parse_codebuddy_provider_specific(provider_specific);
-                        if let Some(tot) = cached_tot
-                            && tot > 0
-                        {
-                            let bal = cached_bal.unwrap_or(tot);
-                            let used = (tot - bal).max(0);
-                            quota.session_limit = Some(tot);
-                            quota.session_used = Some(used);
-                            let reset_at_secs = calculate_next_midnight_cst_unix_secs();
-                            let reset_at_str = reset_at_secs.to_string();
-                            quota.session_reset_at = Some(reset_at_str.clone());
-                            quota.model_details = Some(
-                                build_codebuddy_quota_model_details(tot, used, Some(&reset_at_str))
-                                    .into_boxed_slice(),
-                            );
+                        if fail_fast_on_auth {
+                            return Err(CoreError::UpstreamConnection(format!(
+                                "{accounts_url}: HTTP status 401 (token expired)"
+                            )));
                         }
+                        continue;
                     }
-                    return Ok(quota);
+                    if let Some(parsed) = parse_accounts(&json) {
+                        return Ok(CodeBuddyBillingProbe::Found(parsed));
+                    }
                 }
                 append_quota_error(
                     &mut last_err,
@@ -129,6 +126,58 @@ pub async fn fetch_codebuddy_quota_unified(
             }
         }
     }
+
+    Ok(CodeBuddyBillingProbe::NotFound { last_err })
+}
+
+pub async fn fetch_codebuddy_quota_unified(
+    upstream: &Arc<UpstreamClient>,
+    token: &str,
+    provider_specific: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<AccountQuota> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation(
+            "missing OAuth access token for codebuddy quota".into(),
+        ));
+    }
+
+    let probe = probe_codebuddy_billing_endpoints(
+        upstream,
+        trimmed,
+        proxy_url,
+        true,
+        parse_codebuddy_resource_quota,
+        |json| {
+            let mut quota = parse_codebuddy_accounts_quota(json);
+            if quota.session_limit.unwrap_or(0) == 0 {
+                let (cached_bal, cached_tot) = parse_codebuddy_provider_specific(provider_specific);
+                if let Some(tot) = cached_tot
+                    && tot > 0
+                {
+                    let bal = cached_bal.unwrap_or(tot);
+                    let used = (tot - bal).max(0);
+                    quota.session_limit = Some(tot);
+                    quota.session_used = Some(used);
+                    let reset_at_secs = calculate_next_midnight_cst_unix_secs();
+                    let reset_at_str = reset_at_secs.to_string();
+                    quota.session_reset_at = Some(reset_at_str.clone());
+                    quota.model_details = Some(
+                        build_codebuddy_quota_model_details(tot, used, Some(&reset_at_str))
+                            .into_boxed_slice(),
+                    );
+                }
+            }
+            Some(quota)
+        },
+    )
+    .await?;
+
+    let last_err = match probe {
+        CodeBuddyBillingProbe::Found(quota) => return Ok(quota),
+        CodeBuddyBillingProbe::NotFound { last_err } => last_err,
+    };
 
     // Last resort: cached credit balances from `provider_specific`.
     let (cached_bal, cached_tot) = parse_codebuddy_provider_specific(provider_specific);

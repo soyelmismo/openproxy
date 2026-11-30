@@ -5,6 +5,7 @@ pub mod horde_poll;
 pub mod multipart;
 pub mod multipart_exec;
 pub mod png_mask;
+pub(crate) mod shared;
 
 #[cfg(test)]
 mod tests;

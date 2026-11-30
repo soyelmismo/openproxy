@@ -307,16 +307,6 @@ pub fn list_oauth_account_ids(conn: &Connection) -> Result<Vec<i64>> {
     )
 }
 
-pub fn list_oauth_provider_ids(conn: &Connection) -> Result<Vec<String>> {
-    crate::db_query_all!(
-        conn,
-        "SELECT DISTINCT provider_id FROM accounts WHERE auth_type = 'oauth'",
-        [],
-        |r| r.get::<_, String>(0),
-        "list oauth provider ids"
-    )
-}
-
 pub struct RawAccount {
     pub api_key_encrypted: Option<Box<[u8]>>,
     pub label: Option<Box<str>>,
@@ -500,11 +490,12 @@ pub fn get_accounts_meta(conn: &Connection, account_ids: &[AccountId]) -> Result
     Ok((raw_map, kiro_map))
 }
 
-pub fn update_antigravity_project_id(
+fn update_oauth_provider_specific_json(
     conn: &Connection,
     master_key: &MasterKey,
     account_id: i64,
-    new_project_id: &str,
+    op_name: &str,
+    mutate: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
 ) -> Result<()> {
     super::bump_epoch();
     let current_json_opt: Option<String> = conn
@@ -517,44 +508,29 @@ pub fn update_antigravity_project_id(
         .map_err(crate::error::map_db_error_ctx("query account"))?
         .flatten();
 
-    // Security (audit H-10): this used to parse the stored value as raw JSON
-    // — for an encrypted blob that parse always failed, so the update
-    // REPLACED the whole sealed payload with a plaintext `{"project_id":…}`
-    // (destroying every other field and leaving credentials at rest in the
-    // clear). The current value is now decrypted through the fail-closed
-    // helper, mutated as a JSON map (preserving fields this writer does not
-    // know about), and re-sealed for this column.
+    // Security (audit H-10): decrypt through the fail-closed helper, mutate as
+    // a JSON map (preserving fields this writer does not know about), and
+    // re-seal for this column.
     let mut obj: serde_json::Map<String, serde_json::Value> =
         match current_json_opt.as_deref().filter(|raw| !raw.is_empty()) {
             Some(raw) => {
                 let decrypted =
                     decrypt_oauth_provider_specific(Some(raw), master_key).ok_or_else(|| {
                         CoreError::Internal(format!(
-                            "update_antigravity_project_id decrypt failed for account {account_id}"
+                            "{op_name} decrypt failed for account {account_id}"
                         ))
                     })?;
                 serde_json::from_str(&decrypted).map_err(|e| {
                     CoreError::Internal(format!(
-                        "update_antigravity_project_id parse failed for account {account_id}: {e}"
+                        "{op_name} parse failed for account {account_id}: {e}"
                     ))
                 })?
             }
             None => serde_json::Map::new(),
         };
-    // Migration 000065 semantics: rename a legacy camelCase `projectId`.
-    if let Some(v) = obj.remove("projectId")
-        && !obj.contains_key("project_id")
-    {
-        obj.insert("project_id".to_string(), v);
-    }
-    obj.insert(
-        "project_id".to_string(),
-        serde_json::Value::from(new_project_id),
-    );
+    mutate(&mut obj);
     let new_json_str = serde_json::to_string(&obj).map_err(|e| {
-        CoreError::Internal(format!(
-            "update_antigravity_project_id serialize for account {account_id}: {e}"
-        ))
+        CoreError::Internal(format!("{op_name} serialize for account {account_id}: {e}"))
     })?;
     let sealed = encrypt_oauth_provider_specific(&new_json_str, master_key)?;
 
@@ -567,61 +543,50 @@ pub fn update_antigravity_project_id(
     Ok(())
 }
 
+pub fn update_antigravity_project_id(
+    conn: &Connection,
+    master_key: &MasterKey,
+    account_id: i64,
+    new_project_id: &str,
+) -> Result<()> {
+    update_oauth_provider_specific_json(
+        conn,
+        master_key,
+        account_id,
+        "update_antigravity_project_id",
+        |obj| {
+            // Migration 000065 semantics: rename a legacy camelCase `projectId`.
+            if let Some(v) = obj.remove("projectId")
+                && !obj.contains_key("project_id")
+            {
+                obj.insert("project_id".to_string(), v);
+            }
+            obj.insert(
+                "project_id".to_string(),
+                serde_json::Value::from(new_project_id),
+            );
+        },
+    )
+}
+
 pub fn update_codex_reset_credits(
     conn: &Connection,
     master_key: &MasterKey,
     account_id: i64,
     reset_credits: u32,
 ) -> Result<()> {
-    super::bump_epoch();
-    let current_json_opt: Option<String> = conn
-        .query_row(
-            account_oauth_specific_select!("WHERE id = ?1"),
-            params![account_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(crate::error::map_db_error_ctx("query account"))?
-        .flatten();
-
-    // Security (audit H-10): same root cause as
-    // `update_antigravity_project_id` — read through the fail-closed decrypt,
-    // mutate, and write back sealed for this column.
-    let mut obj: serde_json::Map<String, serde_json::Value> =
-        match current_json_opt.as_deref().filter(|raw| !raw.is_empty()) {
-            Some(raw) => {
-                let decrypted =
-                    decrypt_oauth_provider_specific(Some(raw), master_key).ok_or_else(|| {
-                        CoreError::Internal(format!(
-                            "update_codex_reset_credits decrypt failed for account {account_id}"
-                        ))
-                    })?;
-                serde_json::from_str(&decrypted).map_err(|e| {
-                    CoreError::Internal(format!(
-                        "update_codex_reset_credits parse failed for account {account_id}: {e}"
-                    ))
-                })?
-            }
-            None => serde_json::Map::new(),
-        };
-    obj.insert(
-        "reset_credits".to_string(),
-        serde_json::Value::from(reset_credits),
-    );
-    let new_json_str = serde_json::to_string(&obj).map_err(|e| {
-        CoreError::Internal(format!(
-            "update_codex_reset_credits serialize for account {account_id}: {e}"
-        ))
-    })?;
-    let sealed = encrypt_oauth_provider_specific(&new_json_str, master_key)?;
-
-    conn.execute(
-        "UPDATE accounts SET oauth_provider_specific = ?1 WHERE id = ?2",
-        params![sealed, account_id],
+    update_oauth_provider_specific_json(
+        conn,
+        master_key,
+        account_id,
+        "update_codex_reset_credits",
+        |obj| {
+            obj.insert(
+                "reset_credits".to_string(),
+                serde_json::Value::from(reset_credits),
+            );
+        },
     )
-    .map_err(crate::error::map_db_error_ctx("update account"))?;
-
-    Ok(())
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]

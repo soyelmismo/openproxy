@@ -72,25 +72,20 @@ fn current_now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// 7-day sign-in panel plus today's status.
-pub async fn fetch_signin_panel(
+async fn call_checkin_api<T: serde::de::DeserializeOwned>(
     upstream: &Arc<UpstreamClient>,
-    token: &str,
-    user_id: &str,
-    region: MiniMaxRegion,
-) -> Result<SigninPanel> {
-    let now_ms = current_now_ms();
-    let req = build_matrix_get_request(region, STATUS_PATH, token, user_id, now_ms);
+    req: openproxy_adapters::upstream::UpstreamRequest,
+    op: &str,
+) -> Result<T> {
     let cancel = CancellationToken::new();
-
     let resp = upstream
         .call(req, TimeoutProfile::Quota, cancel)
         .await
-        .map_err(|e| CoreError::UpstreamConnection(format!("minimax checkin status: {e}")))?;
+        .map_err(|e| CoreError::UpstreamConnection(format!("{op}: {e}")))?;
 
     if !resp.status.is_success() {
         return Err(CoreError::UpstreamConnection(format!(
-            "minimax checkin status HTTP {}",
+            "{op} HTTP {}",
             resp.status.as_u16()
         )));
     }
@@ -98,10 +93,10 @@ pub async fn fetch_signin_panel(
     let body_bytes = resp
         .collect()
         .await
-        .map_err(|e| CoreError::UpstreamConnection(format!("minimax checkin read: {e}")))?;
+        .map_err(|e| CoreError::UpstreamConnection(format!("{op} read: {e}")))?;
 
     let json: serde_json::Value = serde_json::from_slice(&body_bytes)
-        .map_err(|e| CoreError::Parse(format!("minimax checkin parse: {e}")))?;
+        .map_err(|e| CoreError::Parse(format!("{op} parse: {e}")))?;
 
     if let Some(base_resp) = json.get("base_resp") {
         let code = base_resp
@@ -114,17 +109,29 @@ pub async fn fetch_signin_panel(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("error");
             return Err(CoreError::UpstreamConnection(format!(
-                "minimax checkin status failed: [{code}] {msg}"
+                "{op} failed: [{code}] {msg}"
             )));
         }
     }
 
     let data = json
         .get("data")
-        .ok_or_else(|| CoreError::Parse("minimax checkin missing 'data'".into()))?;
+        .ok_or_else(|| CoreError::Parse(format!("{op} missing 'data'")))?;
 
-    serde_json::from_value::<SigninPanel>(data.clone())
-        .map_err(|e| CoreError::Parse(format!("minimax checkin panel parse: {e}")))
+    serde_json::from_value::<T>(data.clone())
+        .map_err(|e| CoreError::Parse(format!("{op} data parse: {e}")))
+}
+
+/// 7-day sign-in panel plus today's status.
+pub async fn fetch_signin_panel(
+    upstream: &Arc<UpstreamClient>,
+    token: &str,
+    user_id: &str,
+    region: MiniMaxRegion,
+) -> Result<SigninPanel> {
+    let now_ms = current_now_ms();
+    let req = build_matrix_get_request(region, STATUS_PATH, token, user_id, now_ms);
+    call_checkin_api(upstream, req, "minimax checkin status").await
 }
 
 /// Claim today's sign-in reward.
@@ -136,50 +143,7 @@ pub async fn claim_signin(
 ) -> Result<ClaimSigninData> {
     let now_ms = current_now_ms();
     let req = build_matrix_post_request(region, CLAIM_PATH, token, user_id, "{}", now_ms);
-    let cancel = CancellationToken::new();
-
-    let resp = upstream
-        .call(req, TimeoutProfile::Quota, cancel)
-        .await
-        .map_err(|e| CoreError::UpstreamConnection(format!("minimax checkin claim: {e}")))?;
-
-    if !resp.status.is_success() {
-        return Err(CoreError::UpstreamConnection(format!(
-            "minimax checkin claim HTTP {}",
-            resp.status.as_u16()
-        )));
-    }
-
-    let body_bytes = resp
-        .collect()
-        .await
-        .map_err(|e| CoreError::UpstreamConnection(format!("minimax checkin claim read: {e}")))?;
-
-    let json: serde_json::Value = serde_json::from_slice(&body_bytes)
-        .map_err(|e| CoreError::Parse(format!("minimax checkin claim parse: {e}")))?;
-
-    if let Some(base_resp) = json.get("base_resp") {
-        let code = base_resp
-            .get("status_code")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0);
-        if code != 0 {
-            let msg = base_resp
-                .get("status_msg")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("error");
-            return Err(CoreError::UpstreamConnection(format!(
-                "minimax checkin claim failed: [{code}] {msg}"
-            )));
-        }
-    }
-
-    let data = json
-        .get("data")
-        .ok_or_else(|| CoreError::Parse("minimax claim missing 'data'".into()))?;
-
-    serde_json::from_value::<ClaimSigninData>(data.clone())
-        .map_err(|e| CoreError::Parse(format!("minimax claim data parse: {e}")))
+    call_checkin_api(upstream, req, "minimax checkin claim").await
 }
 
 /// Consecutive sign-in streak in days.

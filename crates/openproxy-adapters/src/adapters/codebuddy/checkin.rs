@@ -47,15 +47,6 @@ pub fn build_codebuddy_checkin_request(
     let mut req = UpstreamRequest::post_json(url, bytes::Bytes::from_static(b"{}"));
     req.proxy = proxy_url.map(ToString::to_string);
 
-    let trimmed = token.trim();
-    let auth_val = if trimmed.starts_with("Bearer ") {
-        trimmed.to_string()
-    } else {
-        format!("Bearer {trimmed}")
-    };
-    if let Ok(hv) = HeaderValue::from_str(&auth_val) {
-        req.headers.insert(http::header::AUTHORIZATION, hv);
-    }
     req.headers.insert(
         http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -78,17 +69,7 @@ pub fn build_codebuddy_checkin_request(
         HeaderValue::from_static("codebuddy"),
     );
 
-    if let Ok(uri) = url.parse::<http::Uri>()
-        && let Some(host) = uri.host()
-        && let Ok(val) = HeaderValue::from_str(host)
-    {
-        req.headers.insert(http::HeaderName::from_static("x-domain"), val);
-    } else {
-        req.headers.insert(
-            http::HeaderName::from_static("x-domain"),
-            HeaderValue::from_static("copilot.tencent.com"),
-        );
-    }
+    super::quota::apply_codebuddy_auth_and_domain(&mut req, url, token, Some("copilot.tencent.com"));
 
     req
 }
@@ -460,46 +441,19 @@ pub async fn fetch_codebuddy_credits(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let candidate_origins = super::quota::codebuddy_candidate_origins();
-
-    for origin in &candidate_origins {
-        let resource_url = format!("{origin}/billing/meter/get-user-resource");
-        let summary_url = format!("{origin}/billing/meter/get-user-resource-summary");
-        let accounts_url = format!("{origin}/v2/accounts");
-
-        for meter_url in [&resource_url, &summary_url] {
-            let req =
-                super::quota::build_codebuddy_resource_request(meter_url, trimmed, proxy_url);
-            let cancel = CancellationToken::new();
-            if let Ok(response) = upstream.call(req, TimeoutProfile::Quota, cancel).await
-                && response.status.is_success()
-                && let Ok(body) = response.collect().await
-                && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
-                && !super::quota::is_codebuddy_auth_error(&json)
-                && let Some(credits) = super::quota::parse_codebuddy_credit_balance(&json)
-            {
-                return Ok(Some(credits));
-            }
-        }
-
-        let req_accounts = super::quota::build_codebuddy_accounts_request_with_url(
-            &accounts_url,
-            trimmed,
-            proxy_url,
-        );
-        let cancel = CancellationToken::new();
-        if let Ok(response) = upstream.call(req_accounts, TimeoutProfile::Quota, cancel).await
-            && response.status.is_success()
-            && let Ok(body) = response.collect().await
-            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body)
-            && !super::quota::is_codebuddy_auth_error(&json)
-            && let Some(credits) = super::quota::parse_codebuddy_credit_balance(&json)
-        {
-            return Ok(Some(credits));
-        }
+    match super::quota::probe_codebuddy_billing_endpoints(
+        upstream,
+        trimmed,
+        proxy_url,
+        false,
+        super::quota::parse_codebuddy_credit_balance,
+        super::quota::parse_codebuddy_credit_balance,
+    )
+    .await?
+    {
+        super::quota::CodeBuddyBillingProbe::Found(credits) => Ok(Some(credits)),
+        super::quota::CodeBuddyBillingProbe::NotFound { .. } => Ok(None),
     }
-
-    Ok(None)
 }
 
 #[cfg(test)]

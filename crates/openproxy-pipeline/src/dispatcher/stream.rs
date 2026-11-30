@@ -9,7 +9,7 @@ use super::types::{
 };
 use crate::PipelineResult;
 use crate::streaming_state::StreamingState;
-use openproxy_adapters::upstream::{CancellationToken, UpstreamRequest};
+use openproxy_adapters::upstream::UpstreamRequest;
 use openproxy_types::error::CoreError;
 use std::time::Instant;
 
@@ -66,16 +66,7 @@ impl UpstreamDispatcher {
             return fail_res;
         }
 
-        let cancel_token = if let Some(rc) = req.race_cancel.as_ref() {
-            CancellationToken::from_watch_and_token(
-                tokio::sync::watch::Receiver::clone(&req.client_disconnected),
-                rc,
-            )
-        } else {
-            CancellationToken::from_watch(tokio::sync::watch::Receiver::clone(
-                &req.client_disconnected,
-            ))
-        };
+        let cancel_token = super::build_request_cancel_token(&req);
         let req_proxy_url = upstream_request.proxy.clone();
         let req_proxy_status = upstream_request.proxy_status.clone();
         let request_body_len = upstream_request.body.as_ref().map_or(0, bytes::Bytes::len);

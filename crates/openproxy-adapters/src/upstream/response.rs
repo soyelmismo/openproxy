@@ -206,44 +206,6 @@ impl UpstreamBodyStream {
         }
     }
 
-    /// A body stream that yields no data, for when the upstream call fails
-    /// before a body is in hand.
-    ///
-    /// `pub(crate)` because [`BodyDecoding`] is crate-private decode state:
-    /// exposing a constructor that takes it would widen the public API past
-    /// what callers can construct. No caller uses it today; kept for the
-    /// failed-call path.
-    #[allow(dead_code)]
-    pub(crate) fn empty(
-        decoding: BodyDecoding,
-        cancel: CancellationToken,
-        body_chunk_ms: u64,
-        ttft_deadline: Instant,
-        total_deadline: Instant,
-        is_streaming: bool,
-    ) -> Self {
-        let cancel_rx = cancel.subscribe();
-        let initial_deadline = if is_streaming {
-            std::cmp::min(ttft_deadline, total_deadline)
-        } else {
-            total_deadline
-        };
-        Self {
-            #[cfg(feature = "upstream-hyper")]
-            inner: None,
-            cancel_rx,
-            cancel,
-            decoding,
-            last_chunk_at: None,
-            body_chunk_ms,
-            ttft_deadline,
-            total_deadline,
-            is_streaming,
-            sleep: Box::pin(tokio::time::sleep_until(initial_deadline.into())),
-            gap_tracker: ChunkGapTracker::default(),
-        }
-    }
-
     /// Collect every chunk into one `Bytes`.
     ///
     /// `Err(Cancel)` on cancel; on chunk-gap or total timeout both report

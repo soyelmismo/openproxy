@@ -67,50 +67,23 @@ pub(super) async fn resolve_system_prefix_for_target(
 
     // >= 2 active prefixes: evaluate semantic criteria with System One decision model
     let combo = ctx.combo.as_ref()?;
-    let decision_model = combo
-        .decision_model
-        .clone()
-        .unwrap_or_else(|| "jev-latest".to_string());
-
     let raw_state = crate::stages::decision::extract_prompt_state(
         &ctx.req.openai_request,
         crate::stages::decision::MAX_PROMPT_CHARS,
     );
     let state_text = crate::stages::decision::redact_state_text_if_pii(ctx, raw_state);
+    let candidates: Vec<(String, String)> = prefixes
+        .iter()
+        .map(|p| (p.id.to_string(), p.criteria.clone()))
+        .collect();
 
-    let mut criteria_map = std::collections::HashMap::new();
-    let mut options_vec = Vec::new();
-    for p in &prefixes {
-        let opt_id = p.id.to_string();
-        criteria_map.insert(opt_id.clone(), p.criteria.clone());
-        options_vec.push(opt_id);
-    }
-
-    let question = openproxy_types::systemone::SystemOneQuestion {
-        question_type: openproxy_types::systemone::SystemOneQuestionType::Choice,
-        instructions: "Select the most appropriate persona/system prefix ID to handle this user query according to domain, tone, and requirements.".to_string(),
-        criteria: serde_json::to_value(&criteria_map).ok(),
-        options: Some(options_vec),
-    };
-
-    let mut questions = std::collections::BTreeMap::new();
-    questions.insert("prefix_selection".to_string(), question);
-
-    let sys_req = openproxy_types::systemone::SystemOneRequest {
-        state: serde_json::Value::String(state_text),
-        model: Some(decision_model.clone()),
-        questions,
-    };
-
-    let timeout_ms = combo
-        .decision_timeout_ms
-        .unwrap_or(crate::stages::decision::DEFAULT_DECISION_TIMEOUT_MS);
-
-    match crate::stages::decision::execute_system_one_decision(
+    match crate::stages::decision::query_system_one_choice(
         ctx,
-        &decision_model,
-        &sys_req,
-        timeout_ms,
+        combo,
+        state_text,
+        "prefix_selection",
+        "Select the most appropriate persona/system prefix ID to handle this user query according to domain, tone, and requirements.".to_string(),
+        candidates,
     )
     .await
     {

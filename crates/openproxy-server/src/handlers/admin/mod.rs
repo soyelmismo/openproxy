@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod api_keys;
 pub mod auth;
+pub mod auth_limiter;
 pub mod backup;
 pub mod combo_targets;
 pub mod combos;

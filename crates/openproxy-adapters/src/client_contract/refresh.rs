@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::validation::{ContractLimits, validate_source_body_size};
-use super::{Candidate, ContractError, ContractId, EvidenceKind, hex_digest, payload_digest};
+use super::{
+    Candidate, ContractError, ContractId, EvidenceKind, SourceRef, hex_digest, payload_digest,
+};
 
 /// Cache key of one resource: the full URL, the negotiated representation and
 /// the auth scope label. The label is a scope name (`public`, `npm-public`,
@@ -444,85 +446,156 @@ where
     ///   the previous snapshot stays active and the error is reported.
     pub async fn refresh(&self) -> Result<FetchOutcome<T>, ContractError> {
         let descriptor = self.driver.source();
-        let key =
-            TransportCacheKey::new(&descriptor.url, &descriptor.accept, &descriptor.auth_scope);
-        let cached = self.cache.get(&key);
-        let request = self.build_request(&descriptor, cached.as_ref());
-        let response = self.transport.fetch(&request).await?;
-
-        match response.status {
-            304 => {
-                self.handle_not_modified(&key, &descriptor, cached, &response)
-                    .await
-            }
-            200..=299 => self.handle_ok(&key, &descriptor, cached, &response).await,
-            status => Err(status_error(&descriptor.url, status, &response)),
-        }
-    }
-
-    /// Build the request for a round, adding conditional headers when the cache
-    /// holds a replayable entry.
-    fn build_request(
-        &self,
-        descriptor: &SourceDescriptor,
-        cached: Option<&CacheEntry>,
-    ) -> FetchRequest {
-        build_conditional_request(descriptor, cached)
-    }
-
-    /// Handle a `304`.
-    async fn handle_not_modified(
-        &self,
-        key: &TransportCacheKey,
-        descriptor: &SourceDescriptor,
-        cached: Option<CacheEntry>,
-        response: &FetchResponse,
-    ) -> Result<FetchOutcome<T>, ContractError> {
-        if let Some(entry) = cached.filter(|entry| entry.body_matches_digest()) {
-            return Ok(self.serve_unchanged(entry, response));
-        }
-        // No usable previous bytes: retry once unconditionally. A `304` to an
-        // unconditional GET proves nothing about content, so refuse it.
-        let retry = self.build_request(descriptor, None);
-        let retried = self.transport.fetch(&retry).await?;
-        match retried.status {
-            200..=299 => self.handle_ok(key, descriptor, None, &retried).await,
-            304 => Err(ContractError::MissingCachedBytes {
-                url: descriptor.url.clone(),
-            }),
-            status => Err(status_error(&descriptor.url, status, &retried)),
-        }
-    }
-
-    /// Handle a `2xx` body.
-    async fn handle_ok(
-        &self,
-        key: &TransportCacheKey,
-        descriptor: &SourceDescriptor,
-        cached: Option<CacheEntry>,
-        response: &FetchResponse,
-    ) -> Result<FetchOutcome<T>, ContractError> {
-        validate_source_body_size(response.body.len(), &self.limits)?;
-        let digest = hex_digest(&response.body);
-        if let Some(entry) = cached
-            && entry.body_matches_digest()
-            && entry.digest == digest
+        match fetch_conditional(
+            self.transport.as_ref(),
+            &self.cache,
+            &self.limits,
+            &descriptor,
+        )
+        .await?
         {
-            return Ok(self.serve_unchanged(entry, response));
+            ConditionalFetch::Unchanged { .. } => Ok(FetchOutcome::Unchanged),
+            ConditionalFetch::Fresh { body, digest } => {
+                let candidate =
+                    self.driver
+                        .parse(&body, descriptor.revision.as_deref(), &digest)?;
+                Ok(FetchOutcome::Candidate(candidate))
+            }
         }
-        record_cache_entry(&self.cache, key, response, digest.clone());
-        let candidate =
-            self.driver
-                .parse(&response.body, descriptor.revision.as_deref(), &digest)?;
-        Ok(FetchOutcome::Candidate(candidate))
+    }
+}
+
+/// One acquired source unit: usable bytes (fresh or cached), its SHA-256 hex
+/// digest, optional pinned revision, and evidence kind.
+#[derive(Clone, Debug)]
+pub struct AcquiredSource {
+    /// URL the bytes were acquired from.
+    pub url: String,
+    /// Usable bytes (fresh or cached).
+    pub body: Vec<u8>,
+    /// SHA-256 hex of `body`.
+    pub digest: String,
+    /// Pinned revision of the source, if any.
+    pub revision: Option<String>,
+    /// Evidence kind the bytes represent.
+    pub evidence: EvidenceKind,
+}
+
+impl AcquiredSource {
+    /// Build a [`AcquiredSource`] from a descriptor, body, and digest.
+    #[must_use]
+    pub fn from_descriptor(descriptor: &SourceDescriptor, body: Vec<u8>, digest: String) -> Self {
+        Self {
+            url: descriptor.url.clone(),
+            body,
+            digest,
+            revision: descriptor.revision.clone(),
+            evidence: descriptor.evidence,
+        }
     }
 
-    /// Refresh the held entry's validators and answer `Unchanged`: the server
-    /// confirmed the cached bytes still stand.
-    fn serve_unchanged(&self, entry: CacheEntry, response: &FetchResponse) -> FetchOutcome<T> {
-        touch_cache_entry(&self.cache, entry, response);
-        FetchOutcome::Unchanged
+    /// Provenance entry for this unit.
+    #[must_use]
+    pub fn source_ref(&self) -> SourceRef {
+        SourceRef {
+            url: self.url.clone(),
+            revision: self.revision.clone(),
+            hash: self.digest.clone(),
+            evidence: self.evidence,
+        }
     }
+}
+
+/// Build a [`SourceDescriptor`] with no custom headers for a provider step.
+pub(crate) fn source_step(
+    url: String,
+    accept: &str,
+    auth_scope: &str,
+    evidence: EvidenceKind,
+    revision: Option<String>,
+) -> SourceDescriptor {
+    SourceDescriptor {
+        url,
+        accept: accept.to_string(),
+        auth_scope: auth_scope.to_string(),
+        headers: Vec::new(),
+        evidence,
+        revision,
+    }
+}
+
+/// Outcome of a single conditional HTTP acquisition step.
+pub(crate) enum ConditionalFetch {
+    /// The server returned `304` (with intact cached bytes) or `2xx` with bytes
+    /// identical to the cached entry.
+    Unchanged { body: Vec<u8>, digest: String },
+    /// The server returned `2xx` with new bytes, already stored in the cache.
+    Fresh { body: Vec<u8>, digest: String },
+}
+
+/// Perform one conditional HTTP acquisition over `transport` and `cache`.
+///
+/// Shared by [`ContractRefresher`] and provider release acquirers so `2xx`
+/// byte-identity, `304` cache verification, single unconditional retry, and
+/// status error mapping live in one place.
+pub(crate) async fn fetch_conditional(
+    transport: &dyn ContractTransport,
+    cache: &TransportCache,
+    limits: &ContractLimits,
+    descriptor: &SourceDescriptor,
+) -> Result<ConditionalFetch, ContractError> {
+    let key = TransportCacheKey::new(&descriptor.url, &descriptor.accept, &descriptor.auth_scope);
+    let cached = cache.get(&key);
+    let request = build_conditional_request(descriptor, cached.as_ref());
+    let response = transport.fetch(&request).await?;
+
+    match response.status {
+        200..=299 => handle_conditional_ok(cache, limits, &key, cached, &response),
+        304 => {
+            if let Some(entry) = cached.filter(CacheEntry::body_matches_digest) {
+                let body = entry.body.clone().unwrap_or_default();
+                let digest = entry.digest.clone();
+                touch_cache_entry(cache, entry, &response);
+                return Ok(ConditionalFetch::Unchanged { body, digest });
+            }
+            // No usable previous bytes: retry once unconditionally. A `304` to an
+            // unconditional GET proves nothing about content, so refuse it.
+            let retry = build_conditional_request(descriptor, None);
+            let retried = transport.fetch(&retry).await?;
+            match retried.status {
+                200..=299 => handle_conditional_ok(cache, limits, &key, None, &retried),
+                304 => Err(ContractError::MissingCachedBytes {
+                    url: descriptor.url.clone(),
+                }),
+                status => Err(status_error(&descriptor.url, status, &retried)),
+            }
+        }
+        status => Err(status_error(&descriptor.url, status, &response)),
+    }
+}
+
+fn handle_conditional_ok(
+    cache: &TransportCache,
+    limits: &ContractLimits,
+    key: &TransportCacheKey,
+    cached: Option<CacheEntry>,
+    response: &FetchResponse,
+) -> Result<ConditionalFetch, ContractError> {
+    validate_source_body_size(response.body.len(), limits)?;
+    let digest = hex_digest(&response.body);
+    if let Some(entry) =
+        cached.filter(|entry| entry.body_matches_digest() && entry.digest == digest)
+    {
+        let body = entry.body.clone().unwrap_or_default();
+        let digest = entry.digest.clone();
+        touch_cache_entry(cache, entry, response);
+        return Ok(ConditionalFetch::Unchanged { body, digest });
+    }
+    record_cache_entry(cache, key, response, digest.clone());
+    Ok(ConditionalFetch::Fresh {
+        body: response.body.clone(),
+        digest,
+    })
 }
 
 /// Build a conditional GET request for `descriptor`, attaching `If-None-Match`

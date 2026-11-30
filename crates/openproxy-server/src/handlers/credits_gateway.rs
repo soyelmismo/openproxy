@@ -76,9 +76,11 @@ async fn no_store(req: Request, next: Next) -> Response {
 }
 
 mod admission;
+mod me;
 mod plan_catalog;
 pub use admission::CheckoutAdmission;
 use admission::checkout_admission_middleware;
+use me::{me_buy_plan, me_key_id, me_plan, me_rotate_key};
 
 pub fn router(state: &AppState) -> Router<AppState> {
     Router::new()
@@ -101,7 +103,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .layer(axum::middleware::from_fn(no_store))
 }
 
-fn gateway_error(status: StatusCode, code: &str, message: &str) -> Response {
+pub(super) fn gateway_error(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
@@ -112,7 +114,7 @@ fn gateway_error(status: StatusCode, code: &str, message: &str) -> Response {
 
 /// Map a core/DB failure onto a client-safe response. The detail goes to the
 /// log; the buyer gets a stable code and no internals.
-fn core_failure(op: &'static str, e: CoreError) -> Response {
+pub(super) fn core_failure(op: &'static str, e: CoreError) -> Response {
     tracing::warn!(error = %e, op, "credits gateway failure");
     match e {
         CoreError::Validation(msg) => gateway_error(StatusCode::BAD_REQUEST, "invalid_order", &msg),
@@ -236,10 +238,10 @@ async fn plans(State(state): State<AppState>) -> Response {
 /// the Bearer token proves (`key_id`/`mint_new_key` in the body are ignored),
 /// so a caller can never bill a renewal to someone else's key through it.
 #[derive(Debug, Deserialize)]
-struct CheckoutOrderBody {
+pub(super) struct CheckoutOrderBody {
     tier_id: Option<i64>,
-    mint_new_key: Option<bool>,
-    key_id: Option<i64>,
+    pub(super) mint_new_key: Option<bool>,
+    pub(super) key_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -283,7 +285,7 @@ async fn create_checkout(
 /// Shared create path. `authorized` carries the key already authenticated by
 /// the caller (`/me/plan`); the public route passes `None` and any `key_id`
 /// in the body must then be proven with the owner's Bearer token.
-async fn create_order_impl(
+pub(super) async fn create_order_impl(
     state: AppState,
     headers: &HeaderMap,
     req: CheckoutOrderBody,
@@ -643,118 +645,4 @@ async fn ack_key(
         ),
         Err(e) => core_failure("ack_key", e),
     }
-}
-
-// ── self-service surface (Bearer = the buyer's own key) ─────────────
-
-/// Resolve the key making a `/me` call. Accepts the key's own Bearer token
-/// (the same one used for chat) with any buyer-visible scope: a buyer never
-/// needs an admin session to see their own plan or buy one. The scope list is
-/// aligned with `admin/auth.rs` so `read`/`analytics` client keys work too.
-async fn me_key_id(state: &AppState, headers: &HeaderMap) -> Result<ApiKeyId, Response> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .or_else(|| {
-            headers
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-        })
-        .filter(|t| !t.is_empty());
-    let Some(token) = token else {
-        return Err(gateway_error(
-            StatusCode::UNAUTHORIZED,
-            "missing_key",
-            "pass your API key as Authorization: Bearer <key>",
-        ));
-    };
-    match crate::middleware::auth::verify_key_credentials_any_scope(
-        state,
-        token,
-        &["chat", "manage", "analytics", "read"],
-    )
-    .await
-    {
-        Ok(key) => Ok(key.id),
-        Err(e) => {
-            tracing::warn!(error = %e, "credits /me api key verification failed");
-            Err(gateway_error(
-                StatusCode::UNAUTHORIZED,
-                "invalid_key",
-                "invalid api key",
-            ))
-        }
-    }
-}
-
-/// POST /v1/credits/me/rotate — self-service rotation of a leaked credential
-/// (Bearer = the key being rotated). Keeps the key id, so plan, balance,
-/// quotas and expiry all survive; the old plaintext stops working at once.
-/// Anyone holding the CURRENT key can rotate it — that is the point: rotate
-/// immediately on suspicion, the leaked copy dies. The new plaintext rides
-/// once in a no-store response.
-async fn me_rotate_key(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let key_id = match me_key_id(&state, &headers).await {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
-    let rotated = state
-        .db_pool()
-        .spawn_write(move |w| openproxy_core::api_keys::regenerate(w, key_id))
-        .await;
-    let (row, plaintext) = match rotated {
-        Ok(v) => v,
-        Err(e) => return core_failure("me.rotate", e),
-    };
-    // ROOT FIX (stale-credential window, audit A4-02): the api-key cache
-    // kept the OLD hash valid for up to 60 s after rotation, so a stolen
-    // key kept authenticating (and buying) right through the rotation that
-    // was supposed to kill it. Drop the cache the same second, exactly like
-    // the admin regenerate endpoint does.
-    state.invalidate_api_key_cache(None);
-    Json(json!({
-        "rotated": true,
-        "api_key_id": row.id.0,
-        "key": plaintext,
-        "prefix": row.key_prefix,
-        "warning": "The previous key stopped working at once. Store the new key now — it is shown once.",
-    }))
-    .into_response()
-}
-
-/// The key's current plan: name, leveraged credit, remaining balance and the
-/// lot's expiry. `plan` is null when the key has no tier assigned.
-async fn me_plan(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let key_id = match me_key_id(&state, &headers).await {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
-    let plan = match state
-        .db_pool()
-        .spawn_read(move |r| openproxy_core::api_key_quotas::plan_status(r, key_id))
-        .await
-    {
-        Ok(p) => p,
-        Err(e) => return core_failure("me_plan", e),
-    };
-    Json(json!({ "plan": plan })).into_response()
-}
-
-/// Buy (or renew) a plan for the calling key.
-async fn me_buy_plan(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<CheckoutOrderBody>,
-) -> Response {
-    let key_id = match me_key_id(&state, &headers).await {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
-    let mut order_req = req;
-    order_req.mint_new_key = None;
-    order_req.key_id = Some(key_id.0);
-    create_order_impl(state, &headers, order_req, Some(key_id)).await
 }

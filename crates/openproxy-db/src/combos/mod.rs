@@ -2,6 +2,7 @@
 
 pub mod crud;
 pub mod mapping;
+pub mod prefixes;
 pub mod resolve;
 pub mod settings;
 pub mod targets;

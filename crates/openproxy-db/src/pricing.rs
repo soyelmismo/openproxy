@@ -424,10 +424,6 @@ pub fn compute_cost(price: Option<Price>, prompt_tokens: u32, completion_tokens:
     compute_cost_opt(price, prompt_tokens, completion_tokens).unwrap_or(0.0)
 }
 
-pub fn lookup_price(provider: &str, model: &str) -> Option<Price> {
-    lookup(provider, model)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

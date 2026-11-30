@@ -150,6 +150,33 @@ pub fn extract_content_text(content: &Option<serde_json::Value>) -> String {
     extract_content_text_cow(content).into_owned()
 }
 
+/// Returns `true` when a multimodal content part represents media (image, audio,
+/// video, or file/document) rather than plain text.
+pub fn is_media_content_part(part: &serde_json::Value) -> bool {
+    if let Some(part_type) = part.get("type").and_then(Value::as_str)
+        && matches!(
+            part_type,
+            "image_url"
+                | "input_image"
+                | "image"
+                | "input_audio"
+                | "audio"
+                | "input_video"
+                | "video_url"
+                | "video"
+                | "file"
+                | "input_file"
+                | "document"
+        )
+    {
+        return true;
+    }
+    part.get("image_url").is_some()
+        || part.get("video_url").is_some()
+        || part.get("input_audio").is_some()
+        || part.get("file").is_some()
+}
+
 /// Extracts text from a single content part JSON value.
 pub fn extract_content_part_text(part: &serde_json::Value) -> String {
     if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
@@ -167,29 +194,7 @@ pub fn extract_content_part_text(part: &serde_json::Value) -> String {
 
     // Ignore media parts in text extraction so base64 payloads don't inflate
     // estimated text tokens by hundreds of thousands.
-    if let Some(part_type) = part.get("type").and_then(|v| v.as_str())
-        && matches!(
-            part_type,
-            "image_url"
-                | "input_image"
-                | "image"
-                | "input_audio"
-                | "audio"
-                | "input_video"
-                | "video_url"
-                | "video"
-                | "file"
-                | "input_file"
-                | "document"
-        )
-    {
-        return String::new();
-    }
-    if part.get("image_url").is_some()
-        || part.get("video_url").is_some()
-        || part.get("input_audio").is_some()
-        || part.get("file").is_some()
-    {
+    if is_media_content_part(part) {
         return String::new();
     }
 
@@ -512,265 +517,5 @@ pub const fn map_stop_reason_to_finish_reason(reason: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn test_map_stop_reason_to_finish_reason() {
-        const CONST_CHECK: &str = map_stop_reason_to_finish_reason("tool_use");
-        assert_eq!(CONST_CHECK, "tool_calls");
-
-        for reason in ["end_turn", "stop", "stop_sequence", "end", "complete", ""] {
-            assert_eq!(map_stop_reason_to_finish_reason(reason), "stop");
-        }
-        for reason in ["max_tokens", "length"] {
-            assert_eq!(map_stop_reason_to_finish_reason(reason), "length");
-        }
-        for reason in [
-            "tool_use",
-            "tool_call",
-            "tool_calls",
-            "toolUse",
-            "toolCall",
-            "toolCalls",
-        ] {
-            assert_eq!(map_stop_reason_to_finish_reason(reason), "tool_calls");
-        }
-        for reason in ["content_filter", "safety"] {
-            assert_eq!(map_stop_reason_to_finish_reason(reason), "content_filter");
-        }
-        assert_eq!(
-            map_stop_reason_to_finish_reason("unexpected_reason"),
-            "stop"
-        );
-    }
-
-    #[test]
-    fn test_extract_text_plain_string() {
-        let msg = OpenAIMessage {
-            role: "user".to_string(),
-            content: Some(json!("hello world")),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: serde_json::Map::default(),
-        };
-        assert_eq!(msg.extract_text(), "hello world");
-        assert_eq!(msg.extract_text_lossless(), Some("hello world"));
-    }
-
-    #[test]
-    fn test_extract_text_array_parts() {
-        let msg = OpenAIMessage {
-            role: "user".to_string(),
-            content: Some(json!([
-                {"type": "text", "text": "hello "},
-                {"type": "text", "text": "world"}
-            ])),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: serde_json::Map::default(),
-        };
-        assert_eq!(msg.extract_text(), "hello world");
-        assert_eq!(msg.extract_text_lossless(), None);
-    }
-
-    #[test]
-    fn test_extract_text_array_with_content_field() {
-        let msg = OpenAIMessage {
-            role: "user".to_string(),
-            content: Some(json!([
-                {"type": "text", "content": "foo "},
-                {"type": "text", "content": "bar"}
-            ])),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: serde_json::Map::default(),
-        };
-        assert_eq!(msg.extract_text(), "foo bar");
-        assert_eq!(msg.extract_text_lossless(), None);
-    }
-
-    #[test]
-    fn test_extract_text_array_plain_strings() {
-        let msg = OpenAIMessage {
-            role: "user".to_string(),
-            content: Some(json!(["hello ", "world"])),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: serde_json::Map::default(),
-        };
-        assert_eq!(msg.extract_text(), "hello world");
-        assert_eq!(msg.extract_text_lossless(), None);
-    }
-
-    #[test]
-    fn test_extract_text_array_mixed() {
-        let msg = OpenAIMessage {
-            role: "user".to_string(),
-            content: Some(json!([
-                "first ",
-                {"type": "text", "text": "second "},
-                {"type": "text", "content": "third"}
-            ])),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: serde_json::Map::default(),
-        };
-        assert_eq!(msg.extract_text(), "first second third");
-        assert_eq!(msg.extract_text_lossless(), None);
-    }
-
-    #[test]
-    fn test_extract_text_none_and_null() {
-        let msg_none = OpenAIMessage {
-            role: "assistant".to_string(),
-            content: None,
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: serde_json::Map::default(),
-        };
-        assert_eq!(msg_none.extract_text(), "");
-        assert_eq!(msg_none.extract_text_lossless(), None);
-
-        let msg_null = OpenAIMessage {
-            role: "assistant".to_string(),
-            content: Some(json!(null)),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            extra: serde_json::Map::default(),
-        };
-        assert_eq!(msg_null.extract_text(), "");
-        assert_eq!(msg_null.extract_text_lossless(), None);
-    }
-
-    #[test]
-    fn test_extract_content_part_text() {
-        assert_eq!(extract_content_part_text(&json!({"text": "abc"})), "abc");
-        assert_eq!(extract_content_part_text(&json!({"content": "xyz"})), "xyz");
-        assert_eq!(
-            extract_content_part_text(&json!({"type": "thinking", "thinking": "step1"})),
-            "step1"
-        );
-        assert_eq!(
-            extract_content_part_text(&json!({"type": "reasoning", "reasoning": "step2"})),
-            "step2"
-        );
-        assert_eq!(extract_content_part_text(&json!("str")), "str");
-        assert_eq!(extract_content_part_text(&json!(null)), "");
-        assert_eq!(extract_content_part_text(&json!(123)), "123");
-    }
-
-    #[test]
-    fn test_target_format_as_str_and_parse() {
-        for fmt in [
-            TargetFormat::Openai,
-            TargetFormat::Anthropic,
-            TargetFormat::Gemini,
-            TargetFormat::Responses,
-            TargetFormat::Atomesus,
-            TargetFormat::CommandCodeGo,
-        ] {
-            assert_eq!(TargetFormat::parse(fmt.as_str()).unwrap(), fmt);
-        }
-        assert!(TargetFormat::parse("unknown").is_err());
-    }
-
-    #[test]
-    fn test_sanitize_message_name() {
-        // Tool messages always drop name
-        assert_eq!(sanitize_message_name("tool", Some("get_weather")), None);
-        assert_eq!(sanitize_message_name("tool", Some("")), None);
-
-        // Empty / whitespace
-        assert_eq!(sanitize_message_name("user", Some("")), None);
-        assert_eq!(sanitize_message_name("user", Some("   ")), None);
-        assert_eq!(sanitize_message_name("user", None), None);
-
-        // Disallowed chars become underscores
-        assert_eq!(
-            sanitize_message_name("user", Some("John Doe")),
-            Some("John_Doe".into())
-        );
-        assert_eq!(
-            sanitize_message_name("assistant", Some("tool.call:1")),
-            Some("tool_call_1".into())
-        );
-        assert_eq!(
-            sanitize_message_name("system", Some("agent@domain/1")),
-            Some("agent_domain_1".into())
-        );
-
-        // Only invalid characters
-        assert_eq!(sanitize_message_name("user", Some("???")), None);
-
-        // Preserves valid characters and length truncation
-        assert_eq!(
-            sanitize_message_name("user", Some("valid-name_123")),
-            Some("valid-name_123".into())
-        );
-        let long = "a".repeat(100);
-        let sanitized = sanitize_message_name("user", Some(&long)).unwrap();
-        assert_eq!(sanitized.len(), 64);
-    }
-
-    #[test]
-    fn test_deserialize_and_sanitize_name() {
-        let json_empty = json!({
-            "role": "user",
-            "content": "hello",
-            "name": ""
-        });
-        let msg: OpenAIMessage = serde_json::from_value(json_empty).unwrap();
-        assert_eq!(msg.name, None);
-
-        let json_tool = json!({
-            "role": "tool",
-            "content": "result",
-            "name": "calc",
-            "tool_call_id": "call_123"
-        });
-        let mut msg_tool: OpenAIMessage = serde_json::from_value(json_tool).unwrap();
-        msg_tool.sanitize_name();
-        assert_eq!(msg_tool.name, None);
-
-        let json_spaces = json!({
-            "role": "assistant",
-            "content": "ok",
-            "name": "My Agent"
-        });
-        let mut msg_spaces: OpenAIMessage = serde_json::from_value(json_spaces).unwrap();
-        msg_spaces.sanitize_name();
-        assert_eq!(msg_spaces.name, Some("My_Agent".into()));
-    }
-}
-
-#[cfg(test)]
-mod stop_tests {
-    use super::*;
-
-    #[test]
-    fn test_openai_request_stop_string_array_null() {
-        let req_str: OpenAIRequest =
-            serde_json::from_str(r#"{"model":"gpt-4","stop":"END"}"#).unwrap();
-        assert_eq!(req_str.stop, Some(vec!["END".to_string()]));
-
-        let req_arr: OpenAIRequest =
-            serde_json::from_str(r#"{"model":"gpt-4","stop":["END","STOP"]}"#).unwrap();
-        assert_eq!(
-            req_arr.stop,
-            Some(vec!["END".to_string(), "STOP".to_string()])
-        );
-
-        let req_null: OpenAIRequest =
-            serde_json::from_str(r#"{"model":"gpt-4","stop":null}"#).unwrap();
-        assert_eq!(req_null.stop, None);
-    }
-}
+#[path = "message_tests.rs"]
+mod tests;

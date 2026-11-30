@@ -74,6 +74,23 @@ where
         ))
 }
 
+/// Shared non-chat `/v1` router wrapper: header-only API-key auth (OP-02)
+/// followed by per-key rate limiting and concurrency caps (OP-03).
+pub(crate) fn apply_key_auth_and_rate_limit(
+    state: &AppState,
+    router: axum::Router<AppState>,
+) -> axum::Router<AppState> {
+    router
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::rate_limit::rate_limit_middleware,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::auth::key_auth_middleware,
+        ))
+}
+
 /// Assembles all public API sub-routers into the unified public API router under `/v1`.
 pub fn public_api_routes(state: &AppState) -> axum::Router<AppState> {
     let v1_routes = axum::Router::new()

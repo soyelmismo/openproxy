@@ -2,7 +2,6 @@
 
 use super::models::{SHARED_PROXY_CLIENT, ScrapedProxy};
 use openproxy_adapters::upstream::{TimeoutProfile, UpstreamRequest};
-use std::sync::Arc;
 
 #[derive(serde::Deserialize)]
 struct ProxiflyGeo {
@@ -20,7 +19,7 @@ struct ProxiflyItem {
 pub(super) const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_PROXIES_PER_SOURCE: usize = 20_000;
 
-pub(super) async fn read_bounded_body(
+async fn read_bounded_body(
     mut res: openproxy_adapters::upstream::UpstreamResponse,
     max_bytes: usize,
     label: &str,
@@ -42,26 +41,39 @@ pub(super) async fn read_bounded_body(
     Ok(bytes)
 }
 
-pub(crate) async fn fetch_upstream_json<T: serde::de::DeserializeOwned>(
+pub(super) async fn fetch_bounded_bytes(
     url: &str,
-    name: &str,
-) -> crate::error::Result<T> {
-    let client = &*SHARED_PROXY_CLIENT;
-    let req = UpstreamRequest::get(url);
-    let cancel = openproxy_adapters::upstream::CancellationToken::new();
-    let res = client
-        .call(req, TimeoutProfile::ModelDiscovery, cancel)
+    label: &str,
+    extra_headers: &[(http::header::HeaderName, http::HeaderValue)],
+) -> crate::error::Result<Vec<u8>> {
+    let mut req = UpstreamRequest::get(url);
+    for (name, value) in extra_headers {
+        req.headers.insert(name.clone(), value.clone());
+    }
+    let res = SHARED_PROXY_CLIENT
+        .call(
+            req,
+            TimeoutProfile::ModelDiscovery,
+            openproxy_adapters::upstream::CancellationToken::new(),
+        )
         .await
-        .map_err(|e| crate::error::CoreError::Internal(format!("{name} HTTP error: {e:?}")))?;
+        .map_err(|e| crate::error::CoreError::Internal(format!("{label} HTTP error: {e}")))?;
 
     if res.status != 200 {
         return Err(crate::error::CoreError::Internal(format!(
-            "{name} HTTP status: {}",
+            "{label} HTTP status: {}",
             res.status
         )));
     }
 
-    let body_bytes = read_bounded_body(res, MAX_FEED_BYTES, name).await?;
+    read_bounded_body(res, MAX_FEED_BYTES, label).await
+}
+
+pub(crate) async fn fetch_upstream_json<T: serde::de::DeserializeOwned>(
+    url: &str,
+    name: &str,
+) -> crate::error::Result<T> {
+    let body_bytes = fetch_bounded_bytes(url, name, &[]).await?;
     serde_json::from_slice(&body_bytes)
         .map_err(|e| crate::error::CoreError::Internal(format!("{name} JSON error: {e}")))
 }
@@ -103,28 +115,8 @@ pub fn parse_plain_proxy_lines(text: &str, src_name: &str, proto: &str) -> Vec<S
         .collect()
 }
 
-async fn fetch_github_proxy_file(
-    client: &Arc<openproxy_adapters::upstream::UpstreamClient>,
-    src_name: &str,
-    proto: &str,
-    url: &str,
-) -> Vec<ScrapedProxy> {
-    let req = openproxy_adapters::upstream::UpstreamRequest::get(url);
-    let cancel = openproxy_adapters::upstream::CancellationToken::new();
-    let Ok(res) = client
-        .call(
-            req,
-            openproxy_adapters::upstream::TimeoutProfile::ModelDiscovery,
-            cancel,
-        )
-        .await
-    else {
-        return Vec::new();
-    };
-    if res.status != 200 {
-        return Vec::new();
-    }
-    let Ok(body_bytes) = read_bounded_body(res, MAX_FEED_BYTES, src_name).await else {
+async fn fetch_github_proxy_file(src_name: &str, proto: &str, url: &str) -> Vec<ScrapedProxy> {
+    let Ok(body_bytes) = fetch_bounded_bytes(url, src_name, &[]).await else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&body_bytes);
@@ -134,7 +126,6 @@ async fn fetch_github_proxy_file(
 }
 
 pub async fn sync_github_lists(base_url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
-    let client = &*SHARED_PROXY_CLIENT;
     let mut list = Vec::new();
     let sources: &[(&str, &str, &[&str])] = &[
         (
@@ -183,7 +174,7 @@ pub async fn sync_github_lists(base_url: &str) -> crate::error::Result<Vec<Scrap
             if remaining == 0 {
                 break;
             }
-            let mut proxies = fetch_github_proxy_file(client, src_name, proto, &url).await;
+            let mut proxies = fetch_github_proxy_file(src_name, proto, &url).await;
             proxies.truncate(remaining);
             list.append(&mut proxies);
         }
@@ -271,21 +262,7 @@ pub(super) async fn sync_public_proxy_text(
     use openproxy_types::proxy_endpoint::canonical_scheme;
     use std::net::IpAddr;
 
-    let res = SHARED_PROXY_CLIENT
-        .call(
-            UpstreamRequest::get(url),
-            TimeoutProfile::ModelDiscovery,
-            openproxy_adapters::upstream::CancellationToken::new(),
-        )
-        .await
-        .map_err(|e| CoreError::Internal(format!("{source} HTTP error: {e}")))?;
-    if res.status != 200 {
-        return Err(CoreError::Internal(format!(
-            "{source} HTTP status: {}",
-            res.status
-        )));
-    }
-    let bytes = read_bounded_body(res, MAX_FEED_BYTES, source).await?;
+    let bytes = fetch_bounded_bytes(url, source, &[]).await?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| CoreError::Internal(format!("{source} UTF-8 error: {e}")))?;
     let proxies: Vec<_> = text
@@ -341,30 +318,17 @@ struct GeonodeResponse {
 }
 
 pub async fn sync_geonode(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
-    let client = &*SHARED_PROXY_CLIENT;
-    let mut req = UpstreamRequest::get(url);
-    req.headers.insert(
-        http::header::ACCEPT,
-        http::HeaderValue::from_static("application/json"),
-    );
-    req.headers.insert(
-        http::header::USER_AGENT,
-        http::HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64)"),
-    );
-    let cancel = openproxy_adapters::upstream::CancellationToken::new();
-    let res = client
-        .call(req, TimeoutProfile::ModelDiscovery, cancel)
-        .await
-        .map_err(|e| crate::error::CoreError::Internal(format!("Geonode HTTP error: {e:?}")))?;
-
-    if res.status != 200 {
-        return Err(crate::error::CoreError::Internal(format!(
-            "Geonode HTTP status: {}",
-            res.status
-        )));
-    }
-
-    let body_bytes = read_bounded_body(res, MAX_FEED_BYTES, "Geonode").await?;
+    let headers = [
+        (
+            http::header::ACCEPT,
+            http::HeaderValue::from_static("application/json"),
+        ),
+        (
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64)"),
+        ),
+    ];
+    let body_bytes = fetch_bounded_bytes(url, "Geonode", &headers).await?;
     let body: GeonodeResponse = serde_json::from_slice(&body_bytes)
         .map_err(|e| crate::error::CoreError::Internal(format!("Geonode JSON error: {e}")))?;
 

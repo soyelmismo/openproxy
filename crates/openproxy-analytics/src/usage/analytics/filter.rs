@@ -339,13 +339,54 @@ pub(crate) fn as_u64(v: i64, field: &'static str) -> rusqlite::Result<u64> {
 }
 
 #[derive(Debug)]
-struct SimpleErr(String);
+pub(crate) struct SimpleErr(pub(crate) String);
 impl std::fmt::Display for SimpleErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 impl std::error::Error for SimpleErr {}
+
+pub(crate) struct UsageFlagBits {
+    pub(crate) race_lost: bool,
+    pub(crate) is_streaming: bool,
+    pub(crate) stream_complete: bool,
+    pub(crate) client_response: bool,
+    pub(crate) prompt_tokens_estimated: bool,
+    pub(crate) completion_tokens_estimated: bool,
+    pub(crate) is_proxy_rotated: bool,
+}
+
+pub(crate) fn pack_usage_flags(bits: &UsageFlagBits) -> u8 {
+    use openproxy_types::usage::{
+        USAGE_FLAG_CLIENT_RESPONSE, USAGE_FLAG_COMPLETION_ESTIMATED, USAGE_FLAG_IS_STREAMING,
+        USAGE_FLAG_PROMPT_ESTIMATED, USAGE_FLAG_PROXY_ROTATED, USAGE_FLAG_RACE_LOST,
+        USAGE_FLAG_STREAM_COMPLETE,
+    };
+    let mut flags = 0u8;
+    if bits.race_lost {
+        flags |= USAGE_FLAG_RACE_LOST;
+    }
+    if bits.is_streaming {
+        flags |= USAGE_FLAG_IS_STREAMING;
+    }
+    if bits.stream_complete {
+        flags |= USAGE_FLAG_STREAM_COMPLETE;
+    }
+    if bits.client_response {
+        flags |= USAGE_FLAG_CLIENT_RESPONSE;
+    }
+    if bits.prompt_tokens_estimated {
+        flags |= USAGE_FLAG_PROMPT_ESTIMATED;
+    }
+    if bits.completion_tokens_estimated {
+        flags |= USAGE_FLAG_COMPLETION_ESTIMATED;
+    }
+    if bits.is_proxy_rotated {
+        flags |= USAGE_FLAG_PROXY_ROTATED;
+    }
+    flags
+}
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,8 @@
 import { paintSeams as renderWorkspaceSeams } from "./workspace-seams.js";
+import {
+  WS_PAD, WS_GAP, gridMetrics, minSpans, planUsable, cellFromPoint,
+  tileAtPoint, seamBetween, seamPlan, showGhost, hideGhost, swapTargetAt,
+} from "./workspace-geometry.js";
 // Native tiling host. Views share the document, with explicit targets and teardown.
 import { html, svg, render, type TemplateResult } from "lit-html";
 import { repeat } from "lit-html/directives/repeat.js";
@@ -17,7 +21,7 @@ import {
   WORKSPACE_KEY, VIEWS, GRID, MAX_PANELS, activeTile, closeTile,
   openSplit, restoreWorkspace, routeMeta, safeRoute, clampRect, overlaps, planDrop, swapTiles, assignTileRoute, placeTile, setTileRect, spawnTile,
   applyPreset, PRESETS,
-  type DropPlan, type Rect, type Tile, type WorkspaceState,
+  type Rect, type Tile, type WorkspaceState,
 } from "../state/workspace.js";
 
 let workspace: WorkspaceState | null = null;
@@ -111,145 +115,6 @@ function viewLabel(route: string, fallback: string): string {
 
 
 
-/* Keep in sync with workspace.css: the grid's padding and its 6x6 gap. */
-const WS_PAD = 6;
-const WS_GAP = 8;
-let ghostEl: HTMLElement | null = null;
-function gridMetrics(): { colW: number; rowH: number } | null {
-  const grid = document.querySelector<HTMLElement>(".workspace-grid");
-  if (!grid || grid.clientWidth <= 0 || grid.clientHeight <= 0) return null;
-  return {
-    colW: (grid.clientWidth - WS_PAD * 2 - WS_GAP * (GRID.cols - 1)) / GRID.cols,
-    rowH: (grid.clientHeight - WS_PAD * 2 - WS_GAP * (GRID.rows - 1)) / GRID.rows,
-  };
-}
-/** Tile floors in real pixels: a panel below either floor is unusable, so
- *  ghosts and commits snap up to the smallest span that clears both floors. */
-const MIN_TILE_W = 220;
-const MIN_TILE_H = 120;
-function minSpans(): { w: number; h: number } {
-  const m = gridMetrics();
-  if (!m) return { w: 2, h: 2 };
-  return {
-    w: Math.min(GRID.cols, Math.max(1, Math.ceil((MIN_TILE_W + WS_GAP) / (m.colW + WS_GAP)))),
-    h: Math.min(GRID.rows, Math.max(1, Math.ceil((MIN_TILE_H + WS_GAP) / (m.rowH + WS_GAP)))),
-  };
-}
-/** A plan is only show-able when every panel it leaves on canvas clears the
- *  real pixel floors: the dropped tile itself and every carved neighbour. A
- *  1-column remnant on a small canvas is unusable, so it reads as "does not
- *  fit" instead of forcing a squeeze. */
-function planUsable(plan: DropPlan | null, min: { w: number; h: number }, withRect = false): plan is DropPlan {
-  if (!plan) return false;
-  if (withRect && (plan.rect.w < min.w || plan.rect.h < min.h)) return false;
-  for (const r of plan.carves.values()) {
-    if (r.w < min.w || r.h < min.h) return false;
-  }
-  return true;
-}
-function cellFromPoint(x: number, y: number): { cx: number; cy: number } | null {
-  const grid = document.querySelector<HTMLElement>(".workspace-grid");
-  const m = gridMetrics();
-  if (!grid || !m) return null;
-  const box = grid.getBoundingClientRect();
-  if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
-  const cx = Math.floor((x - box.left - WS_PAD) / (m.colW + WS_GAP));
-  const cy = Math.floor((y - box.top - WS_PAD) / (m.rowH + WS_GAP));
-  return { cx: Math.min(GRID.cols - 1, Math.max(0, cx)), cy: Math.min(GRID.rows - 1, Math.max(0, cy)) };
-}
-function tileAtPoint(x: number, y: number): Tile | null {
-  if (!workspace) return null;
-  const id = document.elementFromPoint(x, y)?.closest<HTMLElement>(".workspace-tile")?.dataset["panel"];
-  return id ? workspace.tiles.find(tile => tile.id === id) ?? null : null;
-}
-/** Is the pointer on the seam between two panels? The seam is the gap band at
- *  a cell boundary: dropping a view there means "insert between these two",
- *  not "load into this one". Returns the pair when both sides hold a tile. */
-function seamBetween(x: number, y: number): { a: Tile; b: Tile } | null {
-  if (!workspace) return null;
-  const cell = cellFromPoint(x, y);
-  const grid = document.querySelector<HTMLElement>(".workspace-grid");
-  const m = gridMetrics();
-  if (!cell || !grid || !m) return null;
-  const box = grid.getBoundingClientRect();
-  const left = box.left + WS_PAD + cell.cx * (m.colW + WS_GAP);
-  const top = box.top + WS_PAD + cell.cy * (m.rowH + WS_GAP);
-  const at = (cx: number, cy: number): Tile | null => {
-    if (cx < 0 || cy < 0 || cx >= GRID.cols || cy >= GRID.rows) return null;
-    return workspace!.tiles.find(t =>
-      t.rect.x <= cx && cx < t.rect.x + t.rect.w && t.rect.y <= cy && cy < t.rect.y + t.rect.h) ?? null;
-  };
-  const pairs: [Tile | null, Tile | null][] = [];
-  if (x - left <= 10) pairs.push([at(cell.cx - 1, cell.cy), at(cell.cx, cell.cy)]);
-  if (left + m.colW - x <= 10) pairs.push([at(cell.cx, cell.cy), at(cell.cx + 1, cell.cy)]);
-  if (y - top <= 10) pairs.push([at(cell.cx, cell.cy - 1), at(cell.cx, cell.cy)]);
-  if (top + m.rowH - y <= 10) pairs.push([at(cell.cx, cell.cy), at(cell.cx, cell.cy + 1)]);
-  for (const [a, b] of pairs) if (a && b && a.id !== b.id) return { a, b };
-  return null;
-}
-/** Candidate placements across a seam. A drop that straddles a seam can be
- *  slid along it: on an asymmetric pair only the wide neighbour can give, so
- *  the winning rect is the one whose plan carves a single side and keeps the
- *  most area. Returns null when no slide clears the pixel floors. */
-function seamPlan(seam: { a: Tile; b: Tile }, size: { w: number; h: number }, cell: { cx: number; cy: number }, draggedId = "spawn-probe"): Rect | null {
-  if (!workspace) return null;
-  const min = minSpans();
-  const vertical = seam.a.rect.x !== seam.b.rect.x;
-  const bx = vertical ? Math.max(seam.a.rect.x, seam.b.rect.x) : 0;
-  const by = vertical ? 0 : Math.max(seam.a.rect.y, seam.b.rect.y);
-  const seen = new Set<string>();
-  let best: { rect: Rect; score: number } | null = null;
-  for (let i = 0; i <= size.w + size.h; i++) {
-    const start = vertical ? bx - i : by - i;
-    const rect = clampRect(vertical
-      ? { x: start, y: cell.cy - Math.floor((size.h - 1) / 2), w: size.w, h: size.h }
-      : { x: cell.cx - Math.floor((size.w - 1) / 2), y: start, w: size.w, h: size.h });
-    const key = `${rect.x},${rect.y},${rect.w},${rect.h}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    // noMoves: the commit carves in place, so the preview must score the same
-    // carve-only plans — otherwise a wider canvas can elect a relocation the
-    // drop will never take. withRect: the committed tile must clear the px
-    // floors too — a seam strip narrower than the floor is never usable.
-    const plan = planDrop(workspace.tiles, draggedId, rect, { noMoves: true });
-    if (!planUsable(plan, min, true)) continue;
-    // Fair donation: the seam insert reads as "split here" when the two sides
-    // keep balanced remainders; a lopsided pair slides so only the roomy side
-    // gives. Then the largest surviving panel; then closest to the pointer.
-    const ra = plan.carves.get(seam.a.id) ?? seam.a.rect;
-    const rb = plan.carves.get(seam.b.id) ?? seam.b.rect;
-    const asym = Math.abs(ra.w * ra.h - rb.w * rb.h);
-    const kept = Math.min(...[...plan.carves.values()].map(r => r.w * r.h), 999);
-    const dist = vertical ? Math.abs(rect.x - cell.cx) : Math.abs(rect.y - cell.cy);
-    const score = -asym * 100 + kept * 10 - dist;
-    if (!best || score > best.score) best = { rect: plan.rect, score };
-  }
-  return best?.rect ?? null;
-}
-/** The live drop preview: a translucent rect gliding across the canvas, so the
- *  landing spot is animated before anything commits. */
-function showGhost(rect: Rect, mode: "move" | "swap" | "load" | "free" | "full"): void {
-  const grid = document.querySelector<HTMLElement>(".workspace-grid");
-  if (!grid) return;
-  if (!ghostEl || !ghostEl.isConnected || ghostEl.parentElement !== grid) {
-    ghostEl?.remove();
-    ghostEl = document.createElement("div");
-    ghostEl.className = "workspace-drop-ghost";
-    ghostEl.setAttribute("aria-hidden", "true");
-    ghostEl.style.transition = "none";
-    grid.appendChild(ghostEl);
-    requestAnimationFrame(() => { if (ghostEl) ghostEl.style.transition = ""; });
-  }
-  const m = gridMetrics();
-  if (!m) return;
-  ghostEl.classList.remove("mode-move", "mode-swap", "mode-load", "mode-free", "mode-full");
-  ghostEl.classList.add(`mode-${mode}`);
-  ghostEl.style.left = `${Math.round(WS_PAD + rect.x * (m.colW + WS_GAP))}px`;
-  ghostEl.style.top = `${Math.round(WS_PAD + rect.y * (m.rowH + WS_GAP))}px`;
-  ghostEl.style.width = `${Math.round(rect.w * m.colW + (rect.w - 1) * WS_GAP)}px`;
-  ghostEl.style.height = `${Math.round(rect.h * m.rowH + (rect.h - 1) * WS_GAP)}px`;
-}
-function hideGhost(): void { ghostEl?.remove(); ghostEl = null; }
 /** FLIP: commit a state change, repaint, then animate every tile that moved
  *  from its old box to the new one. Cheap — two reads, one layout pass. */
 function flip(mutate: () => void): void {
@@ -278,27 +143,12 @@ function flip(mutate: () => void): void {
 /** Ghost + drop semantics while a panel header is dragged. The ghost keeps the
  *  dragged tile's size, centers on the hovered cell; one tile underneath swaps,
  *  empty space relocates. */
-/** The tile whose CENTRAL region contains the pointer, for direct rect swap.
- *  Dropping on the middle half of a neighbour means "take its place": the swap
- *  fires regardless of how many further tiles the dragged rect would brush. */
-function swapTargetAt(x: number, y: number, draggedId: string): Tile | null {
-  if (!workspace) return null;
-  const el = document.elementFromPoint(x, y)?.closest<HTMLElement>(".workspace-tile[data-panel]");
-  const id = el?.dataset["panel"];
-  if (!id || id === draggedId) return null;
-  const tile = workspace.tiles.find(t => t.id === id);
-  if (!tile || !el) return null;
-  const b = el.getBoundingClientRect();
-  if (b.width <= 0 || b.height <= 0) return null;
-  const rx = (x - b.left) / b.width, ry = (y - b.top) / b.height;
-  return rx >= 0.25 && rx <= 0.75 && ry >= 0.25 && ry <= 0.75 ? tile : null;
-}
 function tileDragHooks(dragged: Tile): DragHooks {
   const pending = (x: number, y: number): { rect: Rect; swapWith: Tile | null; fits: boolean } | null => {
     const cell = cellFromPoint(x, y);
     if (!cell || !workspace) return null;
     const min = minSpans();
-    const centerSwap = swapTargetAt(x, y, dragged.id);
+    const centerSwap = swapTargetAt(workspace, x, y, dragged.id);
     if (centerSwap) return { rect: centerSwap.rect, swapWith: centerSwap, fits: true };
     const size = { w: Math.max(dragged.rect.w, min.w), h: Math.max(dragged.rect.h, min.h) };
     const rect = clampRect({
@@ -313,8 +163,8 @@ function tileDragHooks(dragged: Tile): DragHooks {
       if (planUsable(plan, minSpans())) return { rect: plan!.rect, swapWith: null, fits: true };
       // Asymmetric neighbours: slide the panel along the seam so only the side
       // with room gives up space.
-      const seam = seamBetween(x, y);
-      const slid = seam ? seamPlan(seam, size, cell, dragged.id) : null;
+      const seam = seamBetween(workspace, x, y);
+      const slid = seam ? seamPlan(workspace, seam, size, cell, dragged.id) : null;
       if (slid) return { rect: slid, swapWith: null, fits: true };
       return { rect, swapWith: null, fits: false };
     }
@@ -343,10 +193,10 @@ function tileDragHooks(dragged: Tile): DragHooks {
  *  under the pointer, or spawn a new panel on empty canvas if there is room. */
 function viewDragHooks(route: string): DragHooks {
   const pending = (x: number, y: number): { rect: Rect; mode: "load" | "free" | "full"; target: Tile | null; carve?: boolean; heroTo?: { id: string; rect: Rect } } | null => {
-    const target = tileAtPoint(x, y);
+    const target = tileAtPoint(workspace, x, y);
     if (!workspace) return null;
     const cell = cellFromPoint(x, y);
-    const seam = seamBetween(x, y);
+    const seam = seamBetween(workspace, x, y);
     const min = minSpans();
     // Maximized hero: it VISUALLY covers the whole canvas, so the split runs
     // on the full grid regardless of the hero's stored rect — the drop takes
@@ -398,7 +248,7 @@ function viewDragHooks(route: string): DragHooks {
       // side give, symmetric ones split the band evenly. The insert is at
       // least two columns wide — one column reads as a sliver, not as
       // "insert between" — and grows when the px floors demand it.
-      const rect = seamPlan(seam, { w: Math.max(min.w, 2), h: min.h }, cell);
+      const rect = seamPlan(workspace, seam, { w: Math.max(min.w, 2), h: min.h }, cell);
       if (rect) return { rect, mode: "free", target: null, carve: true };
       return target ? { rect: target.rect, mode: "load", target } : { rect: clampRect({ x: cell.cx - 1, y: cell.cy - 1, w: 3, h: 3 }), mode: "full", target: null };
     }

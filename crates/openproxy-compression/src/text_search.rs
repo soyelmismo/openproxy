@@ -1,3 +1,58 @@
+use std::borrow::Cow;
+
+thread_local! {
+    static ANSI_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn skip_csi_sequence(bytes: &[u8], mut i: usize) -> usize {
+    i += 2;
+    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+        i += 1;
+    }
+    if i < bytes.len() {
+        i += 1;
+    }
+    i
+}
+
+/// Strip ANSI CSI escape sequences from `text`.
+///
+/// CSI grammar: ESC `[` [param bytes 0x30-0x3F] [intermediate bytes 0x20-0x2F]
+/// [final byte 0x40-0x7E], covering SGR color codes, cursor movement and erase.
+/// Uses `memchr` to locate ESC (0x1B) and returns `Cow::Borrowed` when absent.
+pub(crate) fn strip_ansi_csi(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let Some(first_esc) = memchr::memchr(0x1B, bytes) else {
+        return Cow::Borrowed(text);
+    };
+
+    ANSI_BUF.with_borrow_mut(|out| {
+        out.clear();
+        out.reserve(bytes.len());
+        if first_esc > 0 {
+            out.extend_from_slice(&bytes[..first_esc]);
+        }
+        let mut i = first_esc;
+        while i < bytes.len() {
+            let Some(rel) = memchr::memchr(0x1B, &bytes[i..]) else {
+                out.extend_from_slice(&bytes[i..]);
+                break;
+            };
+            if rel > 0 {
+                out.extend_from_slice(&bytes[i..i + rel]);
+                i += rel;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i = skip_csi_sequence(bytes, i);
+            } else {
+                i += 1;
+            }
+        }
+        let s = std::str::from_utf8(out).unwrap_or_default();
+        Cow::Owned(s.to_string())
+    })
+}
+
 pub(crate) fn contains_case_insensitive_ascii(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;

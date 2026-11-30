@@ -1,3 +1,4 @@
+import { escapeHtml } from "./escape.js";
 // lib/markdown.ts — Markdown + LaTeX renderer, pure and UI-dependency-free.
 //
 // Self-contained pipeline: escape HTML, extract fenced code blocks and inline math placeholders,
@@ -126,14 +127,6 @@ const LATEX_SYMBOL_PAIRS: [string, string][] = [
   ['\\star', '⋆'],
 ];
 
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 /** URL schemes a Markdown link may point to. Anything else (`javascript:`, `data:`,
  *  `vbscript:`, `file:`, …) renders as plain text instead of an anchor. */

@@ -1,5 +1,7 @@
 use openproxy_types::combos::ComboTarget;
-use openproxy_types::ids::{AccountId, ComboId, ComboTargetId, ModelRowId, ProviderId};
+use openproxy_types::ids::{AccountId, ModelRowId, ProviderId};
+#[cfg(test)]
+use openproxy_types::ids::{ComboId, ComboTargetId};
 use openproxy_types::providers::RateLimitScope;
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -382,6 +384,7 @@ impl PredictiveRateLimiter {
         hasher.finish()
     }
 
+    #[cfg(test)]
     pub fn compute_key(combo_id: ComboId, target_id: ComboTargetId) -> u64 {
         let mut hasher = DefaultHasher::new();
         combo_id.0.hash(&mut hasher);
@@ -408,6 +411,7 @@ impl PredictiveRateLimiter {
     }
 
     /// Evalúa la disponibilidad predictiva del target sin modificar contadores (compatibilidad).
+    #[cfg(test)]
     pub fn evaluate_target(
         &self,
         combo_id: ComboId,
@@ -430,6 +434,7 @@ impl PredictiveRateLimiter {
     }
 
     /// Intenta adquirir el permiso para el target (compatibilidad).
+    #[cfg(test)]
     pub fn acquire_target(&self, combo_id: ComboId, target_id: ComboTargetId, now_ms: u64) -> bool {
         let key = Self::compute_key(combo_id, target_id);
         self.acquire_key(key, now_ms)
@@ -453,6 +458,7 @@ impl PredictiveRateLimiter {
     }
 
     /// Determina si un reintento local en el target está justificado (compatibilidad).
+    #[cfg(test)]
     pub fn should_retry(
         &self,
         combo_id: ComboId,
@@ -475,6 +481,7 @@ impl PredictiveRateLimiter {
     }
 
     /// Decrementa peticiones en vuelo (compatibilidad).
+    #[cfg(test)]
     pub fn release_in_flight(&self, combo_id: ComboId, target_id: ComboTargetId) {
         let key = Self::compute_key(combo_id, target_id);
         self.release_in_flight_key(key);
@@ -496,6 +503,7 @@ impl PredictiveRateLimiter {
     }
 
     /// Reporta éxito HTTP 200 OK (compatibilidad).
+    #[cfg(test)]
     pub fn report_success(
         &self,
         combo_id: ComboId,
@@ -531,6 +539,7 @@ impl PredictiveRateLimiter {
     }
 
     /// Reporta HTTP 429 Too Many Requests (compatibilidad).
+    #[cfg(test)]
     pub fn report_rate_limited(
         &self,
         combo_id: ComboId,
@@ -548,6 +557,7 @@ impl PredictiveRateLimiter {
     }
 
     /// Reporta error upstream genérico (compatibilidad).
+    #[cfg(test)]
     pub fn report_upstream_error(&self, combo_id: ComboId, target_id: ComboTargetId, now_ms: u64) {
         self.report_upstream_error_with_fingerprint(combo_id, target_id, 0, now_ms);
     }
@@ -567,6 +577,7 @@ impl PredictiveRateLimiter {
     }
 
     /// Reporta error upstream con fingerprint para detección de patrones repetitivos (compatibilidad).
+    #[cfg(test)]
     pub fn report_upstream_error_with_fingerprint(
         &self,
         combo_id: ComboId,

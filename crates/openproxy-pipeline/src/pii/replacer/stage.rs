@@ -8,6 +8,25 @@ const MAX_BUFFERED_JSON_BYTES: usize = 262_144;
 const MAX_TRACKED_CHOICES: usize = 64;
 const MAX_TRACKED_TOOLS: usize = 256;
 
+#[derive(Clone, Copy)]
+enum ChoiceField {
+    Content,
+    Reasoning,
+    Text,
+}
+
+fn choice_replacer<'a>(
+    map: &'a mut HashMap<usize, StreamingWindowReplacer>,
+    template: &StreamingWindowReplacer,
+    fallback: &'a mut StreamingWindowReplacer,
+    choice_idx: usize,
+) -> &'a mut StreamingWindowReplacer {
+    if !map.contains_key(&choice_idx) && map.len() >= MAX_TRACKED_CHOICES {
+        return fallback;
+    }
+    map.entry(choice_idx).or_insert_with(|| template.clone())
+}
+
 /// Restores placeholders in SSE payloads with per-choice and per-tool isolation.
 pub struct PiiRestorationStage {
     content_template: StreamingWindowReplacer,
@@ -53,37 +72,50 @@ impl PiiRestorationStage {
         }
     }
 
-    fn content_replacer(&mut self, choice_idx: usize) -> &mut StreamingWindowReplacer {
-        if !self.content_replacers.contains_key(&choice_idx)
-            && self.content_replacers.len() >= MAX_TRACKED_CHOICES
-        {
-            return &mut self.raw_replacer;
-        }
-        self.content_replacers
-            .entry(choice_idx)
-            .or_insert_with(|| self.content_template.clone())
-    }
-
-    fn reasoning_replacer(&mut self, choice_idx: usize) -> &mut StreamingWindowReplacer {
-        if !self.reasoning_replacers.contains_key(&choice_idx)
-            && self.reasoning_replacers.len() >= MAX_TRACKED_CHOICES
-        {
-            return &mut self.raw_replacer;
-        }
-        self.reasoning_replacers
-            .entry(choice_idx)
-            .or_insert_with(|| self.content_template.clone())
-    }
-
     fn text_replacer(&mut self, choice_idx: usize) -> &mut StreamingWindowReplacer {
-        if !self.text_replacers.contains_key(&choice_idx)
-            && self.text_replacers.len() >= MAX_TRACKED_CHOICES
-        {
-            return &mut self.raw_replacer;
+        choice_replacer(
+            &mut self.text_replacers,
+            &self.content_template,
+            &mut self.raw_replacer,
+            choice_idx,
+        )
+    }
+
+    fn restore_delta_text_field(
+        &mut self,
+        delta: &mut serde_json::Map<String, serde_json::Value>,
+        choice_idx: usize,
+        has_finish_reason: bool,
+        field: ChoiceField,
+    ) -> bool {
+        let (key, map) = match field {
+            ChoiceField::Content => ("content", &mut self.content_replacers),
+            ChoiceField::Reasoning => ("reasoning_content", &mut self.reasoning_replacers),
+            ChoiceField::Text => ("text", &mut self.text_replacers),
+        };
+        if let Some(text) = delta.get(key).and_then(|v| v.as_str()) {
+            let replacer = choice_replacer(
+                map,
+                &self.content_template,
+                &mut self.raw_replacer,
+                choice_idx,
+            );
+            let mut restored = replacer.process(text);
+            if has_finish_reason {
+                restored.push_str(&replacer.flush());
+            }
+            delta.insert(key.to_string(), serde_json::Value::String(restored));
+            true
+        } else if has_finish_reason && let Some(r) = map.get_mut(&choice_idx) {
+            let flushed = r.flush();
+            if !flushed.is_empty() {
+                delta.insert(key.to_string(), serde_json::Value::String(flushed));
+                return true;
+            }
+            false
+        } else {
+            false
         }
-        self.text_replacers
-            .entry(choice_idx)
-            .or_insert_with(|| self.content_template.clone())
     }
 
     fn tool_replacer(
@@ -322,58 +354,19 @@ impl StreamingChunkStage for PiiRestorationStage {
 
                         if let Some(delta) = choice.get_mut("delta").and_then(|d| d.as_object_mut())
                         {
-                            // 1. content
-                            if let Some(content) = delta.get_mut("content").and_then(|c| c.as_str())
-                            {
-                                let mut restored =
-                                    self.content_replacer(choice_idx).process(content);
-                                if has_finish_reason {
-                                    restored.push_str(&self.content_replacer(choice_idx).flush());
-                                }
-                                delta.insert(
-                                    "content".to_string(),
-                                    serde_json::Value::String(restored),
-                                );
-                                changed = true;
-                            } else if has_finish_reason
-                                && let Some(r) = self.content_replacers.get_mut(&choice_idx)
-                            {
-                                let flushed = r.flush();
-                                if !flushed.is_empty() {
-                                    delta.insert(
-                                        "content".to_string(),
-                                        serde_json::Value::String(flushed),
-                                    );
-                                    changed = true;
-                                }
-                            }
-
-                            // 2. reasoning_content
-                            if let Some(reasoning) =
-                                delta.get_mut("reasoning_content").and_then(|c| c.as_str())
-                            {
-                                let mut restored =
-                                    self.reasoning_replacer(choice_idx).process(reasoning);
-                                if has_finish_reason {
-                                    restored.push_str(&self.reasoning_replacer(choice_idx).flush());
-                                }
-                                delta.insert(
-                                    "reasoning_content".to_string(),
-                                    serde_json::Value::String(restored),
-                                );
-                                changed = true;
-                            } else if has_finish_reason
-                                && let Some(r) = self.reasoning_replacers.get_mut(&choice_idx)
-                            {
-                                let flushed = r.flush();
-                                if !flushed.is_empty() {
-                                    delta.insert(
-                                        "reasoning_content".to_string(),
-                                        serde_json::Value::String(flushed),
-                                    );
-                                    changed = true;
-                                }
-                            }
+                            // 1. content & 2. reasoning_content
+                            changed |= self.restore_delta_text_field(
+                                delta,
+                                choice_idx,
+                                has_finish_reason,
+                                ChoiceField::Content,
+                            );
+                            changed |= self.restore_delta_text_field(
+                                delta,
+                                choice_idx,
+                                has_finish_reason,
+                                ChoiceField::Reasoning,
+                            );
 
                             // 3. tool_calls
                             if let Some(tool_calls) =
@@ -436,28 +429,12 @@ impl StreamingChunkStage for PiiRestorationStage {
                             }
 
                             // 4. text
-                            if let Some(text) = delta.get_mut("text").and_then(|c| c.as_str()) {
-                                let mut restored = self.text_replacer(choice_idx).process(text);
-                                if has_finish_reason {
-                                    restored.push_str(&self.text_replacer(choice_idx).flush());
-                                }
-                                delta.insert(
-                                    "text".to_string(),
-                                    serde_json::Value::String(restored),
-                                );
-                                changed = true;
-                            } else if has_finish_reason
-                                && let Some(r) = self.text_replacers.get_mut(&choice_idx)
-                            {
-                                let flushed = r.flush();
-                                if !flushed.is_empty() {
-                                    delta.insert(
-                                        "text".to_string(),
-                                        serde_json::Value::String(flushed),
-                                    );
-                                    changed = true;
-                                }
-                            }
+                            changed |= self.restore_delta_text_field(
+                                delta,
+                                choice_idx,
+                                has_finish_reason,
+                                ChoiceField::Text,
+                            );
                         } else if let Some(text) = choice.get_mut("text").and_then(|t| t.as_str()) {
                             let mut restored = self.text_replacer(choice_idx).process(text);
                             if has_finish_reason {

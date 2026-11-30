@@ -78,12 +78,13 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::codex::{CODEX_REGION_GUARDS, CODEX_RELEASE_TAG, CODEX_WORKSPACE_VERSION, CodexCatalog};
-use crate::client_contract::refresh::is_json_body;
+#[cfg(test)]
+use crate::client_contract::hex_digest;
+use crate::client_contract::refresh::{AcquiredSource, is_json_body, source_step};
 use crate::client_contract::{
-    CacheEntry, Candidate, ClientIdentity, ContractDriver, ContractError, ContractId,
-    ContractLimits, ContractTransport, EvidenceKind, FetchResponse, IDENTITY_ORIGIN_OFFICIAL,
-    SourceDescriptor, SourceRef, TransportCache, TransportCacheKey, hex_digest, parse_version,
-    validate_catalog_body_size, validate_source_body_size,
+    Candidate, ClientIdentity, ContractDriver, ContractError, ContractId, ContractLimits,
+    ContractTransport, EvidenceKind, IDENTITY_ORIGIN_OFFICIAL, SourceDescriptor, SourceRef,
+    TransportCache, parse_version, validate_catalog_body_size,
 };
 
 pub(crate) mod acquirer;
@@ -194,31 +195,7 @@ impl ResolvedPin {
     }
 }
 
-/// Unidad adquirida en un salto: bytes, digest, revisión y evidencia.
-///
-/// La frescura no vive aquí: la lleva el adquisidor, porque un salto puede
-/// devolver bytes cacheados (no frescos) y eso es una propiedad de la ronda,
-/// no de la unidad.
-#[derive(Clone, Debug)]
-struct Acquired {
-    url: String,
-    body: Vec<u8>,
-    digest: String,
-    revision: Option<String>,
-    evidence: EvidenceKind,
-}
-
-impl Acquired {
-    /// La entrada de procedencia de esta unidad.
-    fn source_ref(&self) -> SourceRef {
-        SourceRef {
-            url: self.url.clone(),
-            revision: self.revision.clone(),
-            hash: self.digest.clone(),
-            evidence: self.evidence,
-        }
-    }
-}
+type Acquired = AcquiredSource;
 
 /// Constructor de un paso, reutilizando el [`SourceDescriptor`] del base.
 fn step(
@@ -227,14 +204,7 @@ fn step(
     evidence: EvidenceKind,
     revision: Option<String>,
 ) -> SourceDescriptor {
-    SourceDescriptor {
-        url,
-        accept: accept.to_string(),
-        auth_scope: AUTH_SCOPE_GITHUB.to_string(),
-        headers: Vec::new(),
-        evidence,
-        revision,
-    }
+    source_step(url, accept, AUTH_SCOPE_GITHUB, evidence, revision)
 }
 
 /// Orquestación async del pin completo de Codex.

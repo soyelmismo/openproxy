@@ -5,6 +5,7 @@ import { showToast } from "../../components/toast.js";
 import { OAuthLogin } from "../oauth-handlers.js";
 import { subscribeOAuthCode } from "../oauth-code-listener.js";
 import { safeOAuthUrl } from "../../lib/url.js";
+import { parseOAuthManualCallback } from "../../lib/oauth-callback.js";
 import type { Provider } from "../../lib/types/api.js";
 import {
   renderOAuthContent,
@@ -541,43 +542,7 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
       showToast("Please paste the callback URL or API key", "error");
       return;
     }
-    let code: string | null = null;
-    let callbackState: string | null = null;
-    let parsedAsUrl = false;
-    try {
-      const url = new URL(input);
-      parsedAsUrl = true;
-      code =
-        url.searchParams.get("code") ||
-        url.searchParams.get("apiKey") ||
-        url.searchParams.get("token") ||
-        url.searchParams.get("key");
-      callbackState =
-        url.searchParams.get("state") || url.hash.replace(/^#/, "") || null;
-    } catch {
-      // Not a full URL — treat as a raw key or fragment.
-    }
-
-    // A URL that parsed but carried no code-like parameter (e.g. an
-    // *authorize* URL pasted instead of the callback URL) is rejected here —
-    // the raw-input heuristics below would otherwise ship the whole URL to
-    // the token endpoint as the code.
-    if (!code && !parsedAsUrl) {
-      const keyMatch = input.match(
-        /(cmd_[a-zA-Z0-9_-]+|user_[a-zA-Z0-9_-]+)/,
-      );
-      if (keyMatch) {
-        code = keyMatch[1] ?? null;
-      } else if (
-        input.startsWith("cmd_") ||
-        input.startsWith("user_") ||
-        input.length >= 16
-      ) {
-        const parts = input.split("#", 2);
-        code = parts[0] || null;
-        callbackState = parts[1] || null;
-      }
-    }
+    const { code, state: callbackState } = parseOAuthManualCallback(input);
 
     if (!code) {
       showToast(

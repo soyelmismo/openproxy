@@ -15,6 +15,27 @@ pub fn claude_config_dir() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|h| h.join(".claude")))
 }
 
+fn parse_claude_expires_at(oauth_obj: &serde_json::Value) -> Option<String> {
+    oauth_obj
+        .get("expiresAt")
+        .or_else(|| oauth_obj.get("expires_at"))
+        .and_then(|v| {
+            if let Some(ms) = v.as_i64() {
+                chrono::DateTime::from_timestamp_millis(ms)
+                    .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            } else if let Some(s) = v.as_str() {
+                if let Ok(ms) = s.parse::<i64>() {
+                    chrono::DateTime::from_timestamp_millis(ms)
+                        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                } else {
+                    Some(s.to_string())
+                }
+            } else {
+                None
+            }
+        })
+}
+
 /// Discovers credentials from the active Claude Code CLI installation
 /// (`~/.claude/.credentials.json` and `~/.claude.json`).
 pub fn scan_claude_code_cli() -> Option<DiscoveredAccount> {
@@ -59,24 +80,7 @@ pub fn scan_claude_code_cli() -> Option<DiscoveredAccount> {
         .and_then(|s| s.as_str())
         .map(str::to_string);
 
-    let expires_at = oauth_obj
-        .get("expiresAt")
-        .or_else(|| oauth_obj.get("expires_at"))
-        .and_then(|v| {
-            if let Some(ms) = v.as_i64() {
-                chrono::DateTime::from_timestamp_millis(ms)
-                    .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-            } else if let Some(s) = v.as_str() {
-                if let Ok(ms) = s.parse::<i64>() {
-                    chrono::DateTime::from_timestamp_millis(ms)
-                        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-                } else {
-                    Some(s.to_string())
-                }
-            } else {
-                None
-            }
-        });
+    let expires_at = parse_claude_expires_at(oauth_obj);
 
     // Read identity / email and UUIDs from ~/.claude.json (or config_dir/.config.json)
     let mut email = None;
@@ -234,24 +238,7 @@ pub fn scan_claude_swap_backups() -> Vec<DiscoveredAccount> {
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string);
 
-            let expires_at = oauth_obj
-                .get("expiresAt")
-                .or_else(|| oauth_obj.get("expires_at"))
-                .and_then(|v| {
-                    if let Some(ms) = v.as_i64() {
-                        chrono::DateTime::from_timestamp_millis(ms)
-                            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-                    } else if let Some(s) = v.as_str() {
-                        if let Ok(ms) = s.parse::<i64>() {
-                            chrono::DateTime::from_timestamp_millis(ms)
-                                .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-                        } else {
-                            Some(s.to_string())
-                        }
-                    } else {
-                        None
-                    }
-                });
+            let expires_at = parse_claude_expires_at(oauth_obj);
 
             let email = val
                 .get("oauthAccount")

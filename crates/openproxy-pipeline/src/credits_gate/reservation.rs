@@ -341,25 +341,6 @@ pub(super) async fn close_unary(
     }
 }
 
-/// Record that the first client-visible byte was sent. Public entry point for
-/// the dispatcher: after this, a crash with no usage row is no longer assumed
-/// to be "nothing delivered".
-///
-/// # Errors
-/// Propagates DB failures.
-pub async fn note_delivery_started(
-    conn: Arc<parking_lot::Mutex<Connection>>,
-    request_id: String,
-    attempt: u8,
-) -> openproxy_types::Result<()> {
-    spawn(
-        conn,
-        move |conn| db::mark_delivery_started(conn, &request_id, attempt),
-        "credit intent delivery start",
-    )
-    .await
-}
-
 async fn spawn<R, F>(
     conn: Arc<parking_lot::Mutex<Connection>>,
     operation: F,

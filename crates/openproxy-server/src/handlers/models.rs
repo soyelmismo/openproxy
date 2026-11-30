@@ -156,36 +156,7 @@ pub async fn list_models(
             let mut data: Vec<serde_json::Value> =
                 rows.into_iter().map(|m| build_model_entry(&m)).collect();
             for c in &combo_rows {
-                let effective_cw = state
-                    .services()
-                    .combos
-                    .compute_effective_context_window(c.id)
-                    .ok()
-                    .flatten()
-                    .or(c.context_window);
-                let effective_mot = state
-                    .services()
-                    .combos
-                    .compute_effective_max_output_tokens(c.id)
-                    .ok()
-                    .flatten()
-                    .or(c.max_output_tokens);
-                let effective_caps = state
-                    .services()
-                    .combos
-                    .compute_effective_capabilities(c.id)
-                    .ok()
-                    .flatten();
-                // One entry per combo, under its bare routing name: the
-                // `combo:<name>` virtual id is still routed but not advertised,
-                // otherwise every combo appears twice in the model list.
-                data.push(build_combo_entry(
-                    c,
-                    Some(&c.name),
-                    effective_cw,
-                    effective_mot,
-                    effective_caps.as_ref(),
-                ));
+                data.push(build_enriched_combo_entry(&state, c));
             }
 
             let is_anthropic =
@@ -202,20 +173,6 @@ pub async fn list_models(
         .await
 }
 
-fn extract_auth_header_token(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .or_else(|| {
-            headers
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-        })
-}
-
 /// Authenticate with a chat-scope key. Every /v1 request requires an api key
 /// since 2026-11-11 (ghost-request fix): the anonymous first-boot window is
 /// gone, so an unauthenticated catalog request is rejected with 401.
@@ -223,15 +180,9 @@ async fn authenticate_chat(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Option<std::sync::Arc<openproxy_core::api_keys::ApiKey>>, ApiError> {
-    let token = extract_auth_header_token(headers);
-
-    let Some(token) = token else {
+    let Some(token) = crate::middleware::auth::extract_bearer_or_api_key_token(headers) else {
         return Err(ApiError(CoreError::Auth("missing api key".into())));
     };
-
-    if token.is_empty() {
-        return Err(ApiError(CoreError::Auth("missing api key".into())));
-    }
 
     let key = crate::middleware::auth::verify_key_credentials(state, token, "chat").await?;
     Ok(Some(key))
@@ -251,6 +202,45 @@ fn build_supported_parameters(caps: &capabilities::ModelCapabilities) -> Vec<&'s
         params.push("response_format");
     }
     params
+}
+
+/// Resolve effective context window, max output tokens and capabilities for a
+/// combo and project it under its bare routing name. Shared by `GET /v1/models`
+/// and `GET /admin/api/models/catalog`.
+pub(crate) fn build_enriched_combo_entry(
+    state: &AppState,
+    c: &openproxy_types::Combo,
+) -> serde_json::Value {
+    let effective_cw = state
+        .services()
+        .combos
+        .compute_effective_context_window(c.id)
+        .ok()
+        .flatten()
+        .or(c.context_window);
+    let effective_mot = state
+        .services()
+        .combos
+        .compute_effective_max_output_tokens(c.id)
+        .ok()
+        .flatten()
+        .or(c.max_output_tokens);
+    let effective_caps = state
+        .services()
+        .combos
+        .compute_effective_capabilities(c.id)
+        .ok()
+        .flatten();
+    // One entry per combo, under its bare routing name: the `combo:<name>`
+    // virtual id is still routed but not advertised, otherwise every combo
+    // appears twice in the catalog.
+    build_combo_entry(
+        c,
+        Some(&c.name),
+        effective_cw,
+        effective_mot,
+        effective_caps.as_ref(),
+    )
 }
 
 /// Project a combo into a synthetic catalog entry shaped like `build_model_entry`

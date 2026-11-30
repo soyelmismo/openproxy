@@ -115,7 +115,7 @@ mod audio;
 mod image;
 
 pub use audio::audio_features;
-pub use image::{MAX_IMAGE_SIDE, image_tensors};
+pub use image::{MAX_IMAGE_SIDE, image_tensors, validate_image_buffer};
 
 #[cfg(test)]
 mod tests {

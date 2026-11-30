@@ -12,33 +12,32 @@ use super::mapping::{
 };
 use super::targets::list_targets;
 
-fn resolve_target_context_window(
-    conn: &rusqlite::Connection,
-    model_row_id: Option<i64>,
-    sub_combo_id: Option<i64>,
-    model_cw: Option<i64>,
-    model_id: &str,
-    visited: &mut Vec<openproxy_types::ComboId>,
-    depth: u32,
-) -> openproxy_types::error::Result<Option<i64>> {
-    if let Some(sub_id) = sub_combo_id {
-        compute_effective_context_window_recursive(
-            conn,
-            openproxy_types::ComboId(sub_id),
-            visited,
-            depth + 1,
-        )
-    } else if model_row_id.is_some() {
-        let cw = model_cw.filter(|&c| c > 0).or_else(|| {
-            if model_id.is_empty() {
-                None
-            } else {
-                openproxy_types::infer_context_length(model_id)
-            }
-        });
-        Ok(cw)
-    } else {
-        Ok(None)
+#[derive(Clone, Copy)]
+enum TargetLimitKind {
+    ContextWindow,
+    MaxOutputTokens,
+}
+
+impl TargetLimitKind {
+    const fn combo_select_sql(self) -> &'static str {
+        match self {
+            Self::ContextWindow => combo_context_window_select!("WHERE id = ?1"),
+            Self::MaxOutputTokens => combo_max_output_tokens_select!("WHERE id = ?1"),
+        }
+    }
+
+    const fn column_label(self) -> &'static str {
+        match self {
+            Self::ContextWindow => "context_window",
+            Self::MaxOutputTokens => "max_output_tokens",
+        }
+    }
+
+    fn infer_from_model_id(self, model_id: &str) -> Option<i64> {
+        match self {
+            Self::ContextWindow => openproxy_types::infer_context_length(model_id),
+            Self::MaxOutputTokens => openproxy_types::infer_max_output_tokens(model_id),
+        }
     }
 }
 
@@ -63,35 +62,46 @@ fn validate_recursion_depth(
     Ok(())
 }
 
-fn extract_and_resolve_window(
+fn extract_and_resolve_limit(
     conn: &rusqlite::Connection,
     row: &rusqlite::Row,
     visited: &mut Vec<ComboId>,
     depth: u32,
+    kind: TargetLimitKind,
 ) -> Result<Option<i64>> {
-    let (model_row_id, sub_combo_id, model_cw, model_id, _max_output): (
+    let (model_row_id, sub_combo_id, model_cw, model_id, model_out): (
         Option<i64>,
         Option<i64>,
         Option<i64>,
         String,
         Option<i64>,
     ) = crate::map_row_tuple!(row => (0, 1, 2, 3, 4)).map_err(crate::error::map_db_error)?;
-    resolve_target_context_window(
-        conn,
-        model_row_id,
-        sub_combo_id,
-        model_cw,
-        &model_id,
-        visited,
-        depth,
-    )
+    if let Some(sub_id) = sub_combo_id {
+        return compute_effective_limit_recursive(conn, ComboId(sub_id), visited, depth + 1, kind);
+    }
+    if model_row_id.is_none() {
+        return Ok(None);
+    }
+    let model_limit = match kind {
+        TargetLimitKind::ContextWindow => model_cw,
+        TargetLimitKind::MaxOutputTokens => model_out,
+    };
+    let limit = model_limit.filter(|&c| c > 0).or_else(|| {
+        if model_id.is_empty() {
+            None
+        } else {
+            kind.infer_from_model_id(&model_id)
+        }
+    });
+    Ok(limit)
 }
 
-fn aggregate_target_context_windows(
+fn aggregate_target_limits(
     conn: &rusqlite::Connection,
     combo_id: ComboId,
     visited: &mut Vec<ComboId>,
     depth: u32,
+    kind: TargetLimitKind,
 ) -> Result<Option<i64>> {
     let mut stmt = conn
         .prepare(combo_target_model_sub_select!(
@@ -105,43 +115,46 @@ fn aggregate_target_context_windows(
         .query(rusqlite::params![combo_id.0])
         .map_err(crate::error::map_db_error)?;
 
-    let mut min_window: Option<i64> = None;
+    let mut min_limit: Option<i64> = None;
     while let Some(row) = rows.next().map_err(crate::error::map_db_error)? {
-        if let Some(cw) =
-            extract_and_resolve_window(conn, row, visited, depth)?.filter(|&cw| cw > 0)
+        if let Some(limit) =
+            extract_and_resolve_limit(conn, row, visited, depth, kind)?.filter(|&val| val > 0)
         {
-            min_window = Some(min_window.map_or(cw, |min| std::cmp::min(min, cw)));
+            min_limit = Some(min_limit.map_or(limit, |min| std::cmp::min(min, limit)));
         }
     }
-    Ok(min_window)
+    Ok(min_limit)
 }
 
-fn compute_effective_context_window_recursive(
+fn compute_effective_limit_recursive(
     conn: &rusqlite::Connection,
-    combo_id: openproxy_types::ComboId,
-    visited: &mut Vec<openproxy_types::ComboId>,
+    combo_id: ComboId,
+    visited: &mut Vec<ComboId>,
     depth: u32,
-) -> openproxy_types::error::Result<Option<i64>> {
+    kind: TargetLimitKind,
+) -> Result<Option<i64>> {
     validate_recursion_depth(combo_id, visited, depth)?;
 
-    let cw: Option<i64> = conn
+    let override_val: Option<i64> = conn
         .query_row(
-            combo_context_window_select!("WHERE id = ?1"),
+            kind.combo_select_sql(),
             rusqlite::params![combo_id.0],
             |row| row.get(0),
         )
         .map_err(|e| {
-            crate::error::map_db_error_ctx(format!("get context_window for combo {}", combo_id.0))(
-                e,
-            )
+            crate::error::map_db_error_ctx(format!(
+                "get {} for combo {}",
+                kind.column_label(),
+                combo_id.0
+            ))(e)
         })?;
 
-    let natural = aggregate_target_context_windows(conn, combo_id, visited, depth)?;
+    let natural = aggregate_target_limits(conn, combo_id, visited, depth, kind)?;
 
-    // An explicit context_window override is FORCED: it wins over whatever the
-    // targets declare. Without an override the effective window is the natural
-    // minimum across targets (a target that declares less caps the combo).
-    let res = match cw {
+    // An explicit override is FORCED: it wins over whatever the targets
+    // declare. Without an override the effective limit is the natural minimum
+    // across targets (a target that declares less caps the combo).
+    let res = match override_val {
         Some(o) => Ok(Some(o)),
         None => Ok(natural),
     };
@@ -155,122 +168,13 @@ pub fn compute_effective_context_window(
     combo_id: ComboId,
 ) -> Result<Option<i64>> {
     let mut visited = Vec::new();
-    compute_effective_context_window_recursive(conn, combo_id, &mut visited, 0)
-}
-
-fn resolve_target_max_output_tokens(
-    conn: &rusqlite::Connection,
-    model_row_id: Option<i64>,
-    sub_combo_id: Option<i64>,
-    model_out: Option<i64>,
-    model_id: &str,
-    visited: &mut Vec<openproxy_types::ComboId>,
-    depth: u32,
-) -> openproxy_types::error::Result<Option<i64>> {
-    if let Some(sub_id) = sub_combo_id {
-        compute_effective_max_output_tokens_recursive(
-            conn,
-            openproxy_types::ComboId(sub_id),
-            visited,
-            depth + 1,
-        )
-    } else if model_row_id.is_some() {
-        let out = model_out.filter(|&c| c > 0).or_else(|| {
-            if model_id.is_empty() {
-                None
-            } else {
-                openproxy_types::infer_max_output_tokens(model_id)
-            }
-        });
-        Ok(out)
-    } else {
-        Ok(None)
-    }
-}
-
-fn extract_and_resolve_output_tokens(
-    conn: &rusqlite::Connection,
-    row: &rusqlite::Row,
-    visited: &mut Vec<ComboId>,
-    depth: u32,
-) -> Result<Option<i64>> {
-    let (model_row_id, sub_combo_id, _model_cw, model_id, model_out): (
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        String,
-        Option<i64>,
-    ) = crate::map_row_tuple!(row => (0, 1, 2, 3, 4)).map_err(crate::error::map_db_error)?;
-    resolve_target_max_output_tokens(
+    compute_effective_limit_recursive(
         conn,
-        model_row_id,
-        sub_combo_id,
-        model_out,
-        &model_id,
-        visited,
-        depth,
+        combo_id,
+        &mut visited,
+        0,
+        TargetLimitKind::ContextWindow,
     )
-}
-
-fn aggregate_target_max_output_tokens(
-    conn: &rusqlite::Connection,
-    combo_id: ComboId,
-    visited: &mut Vec<ComboId>,
-    depth: u32,
-) -> Result<Option<i64>> {
-    let mut stmt = conn
-        .prepare(combo_target_model_sub_select!(
-            "WHERE ct.combo_id = ?1 \
-             AND ct.active = 1 \
-             AND (ct.sub_combo_id IS NOT NULL OR (COALESCE(p.active, 0) = 1 AND m.id IS NOT NULL AND m.active = 1)) \
-             AND NOT (ct.model_row_id IS NULL AND ct.sub_combo_id IS NULL)"
-        ))
-        .map_err(crate::error::map_db_error)?;
-    let mut rows = stmt
-        .query(rusqlite::params![combo_id.0])
-        .map_err(crate::error::map_db_error)?;
-
-    let mut min_out: Option<i64> = None;
-    while let Some(row) = rows.next().map_err(crate::error::map_db_error)? {
-        if let Some(out) =
-            extract_and_resolve_output_tokens(conn, row, visited, depth)?.filter(|&out| out > 0)
-        {
-            min_out = Some(min_out.map_or(out, |min| std::cmp::min(min, out)));
-        }
-    }
-    Ok(min_out)
-}
-
-fn compute_effective_max_output_tokens_recursive(
-    conn: &rusqlite::Connection,
-    combo_id: openproxy_types::ComboId,
-    visited: &mut Vec<openproxy_types::ComboId>,
-    depth: u32,
-) -> openproxy_types::error::Result<Option<i64>> {
-    validate_recursion_depth(combo_id, visited, depth)?;
-
-    let out: Option<i64> = conn
-        .query_row(
-            combo_max_output_tokens_select!("WHERE id = ?1"),
-            rusqlite::params![combo_id.0],
-            |row| row.get(0),
-        )
-        .map_err(|e| {
-            crate::error::map_db_error_ctx(format!(
-                "get max_output_tokens for combo {}",
-                combo_id.0
-            ))(e)
-        })?;
-
-    let natural = aggregate_target_max_output_tokens(conn, combo_id, visited, depth)?;
-
-    let res = match out {
-        Some(o) => Ok(Some(o)),
-        None => Ok(natural),
-    };
-
-    visited.pop();
-    res
 }
 
 pub fn compute_effective_max_output_tokens(
@@ -278,7 +182,13 @@ pub fn compute_effective_max_output_tokens(
     combo_id: ComboId,
 ) -> Result<Option<i64>> {
     let mut visited = Vec::new();
-    compute_effective_max_output_tokens_recursive(conn, combo_id, &mut visited, 0)
+    compute_effective_limit_recursive(
+        conn,
+        combo_id,
+        &mut visited,
+        0,
+        TargetLimitKind::MaxOutputTokens,
+    )
 }
 
 pub fn compute_effective_capabilities(

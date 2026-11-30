@@ -11,7 +11,8 @@ mod tests;
 
 use crate::error::{CoreError, Result};
 use crate::usage::UsageFilter;
-use rusqlite::{Connection, ToSql, params_from_iter};
+use crate::usage::analytics::filter::{BuiltWhere, to_params};
+use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
 use tdigest::TDigest;
 
@@ -55,168 +56,6 @@ pub struct RaceStats {
     /// `(combo_target_id, win_count)` ordered by `win_count` DESC, then
     /// `combo_target_id` ASC for stable output.
     pub wins_by_target: Vec<(i64, u64)>,
-}
-
-struct BuiltWhere<'a> {
-    sql: String,
-    params: Vec<&'a dyn ToSql>,
-}
-
-/// NOT IN clauses shared by every query that qualifies the same columns
-/// (the race join qualifies them with `usage.` via string replace, so the
-/// bare column name must appear first in each clause).
-fn push_exclusions<'a>(
-    clauses: &mut Vec<String>,
-    params: &mut Vec<&'a dyn ToSql>,
-    f: &'a UsageFilter,
-) {
-    // Public-scope queries must never match internal provider/model columns:
-    // the exclusions live in the visibility clause (public names only).
-    if f.scope_public.is_some() {
-        return;
-    }
-    for (col, values) in [
-        ("upstream_model_id", &f.exclude_models),
-        ("provider_id", &f.exclude_providers),
-    ] {
-        if values.is_empty() {
-            continue;
-        }
-        let placeholders = std::iter::repeat_n("?", values.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        clauses.push(format!("{col} NOT IN ({placeholders})"));
-        for v in values {
-            params.push(v);
-        }
-    }
-}
-
-/// Public-sandbox visibility clause (same semantics as
-/// `usage::analytics::filter::push_public_visibility`, but bound to this
-/// module's borrowed-param builder): combo rows are public via the combo
-/// alias, direct rows via the key's whitelisted catalog entries.
-fn push_public_visibility<'a>(
-    clauses: &mut Vec<String>,
-    params: &mut Vec<&'a dyn ToSql>,
-    scope: &'a crate::usage::analytics::filter::PublicScope,
-) {
-    let mut push_list = |sql: &mut String, col: &str, values: &'a [String], negated: bool| {
-        if values.is_empty() {
-            if !negated {
-                sql.push_str(" AND 1=0");
-            }
-            return;
-        }
-        let placeholders = std::iter::repeat_n("?", values.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        sql.push_str(" AND ");
-        sql.push_str(col);
-        sql.push_str(if negated { " NOT IN (" } else { " IN (" });
-        sql.push_str(&placeholders);
-        sql.push(')');
-        for v in values {
-            params.push(v);
-        }
-    };
-    let excluded = &scope.excluded_public;
-
-    let mut combo_sub = String::from(
-        "(combo_id IS NOT NULL AND combo_id > 0 AND combo_id IN \
-         (SELECT c.id FROM combos c WHERE 1=1",
-    );
-    push_list(&mut combo_sub, "c.name", excluded, true);
-    combo_sub.push_str("))");
-
-    let mut direct_sub = String::from(
-        "((combo_id IS NULL OR combo_id <= 0) AND model_row_id IS NOT NULL \
-         AND model_row_id IN (SELECT m.id FROM models m WHERE 1=1",
-    );
-    push_list(&mut direct_sub, "m.model_id", excluded, true);
-    if let Some(providers) = &scope.allowed_providers {
-        push_list(&mut direct_sub, "m.provider_id", providers, false);
-    }
-    if let Some(models) = &scope.allowed_models {
-        push_list(&mut direct_sub, "m.model_id", models, false);
-    }
-    direct_sub.push_str("))");
-
-    clauses.push(format!("({combo_sub} OR {direct_sub})"));
-}
-
-impl<'a> BuiltWhere<'a> {
-    fn from_filter(f: &'a UsageFilter) -> Self {
-        let mut clauses: Vec<String> = Vec::new();
-        let mut params: Vec<&'a dyn ToSql> = Vec::new();
-
-        if let Some(from) = &f.from {
-            // Qualified: public-scope queries JOIN tables that also carry a
-            // `created_at` column.
-            clauses.push("usage.created_at >= datetime(?)".into());
-            params.push(from);
-        }
-        if let Some(to) = &f.to {
-            clauses.push("usage.created_at < datetime(?)".into());
-            params.push(to);
-        }
-        // Tenant isolation is enforced here as well: latency/race queries
-        // were previously ignoring api_key_id, which leaked cross-key stats.
-        if let Some(kid) = &f.api_key_id {
-            clauses.push("api_key_id = ?".into());
-            params.push(&kid.0);
-        }
-        if let Some(scope) = &f.scope_public {
-            // Public sandbox: internal provider/model columns are never
-            // matched (they are not even filterable) and the visibility
-            // clause restricts rows to the public projection space.
-            if let Some(mid) = &f.model_id {
-                clauses.push(
-                    "(combo_id IN (SELECT c.id FROM combos c WHERE c.name = ?) OR \
-                     (model_row_id IS NOT NULL AND model_row_id IN \
-                     (SELECT m.id FROM models m WHERE m.model_id = ?)))"
-                        .into(),
-                );
-                params.push(mid);
-                params.push(mid);
-            }
-            if let Some(cid) = &f.combo_id {
-                clauses.push("combo_id = ?".into());
-                params.push(&cid.0);
-            }
-            push_public_visibility(&mut clauses, &mut params, scope);
-        } else {
-            if let Some(pid) = &f.provider_id {
-                clauses.push("provider_id = ?".into());
-                params.push(&pid.0);
-            }
-            if let Some(mid) = &f.model_id {
-                clauses.push("upstream_model_id = ?".into());
-                params.push(mid);
-            }
-            if let Some(aid) = &f.account_id {
-                clauses.push("account_id = ?".into());
-                params.push(&aid.0);
-            }
-            if let Some(cid) = &f.combo_id {
-                clauses.push("combo_id = ?".into());
-                params.push(&cid.0);
-            }
-            push_exclusions(&mut clauses, &mut params, f);
-        }
-
-        if clauses.is_empty() {
-            return Self {
-                sql: String::new(),
-                params,
-            };
-        }
-        let joined = clauses.join(" AND ");
-        let mut sql = String::with_capacity(joined.len() + 7);
-        sql.push_str("WHERE ");
-        sql.push_str(&joined);
-        Self { sql, params }
-    }
 }
 
 struct StreamingDigest {
@@ -292,8 +131,9 @@ pub fn latency_percentiles(conn: &Connection, f: &UsageFilter) -> Result<Latency
     let mut tps = StreamingDigest::new();
     let mut rows_seen: u64 = 0;
 
+    let params_slice = to_params(&w.params);
     let mut rows = stmt
-        .query(params_from_iter(w.params.iter().copied()))
+        .query(params_from_iter(params_slice.iter().copied()))
         .map_err(openproxy_db::error::map_db_error)?;
 
     while let Some(row) = rows.next().map_err(openproxy_db::error::map_db_error)? {
@@ -386,10 +226,11 @@ pub fn race_stats(conn: &Connection, f: &UsageFilter) -> Result<RaceStats> {
          {where_clause}"
     );
 
+    let params_slice = to_params(&w.params);
     let (total_races, winners, losers, avg_winner_position): (u64, u64, u64, Option<f64>) = conn
         .prepare(&summary_sql)
         .map_err(openproxy_db::error::map_db_error)?
-        .query_row(params_from_iter(w.params.iter().copied()), |row| {
+        .query_row(params_from_iter(params_slice.iter().copied()), |row| {
             let total: i64 = row.get(0)?;
             let winners: i64 = row.get(1)?;
             let losers: i64 = row.get(2)?;
@@ -415,7 +256,7 @@ pub fn race_stats(conn: &Connection, f: &UsageFilter) -> Result<RaceStats> {
         .prepare(&targets_sql)
         .map_err(openproxy_db::error::map_db_error)?;
     let target_rows = targets_stmt
-        .query_map(params_from_iter(w.params.iter().copied()), |row| {
+        .query_map(params_from_iter(params_slice.iter().copied()), |row| {
             let target_id: i64 = row.get(0)?;
             let wins: i64 = row.get(1)?;
             Ok((target_id, wins.max(0) as u64))

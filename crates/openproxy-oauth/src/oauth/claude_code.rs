@@ -70,6 +70,99 @@ fn parse_scopes(scope: Option<&str>) -> Vec<String> {
     }
 }
 
+async fn post_claude_token_request<T: Serialize>(
+    upstream_client: &Arc<UpstreamClient>,
+    token_url: String,
+    payload: &T,
+    serialize_ctx: &str,
+    op_name: &str,
+) -> Result<serde_json::Value> {
+    let body_bytes = serde_json::to_vec(payload)
+        .map_err(|e| CoreError::Parse(format!("{serialize_ctx}: {e}")))?;
+
+    let mut req = UpstreamRequest::post_json(token_url, body_bytes.into());
+    req.headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    req.headers.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("application/json, text/plain, */*"),
+    );
+    req.headers.insert(
+        http::header::USER_AGENT,
+        http::HeaderValue::from_static(CLAUDE_CODE_AXIOS_USER_AGENT),
+    );
+
+    crate::oauth::call_oauth_json(upstream_client, req, "claude-code", op_name).await
+}
+
+fn parse_claude_token_response(
+    val: serde_json::Value,
+    fallback_refresh_token: Option<&str>,
+    missing_access_msg: &str,
+) -> Result<TokenResponse> {
+    let access_token = val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| CoreError::Parse(missing_access_msg.into()))?
+        .to_string();
+
+    let refresh_token = val
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+        .or_else(|| fallback_refresh_token.map(ToString::to_string));
+
+    let expires_in = val.get("expires_in").and_then(|v| v.as_u64());
+    let token_type = val
+        .get("token_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Bearer")
+        .to_string();
+    let scope = val
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
+    let email = val
+        .get("account")
+        .and_then(|a| a.get("email_address").or_else(|| a.get("email")))
+        .and_then(|e| e.as_str())
+        .map(ToString::to_string);
+
+    let account_uuid = val
+        .get("account")
+        .and_then(|a| a.get("uuid"))
+        .and_then(|u| u.as_str())
+        .map(ToString::to_string);
+
+    let organization_uuid = val
+        .get("organization")
+        .and_then(|o| o.get("uuid"))
+        .and_then(|u| u.as_str())
+        .map(ToString::to_string);
+
+    let scopes_vec = parse_scopes(scope.as_deref());
+
+    let id_token_data = serde_json::json!({
+        "email": email,
+        "account_uuid": account_uuid,
+        "organization_uuid": organization_uuid,
+        "scopes": scopes_vec,
+    });
+    let id_token = serde_json::to_string(&id_token_data).ok();
+
+    Ok(TokenResponse {
+        access_token,
+        token_type,
+        expires_in,
+        refresh_token,
+        scope,
+        id_token,
+    })
+}
+
 #[derive(Clone)]
 pub struct ClaudeCodeOAuthProvider {
     auth_resolver: OAuthEndpointResolver,
@@ -233,90 +326,16 @@ impl OAuthProvider for ClaudeCodeOAuthProvider {
             state: &state_val,
         };
 
-        let body_bytes = serde_json::to_vec(&payload).map_err(|e| {
-            CoreError::Parse(format!("serialize claude-code exchange payload: {e}"))
-        })?;
-
-        let mut req = UpstreamRequest::post_json(token_url, body_bytes.into());
-        req.headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/json"),
-        );
-        req.headers.insert(
-            http::header::ACCEPT,
-            http::HeaderValue::from_static("application/json, text/plain, */*"),
-        );
-        req.headers.insert(
-            http::header::USER_AGENT,
-            http::HeaderValue::from_static(CLAUDE_CODE_AXIOS_USER_AGENT),
-        );
-
-        let val: serde_json::Value = crate::oauth::call_oauth_json(
+        let val = post_claude_token_request(
             upstream_client,
-            req,
-            "claude-code",
+            token_url,
+            &payload,
+            "serialize claude-code exchange payload",
             "claude-code token exchange",
         )
         .await?;
 
-        let access_token = val
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| CoreError::Parse("missing access_token in token response".into()))?
-            .to_string();
-
-        let refresh_token = val
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-
-        let expires_in = val.get("expires_in").and_then(|v| v.as_u64());
-        let token_type = val
-            .get("token_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Bearer")
-            .to_string();
-        let scope = val
-            .get("scope")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-
-        let email = val
-            .get("account")
-            .and_then(|a| a.get("email_address").or_else(|| a.get("email")))
-            .and_then(|e| e.as_str())
-            .map(ToString::to_string);
-
-        let account_uuid = val
-            .get("account")
-            .and_then(|a| a.get("uuid"))
-            .and_then(|u| u.as_str())
-            .map(ToString::to_string);
-
-        let organization_uuid = val
-            .get("organization")
-            .and_then(|o| o.get("uuid"))
-            .and_then(|u| u.as_str())
-            .map(ToString::to_string);
-
-        let scopes_vec = parse_scopes(scope.as_deref());
-
-        let id_token_data = serde_json::json!({
-            "email": email,
-            "account_uuid": account_uuid,
-            "organization_uuid": organization_uuid,
-            "scopes": scopes_vec,
-        });
-        let id_token = serde_json::to_string(&id_token_data).ok();
-
-        Ok(TokenResponse {
-            access_token,
-            token_type,
-            expires_in,
-            refresh_token,
-            scope,
-            id_token,
-        })
+        parse_claude_token_response(val, None, "missing access_token in token response")
     }
 
     async fn request_device_code(
@@ -355,90 +374,20 @@ impl OAuthProvider for ClaudeCodeOAuthProvider {
             scope: None,
         };
 
-        let body_bytes = serde_json::to_vec(&payload)
-            .map_err(|e| CoreError::Parse(format!("serialize claude-code refresh payload: {e}")))?;
-
-        let mut req = UpstreamRequest::post_json(token_url, body_bytes.into());
-        req.headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/json"),
-        );
-        req.headers.insert(
-            http::header::ACCEPT,
-            http::HeaderValue::from_static("application/json, text/plain, */*"),
-        );
-        req.headers.insert(
-            http::header::USER_AGENT,
-            http::HeaderValue::from_static(CLAUDE_CODE_AXIOS_USER_AGENT),
-        );
-
-        let val: serde_json::Value = crate::oauth::call_oauth_json(
+        let val = post_claude_token_request(
             upstream_client,
-            req,
-            "claude-code",
+            token_url,
+            &payload,
+            "serialize claude-code refresh payload",
             "claude-code token refresh",
         )
         .await?;
 
-        let access_token = val
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| CoreError::Parse("missing access_token in refresh response".into()))?
-            .to_string();
-
-        let new_refresh = val
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .or_else(|| Some(refresh_token.to_string()));
-
-        let expires_in = val.get("expires_in").and_then(|v| v.as_u64());
-        let token_type = val
-            .get("token_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Bearer")
-            .to_string();
-        let scope = val
-            .get("scope")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-
-        let email = val
-            .get("account")
-            .and_then(|a| a.get("email_address").or_else(|| a.get("email")))
-            .and_then(|e| e.as_str())
-            .map(ToString::to_string);
-
-        let account_uuid = val
-            .get("account")
-            .and_then(|a| a.get("uuid"))
-            .and_then(|u| u.as_str())
-            .map(ToString::to_string);
-
-        let organization_uuid = val
-            .get("organization")
-            .and_then(|o| o.get("uuid"))
-            .and_then(|u| u.as_str())
-            .map(ToString::to_string);
-
-        let scopes_vec = parse_scopes(scope.as_deref());
-
-        let id_token_data = serde_json::json!({
-            "email": email,
-            "account_uuid": account_uuid,
-            "organization_uuid": organization_uuid,
-            "scopes": scopes_vec,
-        });
-        let id_token = serde_json::to_string(&id_token_data).ok();
-
-        Ok(TokenResponse {
-            access_token,
-            token_type,
-            expires_in,
-            refresh_token: new_refresh,
-            scope,
-            id_token,
-        })
+        parse_claude_token_response(
+            val,
+            Some(refresh_token),
+            "missing access_token in refresh response",
+        )
     }
 
     fn provider_specific_from_token(&self, token: &TokenResponse) -> Option<String> {

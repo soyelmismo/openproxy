@@ -92,7 +92,6 @@ mod unary_persist;
 
 use db_port::{CreditGateDb, UnaryPersistError};
 
-pub use reservation::note_delivery_started;
 use unary_persist::persist_unary_usage;
 
 // Seeds credit_reservations rows directly, which only exist with payments.
@@ -175,13 +174,6 @@ impl CreditsAdmissionGate {
     #[must_use]
     pub fn new() -> Self {
         Self
-    }
-
-    /// Number of live lanes in this process. Diagnostic only: it also counts
-    /// lanes of other keys and other databases.
-    #[must_use]
-    pub fn active_lanes(&self) -> usize {
-        LANES.len()
     }
 
     /// Whether a lane currently exists for this key. Test hook: a key without
@@ -555,13 +547,7 @@ impl Pipeline {
     /// which must never be held across an `await`. The error is propagated —
     /// callers fail closed on it.
     async fn drain_usage_journal(&self) -> openproxy_types::Result<()> {
-        let conn = Arc::clone(&self.conn);
-        match tokio::task::spawn_blocking(move || crate::worker::replay_pending(&conn)).await {
-            Ok(result) => result,
-            Err(error) => Err(CoreError::Internal(format!(
-                "credit journal drain failed to run: {error}"
-            ))),
-        }
+        db_port::drain_journal_on(Arc::clone(&self.conn)).await
     }
 }
 

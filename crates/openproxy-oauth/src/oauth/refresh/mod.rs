@@ -29,6 +29,50 @@ pub struct OAuthRefreshParams<'a> {
 type AccountMutexKey = i64;
 type AccountMutexMap = std::collections::HashMap<AccountMutexKey, Arc<tokio::sync::Mutex<()>>>;
 
+async fn persist_discovered_cli_token(
+    db: DbRef<'_>,
+    account_id: AccountId,
+    master_key: &MasterKey,
+    discovered: &crate::account_scanner::DiscoveredAccount,
+) -> Result<()> {
+    let store_master_key = master_key.clone();
+    let disk_access = discovered.access_token.clone();
+    let disk_refresh = discovered.refresh_token.clone();
+    let disk_expires = discovered.expires_at.clone();
+    let disk_spec = discovered.oauth_provider_specific.clone();
+    let disk_email = discovered.email.clone();
+    db.with_conn_async(move |conn| {
+        store_oauth_tokens(
+            conn,
+            account_id,
+            &store_master_key,
+            StoreOAuthTokensParams {
+                access_token: &disk_access,
+                refresh_token: disk_refresh.as_deref(),
+                token_type: "Bearer",
+                expires_at: disk_expires.as_deref(),
+                scope: None,
+                provider_specific: disk_spec.as_deref(),
+                email: disk_email.as_deref(),
+            },
+        )
+    })
+    .await
+}
+
+fn discovered_to_token_response(
+    discovered: crate::account_scanner::DiscoveredAccount,
+) -> TokenResponse {
+    TokenResponse {
+        access_token: discovered.access_token,
+        token_type: "Bearer".to_string(),
+        expires_in: None,
+        refresh_token: discovered.refresh_token,
+        scope: None,
+        id_token: None,
+    }
+}
+
 /// Global coordinator for OAuth token refreshes.
 ///
 /// Serializes concurrent refresh requests per `(provider_id, account_id)`.
@@ -170,34 +214,11 @@ impl TokenRefreshCoordinator {
                 provider = provider_id,
                 "oauth refresh: host CLI on disk has updated tokens for account; syncing to database"
             );
-            let disk_token = discovered.clone();
-            let store_master_key = master_key.clone();
-            let disk_access = disk_token.access_token.clone();
-            let disk_refresh = disk_token.refresh_token.clone();
-            let disk_expires = disk_token.expires_at.clone();
-            let disk_spec = disk_token.oauth_provider_specific.clone();
-            let disk_email = disk_token.email.clone();
-            db.with_conn_async(move |conn| {
-                store_oauth_tokens(
-                    conn,
-                    account_id,
-                    &store_master_key,
-                    StoreOAuthTokensParams {
-                        access_token: &disk_access,
-                        refresh_token: disk_refresh.as_deref(),
-                        token_type: "Bearer",
-                        expires_at: disk_expires.as_deref(),
-                        scope: None,
-                        provider_specific: disk_spec.as_deref(),
-                        email: disk_email.as_deref(),
-                    },
-                )
-            })
-            .await?;
+            persist_discovered_cli_token(db, account_id, master_key, &discovered).await?;
 
             let disk_needs_refresh = pipeline_token_needs_refresh(
-                disk_token.expires_at.as_deref(),
-                Some(disk_token.access_token.as_str()),
+                discovered.expires_at.as_deref(),
+                Some(discovered.access_token.as_str()),
                 provider_id,
             );
 
@@ -207,17 +228,10 @@ impl TokenRefreshCoordinator {
                     provider = provider_id,
                     "oauth refresh: synced token from host CLI is fresh, reusing without upstream call"
                 );
-                return Ok(TokenResponse {
-                    access_token: disk_token.access_token,
-                    token_type: "Bearer".to_string(),
-                    expires_in: None,
-                    refresh_token: disk_token.refresh_token,
-                    scope: None,
-                    id_token: None,
-                });
+                return Ok(discovered_to_token_response(discovered));
             }
 
-            if let Some(rt) = disk_token.refresh_token {
+            if let Some(rt) = discovered.refresh_token {
                 effective_refresh_token = rt;
             }
         }
@@ -254,47 +268,17 @@ impl TokenRefreshCoordinator {
                         provider = provider_id,
                         "oauth refresh: DB token failed with invalid_grant, but host CLI on disk has newer refresh token; recovering from disk"
                     );
-                    let disk_token = discovered.clone();
-                    let store_master_key = master_key.clone();
-                    let disk_access = disk_token.access_token.clone();
-                    let disk_refresh = disk_token.refresh_token.clone();
-                    let disk_expires = disk_token.expires_at.clone();
-                    let disk_spec = disk_token.oauth_provider_specific.clone();
-                    let disk_email = disk_token.email.clone();
-                    db.with_conn_async(move |conn| {
-                        store_oauth_tokens(
-                            conn,
-                            account_id,
-                            &store_master_key,
-                            StoreOAuthTokensParams {
-                                access_token: &disk_access,
-                                refresh_token: disk_refresh.as_deref(),
-                                token_type: "Bearer",
-                                expires_at: disk_expires.as_deref(),
-                                scope: None,
-                                provider_specific: disk_spec.as_deref(),
-                                email: disk_email.as_deref(),
-                            },
-                        )
-                    })
-                    .await?;
+                    persist_discovered_cli_token(db, account_id, master_key, &discovered).await?;
 
                     if !pipeline_token_needs_refresh(
-                        disk_token.expires_at.as_deref(),
-                        Some(disk_token.access_token.as_str()),
+                        discovered.expires_at.as_deref(),
+                        Some(discovered.access_token.as_str()),
                         provider_id,
                     ) {
-                        return Ok(TokenResponse {
-                            access_token: disk_token.access_token,
-                            token_type: "Bearer".to_string(),
-                            expires_in: None,
-                            refresh_token: disk_token.refresh_token,
-                            scope: None,
-                            id_token: None,
-                        });
+                        return Ok(discovered_to_token_response(discovered));
                     }
 
-                    if let Some(new_rt) = &disk_token.refresh_token {
+                    if let Some(new_rt) = &discovered.refresh_token {
                         provider
                             .refresh_token_with_key(
                                 new_rt,

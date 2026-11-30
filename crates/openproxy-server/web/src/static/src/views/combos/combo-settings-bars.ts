@@ -1,6 +1,7 @@
 import { html, type TemplateResult } from 'lit-html';
 import { t } from "../../i18n/index.js";
-import { PRIORITY_MODE_LABELS, PRIORITY_MODE_TOOLTIPS, COOLDOWN_MODE_TOOLTIPS } from "../../lib/constants.js";
+import { PRIORITY_MODE_TOOLTIPS, COOLDOWN_MODE_TOOLTIPS } from "../../lib/constants.js";
+import { priorityModeOptions, cooldownModeOptions } from "../../handlers/combo-handlers.js";
 import type { Combo, PriorityMode, CooldownMode } from "../../lib/types/api.js";
 import { parsePricingSchedule, resolvePricing } from "../../lib/pricing-schedule.js";
 import { showPricingScheduleEditor } from "./pricing-schedule-editor.js";
@@ -130,15 +131,7 @@ export function renderPricingSchedulePanel(combo: Combo, deps: ComboSettingsBarD
 }
 
 
-function priorityModeOptions(selected: PriorityMode): TemplateResult {
-  const modes: PriorityMode[] = ["strict", "lkgp", "weighted", "least_used", "p2c", "decision"];
-  return html`${modes.map((m) => html`<option value=${m} ?selected=${m === selected}>${PRIORITY_MODE_LABELS[m]}</option>`)}`;
-}
 
-function cooldownModeOptions(selected: CooldownMode): TemplateResult {
-  const modes: CooldownMode[] = ["flat", "exponential", "none"];
-  return html`${modes.map((m) => html`<option value=${m} ?selected=${m === selected}>${m === "flat" ? t("combos.detail.mode.flat") : m === "exponential" ? t("combos.detail.mode.exponential") : t("combos.detail.mode.disabled")}</option>`)}`;
-}
 
 export function renderPriorityModeBar(combo: Combo, deps: ComboSettingsBarDeps): TemplateResult {
   const pm = priorityModeOf(combo);
@@ -170,7 +163,7 @@ export function renderCooldownBar(combo: Combo, deps: ComboSettingsBarDeps): Tem
   const cm = cooldownModeOf(combo);
   return html`<div class="combo-settings-bar combo-settings-field">
     <span class="combo-field-label"><abbr title=${COOLDOWN_MODE_TOOLTIPS[cm]}>${t("combos.detail.cooldown_mode")}</abbr></span>
-    <select aria-label=${t("combos.detail.cooldown_mode")} @change=${(e: Event) => deps.patchCombo(deps.getDetailComboId()!, { cooldown_mode: (e.target as HTMLSelectElement).value })}>${cooldownModeOptions(cm)}</select>
+    <select aria-label=${t("combos.detail.cooldown_mode")} @change=${(e: Event) => deps.patchCombo(deps.getDetailComboId()!, { cooldown_mode: (e.target as HTMLSelectElement).value })}>${cooldownModeOptions(cm, { flat: t("combos.detail.mode.flat"), exponential: t("combos.detail.mode.exponential"), none: t("combos.detail.mode.disabled") })}</select>
   </div>`;
 }
 

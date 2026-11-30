@@ -246,6 +246,65 @@ static OrtStatus* wrap_tensor(
         mem_info, (void*)data, byte_len, dims, num_dims, type, out);
 }
 
+typedef struct TensorInput {
+    const void* data;
+    size_t byte_len;
+    const int64_t* dims;
+    size_t num_dims;
+    ONNXTensorElementDataType type;
+} TensorInput;
+
+static int validate_handle(const OnnxHandle* h, char* err_buf, size_t err_buf_len) {
+    if (!h || !h->ort || !h->session || !h->mem_info) {
+        set_error(err_buf, err_buf_len, "invalid session");
+        return -1;
+    }
+    return 0;
+}
+
+static int run_onnx_tensors(
+    const OnnxHandle* h,
+    const TensorInput* inputs,
+    const char* const* input_names,
+    size_t num_inputs,
+    const char* output_name,
+    OrtValue** out_val,
+    int run_err_code,
+    char* err_buf,
+    size_t err_buf_len
+) {
+    const OrtApi* ort = h->ort;
+    OrtValue* in_vals[8] = {NULL};
+    if (num_inputs > 8) {
+        set_error(err_buf, err_buf_len, "too many ONNX inputs");
+        return -1;
+    }
+    for (size_t i = 0; i < num_inputs; ++i) {
+        OrtStatus* status = wrap_tensor(ort, h->mem_info, inputs[i].data,
+                                        inputs[i].byte_len, inputs[i].dims,
+                                        inputs[i].num_dims, inputs[i].type, &in_vals[i]);
+        if (status) {
+            set_error(err_buf, err_buf_len, ort->GetErrorMessage(status));
+            ort->ReleaseStatus(status);
+            for (size_t j = 0; j < i; ++j) ort->ReleaseValue(in_vals[j]);
+            return -((int)i + 2);
+        }
+    }
+    const char* output_names[1] = {output_name};
+    OrtValue* out_vals[1] = {NULL};
+    OrtStatus* status = ort->Run(
+        h->session, NULL, input_names, (const OrtValue* const*)in_vals,
+        num_inputs, output_names, 1, out_vals);
+    for (size_t i = 0; i < num_inputs; ++i) ort->ReleaseValue(in_vals[i]);
+    if (status) {
+        set_error(err_buf, err_buf_len, ort->GetErrorMessage(status));
+        ort->ReleaseStatus(status);
+        return run_err_code;
+    }
+    *out_val = out_vals[0];
+    return 0;
+}
+
 /* Validates a 2-D float output against the expected row count and width,
  * then copies it out. Guards against a replaced model declaring a smaller
  * tensor, which would otherwise make the memcpy read past the buffer. */
@@ -353,11 +412,7 @@ int laya_session_run(
     char* err_buf,
     size_t err_buf_len
 ) {
-    if (!session || !session->handle.ort || !session->handle.session ||
-        !session->handle.mem_info) {
-        set_error(err_buf, err_buf_len, "invalid session");
-        return -1;
-    }
+    if (validate_handle(session ? &session->handle : NULL, err_buf, err_buf_len)) return -1;
     if (batch_size <= 0 || batch_size > 64 || seq_len <= 0 || seq_len > 8192 ||
         max_markers <= 0 || max_markers > 128 || !input_ids || !attention_mask ||
         !marker_pos || !marker_mask || !qtype || !out_logits) {
@@ -365,67 +420,25 @@ int laya_session_run(
         return -1;
     }
 
-    const OrtApi* ort = session->handle.ort;
-    OrtValue* in_vals[5] = {NULL, NULL, NULL, NULL, NULL};
-    OrtValue* out_vals[1] = {NULL};
-
     int64_t dims_seq[2] = {batch_size, seq_len};
     int64_t dims_markers[2] = {batch_size, max_markers};
     int64_t dims_qtype[1] = {batch_size};
-
-    struct {
-        const void* data;
-        size_t byte_len;
-        const int64_t* dims;
-        size_t num_dims;
-        ONNXTensorElementDataType type;
-    } inputs[5] = {
+    TensorInput inputs[5] = {
         {input_ids, (size_t)(batch_size * seq_len * sizeof(int64_t)), dims_seq, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64},
         {attention_mask, (size_t)(batch_size * seq_len * sizeof(int64_t)), dims_seq, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64},
         {marker_pos, (size_t)(batch_size * max_markers * sizeof(int64_t)), dims_markers, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64},
         {marker_mask, (size_t)(batch_size * max_markers * sizeof(uint8_t)), dims_markers, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL},
         {qtype, (size_t)(batch_size * sizeof(int64_t)), dims_qtype, 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64},
     };
+    const char* const input_names[5] = {"input_ids", "attention_mask", "marker_pos", "marker_mask", "qtype"};
+    OrtValue* out_val = NULL;
+    int rc = run_onnx_tensors(&session->handle, inputs, input_names, 5, "logits",
+                              &out_val, -7, err_buf, err_buf_len);
+    if (rc != 0) return rc;
 
-    for (int i = 0; i < 5; ++i) {
-        OrtStatus* status = wrap_tensor(ort, session->handle.mem_info, inputs[i].data,
-                                        inputs[i].byte_len, inputs[i].dims,
-                                        inputs[i].num_dims, inputs[i].type, &in_vals[i]);
-        if (status) {
-            set_error(err_buf, err_buf_len, ort->GetErrorMessage(status));
-            ort->ReleaseStatus(status);
-            for (int j = 0; j < i; ++j) ort->ReleaseValue(in_vals[j]);
-            return -(i + 2);
-        }
-    }
-
-    const char* input_names[5] = {"input_ids", "attention_mask", "marker_pos", "marker_mask", "qtype"};
-    const char* output_names[1] = {"logits"};
-
-    OrtStatus* status = ort->Run(
-        session->handle.session,
-        NULL,
-        input_names,
-        (const OrtValue* const*)in_vals,
-        5,
-        output_names,
-        1,
-        out_vals
-    );
-
-    for (int i = 0; i < 5; ++i) {
-        ort->ReleaseValue(in_vals[i]);
-    }
-
-    if (status) {
-        set_error(err_buf, err_buf_len, ort->GetErrorMessage(status));
-        ort->ReleaseStatus(status);
-        return -7;
-    }
-
-    int rc = copy_f32_output(ort, out_vals[0], batch_size, max_markers, 0, "logits",
-                             out_logits, NULL, err_buf, err_buf_len);
-    ort->ReleaseValue(out_vals[0]);
+    rc = copy_f32_output(session->handle.ort, out_val, batch_size, max_markers, 0, "logits",
+                         out_logits, NULL, err_buf, err_buf_len);
+    session->handle.ort->ReleaseValue(out_val);
     return rc;
 }
 
@@ -563,11 +576,7 @@ int embed_session_run(
     char* err_buf,
     size_t err_buf_len
 ) {
-    if (!session || !session->handle.ort || !session->handle.session ||
-        !session->handle.mem_info) {
-        set_error(err_buf, err_buf_len, "invalid session");
-        return -1;
-    }
+    if (validate_handle(session ? &session->handle : NULL, err_buf, err_buf_len)) return -1;
     if (batch_size <= 0 || batch_size > 64 || seq_len <= 0 || seq_len > 8192 ||
         !input_ids || !attention_mask || !out_embeddings) {
         set_error(err_buf, err_buf_len, "invalid or oversized inference buffers");
@@ -588,22 +597,11 @@ int embed_session_run(
         return -1;
     }
 
-    const OrtApi* ort = session->handle.ort;
-    OrtValue* in_vals[5] = {NULL, NULL, NULL, NULL, NULL};
-    OrtValue* out_vals[1] = {NULL};
-
     int64_t dims_seq[2] = {batch_size, seq_len};
     int64_t dims_image[2] = {image_feature_rows, EMBED_FEATURE_DIM};
     int64_t dims_video[2] = {video_feature_rows, EMBED_FEATURE_DIM};
     int64_t dims_audio[2] = {audio_feature_rows, EMBED_FEATURE_DIM};
-
-    struct {
-        const void* data;
-        size_t byte_len;
-        const int64_t* dims;
-        size_t num_dims;
-        ONNXTensorElementDataType type;
-    } inputs[5] = {
+    TensorInput inputs[5] = {
         {input_ids, (size_t)(batch_size * seq_len * sizeof(int64_t)), dims_seq, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64},
         {attention_mask, (size_t)(batch_size * seq_len * sizeof(int64_t)), dims_seq, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64},
         {image_feature_rows > 0 ? (const void*)image_features : (const void*)empty_features,
@@ -613,47 +611,16 @@ int embed_session_run(
         {audio_feature_rows > 0 ? (const void*)audio_features : (const void*)empty_features,
          (size_t)audio_feature_rows * EMBED_FEATURE_DIM * sizeof(float), dims_audio, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT},
     };
-
-    for (int i = 0; i < 5; ++i) {
-        OrtStatus* status = wrap_tensor(ort, session->handle.mem_info, inputs[i].data,
-                                        inputs[i].byte_len, inputs[i].dims,
-                                        inputs[i].num_dims, inputs[i].type, &in_vals[i]);
-        if (status) {
-            set_error(err_buf, err_buf_len, ort->GetErrorMessage(status));
-            ort->ReleaseStatus(status);
-            for (int j = 0; j < i; ++j) ort->ReleaseValue(in_vals[j]);
-            return -(i + 2);
-        }
-    }
-
-    const char* input_names[5] = {"input_ids", "attention_mask", "image_features",
+    const char* const input_names[5] = {"input_ids", "attention_mask", "image_features",
                                   "video_features", "audio_features"};
-    const char* output_names[1] = {"sentence_embedding"};
+    OrtValue* out_val = NULL;
+    int rc = run_onnx_tensors(&session->handle, inputs, input_names, 5, "sentence_embedding",
+                              &out_val, -3, err_buf, err_buf_len);
+    if (rc != 0) return rc;
 
-    OrtStatus* status = ort->Run(
-        session->handle.session,
-        NULL,
-        input_names,
-        (const OrtValue* const*)in_vals,
-        5,
-        output_names,
-        1,
-        out_vals
-    );
-
-    for (int i = 0; i < 5; ++i) {
-        ort->ReleaseValue(in_vals[i]);
-    }
-
-    if (status) {
-        set_error(err_buf, err_buf_len, ort->GetErrorMessage(status));
-        ort->ReleaseStatus(status);
-        return -3;
-    }
-
-    int rc = copy_f32_output(ort, out_vals[0], batch_size, EMBED_EMBEDDING_DIM, 0,
-                             "embedding", out_embeddings, NULL, err_buf, err_buf_len);
-    ort->ReleaseValue(out_vals[0]);
+    rc = copy_f32_output(session->handle.ort, out_val, batch_size, EMBED_EMBEDDING_DIM, 0,
+                         "embedding", out_embeddings, NULL, err_buf, err_buf_len);
+    session->handle.ort->ReleaseValue(out_val);
     if (rc == 0 && session->embedding_dim == 0) {
         session->embedding_dim = EMBED_EMBEDDING_DIM;
     }
@@ -707,11 +674,7 @@ int vision_session_run(
     char* err_buf,
     size_t err_buf_len
 ) {
-    if (!session || !session->handle.ort || !session->handle.session ||
-        !session->handle.mem_info) {
-        set_error(err_buf, err_buf_len, "invalid session");
-        return -1;
-    }
+    if (validate_handle(session ? &session->handle : NULL, err_buf, err_buf_len)) return -1;
     /* Every image in the batch is padded to the same patch budget so the
      * tensor stays rectangular; the position ids carry -1 on padding. */
     if (batch_size <= 0 || batch_size > 64 || num_patches != EMBED_IMAGE_PATCHES ||
@@ -721,66 +684,24 @@ int vision_session_run(
         return -1;
     }
 
-    const OrtApi* ort = session->handle.ort;
-    OrtValue* in_vals[2] = {NULL, NULL};
-    OrtValue* out_vals[1] = {NULL};
-
     int64_t dims_pixels[3] = {batch_size, num_patches, EMBED_IMAGE_PATCH_PIXELS};
     int64_t dims_positions[3] = {batch_size, num_patches, 2};
-
-    struct {
-        const void* data;
-        size_t byte_len;
-        const int64_t* dims;
-        size_t num_dims;
-        ONNXTensorElementDataType type;
-    } inputs[2] = {
+    TensorInput inputs[2] = {
         {pixel_values, (size_t)(batch_size * num_patches * EMBED_IMAGE_PATCH_PIXELS * sizeof(float)), dims_pixels, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT},
         {position_ids, (size_t)(batch_size * num_patches * 2 * sizeof(int64_t)), dims_positions, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64},
     };
-
-    for (int i = 0; i < 2; ++i) {
-        OrtStatus* status = wrap_tensor(ort, session->handle.mem_info, inputs[i].data,
-                                        inputs[i].byte_len, inputs[i].dims,
-                                        inputs[i].num_dims, inputs[i].type, &in_vals[i]);
-        if (status) {
-            set_error(err_buf, err_buf_len, ort->GetErrorMessage(status));
-            ort->ReleaseStatus(status);
-            for (int j = 0; j < i; ++j) ort->ReleaseValue(in_vals[j]);
-            return -(i + 2);
-        }
-    }
-
-    const char* input_names[2] = {"pixel_values", "pixel_position_ids"};
-    const char* output_names[1] = {"image_features"};
-
-    OrtStatus* status = ort->Run(
-        session->handle.session,
-        NULL,
-        input_names,
-        (const OrtValue* const*)in_vals,
-        2,
-        output_names,
-        1,
-        out_vals
-    );
-
-    for (int i = 0; i < 2; ++i) {
-        ort->ReleaseValue(in_vals[i]);
-    }
-
-    if (status) {
-        set_error(err_buf, err_buf_len, ort->GetErrorMessage(status));
-        ort->ReleaseStatus(status);
-        return -3;
-    }
+    const char* const input_names[2] = {"pixel_values", "pixel_position_ids"};
+    OrtValue* out_val = NULL;
+    int rc = run_onnx_tensors(&session->handle, inputs, input_names, 2, "image_features",
+                              &out_val, -3, err_buf, err_buf_len);
+    if (rc != 0) return rc;
 
     /* Row count is dynamic: pooling collapses the patch grid, so it depends on
      * the resized image shape. Enforce max_out_rows BEFORE memcpy to prevent
      * heap overflow of the caller-allocated out_features buffer. */
-    int rc = copy_f32_output(ort, out_vals[0], max_out_rows, EMBED_FEATURE_DIM, 1, "image_features",
-                             out_features, out_rows, err_buf, err_buf_len);
-    ort->ReleaseValue(out_vals[0]);
+    rc = copy_f32_output(session->handle.ort, out_val, max_out_rows, EMBED_FEATURE_DIM, 1,
+                         "image_features", out_features, out_rows, err_buf, err_buf_len);
+    session->handle.ort->ReleaseValue(out_val);
     return rc;
 }
 
@@ -831,11 +752,7 @@ int audio_session_run(
     char* err_buf,
     size_t err_buf_len
 ) {
-    if (!session || !session->handle.ort || !session->handle.session ||
-        !session->handle.mem_info) {
-        set_error(err_buf, err_buf_len, "invalid session");
-        return -1;
-    }
+    if (validate_handle(session ? &session->handle : NULL, err_buf, err_buf_len)) return -1;
     /* 480k samples at 16 kHz with a 160-sample hop caps the frame count. */
     if (batch_size <= 0 || batch_size > 64 || seq_len <= 0 || seq_len > 4096 ||
         max_out_rows <= 0 || max_out_rows > EMBED_MAX_AUDIO_TOKENS ||
@@ -844,65 +761,23 @@ int audio_session_run(
         return -1;
     }
 
-    const OrtApi* ort = session->handle.ort;
-    OrtValue* in_vals[2] = {NULL, NULL};
-    OrtValue* out_vals[1] = {NULL};
-
     int64_t dims_features[3] = {batch_size, seq_len, EMBED_AUDIO_FEATURE_SIZE};
     int64_t dims_mask[2] = {batch_size, seq_len};
-
-    struct {
-        const void* data;
-        size_t byte_len;
-        const int64_t* dims;
-        size_t num_dims;
-        ONNXTensorElementDataType type;
-    } inputs[2] = {
+    TensorInput inputs[2] = {
         {input_features, (size_t)(batch_size * seq_len * EMBED_AUDIO_FEATURE_SIZE * sizeof(float)), dims_features, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT},
         {input_features_mask, (size_t)(batch_size * seq_len * sizeof(uint8_t)), dims_mask, 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL},
     };
-
-    for (int i = 0; i < 2; ++i) {
-        OrtStatus* status = wrap_tensor(ort, session->handle.mem_info, inputs[i].data,
-                                        inputs[i].byte_len, inputs[i].dims,
-                                        inputs[i].num_dims, inputs[i].type, &in_vals[i]);
-        if (status) {
-            set_error(err_buf, err_buf_len, ort->GetErrorMessage(status));
-            ort->ReleaseStatus(status);
-            for (int j = 0; j < i; ++j) ort->ReleaseValue(in_vals[j]);
-            return -(i + 2);
-        }
-    }
-
-    const char* input_names[2] = {"input_features", "input_features_mask"};
-    const char* output_names[1] = {"audio_features"};
-
-    OrtStatus* status = ort->Run(
-        session->handle.session,
-        NULL,
-        input_names,
-        (const OrtValue* const*)in_vals,
-        2,
-        output_names,
-        1,
-        out_vals
-    );
-
-    for (int i = 0; i < 2; ++i) {
-        ort->ReleaseValue(in_vals[i]);
-    }
-
-    if (status) {
-        set_error(err_buf, err_buf_len, ort->GetErrorMessage(status));
-        ort->ReleaseStatus(status);
-        return -3;
-    }
+    const char* const input_names[2] = {"input_features", "input_features_mask"};
+    OrtValue* out_val = NULL;
+    int rc = run_onnx_tensors(&session->handle, inputs, input_names, 2, "audio_features",
+                              &out_val, -3, err_buf, err_buf_len);
+    if (rc != 0) return rc;
 
     /* Row count is dynamic: the subsampling stack reduces the frame count by
      * the audio duration. Enforce max_out_rows BEFORE memcpy to prevent
      * heap overflow of the caller-allocated out_features buffer. */
-    int rc = copy_f32_output(ort, out_vals[0], max_out_rows, EMBED_FEATURE_DIM, 1, "audio_features",
-                             out_features, out_rows, err_buf, err_buf_len);
-    ort->ReleaseValue(out_vals[0]);
+    rc = copy_f32_output(session->handle.ort, out_val, max_out_rows, EMBED_FEATURE_DIM, 1,
+                         "audio_features", out_features, out_rows, err_buf, err_buf_len);
+    session->handle.ort->ReleaseValue(out_val);
     return rc;
 }

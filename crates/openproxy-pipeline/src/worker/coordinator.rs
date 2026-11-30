@@ -241,25 +241,43 @@ static COORDINATORS: LazyLock<Mutex<HashMap<usize, CoordinatorEntry>>> =
 ///
 /// Prevents pointer-address ABA by verifying `Arc::ptr_eq` on the upgraded `Weak<Connection>`,
 /// and automatically prunes expired weak references on access to prevent memory leaks.
-pub fn coordinator_for(conn: &Arc<Mutex<Connection>>) -> Arc<JournalCoordinator> {
-    let key = Arc::as_ptr(conn) as usize;
-    let mut map = COORDINATORS.lock();
+fn lookup_live_coordinator(
+    map: &mut HashMap<usize, CoordinatorEntry>,
+    key: usize,
+    conn: &Arc<Mutex<Connection>>,
+) -> Option<Arc<JournalCoordinator>> {
     map.retain(|_, entry| entry.conn.strong_count() > 0 && entry.coordinator.strong_count() > 0);
-    if let Some(entry) = map.get(&key)
-        && let Some(live_conn) = entry.conn.upgrade()
-        && Arc::ptr_eq(&live_conn, conn)
-        && let Some(strong) = entry.coordinator.upgrade()
-    {
-        return strong;
+    let entry = map.get(&key)?;
+    let live_conn = entry.conn.upgrade()?;
+    if !Arc::ptr_eq(&live_conn, conn) {
+        return None;
     }
-    let coord = Arc::new(JournalCoordinator::new());
+    entry.coordinator.upgrade()
+}
+
+fn insert_coordinator_entry(
+    map: &mut HashMap<usize, CoordinatorEntry>,
+    key: usize,
+    conn: &Arc<Mutex<Connection>>,
+    coordinator: &Arc<JournalCoordinator>,
+) {
     map.insert(
         key,
         CoordinatorEntry {
             conn: Arc::downgrade(conn),
-            coordinator: Arc::downgrade(&coord),
+            coordinator: Arc::downgrade(coordinator),
         },
     );
+}
+
+pub fn coordinator_for(conn: &Arc<Mutex<Connection>>) -> Arc<JournalCoordinator> {
+    let key = Arc::as_ptr(conn) as usize;
+    let mut map = COORDINATORS.lock();
+    if let Some(strong) = lookup_live_coordinator(&mut map, key, conn) {
+        return strong;
+    }
+    let coord = Arc::new(JournalCoordinator::new());
+    insert_coordinator_entry(&mut map, key, conn, &coord);
     coord
 }
 
@@ -273,12 +291,7 @@ pub fn register_coordinator_for(
 ) -> Result<Arc<JournalCoordinator>> {
     let key = Arc::as_ptr(conn) as usize;
     let mut map = COORDINATORS.lock();
-    map.retain(|_, entry| entry.conn.strong_count() > 0 && entry.coordinator.strong_count() > 0);
-    if let Some(entry) = map.get(&key)
-        && let Some(live_conn) = entry.conn.upgrade()
-        && Arc::ptr_eq(&live_conn, conn)
-        && let Some(existing) = entry.coordinator.upgrade()
-    {
+    if let Some(existing) = lookup_live_coordinator(&mut map, key, conn) {
         if Arc::ptr_eq(&existing, &coordinator) {
             return Ok(existing);
         }
@@ -286,13 +299,7 @@ pub fn register_coordinator_for(
             "conflicting coordinator already registered for this connection".into(),
         ));
     }
-    map.insert(
-        key,
-        CoordinatorEntry {
-            conn: Arc::downgrade(conn),
-            coordinator: Arc::downgrade(&coordinator),
-        },
-    );
+    insert_coordinator_entry(&mut map, key, conn, &coordinator);
     Ok(coordinator)
 }
 

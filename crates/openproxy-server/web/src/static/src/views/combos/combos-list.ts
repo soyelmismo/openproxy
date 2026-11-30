@@ -10,6 +10,7 @@ import { api } from "../../state/api.js";
 import { icons } from "../../lib/icons.js";
 import { t } from "../../i18n/index.js";
 import { PRIORITY_MODE_LABELS, PRIORITY_MODE_TOOLTIPS } from "../../lib/constants.js";
+import { formatTokens } from "./combo-settings-bars.js";
 import { showCreateCombo, cloneCombo, deleteCombo } from "../../handlers/combo-handlers.js";
 import { showToast } from "../../components/toast.js";
 import { showConfirm } from "../../lib/show-confirm.js";
@@ -19,10 +20,6 @@ import { requestUpdate } from "../../state/reactive.js";
 
 const priorityModeOf = (c: Combo): PriorityMode => (c.priority_mode ?? "strict") as PriorityMode;
 
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M";
-  return n >= 1_000 ? (n / 1_000).toFixed(0) + "k" : String(n);
-}
 
 /** Combo health snapshot, keyed by combo id. Loaded lazily alongside the
  *  list so a failed/absent health query never blocks the grid itself. */

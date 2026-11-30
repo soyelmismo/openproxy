@@ -145,6 +145,60 @@ impl ChunkProcessor<'_> {
         Ok(crate::streaming::ChunkEvent::Done)
     }
 
+    pub(super) async fn fail_stream_with_partial(
+        &mut self,
+        ctx: &StreamContext<'_>,
+        err: &CoreError,
+        status_code: u16,
+    ) -> crate::streaming::ChunkEvent {
+        let acc_ref = self.state.acc.as_mut().map(|a| {
+            a.mark_partial();
+            &*a
+        });
+        crate::streaming::ChunkEvent::Return(Box::new(
+            self.dispatcher
+                .record_and_fail_with_trace_id_and_partial(crate::PartialFailureParams {
+                    req: ctx.req.to_owned(),
+                    combo: ctx.combo,
+                    target: ctx.target,
+                    ctx: crate::FailureContext {
+                        proxy_url: ctx.proxy_url.clone(),
+                        proxy_status: ctx.proxy_status.clone(),
+                        attempt: ctx.attempt,
+                        race_size: ctx.race_size,
+                        err,
+                        started: ctx.started,
+                        model: Some(ctx.model),
+                        connect_ms: Some(ctx.connect_and_send_ms),
+                        ttft_ms: self.state.ttft_ms,
+                        status_code,
+                    },
+                    trace_id: ctx.trace_id.to_string(),
+                    acc: acc_ref,
+                    chunk_id: Some(ctx.chunk_id),
+                    created: ctx.created,
+                    model_name: ctx.model_name,
+                })
+                .await,
+        ))
+    }
+
+    pub(super) async fn flush_normalizer_residual(
+        &mut self,
+        ctx: &StreamContext<'_>,
+    ) -> Result<Option<crate::streaming::ChunkEvent>, CoreError> {
+        if let Some(residual) = self.state.normalizer.finalize() {
+            if let Some(a) = self.state.acc.as_mut() {
+                a.append_openai_raw(&residual);
+            }
+            let deliver_res = self.deliver_payload_through_pii(ctx, &residual).await?;
+            if let crate::streaming::ChunkEvent::Return(_) = deliver_res {
+                return Ok(Some(deliver_res));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) async fn handle_done_sentinel(
         &mut self,
         ctx: &StreamContext<'_>,
@@ -152,14 +206,8 @@ impl ChunkProcessor<'_> {
         if let Some(event) = self.check_race_cancelled(ctx).await {
             return Ok(event);
         }
-        if let Some(residual) = self.state.normalizer.finalize() {
-            if let Some(a) = self.state.acc.as_mut() {
-                a.append_openai_raw(&residual);
-            }
-            let deliver_res = self.deliver_payload_through_pii(ctx, &residual).await?;
-            if let crate::streaming::ChunkEvent::Return(_) = deliver_res {
-                return Ok(deliver_res);
-            }
+        if let Some(ret) = self.flush_normalizer_residual(ctx).await? {
+            return Ok(ret);
         }
         self.finish_chat_stream(ctx).await
     }

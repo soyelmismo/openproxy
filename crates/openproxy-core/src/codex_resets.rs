@@ -5,7 +5,9 @@ use openproxy_adapters::adapters::codex::quota::{
     CodexResetCredit, CodexResetOutcome, build_codex_consume_reset_request,
     build_codex_reset_credits_request, parse_codex_consume_response, parse_codex_reset_credits,
 };
-use openproxy_adapters::upstream::{TimeoutProfile, UpstreamClient};
+use openproxy_adapters::upstream::{
+    TimeoutProfile, UpstreamClient, UpstreamRequest, UpstreamResponse,
+};
 use openproxy_db::DbPool;
 use openproxy_db::secrets::MasterKey;
 use openproxy_types::ids::AccountId;
@@ -34,6 +36,14 @@ struct AccountCodexContext {
     access_token: String,
     refresh_token: Option<String>,
     provider_specific: Option<Box<str>>,
+}
+
+struct CodexCallDeps<'a> {
+    account_id: AccountId,
+    db_pool: &'a Arc<DbPool>,
+    master_key: &'a Arc<MasterKey>,
+    upstream_client: &'a Arc<UpstreamClient>,
+    oauth_registry: &'a Arc<OAuthProviderRegistry>,
 }
 
 async fn load_codex_context(
@@ -75,15 +85,8 @@ async fn load_codex_context(
     .map_err(|e| CoreError::Internal(e.to_string()))?
 }
 
-async fn try_refresh_codex_token(
-    account_id: AccountId,
-    refresh_token: &str,
-    db_pool: &Arc<DbPool>,
-    master_key: &Arc<MasterKey>,
-    upstream_client: &Arc<UpstreamClient>,
-    oauth_registry: &Arc<OAuthProviderRegistry>,
-) -> Result<String> {
-    let Some(provider) = oauth_registry.get("codex") else {
+async fn try_refresh_codex_token(deps: &CodexCallDeps<'_>, refresh_token: &str) -> Result<String> {
+    let Some(provider) = deps.oauth_registry.get("codex") else {
         return Err(CoreError::Internal(
             "codex oauth provider not registered".into(),
         ));
@@ -94,16 +97,17 @@ async fn try_refresh_codex_token(
             provider_id: "codex",
             provider,
             refresh_token,
-            upstream_client,
-            account_id,
-            db: DbRef::Pool(db_pool.as_ref()),
-            master_key: master_key.as_ref(),
+            upstream_client: deps.upstream_client,
+            account_id: deps.account_id,
+            db: DbRef::Pool(deps.db_pool.as_ref()),
+            master_key: deps.master_key.as_ref(),
             force: true,
         })
         .await?;
 
-    let pool = Arc::clone(db_pool);
-    let key = Arc::clone(master_key);
+    let pool = Arc::clone(deps.db_pool);
+    let key = Arc::clone(deps.master_key);
+    let account_id = deps.account_id;
     tokio::task::spawn_blocking(move || {
         let r = pool.reader();
         accounts::decrypt_access_token(&r, account_id, &key)
@@ -112,45 +116,48 @@ async fn try_refresh_codex_token(
     .map_err(|e| CoreError::Internal(e.to_string()))?
 }
 
-pub async fn list_codex_account_resets(
-    account_id: AccountId,
-    db_pool: &Arc<DbPool>,
-    master_key: &Arc<MasterKey>,
-    upstream_client: &Arc<UpstreamClient>,
-    oauth_registry: &Arc<OAuthProviderRegistry>,
-) -> Result<CodexResetListResponse> {
-    let mut ctx = load_codex_context(account_id, db_pool, master_key).await?;
-
-    let req =
-        build_codex_reset_credits_request(&ctx.access_token, ctx.provider_specific.as_deref());
-    let cancel = CancellationToken::new();
-    let mut resp = upstream_client
+/// Send a Codex upstream request, refreshing the OAuth access token once on 401/403.
+async fn call_codex_with_refresh<F>(
+    deps: &CodexCallDeps<'_>,
+    ctx: &mut AccountCodexContext,
+    cancel: &CancellationToken,
+    build_req: F,
+) -> Result<UpstreamResponse>
+where
+    F: Fn(&str, Option<&str>) -> UpstreamRequest,
+{
+    let req = build_req(&ctx.access_token, ctx.provider_specific.as_deref());
+    let mut resp = deps
+        .upstream_client
         .call(req, TimeoutProfile::Chat, cancel.clone())
         .await
         .map_err(|e| CoreError::UpstreamConnection(e.to_string()))?;
 
     if (resp.status.as_u16() == 401 || resp.status.as_u16() == 403)
         && let Some(ref rt) = ctx.refresh_token
-        && let Ok(new_token) = try_refresh_codex_token(
-            account_id,
-            rt,
-            db_pool,
-            master_key,
-            upstream_client,
-            oauth_registry,
-        )
-        .await
+        && let Ok(new_token) = try_refresh_codex_token(deps, rt).await
     {
         ctx.access_token = new_token;
-        let retry_req =
-            build_codex_reset_credits_request(&ctx.access_token, ctx.provider_specific.as_deref());
-        if let Ok(retry_resp) = upstream_client
-            .call(retry_req, TimeoutProfile::Chat, cancel)
+        let retry_req = build_req(&ctx.access_token, ctx.provider_specific.as_deref());
+        if let Ok(retry_resp) = deps
+            .upstream_client
+            .call(retry_req, TimeoutProfile::Chat, cancel.clone())
             .await
         {
             resp = retry_resp;
         }
     }
+
+    Ok(resp)
+}
+
+async fn fetch_codex_reset_credits(
+    deps: &CodexCallDeps<'_>,
+    ctx: &mut AccountCodexContext,
+    cancel: &CancellationToken,
+) -> Result<(Vec<CodexResetCredit>, u32)> {
+    let resp =
+        call_codex_with_refresh(deps, ctx, cancel, build_codex_reset_credits_request).await?;
 
     let status = resp.status.as_u16();
     let body = resp
@@ -170,7 +177,27 @@ pub async fn list_codex_account_resets(
         ));
     }
 
-    let (credits, available_count) = parse_codex_reset_credits(&json)?;
+    parse_codex_reset_credits(&json)
+}
+
+pub async fn list_codex_account_resets(
+    account_id: AccountId,
+    db_pool: &Arc<DbPool>,
+    master_key: &Arc<MasterKey>,
+    upstream_client: &Arc<UpstreamClient>,
+    oauth_registry: &Arc<OAuthProviderRegistry>,
+) -> Result<CodexResetListResponse> {
+    let deps = CodexCallDeps {
+        account_id,
+        db_pool,
+        master_key,
+        upstream_client,
+        oauth_registry,
+    };
+    let mut ctx = load_codex_context(account_id, db_pool, master_key).await?;
+    let cancel = CancellationToken::new();
+    let (credits, available_count) = fetch_codex_reset_credits(&deps, &mut ctx, &cancel).await?;
+
     Ok(CodexResetListResponse {
         available_count,
         credits,
@@ -185,58 +212,17 @@ pub async fn redeem_codex_account_reset(
     upstream_client: &Arc<UpstreamClient>,
     oauth_registry: &Arc<OAuthProviderRegistry>,
 ) -> Result<CodexResetResult> {
+    let deps = CodexCallDeps {
+        account_id,
+        db_pool,
+        master_key,
+        upstream_client,
+        oauth_registry,
+    };
     let mut ctx = load_codex_context(account_id, db_pool, master_key).await?;
-
-    let req_list =
-        build_codex_reset_credits_request(&ctx.access_token, ctx.provider_specific.as_deref());
     let cancel = CancellationToken::new();
-    let mut resp = upstream_client
-        .call(req_list, TimeoutProfile::Chat, cancel.clone())
-        .await
-        .map_err(|e| CoreError::UpstreamConnection(e.to_string()))?;
+    let (credits, _) = fetch_codex_reset_credits(&deps, &mut ctx, &cancel).await?;
 
-    if (resp.status.as_u16() == 401 || resp.status.as_u16() == 403)
-        && let Some(ref rt) = ctx.refresh_token
-        && let Ok(new_token) = try_refresh_codex_token(
-            account_id,
-            rt,
-            db_pool,
-            master_key,
-            upstream_client,
-            oauth_registry,
-        )
-        .await
-    {
-        ctx.access_token = new_token;
-        let retry_req =
-            build_codex_reset_credits_request(&ctx.access_token, ctx.provider_specific.as_deref());
-        if let Ok(retry_resp) = upstream_client
-            .call(retry_req, TimeoutProfile::Chat, cancel.clone())
-            .await
-        {
-            resp = retry_resp;
-        }
-    }
-
-    let status = resp.status.as_u16();
-    let body = resp
-        .collect()
-        .await
-        .map_err(|e| CoreError::UpstreamConnection(e.to_string()))?;
-    let json: serde_json::Value =
-        serde_json::from_slice(&body).ctx_parse("codex reset credits parse")?;
-
-    if !(200..300).contains(&status) {
-        return Err(CoreError::upstream_error(
-            status,
-            "codex",
-            "codex-reset-list",
-            json.to_string(),
-            false,
-        ));
-    }
-
-    let (credits, _) = parse_codex_reset_credits(&json)?;
     let target_credit = if let Some(target_id) = target_credit_id.filter(|s| !s.trim().is_empty()) {
         credits
             .into_iter()
@@ -261,44 +247,10 @@ pub async fn redeem_codex_account_reset(
     };
 
     let idempotency_key = uuid::Uuid::new_v4().to_string();
-    let consume_req = build_codex_consume_reset_request(
-        &ctx.access_token,
-        ctx.provider_specific.as_deref(),
-        &idempotency_key,
-        &target_credit.id,
-    );
-
-    let mut consume_resp = upstream_client
-        .call(consume_req, TimeoutProfile::Chat, cancel.clone())
-        .await
-        .map_err(|e| CoreError::UpstreamConnection(e.to_string()))?;
-
-    if (consume_resp.status.as_u16() == 401 || consume_resp.status.as_u16() == 403)
-        && let Some(ref rt) = ctx.refresh_token
-        && let Ok(new_token) = try_refresh_codex_token(
-            account_id,
-            rt,
-            db_pool,
-            master_key,
-            upstream_client,
-            oauth_registry,
-        )
-        .await
-    {
-        ctx.access_token = new_token;
-        let retry_consume_req = build_codex_consume_reset_request(
-            &ctx.access_token,
-            ctx.provider_specific.as_deref(),
-            &idempotency_key,
-            &target_credit.id,
-        );
-        if let Ok(retry_resp) = upstream_client
-            .call(retry_consume_req, TimeoutProfile::Chat, cancel)
-            .await
-        {
-            consume_resp = retry_resp;
-        }
-    }
+    let consume_resp = call_codex_with_refresh(&deps, &mut ctx, &cancel, |token, spec| {
+        build_codex_consume_reset_request(token, spec, &idempotency_key, &target_credit.id)
+    })
+    .await?;
 
     let consume_status = consume_resp.status.as_u16();
     let consume_body = consume_resp

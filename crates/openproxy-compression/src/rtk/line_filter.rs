@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use super::smart_truncate::{CompiledTruncateConfig, smart_truncate};
+use crate::text_search::strip_ansi_csi as strip_ansi;
 
 // Compiled filter structs
 
@@ -485,7 +486,6 @@ fn check_match_output_stage(
 }
 
 thread_local! {
-    static ANSI_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     static LINE_SPANS_BUF: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     static SEEN_COLLAPSE_SET: std::cell::RefCell<std::collections::HashSet<u64>> = std::cell::RefCell::new(std::collections::HashSet::new());
     static OUTPUT_BUF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
@@ -643,65 +643,6 @@ pub fn apply_line_filter(text: &str, filter: &CompiledFilter) -> (String, Vec<&'
     apply_truncation_stages(&mut result, filter, &mut applied_rules);
 
     (result, applied_rules)
-}
-
-// ANSI stripping (memchr based)
-
-fn skip_csi_sequence(bytes: &[u8], mut i: usize) -> usize {
-    i += 2;
-    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
-        i += 1;
-    }
-    if i < bytes.len() {
-        i += 1;
-    }
-    i
-}
-
-/// Strip ANSI CSI escape sequences from `text`.
-///
-/// CSI grammar: ESC `[` [param bytes 0x30-0x3F] [intermediate bytes 0x20-0x2F]
-/// [final byte 0x40-0x7E], which covers SGR color codes, cursor movement and
-/// erase. A memchr byte scanner finds the next ESC (0x1B) with no per-call
-/// regex compilation, and returns `Cow::Borrowed` when no ESC byte exists.
-///
-/// SAFETY: every CSI grammar byte is ASCII, so removal never splits a UTF-8
-/// multi-byte sequence in the content.
-fn strip_ansi(text: &str) -> Cow<'_, str> {
-    let bytes = text.as_bytes();
-    let Some(first_esc) = memchr::memchr(0x1B, bytes) else {
-        return Cow::Borrowed(text);
-    };
-
-    ANSI_BUF.with_borrow_mut(|out| {
-        out.clear();
-        out.reserve(bytes.len());
-        if first_esc > 0 {
-            out.extend_from_slice(&bytes[..first_esc]);
-        }
-        let mut i = first_esc;
-        while i < bytes.len() {
-            let Some(rel) = memchr::memchr(0x1B, &bytes[i..]) else {
-                out.extend_from_slice(&bytes[i..]);
-                break;
-            };
-            if rel > 0 {
-                out.extend_from_slice(&bytes[i..i + rel]);
-                i += rel;
-            }
-            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                i = skip_csi_sequence(bytes, i);
-            } else {
-                i += 1;
-            }
-        }
-        // SAFETY: solo se eliminan bytes ASCII (0x1B, 0x5B y 0x20..=0x7E).
-        // Un byte ASCII siempre ocupa un byte en UTF-8, así que borrarlo nunca
-        // parte una secuencia multibyte: los bytes restantes son una subsecuencia
-        // UTF-8 válida del string original.
-        let s = std::str::from_utf8(out).unwrap_or_default();
-        Cow::Owned(s.to_string())
-    })
 }
 
 fn find_cut_byte(s: &str, max_chars: usize) -> Option<usize> {

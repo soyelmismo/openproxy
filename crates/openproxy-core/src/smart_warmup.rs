@@ -365,11 +365,6 @@ pub async fn run_warmup_cycle_with_strategies(
     }
 }
 
-/// Backwards compatibility helper for Antigravity target resolution.
-pub fn resolve_warmup_target(conn: &rusqlite::Connection, alias: &str) -> Option<String> {
-    antigravity::resolve_antigravity_model(conn, alias)
-}
-
 /// Backwards compatibility helper for tests.
 pub fn is_model_quota_ready_for_warmup(
     quota: &openproxy_types::AccountQuota,

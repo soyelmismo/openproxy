@@ -164,14 +164,8 @@ impl ChunkProcessor<'_> {
             chunk.stop_reason.take(),
             true,
         );
-        if let Some(residual) = self.state.normalizer.finalize() {
-            if let Some(a) = self.state.acc.as_mut() {
-                a.append_openai_raw(&residual);
-            }
-            let deliver_res = self.deliver_payload_through_pii(ctx, &residual).await?;
-            if let crate::streaming::ChunkEvent::Return(_) = deliver_res {
-                return Ok(deliver_res);
-            }
+        if let Some(ret) = self.flush_normalizer_residual(ctx).await? {
+            return Ok(ret);
         }
 
         // Forward the client-facing merged usage (prefix discount applied) in
@@ -341,36 +335,9 @@ impl ChunkProcessor<'_> {
                     "failed to parse SSE line from upstream"
                 );
                 self.emit_reasoning_summary(ctx);
-                let acc_ref = self.state.acc.as_mut().map(|a| {
-                    a.mark_partial();
-                    &*a
-                });
-                Ok(crate::streaming::ChunkEvent::Return(Box::new(
-                    self.dispatcher
-                        .record_and_fail_with_trace_id_and_partial(crate::PartialFailureParams {
-                            req: ctx.req.to_owned(),
-                            combo: ctx.combo,
-                            target: ctx.target,
-                            ctx: crate::FailureContext {
-                                proxy_url: ctx.proxy_url.clone(),
-                                proxy_status: ctx.proxy_status.clone(),
-                                attempt: ctx.attempt,
-                                race_size: ctx.race_size,
-                                err: &e,
-                                started: ctx.started,
-                                model: Some(ctx.model),
-                                connect_ms: Some(ctx.connect_and_send_ms),
-                                ttft_ms: self.state.ttft_ms,
-                                status_code: e.http_status(),
-                            },
-                            trace_id: ctx.trace_id.to_string(),
-                            acc: acc_ref,
-                            chunk_id: Some(ctx.chunk_id),
-                            created: ctx.created,
-                            model_name: ctx.model_name,
-                        })
-                        .await,
-                )))
+                Ok(self
+                    .fail_stream_with_partial(ctx, &e, e.http_status())
+                    .await)
             }
         }
     }
