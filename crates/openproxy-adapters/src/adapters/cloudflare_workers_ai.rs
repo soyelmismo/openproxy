@@ -88,6 +88,9 @@ impl ProviderAdapter for CloudflareWorkersAIAdapter {
         // Sanitize the account label to prevent path traversal.
         let safe_label =
             crate::adapters::traits::sanitize_url_path_segment(account_label).replace('.', "");
+        if safe_label.is_empty() {
+            return None;
+        }
         Some(format!(
             "{}/{}/ai/models/search",
             self.config.base_url, safe_label
@@ -118,17 +121,13 @@ impl ProviderAdapter for CloudflareWorkersAIAdapter {
         // status 404" with no hint that the account label is missing.
         // Returning a `Validation` error here surfaces the actual root
         // cause in the WARN log + the dashboard's Debug Logs view.
-        if account_label.trim().is_empty() {
+        let Some(url) = self.models_url_for_account(account_label) else {
             return Err(CoreError::Validation(
                 "cloudflare-workers-ai: account label is empty — \
                  set the account's `label` field to the Cloudflare account ID"
                     .into(),
             ));
-        }
-        let url = format!(
-            "{}/{}/ai/models/search",
-            self.config.base_url, account_label
-        );
+        };
         let auth = crate::upstream::format_bearer(api_key);
         fetch_openai_compatible_models_with_mapper(
             &url,
@@ -354,5 +353,18 @@ mod tests {
             }
             _ => panic!("Expected CoreError::Validation, got {err:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_models_for_account_rejects_traversal_only_label() {
+        let adapter = CloudflareWorkersAIAdapter::new();
+        assert_eq!(adapter.models_url_for_account("../.."), None);
+
+        let client = Arc::new(UpstreamClient::new());
+        let err = adapter
+            .fetch_models_for_account(&client, "api-key", "../..")
+            .await
+            .expect_err("traversal-only label must fail validation");
+        assert!(matches!(err, CoreError::Validation(_)));
     }
 }

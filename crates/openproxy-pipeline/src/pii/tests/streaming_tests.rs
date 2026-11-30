@@ -626,3 +626,61 @@ fn json_escape(s: &str) -> String {
         })
         .unwrap_or_else(|| s.to_string())
 }
+
+#[test]
+fn test_buffered_json_cap_and_finalize_drain() {
+    use crate::streaming::{StreamAction, StreamingChunkStage};
+
+    let mut stage =
+        PiiRestorationStage::from_mapping(mapping(&[("alex@fastmail.com", "real@corp.com")]));
+    // Fragmented JSON under cap is buffered and drained on finalize().
+    assert_eq!(
+        stage.process_chunk(r#"{"partial":"alex@fastmail.com"#),
+        StreamAction::Skip
+    );
+    let flushed = stage
+        .finalize()
+        .expect("buffered_json should flush on finalize");
+    assert!(flushed.contains("real@corp.com"), "flushed={flushed}");
+
+    // Oversized malformed JSON starting with '{' must not grow unboundedly and switches to raw stream.
+    let mut stage2 =
+        PiiRestorationStage::from_mapping(mapping(&[("alex@fastmail.com", "real@corp.com")]));
+    let chunk = "x".repeat(65_536);
+    assert_eq!(
+        stage2.process_chunk(&format!(r#"{{"bad":"{chunk}"#)),
+        StreamAction::Skip
+    );
+    let mut mutated = false;
+    for _ in 0..5 {
+        if let StreamAction::Mutate(_) = stage2.process_chunk(&chunk) {
+            mutated = true;
+            break;
+        }
+    }
+    assert!(
+        mutated,
+        "oversized buffered_json should switch to raw_stream and emit"
+    );
+}
+
+#[test]
+fn test_per_choice_and_tool_replacer_maps_are_bounded() {
+    use crate::streaming::StreamingChunkStage;
+
+    let mut stage =
+        PiiRestorationStage::from_mapping(mapping(&[("alex@fastmail.com", "real@corp.com")]));
+    for idx in 0..100usize {
+        let payload = format!(
+            r#"{{"choices":[{{"index":{idx},"delta":{{"content":"alex@fastmail.com"}}}}]}}"#
+        );
+        let _ = stage.process_chunk(&payload);
+    }
+    for t_idx in 0..300usize {
+        let payload = format!(
+            r#"{{"choices":[{{"index":0,"delta":{{"tool_calls":[{{"index":{t_idx},"function":{{"arguments":"alex@fastmail.com"}}}}]}}}}]}}"#
+        );
+        let _ = stage.process_chunk(&payload);
+    }
+    let _ = stage.finalize();
+}

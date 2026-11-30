@@ -4,6 +4,10 @@ use super::{StreamingWindowReplacer, json_escape_string};
 use crate::streaming::{StreamAction, StreamingChunkStage};
 use std::collections::{BTreeSet, HashMap};
 
+const MAX_BUFFERED_JSON_BYTES: usize = 262_144;
+const MAX_TRACKED_CHOICES: usize = 64;
+const MAX_TRACKED_TOOLS: usize = 256;
+
 /// Restores placeholders in SSE payloads with per-choice and per-tool isolation.
 pub struct PiiRestorationStage {
     content_template: StreamingWindowReplacer,
@@ -50,18 +54,33 @@ impl PiiRestorationStage {
     }
 
     fn content_replacer(&mut self, choice_idx: usize) -> &mut StreamingWindowReplacer {
+        if !self.content_replacers.contains_key(&choice_idx)
+            && self.content_replacers.len() >= MAX_TRACKED_CHOICES
+        {
+            return &mut self.raw_replacer;
+        }
         self.content_replacers
             .entry(choice_idx)
             .or_insert_with(|| self.content_template.clone())
     }
 
     fn reasoning_replacer(&mut self, choice_idx: usize) -> &mut StreamingWindowReplacer {
+        if !self.reasoning_replacers.contains_key(&choice_idx)
+            && self.reasoning_replacers.len() >= MAX_TRACKED_CHOICES
+        {
+            return &mut self.raw_replacer;
+        }
         self.reasoning_replacers
             .entry(choice_idx)
             .or_insert_with(|| self.content_template.clone())
     }
 
     fn text_replacer(&mut self, choice_idx: usize) -> &mut StreamingWindowReplacer {
+        if !self.text_replacers.contains_key(&choice_idx)
+            && self.text_replacers.len() >= MAX_TRACKED_CHOICES
+        {
+            return &mut self.raw_replacer;
+        }
         self.text_replacers
             .entry(choice_idx)
             .or_insert_with(|| self.content_template.clone())
@@ -72,6 +91,11 @@ impl PiiRestorationStage {
         choice_idx: usize,
         tool_idx: usize,
     ) -> &mut StreamingWindowReplacer {
+        if !self.tool_replacers.contains_key(&(choice_idx, tool_idx))
+            && self.tool_replacers.len() >= MAX_TRACKED_TOOLS
+        {
+            return &mut self.raw_replacer;
+        }
         self.tool_replacers
             .entry((choice_idx, tool_idx))
             .or_insert_with(|| self.tool_template.clone())
@@ -146,12 +170,18 @@ impl PiiRestorationStage {
     }
 
     pub fn finalize(&mut self) -> Option<String> {
+        let buffered_residual = std::mem::take(&mut self.buffered_json);
         if self.content_replacers.is_empty()
             && self.reasoning_replacers.is_empty()
             && self.text_replacers.is_empty()
             && self.tool_replacers.is_empty()
         {
-            let raw = self.raw_replacer.flush();
+            let mut raw = if buffered_residual.is_empty() {
+                String::new()
+            } else {
+                self.raw_replacer.process(&buffered_residual)
+            };
+            raw.push_str(&self.raw_replacer.flush());
             return (!raw.is_empty()).then_some(raw);
         }
         let mut choice_indices = BTreeSet::new();
@@ -257,6 +287,12 @@ impl StreamingChunkStage for PiiRestorationStage {
             return StreamAction::Mutate(self.raw_replacer.process(payload));
         }
         let (to_parse, is_buffered) = if !self.buffered_json.is_empty() {
+            if self.buffered_json.len().saturating_add(payload.len()) > MAX_BUFFERED_JSON_BYTES {
+                let mut combined = std::mem::take(&mut self.buffered_json);
+                combined.push_str(payload);
+                self.raw_stream = true;
+                return StreamAction::Mutate(self.raw_replacer.process(&combined));
+            }
             self.buffered_json.push_str(payload);
             let combined = std::mem::take(&mut self.buffered_json);
             (combined, true)
@@ -463,7 +499,9 @@ impl StreamingChunkStage for PiiRestorationStage {
             }
             Err(_) => {
                 // A JSON-looking payload that failed to parse may be fragmented.
-                if to_parse.trim_start().starts_with('{') {
+                if to_parse.trim_start().starts_with('{')
+                    && to_parse.len() <= MAX_BUFFERED_JSON_BYTES
+                {
                     self.buffered_json = to_parse;
                     StreamAction::Skip
                 } else {

@@ -7,6 +7,7 @@ import { state } from "../state/index.js";
 import { api } from "../state/api.js";
 import { createView } from "../lib/view-utils.js";
 import { icons } from "../lib/icons.js";
+import { safeHttpUrl } from "../lib/url.js";
 import {
   reloadProxySources,
   moveProxySource,
@@ -230,16 +231,21 @@ function renderProxySourcesList(sources: ProxySource[]): TemplateResult {
       label: "URL",
       max: 280,
       fold: 2,
-      render: (s) => html`
-        <a
-          href=${s.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          class="source-url-text"
-          title=${s.url}
-          @click=${(e: Event) => e.stopPropagation()}
-        >${s.url}</a>
-      `,
+      render: (s) => {
+        const safeUrl = safeHttpUrl(s.url);
+        return safeUrl
+          ? html`
+              <a
+                href=${safeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="source-url-text"
+                title=${safeUrl}
+                @click=${(e: Event) => e.stopPropagation()}
+              >${safeUrl}</a>
+            `
+          : html`<span class="source-url-text" title=${s.url}>${s.url}</span>`;
+      },
     },
     {
       key: "priority",

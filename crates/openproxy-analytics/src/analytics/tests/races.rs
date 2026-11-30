@@ -323,3 +323,92 @@ fn race_stats_date_filter_matches_space_format_rows() {
     assert_eq!(s.winners, 1);
     assert_eq!(s.losers, 0);
 }
+
+#[test]
+fn analytics_where_scope_public_ignores_internal_account_id() {
+    use crate::usage::analytics::filter::PublicScope;
+    use openproxy_types::ids::AccountId;
+
+    let f = UsageFilter {
+        account_id: Some(AccountId(99)),
+        scope_public: Some(PublicScope {
+            excluded_public: vec![],
+            allowed_providers: None,
+            allowed_models: None,
+        }),
+        ..Default::default()
+    };
+    let w = super::super::BuiltWhere::from_filter(&f);
+    assert!(
+        !w.sql.contains("account_id"),
+        "scope_public must not emit account_id predicate, got: {}",
+        w.sql
+    );
+    assert!(
+        w.params.is_empty(),
+        "scope_public must not bind account_id param"
+    );
+}
+
+#[test]
+fn race_stats_sql_aggregation_handles_empty_and_null_targets() {
+    let (conn, _p) = fresh_conn();
+
+    let empty = race_stats(&conn, &UsageFilter::default()).expect("empty race_stats");
+    assert_eq!(empty.total_races, 0);
+    assert_eq!(empty.winners, 0);
+    assert_eq!(empty.losers, 0);
+    assert_eq!(empty.avg_winner_position, None);
+    assert!(empty.wins_by_target.is_empty());
+
+    // Race with winner having NULL combo_target_id and two losers
+    insert(
+        &conn,
+        TestUsageParams {
+            request_id: "r-null",
+            trace_id: "t-win",
+            provider: "openrouter",
+            model: "openai/gpt-4o",
+            total_ms: 500,
+            race_total: 3,
+            race_lost: false,
+            combo_target_id: None,
+            ..Default::default()
+        },
+    );
+    insert(
+        &conn,
+        TestUsageParams {
+            request_id: "r-null",
+            trace_id: "t-l1",
+            provider: "openrouter",
+            model: "openai/gpt-4o",
+            total_ms: 800,
+            race_total: 3,
+            race_lost: true,
+            combo_target_id: None,
+            ..Default::default()
+        },
+    );
+    insert(
+        &conn,
+        TestUsageParams {
+            request_id: "r-null",
+            trace_id: "t-l2",
+            provider: "openrouter",
+            model: "openai/gpt-4o",
+            total_ms: 900,
+            race_total: 3,
+            race_lost: true,
+            combo_target_id: None,
+            ..Default::default()
+        },
+    );
+
+    let s = race_stats(&conn, &UsageFilter::default()).expect("race_stats");
+    assert_eq!(s.total_races, 1);
+    assert_eq!(s.winners, 1);
+    assert_eq!(s.losers, 2);
+    assert_eq!(s.avg_winner_position, None);
+    assert!(s.wins_by_target.is_empty());
+}

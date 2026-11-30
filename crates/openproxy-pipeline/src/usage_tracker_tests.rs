@@ -403,5 +403,57 @@ async fn test_concurrent_compression_stats_isolation() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn client_result_error_does_not_block_tokio_worker_on_writer_lock() {
+    let conn = openproxy_db::test_db::open_in_memory();
+    conn.execute(
+        "INSERT OR REPLACE INTO providers(id, name, base_url, format, auth_type, sanitize_errors) \
+         VALUES ('mask-test', 'MaskTest', 'http://localhost', 'openai', 'bearer', 1)",
+        [],
+    )
+    .unwrap();
+    let shared = Arc::new(parking_lot::Mutex::new(conn));
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder_conn = Arc::clone(&shared);
+    let holder = std::thread::spawn(move || {
+        let _guard = holder_conn.lock();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.recv().unwrap();
+    let err = CoreError::upstream_error_classified(
+        503,
+        "mask-test",
+        "m",
+        "secret upstream body",
+        false,
+        openproxy_types::UpstreamErrorClass::Generic,
+    );
+    let conn_clone = Arc::clone(&shared);
+    let task = tokio::spawn(async move {
+        client_result_error(
+            conn_clone,
+            openproxy_types::ids::ComboId(1),
+            &openproxy_types::ids::ProviderId::new("mask-test"),
+            &err,
+        )
+        .await
+    });
+    // Yield on the single-threaded runtime while the writer lock is held:
+    // if client_result_error locked synchronously on Tokio, this would deadlock.
+    tokio::task::yield_now().await;
+    let _ = release_tx.send(());
+    holder.join().unwrap();
+    let masked = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("client_result_error must complete once writer lock drops")
+        .unwrap();
+    assert!(matches!(
+        masked,
+        CoreError::MaskedUpstream { status: 502, .. }
+    ));
+}
+
 #[path = "usage_tracker_tests_extra.rs"]
 mod extra;

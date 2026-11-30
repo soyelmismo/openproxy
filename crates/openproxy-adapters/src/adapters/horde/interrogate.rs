@@ -233,6 +233,11 @@ pub async fn submit_interrogate_job(
             "horde interrogate did not return a job ID: {submit_json}"
         )));
     };
+    if !is_valid_horde_job_id(job_id) {
+        return Err(CoreError::UpstreamConnection(format!(
+            "horde interrogate returned invalid job ID: {job_id:?}"
+        )));
+    }
     Ok(job_id.to_string())
 }
 
@@ -281,6 +286,14 @@ fn evaluate_interrogate_status(status_json: &serde_json::Value) -> Option<Result
     None
 }
 
+pub(crate) fn is_valid_horde_job_id(job_id: &str) -> bool {
+    !job_id.is_empty()
+        && job_id.len() <= 128
+        && job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 pub async fn poll_interrogate_job(
     upstream_client: &Arc<crate::upstream::UpstreamClient>,
     base_url: &str,
@@ -288,6 +301,11 @@ pub async fn poll_interrogate_job(
     job_id: &str,
     cancel_token: CancellationToken,
 ) -> Result<String> {
+    if !is_valid_horde_job_id(job_id) {
+        return Err(CoreError::Validation(format!(
+            "invalid horde interrogate job ID: {job_id:?}"
+        )));
+    }
     let status_url = format!("{base_url}/interrogate/status/{job_id}");
     let timeout = std::time::Duration::from_secs(120);
     let start = std::time::Instant::now();
@@ -343,6 +361,10 @@ pub async fn cancel_interrogate_job(
     job_id: &str,
     api_key: &str,
 ) {
+    if !is_valid_horde_job_id(job_id) {
+        tracing::warn!(job_id = ?job_id, "Refusing to cancel horde interrogate job with invalid ID");
+        return;
+    }
     let cancel_url = format!("{base_url}/interrogate/status/{job_id}");
     let mut del_req = crate::upstream::UpstreamRequest::delete(&cancel_url);
     apply_horde_auth_headers(&mut del_req, api_key, false);
@@ -411,5 +433,40 @@ pub(crate) fn clean_image_str(s: &str) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Owned(data.trim().to_string())
     } else {
         std::borrow::Cow::Borrowed(trimmed)
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn valid_horde_job_ids_are_strictly_bounded_segments() {
+        assert!(is_valid_horde_job_id(
+            "a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+        ));
+        assert!(is_valid_horde_job_id("job_123-ABC"));
+        assert!(!is_valid_horde_job_id(""));
+        assert!(!is_valid_horde_job_id(&"a".repeat(129)));
+        assert!(!is_valid_horde_job_id("../admin"));
+        assert!(!is_valid_horde_job_id("abc/def"));
+        assert!(!is_valid_horde_job_id("abc?foo=1"));
+        assert!(!is_valid_horde_job_id("abc#frag"));
+        assert!(!is_valid_horde_job_id("abc def"));
+    }
+
+    #[tokio::test]
+    async fn poll_interrogate_job_rejects_unsafe_job_id() {
+        let client = Arc::new(crate::upstream::UpstreamClient::new());
+        let err = poll_interrogate_job(
+            &client,
+            "https://aihorde.net/api/v2",
+            "0000000000",
+            "../evil?x=1",
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("unsafe job_id must be rejected");
+        assert!(matches!(err, CoreError::Validation(_)));
     }
 }

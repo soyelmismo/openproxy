@@ -177,15 +177,13 @@ pub struct AntigravityWriteOptions<'a> {
 pub fn write_antigravity_credentials(
     opts: AntigravityWriteOptions<'_>,
 ) -> Result<std::path::PathBuf, crate::error::CoreError> {
-    use std::io::Write;
-
     let home = home_dir().ok_or_else(|| {
         crate::error::CoreError::Validation("Could not determine home directory".into())
     })?;
     let gemini_dir = home.join(".gemini");
     let cli_dir = gemini_dir.join("antigravity-cli");
 
-    std::fs::create_dir_all(&cli_dir).map_err(|e| {
+    super::create_dir_all_0700(&cli_dir).map_err(|e| {
         crate::error::CoreError::Validation(format!(
             "Failed to create ~/.gemini/antigravity-cli: {e}"
         ))
@@ -205,30 +203,7 @@ pub fn write_antigravity_credentials(
         crate::error::CoreError::Validation(format!("Failed to serialize payload: {e}"))
     })?;
 
-    let mut open_options = std::fs::OpenOptions::new();
-    open_options.write(true).create(true).truncate(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_options.mode(0o600);
-    }
-
-    let mut file = open_options.open(&token_file).map_err(|e| {
-        crate::error::CoreError::Validation(format!(
-            "Failed to open {}: {}",
-            token_file.display(),
-            e
-        ))
-    })?;
-
-    file.write_all(payload_str.as_bytes()).map_err(|e| {
-        crate::error::CoreError::Validation(format!(
-            "Failed to write to {}: {}",
-            token_file.display(),
-            e
-        ))
-    })?;
+    super::write_secret_file_0600(&token_file, payload_str.as_bytes())?;
 
     // Gemini CLI también lee ~/.gemini/oauth_creds.json (SSH y contenedores).
     let creds_file = gemini_dir.join("oauth_creds.json");
@@ -247,16 +222,7 @@ pub fn write_antigravity_credentials(
         "scope": "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.profile"
     });
     if let Ok(json_str) = serde_json::to_string_pretty(&creds_payload) {
-        let mut opts_creds = std::fs::OpenOptions::new();
-        opts_creds.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts_creds.mode(0o600);
-        }
-        if let Ok(mut f) = opts_creds.open(&creds_file) {
-            let _ = f.write_all(json_str.as_bytes());
-        }
+        let _ = super::write_secret_file_0600(&creds_file, json_str.as_bytes());
     }
 
     if let Some(em) = opts.email.filter(|s| !s.trim().is_empty()) {
@@ -266,16 +232,7 @@ pub fn write_antigravity_credentials(
             "old": []
         });
         if let Ok(json_str) = serde_json::to_string_pretty(&accounts_payload) {
-            let mut opts_acc = std::fs::OpenOptions::new();
-            opts_acc.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts_acc.mode(0o600);
-            }
-            if let Ok(mut f) = opts_acc.open(&accounts_file) {
-                let _ = f.write_all(json_str.as_bytes());
-            }
+            let _ = super::write_secret_file_0600(&accounts_file, json_str.as_bytes());
         }
     }
 

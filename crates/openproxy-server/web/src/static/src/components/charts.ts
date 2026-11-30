@@ -5,6 +5,7 @@
 //! shadows, no gradients. Series colors come from the `--chart-*` custom properties.
 //! Interactive time-series charts live in `uplot-chart.ts` (uPlot).
 
+import { escapeHtml } from "../lib/escape.js";
 import type { ByDayRow } from "../lib/types/api";
 
 // ── Color palette (catalog tints reused as data-series colors) ─────────────
@@ -102,7 +103,7 @@ export function dailyUsageChart(
   const labelEvery = Math.max(1, Math.ceil(n / 6));
   rows.forEach((r, i) => {
     if (i % labelEvery === 0 || i === n - 1) {
-      const label = r.date.slice(5); // "MM-DD"
+      const label = escapeHtml(r.date.slice(5)); // "MM-DD"
       xLabels.push(
         `<text x="${x(i)}" y="${h - 8}" text-anchor="middle" class="chart-axis-label">${label}</text>`
       );

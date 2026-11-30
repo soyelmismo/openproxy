@@ -398,6 +398,12 @@ impl CodexReleaseDriver {
                     object.object_type
                 )));
             }
+            if !is_commit_sha(&object.sha) {
+                return Err(ContractError::Rejected(format!(
+                    "el objeto tag anidado {:?} no es un sha completo",
+                    object.sha
+                )));
+            }
             dereferences += 1;
             if dereferences >= MAX_TAG_DEREFERENCES {
                 return Err(ContractError::Rejected(format!(

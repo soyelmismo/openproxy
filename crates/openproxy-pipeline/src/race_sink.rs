@@ -162,7 +162,11 @@ impl StreamSink {
             Self::Direct(sink) => sink.has_output(),
             Self::Race(handle) => {
                 handle.sink.winner.load(Ordering::Acquire) == handle.worker_id + 1
-                    && handle.sink.inner.has_output()
+                    && handle
+                        .sink
+                        .inner
+                        .as_ref()
+                        .is_some_and(DirectSink::has_output)
             }
             Self::Discard => false,
         }
@@ -202,7 +206,7 @@ impl StreamSink {
 }
 
 pub struct RaceSink {
-    inner: DirectSink,
+    inner: Option<DirectSink>,
     winner: AtomicUsize,
     worker_tokens: Vec<CancellationToken>,
 }
@@ -224,7 +228,22 @@ impl RaceSink {
         let worker_tokens: Vec<CancellationToken> =
             (0..num_workers).map(|_| CancellationToken::new()).collect();
         let sink = Arc::new(Self {
-            inner: inner.into(),
+            inner: Some(inner.into()),
+            winner: AtomicUsize::new(0),
+            worker_tokens: worker_tokens.clone(),
+        });
+        (sink, worker_tokens)
+    }
+
+    /// Creates a race sink in native discard mode (no underlying MPSC channel).
+    /// The first lane to send or claim wins and cancels all other workers;
+    /// losing lanes receive `StreamSinkError::Lost` while the winner succeeds
+    /// without writing to a closed dummy channel.
+    pub fn new_discard(num_workers: usize) -> (Arc<Self>, Vec<CancellationToken>) {
+        let worker_tokens: Vec<CancellationToken> =
+            (0..num_workers).map(|_| CancellationToken::new()).collect();
+        let sink = Arc::new(Self {
+            inner: None,
             winner: AtomicUsize::new(0),
             worker_tokens: worker_tokens.clone(),
         });
@@ -280,8 +299,11 @@ impl RaceSink {
         // commit delivery evidence. Clone the guard out of the lock before
         // awaiting (`parking_lot` guard is not `Send`).
         self.claim_winner(worker_id)?;
+        let Some(ref inner) = self.inner else {
+            return Ok(());
+        };
         let guard = { delivery.lock().clone() };
-        self.inner.enqueue(chunk.clone()).await?;
+        inner.enqueue(chunk.clone()).await?;
         if !chunk.is_empty()
             && let Some(guard) = guard
             && let Err(error) = guard.record_delivered_frame(&chunk).await
@@ -485,5 +507,23 @@ mod tests {
 
         let result = h0.send(bytes::Bytes::from("x")).await;
         assert!(matches!(result, Err(StreamSinkError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn discard_race_sink_allows_winner_without_closed_channel() {
+        let (sink, tokens) = RaceSink::new_discard(2);
+        let h0 = StreamSink::Race(sink.handle(0));
+        let h1 = StreamSink::Race(sink.handle(1));
+
+        assert_eq!(h0.send(bytes::Bytes::from_static(b"chunk")).await, Ok(()));
+        assert!(!tokens[0].is_cancelled());
+        assert!(tokens[1].is_cancelled());
+        assert_eq!(
+            h1.send(bytes::Bytes::from_static(b"late")).await,
+            Err(StreamSinkError::Lost)
+        );
+        assert!(!h0.has_output());
+        assert!(h0.claim_result());
+        assert!(!h1.claim_result());
     }
 }

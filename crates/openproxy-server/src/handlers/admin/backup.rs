@@ -157,7 +157,13 @@ pub async fn validate_backup_handler(
     let header_pass = extract_header_passphrase(&headers);
     let (bundle, passphrase, _) = body.into_parts(header_pass);
 
-    let summary = openproxy_core::backup::validate_backup(&bundle, passphrase.as_deref())?;
+    let summary = crate::error::run_blocking(move || {
+        Ok(openproxy_core::backup::validate_backup(
+            &bundle,
+            passphrase.as_deref(),
+        )?)
+    })
+    .await?;
 
     Ok(Json(summary))
 }

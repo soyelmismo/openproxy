@@ -52,18 +52,29 @@ fn is_allowed_origin(origin: &str, host: &str) -> bool {
     // process (dev-server, compromised npm tool) cleared the origin gate;
     // only the Bearer/ticket authentication stopped it. Defense in depth:
     // the gate must not depend on the layer behind it.
-    let origin = origin
+    let Some(origin_authority) = origin
         .strip_prefix("http://")
         .or_else(|| origin.strip_prefix("https://"))
-        .unwrap_or(origin);
-    let origin_host = origin.split(':').next().unwrap_or(origin);
-    let request_host = host.split(':').next().unwrap_or(host);
+    else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    let origin_host = extract_host_without_port(origin_authority);
+    let request_host = extract_host_without_port(host);
     let origin_is_loopback = matches!(origin_host, "localhost" | "127.0.0.1" | "[::1]" | "::1");
-    let request_is_local = matches!(
-        request_host,
-        "localhost" | "127.0.0.1" | "[::1]" | "::1" | ""
-    );
+    let request_is_local = matches!(request_host, "localhost" | "127.0.0.1" | "[::1]" | "::1");
     origin_is_loopback && request_is_local
+}
+
+fn extract_host_without_port(authority: &str) -> &str {
+    if let Some(end_bracket) = authority.find(']')
+        && authority.starts_with('[')
+    {
+        return &authority[..=end_bracket];
+    }
+    authority.split(':').next().unwrap_or(authority)
 }
 
 fn check_cswsh_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
@@ -570,6 +581,11 @@ mod tests {
         // Local development (dashboard on localhost) keeps working.
         assert!(is_allowed_origin("http://localhost:3000", "localhost:8787"));
         assert!(is_allowed_origin("http://127.0.0.1:8000", "127.0.0.1:8787"));
+        assert!(is_allowed_origin("http://[::1]:3000", "[::1]:8787"));
+        assert!(is_allowed_origin("http://[::1]:3000", "localhost:8787"));
+        assert!(!is_allowed_origin("http://[::1]:3000", "example.com"));
+        assert!(!is_allowed_origin("http://localhost:3000", ""));
+        assert!(!is_allowed_origin("localhost:3000", "localhost:8787"));
         assert!(!is_allowed_origin("http://example.com", ""));
     }
 

@@ -180,10 +180,6 @@ impl<'a> BuiltWhere<'a> {
                 params.push(mid);
                 params.push(mid);
             }
-            if let Some(aid) = &f.account_id {
-                clauses.push("account_id = ?".into());
-                params.push(&aid.0);
-            }
             if let Some(cid) = &f.combo_id {
                 clauses.push("combo_id = ?".into());
                 params.push(&cid.0);
@@ -375,85 +371,68 @@ fn build_race_where_clause(where_sql: &str) -> String {
     format!("WHERE {}", clauses.join(" AND "))
 }
 
-#[derive(Default)]
-struct RaceStatsAccumulator {
-    winners: u64,
-    losers: u64,
-    winner_pos_sum: f64,
-    winner_pos_n: u64,
-    race_ids: std::collections::HashSet<String>,
-    wins_by_target: std::collections::HashMap<i64, u64>,
-}
-
-impl RaceStatsAccumulator {
-    fn process_row(&mut self, row: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
-        let request_id: String = row.get(0)?;
-        let race_lost: i64 = row.get(1)?;
-        let combo_target_id: Option<i64> = row.get(2)?;
-        let priority_order: Option<i64> = row.get(3)?;
-
-        self.race_ids.insert(request_id);
-
-        if race_lost == 0 {
-            self.winners += 1;
-            if let (Some(_tid), Some(pos)) = (combo_target_id, priority_order) {
-                self.winner_pos_sum += pos as f64;
-                self.winner_pos_n += 1;
-            }
-            if let Some(tid) = combo_target_id {
-                *self.wins_by_target.entry(tid).or_insert(0) += 1;
-            }
-        } else {
-            self.losers += 1;
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> RaceStats {
-        let avg_winner_position = if self.winner_pos_n > 0 {
-            Some(self.winner_pos_sum / self.winner_pos_n as f64)
-        } else {
-            None
-        };
-
-        let mut wins_by_target_sorted: Vec<(i64, u64)> = self.wins_by_target.into_iter().collect();
-        wins_by_target_sorted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-
-        RaceStats {
-            total_races: self.race_ids.len() as u64,
-            winners: self.winners,
-            losers: self.losers,
-            avg_winner_position,
-            avg_ttft_savings_ms: None,
-            wins_by_target: wins_by_target_sorted,
-        }
-    }
-}
-
 pub fn race_stats(conn: &Connection, f: &UsageFilter) -> Result<RaceStats> {
     let w = BuiltWhere::from_filter(f);
     let where_clause = build_race_where_clause(&w.sql);
 
-    let sql = format!(
-        "SELECT usage.request_id, usage.race_lost, usage.combo_target_id, ct.priority_order \
+    let summary_sql = format!(
+        "SELECT \
+             COUNT(DISTINCT usage.request_id), \
+             COALESCE(SUM(CASE WHEN usage.race_lost = 0 THEN 1 ELSE 0 END), 0), \
+             COALESCE(SUM(CASE WHEN usage.race_lost != 0 THEN 1 ELSE 0 END), 0), \
+             AVG(CASE WHEN usage.race_lost = 0 AND usage.combo_target_id IS NOT NULL THEN ct.priority_order END) \
          FROM usage \
          LEFT JOIN combo_targets AS ct ON ct.id = usage.combo_target_id \
          {where_clause}"
     );
 
-    let mut stmt = conn
-        .prepare(&sql)
+    let (total_races, winners, losers, avg_winner_position): (u64, u64, u64, Option<f64>) = conn
+        .prepare(&summary_sql)
+        .map_err(openproxy_db::error::map_db_error)?
+        .query_row(params_from_iter(w.params.iter().copied()), |row| {
+            let total: i64 = row.get(0)?;
+            let winners: i64 = row.get(1)?;
+            let losers: i64 = row.get(2)?;
+            let avg_pos: Option<f64> = row.get(3)?;
+            Ok((
+                total.max(0) as u64,
+                winners.max(0) as u64,
+                losers.max(0) as u64,
+                avg_pos,
+            ))
+        })
         .map_err(openproxy_db::error::map_db_error)?;
 
-    let mut acc = RaceStatsAccumulator::default();
-    let mut rows = stmt
-        .query(params_from_iter(w.params.iter().copied()))
+    let targets_sql = format!(
+        "SELECT usage.combo_target_id, COUNT(*) AS wins \
+         FROM usage \
+         {where_clause} AND usage.race_lost = 0 AND usage.combo_target_id IS NOT NULL \
+         GROUP BY usage.combo_target_id \
+         ORDER BY wins DESC, usage.combo_target_id ASC"
+    );
+
+    let mut targets_stmt = conn
+        .prepare(&targets_sql)
+        .map_err(openproxy_db::error::map_db_error)?;
+    let target_rows = targets_stmt
+        .query_map(params_from_iter(w.params.iter().copied()), |row| {
+            let target_id: i64 = row.get(0)?;
+            let wins: i64 = row.get(1)?;
+            Ok((target_id, wins.max(0) as u64))
+        })
         .map_err(openproxy_db::error::map_db_error)?;
 
-    while let Some(row) = rows.next().map_err(openproxy_db::error::map_db_error)? {
-        acc.process_row(row)
-            .map_err(openproxy_db::error::map_db_error)?;
+    let mut wins_by_target = Vec::new();
+    for r in target_rows {
+        wins_by_target.push(r.map_err(openproxy_db::error::map_db_error)?);
     }
 
-    Ok(acc.finish())
+    Ok(RaceStats {
+        total_races,
+        winners,
+        losers,
+        avg_winner_position,
+        avg_ttft_savings_ms: None,
+        wins_by_target,
+    })
 }

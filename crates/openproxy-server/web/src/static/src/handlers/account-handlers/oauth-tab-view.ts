@@ -1,5 +1,6 @@
 import { html, type TemplateResult } from "lit-html";
 import { copyToClipboard } from "../../lib/clipboard.js";
+import { safeOAuthUrl } from "../../lib/url.js";
 import type { Provider } from "../../lib/types/api.js";
 
 export type OAuthTabStatus =
@@ -96,7 +97,7 @@ export function renderOAuthContent(p: OAuthViewProps): TemplateResult {
                 Complete the login in the opened window. ${p.isReauth ? "Your account credentials will be updated automatically." : "Your account will be added automatically."}
               </p>
               <div style="display: flex; gap: var(--space-2); justify-content: center;">
-                <button type="button" class="btn-secondary small" @click=${() => { window.open(p.currentAuthUrl, "oauth popup", "width=600,height=700,top=100,left=100"); }}>Reopen window</button>
+                <button type="button" class="btn-secondary small" @click=${() => { const safeUrl = safeOAuthUrl(p.currentAuthUrl); if (safeUrl) window.open(safeUrl, "oauth popup", "width=600,height=700,top=100,left=100"); }}>Reopen window</button>
                 <button type="button" class="btn-secondary small" @click=${p.onStartManualPaste}>Switch to manual paste</button>
               </div>
             </div>
@@ -107,7 +108,7 @@ export function renderOAuthContent(p: OAuthViewProps): TemplateResult {
               <p style="font-size: var(--fs-sm); margin-bottom: var(--space-2);">To log in with <strong>${p.provider?.name || p.providerId}</strong>:</p>
               <ol style="margin: var(--space-2) 0; padding-left: var(--space-4); font-size: var(--fs-sm);">
                 <li style="margin-bottom: var(--space-2);">
-                  Open <a href=${p.deviceInfo?.verificationUri || ""} target="_blank" rel="noopener" style="color: var(--color-primary); word-break: break-all;">${p.deviceInfo?.verificationUri || ""}</a>
+                  Open ${(() => { const raw = p.deviceInfo?.verificationUri || ""; const safeUri = safeOAuthUrl(raw); return safeUri ? html`<a href=${safeUri} target="_blank" rel="noopener noreferrer" style="color: var(--color-primary); word-break: break-all;">${safeUri}</a>` : html`<span style="word-break: break-all;">${raw}</span>`; })()}
                 </li>
                 <li style="margin-bottom: var(--space-2);">
                   Enter code: <strong class="copy-text" style="font-family: var(--font-mono); font-size: var(--fs-lg); color: var(--color-primary); margin-right: var(--space-2);">${p.deviceInfo?.userCode || ""}</strong>
@@ -127,7 +128,7 @@ export function renderOAuthContent(p: OAuthViewProps): TemplateResult {
               <div class="oauth-manual-url" style="display: flex; gap: var(--space-2); margin-bottom: var(--space-3);">
                 <input id="oauth-auth-url" type="text" readonly .value=${p.manualAuthData?.authorizationUrl || ""} style="flex: 1; font-family: var(--font-mono); font-size: var(--fs-xs); padding: var(--space-2); background: var(--color-surface); color: var(--color-text); border: var(--border-w) var(--border-style) var(--color-border);">
                 <button type="button" class="btn-secondary small" @click=${() => { if (p.manualAuthData?.authorizationUrl) void copyToClipboard(p.manualAuthData.authorizationUrl).catch(() => {}); }}>Copy</button>
-                <button type="button" class="btn-secondary small" @click=${() => { if (p.manualAuthData?.authorizationUrl) window.open(p.manualAuthData.authorizationUrl, "_blank"); }}>Open</button>
+                <button type="button" class="btn-secondary small" @click=${() => { const safeUrl = safeOAuthUrl(p.manualAuthData?.authorizationUrl); if (safeUrl) window.open(safeUrl, "_blank", "noopener,noreferrer"); }}>Open</button>
               </div>
               <h4 style="margin: 0 0 var(--space-1); font-size: var(--fs-sm); font-weight: 600;">2. Paste callback URL or code</h4>
               <p style="font-size: var(--fs-xs); color: var(--color-text-muted); margin-bottom: var(--space-2);">After the provider redirects, copy the full URL from your address bar and paste it here:</p>

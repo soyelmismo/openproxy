@@ -29,6 +29,19 @@ struct ScheduledProvider {
     next_run: tokio::time::Instant,
 }
 
+/// RAII guard ensuring `provider` is always removed from `in_flight`,
+/// even if the worker task panics, cancels, or returns early.
+struct InFlightGuard {
+    in_flight: Arc<parking_lot::Mutex<HashSet<ProviderId>>>,
+    provider: ProviderId,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.lock().remove(&self.provider);
+    }
+}
+
 /// Offload the initial provider snapshot while retaining the synchronous API.
 pub async fn start_async(
     db_pool: Arc<DbPool>,
@@ -147,6 +160,11 @@ pub fn start(
                     return;
                 };
 
+                let _in_flight_guard = InFlightGuard {
+                    in_flight: Arc::clone(&in_flight),
+                    provider: provider.clone(),
+                };
+
                 if worker_cancel.is_cancelled() {
                     return;
                 }
@@ -159,8 +177,6 @@ pub fn start(
                     &upstream,
                 )
                 .await;
-
-                in_flight.lock().remove(&provider);
             }
         });
         handles.push(handle);
@@ -308,5 +324,45 @@ pub fn start(
         cancel: parent_cancel,
         task_count,
         handles: Arc::new(tokio::sync::Mutex::new(handles)),
+    }
+}
+
+#[cfg(test)]
+mod in_flight_guard_tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_guard_cleans_up_on_drop_and_panic() {
+        let in_flight = Arc::new(parking_lot::Mutex::new(HashSet::new()));
+        let pid = ProviderId::new("test-provider");
+        in_flight.lock().insert(pid.clone());
+
+        {
+            let _guard = InFlightGuard {
+                in_flight: Arc::clone(&in_flight),
+                provider: pid.clone(),
+            };
+            assert!(in_flight.lock().contains(&pid));
+        }
+        assert!(
+            !in_flight.lock().contains(&pid),
+            "guard must remove provider on normal drop"
+        );
+
+        in_flight.lock().insert(pid.clone());
+        let set_for_panic = Arc::clone(&in_flight);
+        let pid_for_panic = pid.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = InFlightGuard {
+                in_flight: set_for_panic,
+                provider: pid_for_panic,
+            };
+            panic!("simulated discovery tick panic");
+        }));
+        assert!(res.is_err());
+        assert!(
+            !in_flight.lock().contains(&pid),
+            "guard must remove provider on panic unwind"
+        );
     }
 }

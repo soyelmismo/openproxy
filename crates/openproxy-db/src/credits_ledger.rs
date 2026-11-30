@@ -66,10 +66,56 @@ pub fn is_credit_based(conn: &Connection, api_key_id: i64) -> openproxy_types::R
     Ok(exists)
 }
 
+/// RAII guard for a SQLite `SAVEPOINT` used when [`record_spend`] joins a
+/// caller-owned transaction (`!conn.is_autocommit()`). Dropping without
+/// calling [`Self::commit`] rolls back only the nested spend updates while
+/// leaving the outer transaction intact.
+struct NestedSavepoint<'a> {
+    conn: &'a Connection,
+    name: String,
+    committed: bool,
+}
+
+impl<'a> NestedSavepoint<'a> {
+    fn new(conn: &'a Connection) -> openproxy_types::Result<Self> {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("credit_spend_sp_{id}");
+        conn.execute_batch(&format!("SAVEPOINT {name};"))
+            .map_err(crate::error::map_db_error)?;
+        Ok(Self {
+            conn,
+            name,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> openproxy_types::Result<()> {
+        let name = &self.name;
+        self.conn
+            .execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+            .map_err(crate::error::map_db_error)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for NestedSavepoint<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let name = &self.name;
+            let _ = self.conn.execute_batch(&format!(
+                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
+            ));
+        }
+    }
+}
+
 /// Consume `cost_units` from the key's balance, FIFO by expiry.
 ///
-/// Runs inside one immediate transaction: the lot decrements and the status
-/// transitions are atomic, and an overdraw rolls back entirely.
+/// Runs inside one immediate transaction (or a `SAVEPOINT` when joining a
+/// caller-owned transaction): the lot decrements and the status transitions
+/// are atomic, and any failure rolls back cleanly.
 ///
 /// # Errors
 /// - [`CoreError::InsufficientCredits`] when the effective balance cannot
@@ -84,30 +130,29 @@ pub fn record_spend(
         return Ok(0);
     }
     // The caller may already hold a transaction (the usage-marking path runs
-    // inside one). Join it instead of opening a nested one: BEGIN inside a
-    // live transaction fails outright ("cannot start a transaction within a
-    // transaction"), which would silently drop every spend record.
-    let owned_tx = if conn.is_autocommit() {
-        Some(
-            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+    // inside one). When autocommit is active we open an IMMEDIATE transaction;
+    // when already inside a caller transaction we wrap updates in a SAVEPOINT
+    // so any failure rolls back partial lot decrements atomically.
+    let (owned_tx, nested_sp) = if conn.is_autocommit() {
+        (
+            Some(
+                rusqlite::Transaction::new_unchecked(
+                    conn,
+                    rusqlite::TransactionBehavior::Immediate,
+                )
                 .map_err(crate::error::map_db_error)?,
+            ),
+            None,
         )
     } else {
-        None
+        (None, Some(NestedSavepoint::new(conn)?))
     };
     let tx: &Connection = owned_tx.as_deref().unwrap_or(conn);
-    let balance = balance_units(tx, api_key_id)?;
-    // LAST-DRAW: charge whatever the plan still holds instead of failing. The
-    // gate admits requests while the balance is positive, so a request whose
-    // real cost exceeds the balance pays with the remainder and the plan
-    // closes at exactly 0; the middleware refuses everything after that. A
-    // concurrent sibling may have drained it first: charge nothing, close.
-    let cost_units = cost_units.min(balance.max(0));
-    if cost_units <= 0 {
-        return Ok(0);
-    }
-    let mut need = cost_units;
-    {
+
+    // Fetch active lots in a single query (one evaluation of `datetime('now')`)
+    // and derive the live balance from their saturated sum, eliminating any
+    // TOCTOU window where a lot expires between a balance check and lot fetch.
+    let lots: Vec<(i64, i64)> = {
         let mut stmt = tx
             .prepare(
                 "SELECT id, remaining_units FROM credit_transactions \
@@ -117,37 +162,61 @@ pub fn record_spend(
                  ORDER BY (expires_at IS NULL), expires_at ASC, id ASC",
             )
             .map_err(crate::error::map_db_error)?;
-        let lots: Vec<(i64, i64)> = stmt
+        let rows = stmt
             .query_map(params![api_key_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(crate::error::map_db_error)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(crate::error::map_db_error)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(crate::error::map_db_error)?;
-        drop(stmt);
-        for (id, remaining) in lots {
-            if need == 0 {
-                break;
-            }
-            let take = remaining.min(need);
-            let new_remaining = remaining - take;
-            let new_status = if new_remaining == 0 {
-                "exhausted"
-            } else {
-                "active"
-            };
-            tx.execute(
-                "UPDATE credit_transactions SET remaining_units = ?1, status = ?2 WHERE id = ?3",
-                params![new_remaining, new_status, id],
-            )
-            .map_err(crate::error::map_db_error)?;
-            need -= take;
+    };
+
+    let balance: i64 = lots.iter().fold(0i64, |acc, &(_, remaining)| {
+        acc.saturating_add(remaining.max(0))
+    });
+
+    // LAST-DRAW: charge whatever the plan still holds instead of failing. The
+    // gate admits requests while the balance is positive, so a request whose
+    // real cost exceeds the balance pays with the remainder and the plan
+    // closes at exactly 0; the middleware refuses everything after that. A
+    // concurrent sibling may have drained it first: charge nothing, close.
+    let cost_units = cost_units.min(balance.max(0));
+    if cost_units <= 0 {
+        if let Some(sp) = nested_sp {
+            sp.commit()?;
         }
+        if let Some(t) = owned_tx {
+            t.commit().map_err(crate::error::map_db_error)?;
+        }
+        return Ok(0);
     }
+
+    let mut need = cost_units;
+    for (id, remaining) in lots {
+        if need == 0 {
+            break;
+        }
+        let take = remaining.min(need);
+        let new_remaining = remaining - take;
+        let new_status = if new_remaining == 0 {
+            "exhausted"
+        } else {
+            "active"
+        };
+        tx.execute(
+            "UPDATE credit_transactions SET remaining_units = ?1, status = ?2 WHERE id = ?3",
+            params![new_remaining, new_status, id],
+        )
+        .map_err(crate::error::map_db_error)?;
+        need -= take;
+    }
+
     if need > 0 {
-        // Defensive: the pre-check passed but lots moved underneath. Roll
-        // everything back rather than credit a negative balance.
+        // Defensive: dropping `owned_tx` / `nested_sp` rolls back all updates.
         return Err(CoreError::InsufficientCredits {
             balance_usd: balance as f64 / 1_000_000.0,
         });
+    }
+    if let Some(sp) = nested_sp {
+        sp.commit()?;
     }
     if let Some(t) = owned_tx {
         t.commit().map_err(crate::error::map_db_error)?;

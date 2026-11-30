@@ -82,13 +82,17 @@ pub async fn fetch_custom_proxy_source(
         )));
     }
 
-    let body_bytes = res.collect().await.map_err(|e| {
-        crate::error::CoreError::Internal(format!("Custom proxy source body error: {e:?}"))
-    })?;
+    let body_bytes = super::scrapers::read_bounded_body(
+        res,
+        super::scrapers::MAX_FEED_BYTES,
+        "Custom proxy source",
+    )
+    .await?;
     let text = String::from_utf8_lossy(&body_bytes);
     let list = text
         .lines()
         .filter_map(|l| parse_custom_proxy_line(l, source_name, priority))
+        .take(super::scrapers::MAX_PROXIES_PER_SOURCE)
         .collect();
 
     Ok(list)
@@ -156,8 +160,13 @@ pub async fn sync_all_providers(db_pool: Arc<DbPool>) -> crate::error::Result<Sy
     .await;
 
     if let Ok(Ok(custom_sources)) = sources_res {
-        let tasks = custom_sources.into_iter().map(sync_single_source);
-        let results = futures::future::join_all(tasks).await;
+        use futures::StreamExt;
+        const MAX_CONCURRENT_SOURCE_SYNCS: usize = 4;
+        let results = futures::stream::iter(custom_sources)
+            .map(sync_single_source)
+            .buffer_unordered(MAX_CONCURRENT_SOURCE_SYNCS)
+            .collect::<Vec<_>>()
+            .await;
         for (mut list, err) in results {
             if let Some(e) = err {
                 errors.push(e);
@@ -194,4 +203,67 @@ pub async fn sync_all_providers(db_pool: Arc<DbPool>) -> crate::error::Result<Sy
         added,
         errors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::free_proxies::scrapers::{MAX_FEED_BYTES, MAX_PROXIES_PER_SOURCE};
+    use httpmock::prelude::*;
+
+    #[tokio::test]
+    async fn json_scraper_rejects_oversized_feed() {
+        let server = MockServer::start();
+        let oversized = "x".repeat(MAX_FEED_BYTES + 1);
+        server.mock(|when, then| {
+            when.method(GET).path("/big.json");
+            then.status(200).body(oversized);
+        });
+
+        let url = format!("{}/big.json", server.base_url());
+        let err = crate::free_proxies::scrapers::sync_proxifly(&url)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("feed exceeds"),
+            "expected bounded feed error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn geonode_scraper_rejects_oversized_feed() {
+        let server = MockServer::start();
+        let oversized = "x".repeat(MAX_FEED_BYTES + 1);
+        server.mock(|when, then| {
+            when.method(GET).path("/geonode");
+            then.status(200).body(oversized);
+        });
+
+        let url = format!("{}/geonode", server.base_url());
+        let err = crate::free_proxies::scrapers::sync_geonode(&url)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("feed exceeds"),
+            "expected bounded feed error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn custom_proxy_line_parsing_respects_source_cap() {
+        let lines = (0..(MAX_PROXIES_PER_SOURCE + 5))
+            .map(|i| {
+                let b3 = (i / 250) % 250;
+                let b4 = (i % 250) + 1;
+                format!("198.51.{b3}.{b4}:8080")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let count = lines
+            .lines()
+            .filter_map(|l| parse_custom_proxy_line(l, "cap_test", 0))
+            .take(MAX_PROXIES_PER_SOURCE)
+            .count();
+        assert_eq!(count, MAX_PROXIES_PER_SOURCE);
+    }
 }

@@ -274,14 +274,12 @@ impl UsageTracker {
             }
         };
 
+        let client_error =
+            client_result_error(Arc::clone(&self.conn), combo.id, &target.provider_id, err).await;
+
         PipelineResult {
             status_code: err.http_status(),
-            error: Some(client_result_error(
-                &self.conn,
-                combo.id,
-                &target.provider_id,
-                err,
-            )),
+            error: Some(client_error),
             final_response: None,
             attempts: attempt,
             usage_tuple,
@@ -298,8 +296,8 @@ impl UsageTracker {
 /// quota windows or retry detail. Caller quota rejections (credits/plan, all
 /// produced by this proxy) keep their message, and providers with the switch
 /// off return the raw error.
-fn client_result_error(
-    conn: &Arc<Mutex<Connection>>,
+async fn client_result_error(
+    conn: Arc<Mutex<Connection>>,
     combo_id: ComboId,
     provider_id: &ProviderId,
     err: &CoreError,
@@ -335,7 +333,23 @@ fn client_result_error(
     if matches!(err, CoreError::UpstreamTimeout { .. }) {
         return err.clone_for_result();
     }
-    if !openproxy_db::providers::sanitize_errors_enabled(&conn.lock(), provider_id) {
+    let provider_for_query = provider_id.clone();
+    let sanitize_enabled = match tokio::task::spawn_blocking(move || {
+        openproxy_db::providers::sanitize_errors_enabled(&conn.lock(), &provider_for_query)
+    })
+    .await
+    {
+        Ok(enabled) => enabled,
+        Err(join_err) => {
+            tracing::warn!(
+                provider = %provider_id,
+                error = %join_err,
+                "provider sanitize_errors lookup task failed; masking upstream error fail-closed"
+            );
+            true
+        }
+    };
+    if !sanitize_enabled {
         return err.clone_for_result();
     }
     let retry_after_ms = match err {

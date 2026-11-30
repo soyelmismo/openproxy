@@ -426,13 +426,23 @@ impl Pipeline {
             });
 
         let mut posted = true;
-        let usage_backed = debit.is_some();
+        // Drain the journal FIRST so any queued `RecordAttempt`/`RecordUsage`
+        // row is materialized in `usage` before `post_debit` marks and debits
+        // it. Running `post_debit` first would match 0 rows on a not-yet-flushed
+        // journal entry (e.g. 499 disconnects or a dropped `MarkClientResponse`)
+        // and silently skip the debit.
+        if let Err(error) = self.drain_usage_journal().await {
+            tracing::warn!(
+                %error,
+                api_key_id = key,
+                "credit settlement: journal drain failed; keeping the debit pending"
+            );
+            posted = false;
+        }
         if let Some(pending) = debit.as_ref() {
-            // The normal debit path is the journal's `MarkClientResponse` job,
-            // which the drain below applies. Re-issuing the same idempotent mark
-            // here also covers a request whose job never reached the journal
-            // (worker channel closed, journal full). Both paths set
-            // `client_response`/`was_winner`, and `debit_usage` is
+            // Re-issuing the idempotent mark covers requests whose
+            // `MarkClientResponse` job never reached the journal (or 499
+            // disconnects where none is enqueued). `debit_usage` is
             // marker-guarded, so this can never double-charge.
             if let Err(error) = self.post_debit(pending).await {
                 tracing::warn!(
@@ -443,22 +453,13 @@ impl Pipeline {
                 posted = false;
             }
         }
-        if let Err(error) = self.drain_usage_journal().await {
-            tracing::warn!(
-                %error,
-                api_key_id = key,
-                "credit settlement: journal drain failed; keeping the debit pending"
-            );
-            posted = false;
-        }
 
         // A usage tuple identifies an attempted write, not durable evidence.
-        // A lost 499 row must fall back to its delivered-output checkpoint.
-        let mut usage_backed = usage_backed;
-        if posted
-            && client_cancelled
-            && let Some(pending) = debit.as_ref()
-        {
+        // Verify for both delivered 2xx and 499 cancels that the usage row
+        // exists as `client_response = 1` and was debited (or had zero cost)
+        // before closing the durable intent as `billed`.
+        let mut usage_backed = debit.is_some();
+        if posted && let Some(pending) = debit.as_ref() {
             let request_id = pending.request_id.clone();
             let attempt = pending.attempt;
             let target_id = pending.target_id;
@@ -466,7 +467,8 @@ impl Pipeline {
                 .read_db(move |conn| {
                     conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM usage WHERE request_id = ?1 \
-                     AND attempt = ?2 AND combo_target_id = ?3 AND credits_debited = 1)",
+                     AND attempt = ?2 AND combo_target_id = ?3 AND client_response = 1 \
+                     AND (credits_debited = 1 OR COALESCE(cost_usd, 0.0) <= 0.0))",
                         rusqlite::params![request_id, attempt, target_id.0],
                         |row| row.get::<_, bool>(0),
                     )
@@ -476,7 +478,7 @@ impl Pipeline {
             {
                 Ok(recorded) => usage_backed = recorded,
                 Err(error) => {
-                    tracing::warn!(%error, "credit settlement: cancel debit evidence unavailable");
+                    tracing::warn!(%error, "credit settlement: debit evidence unavailable");
                     posted = false;
                 }
             }

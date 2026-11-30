@@ -21,6 +21,8 @@ pub use validators::*;
 
 use super::session::PiiSession;
 
+const MAX_JSON_RECURSION_DEPTH: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct PiiEngine {
     entities: Vec<PiiEntity>,
@@ -270,7 +272,7 @@ impl PiiEngine {
     /// is itself serialized JSON (`tool_calls.arguments`) is parsed, redacted
     /// and re-serialized, so the output escaping stays valid.
     pub fn redact_json_value(&self, val: &mut serde_json::Value, session: &mut PiiSession) {
-        self.redact_json_value_internal(val, session, false, false);
+        self.redact_json_value_internal(val, session, false, false, 0);
     }
 
     fn redact_json_value_internal(
@@ -279,6 +281,7 @@ impl PiiEngine {
         session: &mut PiiSession,
         in_payload: bool,
         preseeded: bool,
+        depth: usize,
     ) {
         match val {
             serde_json::Value::String(s) => {
@@ -289,11 +292,18 @@ impl PiiEngine {
                 if trimmed.len() >= 256 && Self::is_probable_base64_payload(trimmed) {
                     return;
                 }
-                if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-                    || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+                if depth < MAX_JSON_RECURSION_DEPTH
+                    && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
                     && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(s)
                 {
-                    self.redact_json_value_internal(&mut parsed, session, true, preseeded);
+                    self.redact_json_value_internal(
+                        &mut parsed,
+                        session,
+                        true,
+                        preseeded,
+                        depth + 1,
+                    );
                     if let Ok(serialized) = serde_json::to_string(&parsed) {
                         *s = serialized;
                         return;
@@ -307,11 +317,23 @@ impl PiiEngine {
                 *s = redacted;
             }
             serde_json::Value::Array(arr) => {
+                if depth >= MAX_JSON_RECURSION_DEPTH {
+                    return;
+                }
                 for item in arr {
-                    self.redact_json_value_internal(item, session, in_payload, preseeded);
+                    self.redact_json_value_internal(
+                        item,
+                        session,
+                        in_payload,
+                        preseeded,
+                        depth + 1,
+                    );
                 }
             }
             serde_json::Value::Object(map) => {
+                if depth >= MAX_JSON_RECURSION_DEPTH {
+                    return;
+                }
                 for (k, v) in map.iter_mut() {
                     if in_payload {
                         if Self::is_multimodal_payload_field(k, v) {
@@ -346,13 +368,19 @@ impl PiiEngine {
                                 continue;
                             }
                         }
-                        self.redact_json_value_internal(v, session, true, preseeded);
+                        self.redact_json_value_internal(v, session, true, preseeded, depth + 1);
                     } else {
                         if Self::is_multimodal_or_metadata_field(k, v) {
                             continue;
                         }
                         let child_in_payload = k == "arguments";
-                        self.redact_json_value_internal(v, session, child_in_payload, preseeded);
+                        self.redact_json_value_internal(
+                            v,
+                            session,
+                            child_in_payload,
+                            preseeded,
+                            depth + 1,
+                        );
                     }
                 }
             }
@@ -361,25 +389,38 @@ impl PiiEngine {
     }
 
     fn seed_json_value(val: &serde_json::Value, session: &mut PiiSession) {
+        Self::seed_json_value_with_depth(val, session, 0);
+    }
+
+    fn seed_json_value_with_depth(val: &serde_json::Value, session: &mut PiiSession, depth: usize) {
         match val {
             serde_json::Value::String(s) => {
                 session.seed_existing_placeholders(s);
+                if depth >= MAX_JSON_RECURSION_DEPTH {
+                    return;
+                }
                 let trimmed = s.trim();
                 if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
                     || (trimmed.starts_with('[') && trimmed.ends_with(']')))
                     && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s)
                 {
-                    Self::seed_json_value(&parsed, session);
+                    Self::seed_json_value_with_depth(&parsed, session, depth + 1);
                 }
             }
             serde_json::Value::Array(arr) => {
+                if depth >= MAX_JSON_RECURSION_DEPTH {
+                    return;
+                }
                 for item in arr {
-                    Self::seed_json_value(item, session);
+                    Self::seed_json_value_with_depth(item, session, depth + 1);
                 }
             }
             serde_json::Value::Object(map) => {
+                if depth >= MAX_JSON_RECURSION_DEPTH {
+                    return;
+                }
                 for v in map.values() {
-                    Self::seed_json_value(v, session);
+                    Self::seed_json_value_with_depth(v, session, depth + 1);
                 }
             }
             _ => {}
@@ -415,18 +456,18 @@ impl PiiEngine {
                 let is_tool_msg = cloned.role == "tool";
 
                 if let Some(ref mut content) = cloned.content {
-                    self.redact_json_value_internal(content, session, is_tool_msg, true);
+                    self.redact_json_value_internal(content, session, is_tool_msg, true, 0);
                 }
 
                 for (k, v) in &mut cloned.extra {
                     if k == "reasoning_content" || k == "thought" {
-                        self.redact_json_value_internal(v, session, false, true);
+                        self.redact_json_value_internal(v, session, false, true, 0);
                     }
                 }
 
                 if let Some(ref mut tool_calls) = cloned.tool_calls {
                     for tc in tool_calls.iter_mut() {
-                        self.redact_json_value_internal(tc, session, false, true);
+                        self.redact_json_value_internal(tc, session, false, true, 0);
                     }
                 }
 

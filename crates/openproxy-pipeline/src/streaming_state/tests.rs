@@ -569,3 +569,26 @@ fn prefix_discount_never_raises_prompt_above_the_upstream_value() {
     assert_eq!(exact.prompt_tokens, 30);
     assert_eq!(exact.total_tokens, 32);
 }
+
+#[test]
+fn test_normalizer_finalize_residual_passes_through_pii_and_sanitizer() {
+    let mut normalizer = ReasoningNormalizer::new();
+    // Leave an unclosed partial think tag in buffer so finalize() emits residual content.
+    let action = normalizer.process_chunk(
+        r#"{"choices":[{"index":0,"delta":{"content":"<think>secret thought about alex@fastmail.com"}}]}"#,
+    );
+    assert!(matches!(action, StreamAction::Mutate(_)));
+    let _ = normalizer.process_chunk(r#"{"choices":[{"index":0,"delta":{"content":"</thin"}}]}"#);
+    let residual = normalizer.finalize().expect("expected residual chunk");
+    // Purging reasoning must drop a pure-reasoning residual chunk.
+    assert_eq!(
+        crate::response_sanitizer::sanitize_streaming_chunk(&residual, "requested-model", true),
+        None
+    );
+
+    // Fragmented JSON sent to PiiRestorationStage returns StreamAction::Skip (must not be forwarded raw).
+    let mut map = std::collections::HashMap::new();
+    map.insert("alex@fastmail.com".to_string(), "real@corp.com".to_string());
+    let mut stage = crate::pii::PiiRestorationStage::from_mapping(map);
+    assert_eq!(stage.process_chunk(r#"{"incomplete":"#), StreamAction::Skip);
+}

@@ -1,12 +1,14 @@
 use dashmap::DashMap;
-use openproxy_types::ids::{ComboId, ComboTargetId};
+use openproxy_types::ids::{ApiKeyId, ComboId, ComboTargetId};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SESSION_AFFINITY_TTL: Duration = Duration::from_secs(900); // 15 minutes
+pub const MAX_SESSION_AFFINITY_ENTRIES: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SessionAffinityKey {
+    pub api_key_id: Option<ApiKeyId>,
     pub session_hash: u64,
     pub combo_id: ComboId,
 }
@@ -17,15 +19,26 @@ pub struct SessionAffinityEntry {
     pub expires_at: Instant,
 }
 
-#[derive(Default)]
 pub struct SessionAffinityRegistry {
     entries: DashMap<SessionAffinityKey, SessionAffinityEntry>,
+    max_entries: usize,
+}
+
+impl Default for SessionAffinityRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SessionAffinityRegistry {
     pub fn new() -> Self {
+        Self::with_capacity_limit(MAX_SESSION_AFFINITY_ENTRIES)
+    }
+
+    pub fn with_capacity_limit(max_entries: usize) -> Self {
         Self {
             entries: DashMap::new(),
+            max_entries,
         }
     }
 
@@ -94,9 +107,18 @@ impl SessionAffinityRegistry {
         None
     }
 
-    /// Set or update the pinned target for a session key.
+    /// Set or update the pinned target for a session key, enforcing `max_entries`.
     pub fn set(&self, key: SessionAffinityKey, target_id: ComboTargetId) {
+        if self.max_entries == 0 {
+            return;
+        }
         let now = Instant::now();
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.prune();
+            if self.entries.len() >= self.max_entries {
+                self.evict_oldest_to_fit();
+            }
+        }
         self.entries.insert(
             key,
             SessionAffinityEntry {
@@ -106,9 +128,35 @@ impl SessionAffinityRegistry {
         );
     }
 
+    /// Evict the soonest-expiring entries so the map stays strictly within `max_entries`.
+    fn evict_oldest_to_fit(&self) {
+        let excess = self.entries.len().saturating_sub(self.max_entries) + 1;
+        let evict_count = excess.max((self.max_entries / 10).max(1));
+        let mut candidates: Vec<(SessionAffinityKey, Instant)> = self
+            .entries
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().expires_at))
+            .collect();
+        if candidates.len() > evict_count {
+            candidates.select_nth_unstable_by_key(evict_count, |(_, exp)| *exp);
+            candidates.truncate(evict_count);
+        }
+        for (key, _) in candidates {
+            self.entries.remove(&key);
+        }
+    }
+
     /// Invalidate an affinity entry (e.g. if the target became unhealthy).
     pub fn invalidate(&self, key: &SessionAffinityKey) {
         self.entries.remove(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// Prune expired entries to keep memory bounded.
@@ -135,6 +183,7 @@ mod tests {
     fn test_session_affinity_lifecycle() {
         let registry = SessionAffinityRegistry::new();
         let key = SessionAffinityKey {
+            api_key_id: Some(ApiKeyId(1)),
             session_hash: 12345,
             combo_id: ComboId(505),
         };
@@ -147,5 +196,54 @@ mod tests {
 
         registry.invalidate(&key);
         assert_eq!(registry.get(key), None);
+    }
+
+    #[test]
+    fn test_session_affinity_isolates_tenants() {
+        let registry = SessionAffinityRegistry::new();
+        let tenant_a = SessionAffinityKey {
+            api_key_id: Some(ApiKeyId(10)),
+            session_hash: 42,
+            combo_id: ComboId(505),
+        };
+        let tenant_b = SessionAffinityKey {
+            api_key_id: Some(ApiKeyId(20)),
+            session_hash: 42,
+            combo_id: ComboId(505),
+        };
+
+        registry.set(tenant_a, ComboTargetId(100));
+        registry.set(tenant_b, ComboTargetId(200));
+
+        assert_eq!(registry.get(tenant_a), Some(ComboTargetId(100)));
+        assert_eq!(registry.get(tenant_b), Some(ComboTargetId(200)));
+
+        registry.invalidate(&tenant_a);
+        assert_eq!(registry.get(tenant_a), None);
+        assert_eq!(registry.get(tenant_b), Some(ComboTargetId(200)));
+    }
+
+    #[test]
+    fn test_session_affinity_enforces_capacity_bound() {
+        let registry = SessionAffinityRegistry::with_capacity_limit(8);
+        for i in 0..32u64 {
+            let key = SessionAffinityKey {
+                api_key_id: Some(ApiKeyId(1)),
+                session_hash: i,
+                combo_id: ComboId(505),
+            };
+            registry.set(key, ComboTargetId(i as i64));
+            assert!(
+                registry.len() <= 8,
+                "registry exceeded capacity bound: {}",
+                registry.len()
+            );
+        }
+        let newest = SessionAffinityKey {
+            api_key_id: Some(ApiKeyId(1)),
+            session_hash: 31,
+            combo_id: ComboId(505),
+        };
+        assert_eq!(registry.get(newest), Some(ComboTargetId(31)));
     }
 }

@@ -325,3 +325,59 @@ fn test_preseed_all_messages_prevents_placeholder_collision() {
         "Collision with existing placeholder: {msg1_text}"
     );
 }
+
+#[test]
+fn test_nested_json_string_recursion_depth_is_bounded() {
+    let engine = PiiEngine::new(&[PiiEntity::Email]);
+    let mut session = PiiSession::new(true);
+
+    // Build 80 nested JSON object layers (exceeding MAX_JSON_RECURSION_DEPTH = 64)
+    // wrapping a JSON-in-string leaf so both object and string recursion caps are exercised
+    // without exponential backslash blowup.
+    let leaf = serde_json::json!({"email": "alice@example.com"}).to_string();
+    let mut val = serde_json::Value::String(leaf);
+    for _ in 0..80 {
+        val = serde_json::json!({ "inner": val });
+    }
+    engine.redact_json_value(&mut val, &mut session);
+    session.restore_json_value(&mut val);
+    assert!(val.is_object());
+}
+
+#[test]
+fn test_spanish_id_validator_rejects_multibyte_utf8_without_panic() {
+    assert!(!crate::pii::engine::validators::is_valid_spanish_id(
+        "X123456é"
+    ));
+    assert!(!crate::pii::engine::validators::is_valid_spanish_id(
+        "1234567é"
+    ));
+    assert!(!crate::pii::engine::validators::is_valid_spanish_id(
+        "🎉12345"
+    ));
+}
+
+#[test]
+fn test_unicode_homoglyph_and_zero_width_credit_card_and_phone_redaction() {
+    // Fullwidth credit card digits and fullwidth hyphen
+    let (red_fw_cc, _) = check_roundtrip(
+        &[PiiEntity::CreditCard],
+        "Card: ４５３２－０１５１－１２８３－０３６６",
+    );
+    assert!(!red_fw_cc.contains("４５３２"));
+
+    // Unicode hyphen and zero-width space inside credit card (distinct from synthetic 453201511283...)
+    let (red_zw_cc, _) = check_roundtrip(
+        &[PiiEntity::CreditCard],
+        "Card: 5555\u{200B}5555\u{2010}5555\u{2010}4444",
+    );
+    assert!(!red_zw_cc.contains("5555"));
+    assert!(!red_zw_cc.contains("4444"));
+
+    // Fullwidth plus and zero-width space in phone number
+    let (red_fw_phone, _) = check_roundtrip(&[PiiEntity::Phone], "Call ＋1-800-555-0199 now");
+    assert!(!red_fw_phone.contains("800-555-0199"));
+
+    let (red_zw_phone, _) = check_roundtrip(&[PiiEntity::Phone], "Call +1\u{200B}800-555-0199 now");
+    assert!(!red_zw_phone.contains("800-555-0199"));
+}

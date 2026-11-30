@@ -26,7 +26,7 @@ pub struct OAuthRefreshParams<'a> {
     pub force: bool,
 }
 
-type AccountMutexKey = (Box<str>, i64);
+type AccountMutexKey = i64;
 type AccountMutexMap = std::collections::HashMap<AccountMutexKey, Arc<tokio::sync::Mutex<()>>>;
 
 /// Global coordinator for OAuth token refreshes.
@@ -59,16 +59,12 @@ impl TokenRefreshCoordinator {
         COORDINATOR.get_or_init(TokenRefreshCoordinator::new)
     }
 
-    fn mutex_for_account(
-        &self,
-        provider_id: &str,
-        account_id: AccountId,
-    ) -> Result<Arc<tokio::sync::Mutex<()>>> {
+    fn mutex_for_account(&self, account_id: AccountId) -> Result<Arc<tokio::sync::Mutex<()>>> {
         let mut map = self
             .account_mutexes
             .lock()
             .map_err(|e| CoreError::Internal(format!("account_mutexes lock poisoned: {e}")))?;
-        let key = (Box::from(provider_id), account_id.0);
+        let key = account_id.0;
         if let Some(mutex) = map.get(&key) {
             return Ok(Arc::clone(mutex));
         }
@@ -89,7 +85,7 @@ impl TokenRefreshCoordinator {
             master_key,
             force,
         } = params;
-        let mutex = self.mutex_for_account(provider_id, account_id)?;
+        let mutex = self.mutex_for_account(account_id)?;
         let _guard = mutex.lock().await;
 
         // Double-checked locking against the database:
@@ -533,4 +529,26 @@ pub fn oauth_expires_soon(account: &crate::accounts::Account, provider_id: &str)
     let threshold = chrono::Utc::now() + chrono::Duration::seconds(lead as i64);
 
     expires_at <= threshold
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutex_for_account_serializes_same_account_id_regardless_of_provider_alias() {
+        let coordinator = TokenRefreshCoordinator::new();
+        let m1 = coordinator.mutex_for_account(AccountId(42)).unwrap();
+        let m2 = coordinator.mutex_for_account(AccountId(42)).unwrap();
+        let m_other = coordinator.mutex_for_account(AccountId(43)).unwrap();
+
+        assert!(
+            Arc::ptr_eq(&m1, &m2),
+            "same AccountId must share a single refresh mutex"
+        );
+        assert!(
+            !Arc::ptr_eq(&m1, &m_other),
+            "distinct AccountIds must get independent refresh mutexes"
+        );
+    }
 }

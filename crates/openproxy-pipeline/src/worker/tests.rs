@@ -460,3 +460,18 @@ fn replay_applies_valid_entries_before_a_corrupt_one() {
     );
     assert_eq!(left[0].1, "{not json");
 }
+
+#[tokio::test]
+async fn subscribe_enabled_captures_notify_drained_before_first_poll() {
+    let coord = JournalCoordinator::new();
+    let drain_wait = coord.subscribe();
+    tokio::pin!(drain_wait);
+    drain_wait.as_mut().enable();
+
+    // Simulate worker draining between subscribe() and select! polling drain_wait.
+    coord.notify_drained(1);
+
+    tokio::time::timeout(std::time::Duration::from_millis(200), &mut drain_wait)
+        .await
+        .expect("enabled Notified must capture notify_waiters fired before first poll");
+}

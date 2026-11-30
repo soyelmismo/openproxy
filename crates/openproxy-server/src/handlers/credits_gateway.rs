@@ -679,11 +679,14 @@ async fn me_key_id(state: &AppState, headers: &HeaderMap) -> Result<ApiKeyId, Re
     .await
     {
         Ok(key) => Ok(key.id),
-        Err(e) => Err(gateway_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid_key",
-            &format!("invalid api key: {e}"),
-        )),
+        Err(e) => {
+            tracing::warn!(error = %e, "credits /me api key verification failed");
+            Err(gateway_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_key",
+                "invalid api key",
+            ))
+        }
     }
 }
 

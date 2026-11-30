@@ -12,6 +12,7 @@ import { formatJson } from "./json-prune.js";
 import { isSystemOneRequest, isSystemOneResponse, renderSystemOneRequest, renderSystemOneResponse } from "./systemone.js";
 import { renderLogMessageContent, renderLogMessagePayload } from "./message-content.js";
 import { renderEmbeddingVectorCards, type EmbeddingEntry } from "../embedding-vectors.js";
+import { safeHttpUrl } from "../../lib/url.js";
 import {
   computeTtlExpiryHint,
   detectPartialResponse,
@@ -330,13 +331,15 @@ const INLINE_IMAGE_MAX_CHARS = 262_144; // 256 KiB of base64
 function renderEmbeddingMediaBadge(url: string): TemplateResult {
   const isData = url.startsWith("data:");
   const mime = isData ? url.slice(5, url.indexOf(";") > -1 ? url.indexOf(";") : url.indexOf(",")) : "";
-  const isImage = url.startsWith("data:image/") || /\.(png|jpe?g|gif|webp|bmp|svg)(\?|$)/i.test(url);
+  const safeUrl = isData ? null : safeHttpUrl(url);
+  const isImage = url.startsWith("data:image/") || (safeUrl !== null && /\.(png|jpe?g|gif|webp|bmp|svg)(\?|$)/i.test(safeUrl));
   if (isImage) {
     // Show a thumbnail only for a reasonably-sized payload; a huge data URL
     // gets a badge naming it instead of a DOM-sized base64 blob.
     if (!isData || url.length <= INLINE_IMAGE_MAX_CHARS) {
+      const imgSrc = isData ? url : safeUrl!;
       return html`<div class="log-detail-embedding-media">
-        <img src=${url} alt="embedding input" loading="lazy" style="max-width:180px;max-height:180px;border-radius:var(--radius-sm);border:1px solid var(--color-border);display:block;" />
+        <img src=${imgSrc} alt="embedding input" loading="lazy" style="max-width:180px;max-height:180px;border-radius:var(--radius-sm);border:1px solid var(--color-border);display:block;" />
         <span class="log-detail-embedding-badge">${isData ? `inline image (${url.length.toLocaleString()} chars)` : "image URL"}</span>
       </div>`;
     }
@@ -345,7 +348,11 @@ function renderEmbeddingMediaBadge(url: string): TemplateResult {
     </div>`;
   }
   const kind = isData && mime ? mime : "media";
-  return html`<span class="log-detail-embedding-badge">${isData ? `inline ${kind} (${url.length.toLocaleString()} chars)` : html`<a href=${url} target="_blank" rel="noopener">${url}</a>`}</span>`;
+  return html`<span class="log-detail-embedding-badge">${isData
+    ? `inline ${kind} (${url.length.toLocaleString()} chars)`
+    : safeUrl
+      ? html`<a href=${safeUrl} target="_blank" rel="noopener noreferrer">${safeUrl}</a>`
+      : url}</span>`;
 }
 
 /** One canonical `EmbeddingPart` ({type:"text"|"image"|"audio"|"video"|"document", …})

@@ -59,6 +59,23 @@ pub(crate) fn parse_proxy_url(url: &str) -> Result<ProxyConfig, String> {
     })
 }
 
+fn is_valid_dns_hostname(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && bytes[0] != b'-'
+            && bytes[bytes.len() - 1] != b'-'
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
+}
+
 fn validate_tunnel_dest_host(dest_host: &str) -> io::Result<()> {
     let dest_host_bytes = dest_host.as_bytes();
     if dest_host_bytes.is_empty() || dest_host_bytes.len() > 255 {
@@ -66,12 +83,24 @@ fn validate_tunnel_dest_host(dest_host: &str) -> io::Result<()> {
             "proxy destination host length must be 1..=255 bytes",
         ));
     }
-    if dest_host.contains(['\r', '\n', '\0']) {
-        return Err(io::Error::other(
-            "proxy destination host contains forbidden control characters",
-        ));
+    if dest_host.parse::<std::net::Ipv4Addr>().is_ok()
+        || dest_host.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        return Ok(());
     }
-    Ok(())
+    if let Some(inner) = dest_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        && inner.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        return Ok(());
+    }
+    if is_valid_dns_hostname(dest_host) {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "proxy destination host is not a valid IP literal or ASCII DNS hostname",
+    ))
 }
 
 fn socks5_build_connect_req(dest_host: &str, dest_port: u16) -> io::Result<Vec<u8>> {
@@ -437,5 +466,29 @@ mod tests {
         assert!(!is_http_connect_status_200(
             "HTTP/1.1 502 Bad Gateway (200 ms)"
         ));
+    }
+
+    #[test]
+    fn validate_tunnel_dest_host_enforces_strict_host_allowlist() {
+        assert!(validate_tunnel_dest_host("api.example.com").is_ok());
+        assert!(validate_tunnel_dest_host("localhost").is_ok());
+        assert!(validate_tunnel_dest_host("1.1.1.1").is_ok());
+        assert!(validate_tunnel_dest_host("2001:db8::1").is_ok());
+        assert!(validate_tunnel_dest_host("[2001:db8::1]").is_ok());
+        assert!(validate_tunnel_dest_host("").is_err());
+        assert!(validate_tunnel_dest_host("evil.com:8080").is_err());
+        assert!(validate_tunnel_dest_host("user@evil.com").is_err());
+        assert!(validate_tunnel_dest_host("evil.com/path").is_err());
+        assert!(validate_tunnel_dest_host("evil.com?q=1").is_err());
+        assert!(validate_tunnel_dest_host("evil.com#frag").is_err());
+        assert!(validate_tunnel_dest_host("evil.com%2f").is_err());
+        assert!(validate_tunnel_dest_host("evil.com\\path").is_err());
+        assert!(validate_tunnel_dest_host("evil.com HTTP/1.1").is_err());
+        assert!(validate_tunnel_dest_host("evil.com\tfoo").is_err());
+        assert!(validate_tunnel_dest_host("evil.com\r\nX-Inject: 1").is_err());
+        assert!(validate_tunnel_dest_host("evil.com\0").is_err());
+        assert!(validate_tunnel_dest_host("evil.com\x7f").is_err());
+        assert!(validate_tunnel_dest_host("evil.com\u{00a0}").is_err());
+        assert!(validate_tunnel_dest_host("-bad.example.com").is_err());
     }
 }

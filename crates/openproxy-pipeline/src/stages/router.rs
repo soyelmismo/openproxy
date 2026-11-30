@@ -126,6 +126,7 @@ impl PipelineStage for RouterStage {
             let mut current_pinned_id = None;
             if !should_reset && let Some(hash) = session_hash {
                 let key = crate::session_affinity::SessionAffinityKey {
+                    api_key_id: ctx.req.api_key_id,
                     session_hash: hash,
                     combo_id: combo.id,
                 };
@@ -170,6 +171,7 @@ impl PipelineStage for RouterStage {
 
             if let Some(tid) = successful_target_id {
                 let key = crate::session_affinity::SessionAffinityKey {
+                    api_key_id: ctx.req.api_key_id,
                     session_hash: hash,
                     combo_id: combo.id,
                 };

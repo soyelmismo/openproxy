@@ -752,26 +752,3 @@ fn non_native_sdk_headers_do_not_override_provider_profile() {
         assert_eq!(headers, expected);
     }
 }
-
-#[test]
-fn explicit_claude_session_survives_provider_header_propagation() {
-    let session = "123e4567-e89b-42d3-a456-426614174000";
-    let request_headers =
-        std::collections::BTreeMap::from([("X-Claude-Code-Session-Id".into(), session.into())]);
-    let mut headers = vec![];
-    propagate_provider_target_headers(
-        &mut headers,
-        "claude-code",
-        "claude-code",
-        &request_headers,
-        &openproxy_types::OpenAIRequest::default(),
-        None,
-    );
-    assert_eq!(
-        headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("x-claude-code-session-id"))
-            .map(|(_, value)| value.as_str()),
-        Some(session),
-    );
-}

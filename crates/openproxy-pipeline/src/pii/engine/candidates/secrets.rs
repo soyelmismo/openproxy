@@ -141,7 +141,7 @@ pub(crate) fn collect_secret_candidates<'a>(
     candidates: &mut Vec<Candidate<'a>>,
 ) {
     let bound_names = assigned_identifiers(text);
-    if text.contains("Bearer") {
+    if crate::think_extractor::find_ignore_ascii_case(text, "bearer").is_some() {
         for cap in REGEX_SECRET_BEARER.captures_iter(text) {
             if let Some(m) = cap.get(1) {
                 let start = m.start();
@@ -439,7 +439,7 @@ pub(crate) fn collect_secret_candidates<'a>(
             }
         }
     }
-    if text.contains("Basic") {
+    if crate::think_extractor::find_ignore_ascii_case(text, "basic").is_some() {
         for cap in REGEX_SECRET_BASIC_AUTH.captures_iter(text) {
             if let Some(m) = cap.get(1) {
                 let start = m.start();

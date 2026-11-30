@@ -188,7 +188,7 @@ pub fn is_valid_secret_value(key: &str, val: &str) -> bool {
 
 /// Validates Spanish DNI / NIE with the official Modulo 23 control letter algorithm.
 pub fn is_valid_spanish_id(s: &str) -> bool {
-    if s.len() != 9 {
+    if s.len() != 9 || !s.is_ascii() {
         return false;
     }
     let bytes = s.as_bytes();

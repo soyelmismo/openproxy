@@ -1,6 +1,5 @@
 //! Claude Code CLI and Claude-Swap backup credential scanner and manager.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use base64::Engine;
@@ -183,12 +182,16 @@ pub fn scan_claude_swap_backups() -> Vec<DiscoveredAccount> {
         };
 
         for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
                 continue;
             }
+            let path = entry.path();
 
-            let Ok(raw_bytes) = std::fs::read(&path) else {
+            let Ok(raw_bytes) = super::read_regular_file_bounded(&path, super::MAX_CRED_FILE_BYTES)
+            else {
                 continue;
             };
 
@@ -345,7 +348,7 @@ pub fn write_claude_code_credentials(
         CoreError::Validation("Could not determine Claude configuration directory".into())
     })?;
 
-    std::fs::create_dir_all(&config_dir).map_err(|e| {
+    super::create_dir_all_0700(&config_dir).map_err(|e| {
         CoreError::Validation(format!(
             "Failed to create Claude config directory {}: {e}",
             config_dir.display()
@@ -410,24 +413,7 @@ pub fn write_claude_code_credentials(
     let creds_str = serde_json::to_string_pretty(&creds_root)
         .map_err(|e| CoreError::Validation(format!("Failed to serialize credentials: {e}")))?;
 
-    let mut fs_opts = std::fs::OpenOptions::new();
-    fs_opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs_opts.mode(0o600);
-    }
-
-    let mut f = fs_opts.open(&creds_file).map_err(|e| {
-        CoreError::Validation(format!(
-            "Failed to open {} for writing: {e}",
-            creds_file.display()
-        ))
-    })?;
-
-    f.write_all(creds_str.as_bytes()).map_err(|e| {
-        CoreError::Validation(format!("Failed to write to {}: {e}", creds_file.display()))
-    })?;
+    super::write_secret_file_0600(&creds_file, creds_str.as_bytes())?;
 
     // Update global ~/.claude.json oauthAccount and hasAvailableSubscription
     if let Some(home) = home_dir() {
@@ -477,11 +463,7 @@ pub fn write_claude_code_credentials(
         }
 
         if let Ok(global_str) = serde_json::to_string_pretty(&global_root) {
-            let mut g_opts = std::fs::OpenOptions::new();
-            g_opts.write(true).create(true).truncate(true);
-            if let Ok(mut gf) = g_opts.open(&global_config) {
-                let _ = gf.write_all(global_str.as_bytes());
-            }
+            let _ = super::write_secret_file_0600(&global_config, global_str.as_bytes());
         }
 
         // Synchronize with Claude-Swap backup folder if present
@@ -508,16 +490,7 @@ pub fn write_claude_code_credentials(
                 "oauthAccount": oauth_account,
             });
             if let Ok(b_str) = serde_json::to_string_pretty(&backup_payload) {
-                let mut b_opts = std::fs::OpenOptions::new();
-                b_opts.write(true).create(true).truncate(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    b_opts.mode(0o600);
-                }
-                if let Ok(mut bf) = b_opts.open(&backup_file) {
-                    let _ = bf.write_all(b_str.as_bytes());
-                }
+                let _ = super::write_secret_file_0600(&backup_file, b_str.as_bytes());
             }
         }
     }

@@ -24,6 +24,25 @@ pub(crate) fn transaction<T>(
     Ok(result)
 }
 
+/// Convert a USD cost to billable integer micro-USDC (`1e-6 USD`), rounding up
+/// with a floor of 1 micro-USDC for any finite positive cost, and capping at
+/// `i64::MAX`. Non-positive or non-finite values yield `0`.
+///
+/// Rounding up prevents a rounding-to-zero bypass where sub-0.5-micro-USD
+/// requests (`0 < cost_usd < 0.0000005`) would otherwise debit `0` units and
+/// allow unlimited free usage against a minimal balance.
+#[cfg(feature = "payments")]
+pub(crate) fn usd_to_micro_units_ceil(cost_usd: f64) -> i64 {
+    if !cost_usd.is_finite() || cost_usd <= 0.0 {
+        return 0;
+    }
+    let scaled = (cost_usd * 1_000_000.0).ceil();
+    if !scaled.is_finite() || scaled >= i64::MAX as f64 {
+        return i64::MAX;
+    }
+    (scaled as i64).max(1)
+}
+
 /// Caller owns the transaction. A paid response may exhaust, but never leave
 /// a positive balance on an overrun: otherwise oversize requests are free forever.
 ///
@@ -36,9 +55,9 @@ pub(crate) fn transaction<T>(
 /// never claim a debit without its amount.
 #[cfg(feature = "payments")]
 pub(crate) fn debit_usage(conn: &Connection, usage_id: i64) -> Result<Option<i64>> {
-    let row: Option<(i64, i64)> = conn
+    let row: Option<(i64, f64)> = conn
         .query_row(
-            "SELECT api_key_id, CAST(ROUND(cost_usd * 1000000) AS INTEGER) FROM usage \
+            "SELECT api_key_id, cost_usd FROM usage \
          WHERE id = ?1 AND client_response = 1 AND credits_debited = 0 \
            AND api_key_id IS NOT NULL AND cost_usd > 0",
             [usage_id],
@@ -46,9 +65,10 @@ pub(crate) fn debit_usage(conn: &Connection, usage_id: i64) -> Result<Option<i64
         )
         .optional()
         .map_err(map_db_error)?;
-    let Some((key, cost)) = row else {
+    let Some((key, cost_usd)) = row else {
         return Ok(None);
     };
+    let cost = usd_to_micro_units_ceil(cost_usd);
     // Zero is a real answer ("nothing was charged"), not a missing one: a key
     // that is not credit-based and an exhausted balance both land here.
     let mut charged = 0i64;
@@ -269,5 +289,39 @@ mod tests {
             crate::credits_ledger::balance_units(&conn, 1).unwrap(),
             750000
         );
+    }
+
+    #[test]
+    fn sub_micro_usd_cost_rounds_up_to_one_micro_unit() {
+        let conn = db();
+        conn.execute("UPDATE usage SET cost_usd = 0.0000001", [])
+            .unwrap();
+        assert_eq!(
+            transaction(&conn, |c| debit_usage(c, 1)).unwrap(),
+            Some(1),
+            "positive sub-0.5-micro-USD cost must charge at least 1 micro-USD"
+        );
+        let (marker, charged, _) = charge_pair(&conn);
+        assert_eq!(marker, 1);
+        assert_eq!(charged, Some(1));
+        assert_eq!(
+            crate::credits_ledger::balance_units(&conn, 1).unwrap(),
+            999_999
+        );
+    }
+
+    #[test]
+    fn usd_to_micro_units_ceil_handles_edge_cases() {
+        assert_eq!(usd_to_micro_units_ceil(0.0), 0);
+        assert_eq!(usd_to_micro_units_ceil(-0.25), 0);
+        assert_eq!(usd_to_micro_units_ceil(f64::NAN), 0);
+        assert_eq!(usd_to_micro_units_ceil(f64::INFINITY), 0);
+        assert_eq!(usd_to_micro_units_ceil(f64::NEG_INFINITY), 0);
+        assert_eq!(usd_to_micro_units_ceil(1e-9), 1);
+        assert_eq!(usd_to_micro_units_ceil(0.000_000_49), 1);
+        assert_eq!(usd_to_micro_units_ceil(0.000_001), 1);
+        assert_eq!(usd_to_micro_units_ceil(0.000_001_1), 2);
+        assert_eq!(usd_to_micro_units_ceil(0.25), 250_000);
+        assert_eq!(usd_to_micro_units_ceil(1e20), i64::MAX);
     }
 }

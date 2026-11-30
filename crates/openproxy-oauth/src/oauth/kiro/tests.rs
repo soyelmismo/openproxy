@@ -120,3 +120,58 @@ fn plaintext_legacy_row_still_reads_without_key() {
     let meta = read_profile_meta(&conn, AccountId(1)).unwrap().unwrap();
     assert_eq!(meta.client_id, "legacy-cid");
 }
+
+#[test]
+fn region_validation_blocks_url_authority_and_path_injection() {
+    assert!(is_valid_aws_region("us-east-1"));
+    assert!(is_valid_aws_region("eu-central-1"));
+    assert!(!is_valid_aws_region(""));
+    assert!(!is_valid_aws_region("-us-east-1"));
+    assert!(!is_valid_aws_region("us-east-1-"));
+    assert!(!is_valid_aws_region("us-east-1.attacker.tld#"));
+    assert!(!is_valid_aws_region("x@attacker.tld/"));
+    assert!(!is_valid_aws_region("US-EAST-1"));
+    assert!(!is_valid_aws_region("us-east-1:8443"));
+
+    assert_eq!(
+        kiro_oidc_base_url(Some("us-east-1.attacker.tld#")),
+        "https://oidc.us-east-1.amazonaws.com"
+    );
+    assert_eq!(
+        kiro_codewhisperer_host("x@attacker.tld/"),
+        "https://codewhisperer.us-east-1.amazonaws.com"
+    );
+    assert_eq!(
+        kiro_codewhisperer_host("eu-west-1"),
+        "https://q.eu-west-1.amazonaws.com"
+    );
+}
+
+#[test]
+fn concurrent_device_codes_keep_isolated_oidc_clients() {
+    let dev_a = "kiro-device-code-concurrent-A";
+    let dev_b = "kiro-device-code-concurrent-B";
+
+    store_client_for_device(dev_a, "cid-A".into(), "csec-A".into());
+    store_client_for_device(dev_b, "cid-B".into(), "csec-B".into());
+
+    assert_eq!(
+        peek_client_for_device(dev_a),
+        Some(("cid-A".to_string(), "csec-A".to_string()))
+    );
+    assert_eq!(
+        peek_client_for_device(dev_b),
+        Some(("cid-B".to_string(), "csec-B".to_string()))
+    );
+
+    // Taking device A must not erase device B.
+    assert_eq!(
+        take_client_for_device(dev_a),
+        Some(("cid-A".to_string(), "csec-A".to_string()))
+    );
+    assert_eq!(peek_client_for_device(dev_a), None);
+    assert_eq!(
+        take_client_for_device(dev_b),
+        Some(("cid-B".to_string(), "csec-B".to_string()))
+    );
+}

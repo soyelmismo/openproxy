@@ -2,6 +2,16 @@ use crate::adapters::{Arc, CancellationToken, TimeoutProfile, UpstreamClient, Up
 
 pub const ZAI_BIZ_CUSTOMER_INFO_URL: &str = "https://api.z.ai/api/biz/customer/getCustomerInfo";
 
+fn is_safe_url_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.contains("..")
+        && segment.bytes().all(|b| {
+            !b.is_ascii_control()
+                && !b.is_ascii_whitespace()
+                && !matches!(b, b'/' | b'\\' | b'?' | b'#')
+        })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZaiOrgProject {
     pub organization_id: String,
@@ -18,7 +28,7 @@ pub fn pick_org_and_project(data: &serde_json::Value) -> Option<ZaiOrgProject> {
             .get("organizationId")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)?;
-        if org_id.is_empty() {
+        if !is_safe_url_segment(org_id) {
             continue;
         }
         let org_name = org
@@ -41,7 +51,7 @@ pub fn pick_org_and_project(data: &serde_json::Value) -> Option<ZaiOrgProject> {
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
             {
-                Some(id) if !id.is_empty() => id,
+                Some(id) if is_safe_url_segment(id) => id,
                 _ => continue,
             };
             let p_type = proj
@@ -127,6 +137,11 @@ pub async fn resolve_zai_api_key(
     let info_val: serde_json::Value = serde_json::from_slice(&info_bytes).ok()?;
     let data_val = info_val.get("data")?;
     let org_proj = pick_org_and_project(data_val)?;
+
+    if !is_safe_url_segment(&org_proj.organization_id) || !is_safe_url_segment(&org_proj.project_id)
+    {
+        return None;
+    }
 
     let base_api_keys_url = format!(
         "https://api.z.ai/api/biz/v1/organization/{}/projects/{}/api_keys",
@@ -228,6 +243,9 @@ pub async fn resolve_zai_api_key(
     }
 
     let raw_api_key = api_key_opt?;
+    if !is_safe_url_segment(&raw_api_key) {
+        return None;
+    }
 
     // 4. Retrieve secret key via copy endpoint
     let copy_url = format!("{base_api_keys_url}/copy/{raw_api_key}");
@@ -261,4 +279,48 @@ pub async fn resolve_zai_api_key(
     }
 
     Some(raw_api_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_url_segment_rejects_traversal_delimiters_and_controls() {
+        assert!(is_safe_url_segment("org_123-abc.def"));
+        assert!(!is_safe_url_segment(""));
+        assert!(!is_safe_url_segment("../admin"));
+        assert!(!is_safe_url_segment("a/b"));
+        assert!(!is_safe_url_segment("a\\b"));
+        assert!(!is_safe_url_segment("a?b=1"));
+        assert!(!is_safe_url_segment("a#frag"));
+        assert!(!is_safe_url_segment("a b"));
+        assert!(!is_safe_url_segment("a\r\nb"));
+    }
+
+    #[test]
+    fn pick_org_and_project_skips_unsafe_ids() {
+        let payload = serde_json::json!({
+            "organizations": [
+                {
+                    "organizationId": "../evil",
+                    "organizationName": "bad",
+                    "isDefault": true,
+                    "projects": [{"projectId": "proj-1", "isDefault": true}]
+                },
+                {
+                    "organizationId": "org-good",
+                    "organizationName": "good",
+                    "isDefault": false,
+                    "projects": [
+                        {"projectId": "bad/proj?x=1", "isDefault": true},
+                        {"projectId": "proj-good", "isDefault": false}
+                    ]
+                }
+            ]
+        });
+        let picked = pick_org_and_project(&payload).expect("should select safe fallback");
+        assert_eq!(picked.organization_id, "org-good");
+        assert_eq!(picked.project_id, "proj-good");
+    }
 }

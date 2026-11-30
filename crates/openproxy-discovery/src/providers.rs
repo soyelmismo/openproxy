@@ -9,34 +9,53 @@ pub use openproxy_types::providers::*;
 
 pub use crate::seed::{builtin_provider_ids, is_builtin};
 
-/// Extract clean domain/host from a base_url string.
+/// Extract clean, validated domain/host from a `base_url` string.
+///
+/// Rejects non-http(s) schemes, userinfo (`@`), query/fragment injection,
+/// control/whitespace characters, invalid ports, and malformed hostnames.
 pub fn extract_domain(base_url: &str) -> Option<String> {
     let trimmed = base_url.trim();
-    let stripped = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let host_part = stripped.split_once('/').map_or(stripped, |(h, _)| h);
-    let host = if host_part.starts_with('[') {
-        host_part
-            .strip_prefix('[')
-            .and_then(|s| s.split_once(']'))
-            .map_or(host_part, |(h, _)| h)
-            .trim()
-    } else {
-        host_part
-            .split_once(':')
-            .map_or(host_part, |(h, _)| h)
-            .trim()
-    };
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
     }
+    let stripped = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        rest
+    } else {
+        trimmed
+    };
+    let authority = stripped
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let after = &authority[close + 1..];
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        &authority[..=close]
+    } else if let Some((h, port_str)) = authority.split_once(':') {
+        if port_str.parse::<u16>().is_err() {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    openproxy_types::proxy_endpoint::canonical_host(host)
 }
 
-/// Returns true if the host is a loopback, local, unspecified, or private address.
+/// Returns true if the host is a loopback, local, unspecified, multicast, or private/reserved address.
 pub fn is_loopback_or_private_host(host: &str) -> bool {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
     if host.is_empty()
@@ -48,32 +67,9 @@ pub fn is_loopback_or_private_host(host: &str) -> bool {
         return true;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(ipv4) => {
-                ipv4.is_loopback()
-                    || ipv4.is_private()
-                    || ipv4.is_link_local()
-                    || ipv4.is_unspecified()
-                    || ipv4.is_broadcast()
-                    || ipv4.is_documentation()
-                    || (ipv4.octets()[0] == 100 && (ipv4.octets()[1] & 0xC0) == 64)
-            }
-            IpAddr::V6(ipv6) => {
-                if let Some(ipv4) = ipv6.to_ipv4_mapped() {
-                    return ipv4.is_loopback()
-                        || ipv4.is_private()
-                        || ipv4.is_link_local()
-                        || ipv4.is_unspecified()
-                        || ipv4.is_broadcast()
-                        || ipv4.is_documentation()
-                        || (ipv4.octets()[0] == 100 && (ipv4.octets()[1] & 0xC0) == 64);
-                }
-                ipv6.is_loopback()
-                    || ipv6.is_unspecified()
-                    || ((ipv6.segments()[0] & 0xfe00) == 0xfc00)
-                    || ((ipv6.segments()[0] & 0xffc0) == 0xfe80)
-            }
-        };
+        let canonical = ip.to_canonical();
+        return openproxy_adapters::upstream::is_private_or_reserved(&canonical)
+            || canonical.is_multicast();
     }
     false
 }
@@ -173,18 +169,36 @@ pub async fn fetch_favicon_raw(
         upstream_client: &std::sync::Arc<openproxy_adapters::upstream::UpstreamClient>,
         url: &str,
     ) -> Option<(&'static str, Vec<u8>)> {
-        let bytes =
-            openproxy_adapters::adapters::upstream_get_bytes(upstream_client, url, &[], false)
-                .await
-                .ok()?;
+        use openproxy_adapters::upstream::{CancellationToken, TimeoutProfile, UpstreamRequest};
+        let mut req = UpstreamRequest::get(url);
+        req.allow_loopback = false;
+        let mut resp = upstream_client
+            .call(
+                req,
+                TimeoutProfile::ModelDiscovery,
+                CancellationToken::new(),
+            )
+            .await
+            .ok()?;
+        if !resp.status.is_success() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.body.next_chunk().await.ok()? {
+            if chunk.len() > MAX_FAVICON_BYTES.saturating_sub(bytes.len()) {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         let mime = validate_favicon_bytes(&bytes)?;
-        Some((mime, bytes.to_vec()))
+        Some((mime, bytes))
     }
 
     for domain in domains {
+        let encoded_domain = openproxy_types::proxy_endpoint::encode_userinfo(&domain);
         if let Some(res) = try_fetch_raw(
             upstream_client,
-            &format!("https://www.google.com/s2/favicons?domain={domain}&sz=64"),
+            &format!("https://www.google.com/s2/favicons?domain={encoded_domain}&sz=64"),
         )
         .await
         {
@@ -193,15 +207,23 @@ pub async fn fetch_favicon_raw(
 
         if let Some(res) = try_fetch_raw(
             upstream_client,
-            &format!("https://icons.duckduckgo.com/ip3/{domain}.ico"),
+            &format!("https://icons.duckduckgo.com/ip3/{encoded_domain}.ico"),
         )
         .await
         {
             return Some(res);
         }
 
-        if let Some(res) =
-            try_fetch_raw(upstream_client, &format!("https://{domain}/favicon.ico")).await
+        let direct_host = if domain.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{domain}]")
+        } else {
+            domain.clone()
+        };
+        if let Some(res) = try_fetch_raw(
+            upstream_client,
+            &format!("https://{direct_host}/favicon.ico"),
+        )
+        .await
         {
             return Some(res);
         }
@@ -240,4 +262,59 @@ pub async fn fetch_and_cache_favicon(
         .map_err(|e| openproxy_types::error::CoreError::Internal(format!("join error: {e}")))??;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_domain_rejects_injection_and_malformed_inputs() {
+        assert_eq!(
+            extract_domain("https://api.openai.com/v1"),
+            Some("api.openai.com".to_string())
+        );
+        assert_eq!(
+            extract_domain("http://127.0.0.1:8787/v1"),
+            Some("127.0.0.1".to_string())
+        );
+        assert_eq!(
+            extract_domain("http://[::1]:8080/v1"),
+            Some("::1".to_string())
+        );
+        assert_eq!(
+            extract_domain("localhost:3000"),
+            Some("localhost".to_string())
+        );
+        // Reject userinfo (@), query/fragment injection in host, non-http(s) schemes, control chars
+        assert_eq!(extract_domain("https://public.com@127.0.0.1/v1"), None);
+        assert_eq!(extract_domain("https://public.com@evil.com/v1"), None);
+        assert_eq!(
+            extract_domain("https://evil.com?sz=999"),
+            Some("evil.com".to_string())
+        );
+        assert_eq!(
+            extract_domain("https://evil.com#frag"),
+            Some("evil.com".to_string())
+        );
+        assert_eq!(extract_domain("https://evil.com%2Ffoo/v1"), None);
+        assert_eq!(extract_domain("https://evil.com\n/v1"), None);
+        assert_eq!(extract_domain("javascript://alert(1)"), None);
+        assert_eq!(extract_domain("file:///etc/passwd"), None);
+        assert_eq!(extract_domain("https://evil.com:notaport/v1"), None);
+        assert_eq!(extract_domain(""), None);
+    }
+
+    #[test]
+    fn is_loopback_or_private_host_blocks_ipv4_compatible_and_reserved_ranges() {
+        assert!(is_loopback_or_private_host("::127.0.0.1"));
+        assert!(is_loopback_or_private_host("::169.254.169.254"));
+        assert!(is_loopback_or_private_host("0.1.2.3"));
+        assert!(is_loopback_or_private_host("198.18.0.1"));
+        assert!(is_loopback_or_private_host("240.0.0.1"));
+        assert!(is_loopback_or_private_host("224.0.0.1"));
+        assert!(is_loopback_or_private_host("ff02::1"));
+        assert!(!is_loopback_or_private_host("8.8.8.8"));
+        assert!(!is_loopback_or_private_host("api.openai.com"));
+    }
 }

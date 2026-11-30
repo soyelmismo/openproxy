@@ -17,6 +17,31 @@ struct ProxiflyItem {
     geolocation: Option<ProxiflyGeo>,
 }
 
+pub(super) const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_PROXIES_PER_SOURCE: usize = 20_000;
+
+pub(super) async fn read_bounded_body(
+    mut res: openproxy_adapters::upstream::UpstreamResponse,
+    max_bytes: usize,
+    label: &str,
+) -> crate::error::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res
+        .body
+        .next_chunk()
+        .await
+        .map_err(|e| crate::error::CoreError::Internal(format!("{label} body error: {e}")))?
+    {
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            return Err(crate::error::CoreError::Internal(format!(
+                "{label} feed exceeds {max_bytes} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 pub(crate) async fn fetch_upstream_json<T: serde::de::DeserializeOwned>(
     url: &str,
     name: &str,
@@ -36,10 +61,7 @@ pub(crate) async fn fetch_upstream_json<T: serde::de::DeserializeOwned>(
         )));
     }
 
-    let body_bytes = res
-        .collect()
-        .await
-        .map_err(|e| crate::error::CoreError::Internal(format!("{name} body error: {e:?}")))?;
+    let body_bytes = read_bounded_body(res, MAX_FEED_BYTES, name).await?;
     serde_json::from_slice(&body_bytes)
         .map_err(|e| crate::error::CoreError::Internal(format!("{name} JSON error: {e}")))
 }
@@ -49,6 +71,7 @@ pub async fn sync_proxifly(url: &str) -> crate::error::Result<Vec<ScrapedProxy>>
 
     let list = items
         .into_iter()
+        .take(MAX_PROXIES_PER_SOURCE)
         .map(|item| {
             let country_code = item
                 .geolocation
@@ -101,11 +124,13 @@ async fn fetch_github_proxy_file(
     if res.status != 200 {
         return Vec::new();
     }
-    let Ok(body_bytes) = res.collect().await else {
+    let Ok(body_bytes) = read_bounded_body(res, MAX_FEED_BYTES, src_name).await else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&body_bytes);
-    parse_plain_proxy_lines(&text, src_name, proto)
+    let mut parsed = parse_plain_proxy_lines(&text, src_name, proto);
+    parsed.truncate(MAX_PROXIES_PER_SOURCE);
+    parsed
 }
 
 pub async fn sync_github_lists(base_url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
@@ -154,7 +179,12 @@ pub async fn sync_github_lists(base_url: &str) -> crate::error::Result<Vec<Scrap
             let url = url_template
                 .replace("{base}", base_url)
                 .replace("{}", proto);
+            let remaining = MAX_PROXIES_PER_SOURCE.saturating_sub(list.len());
+            if remaining == 0 {
+                break;
+            }
             let mut proxies = fetch_github_proxy_file(client, src_name, proto, &url).await;
+            proxies.truncate(remaining);
             list.append(&mut proxies);
         }
     }
@@ -180,6 +210,7 @@ pub async fn sync_proxmint(url: &str) -> crate::error::Result<Vec<ScrapedProxy>>
     let list = body
         .proxies
         .into_iter()
+        .take(MAX_PROXIES_PER_SOURCE)
         .map(|p| ScrapedProxy {
             source: "proxmint".to_string(),
             host: p.ip,
@@ -211,6 +242,7 @@ async fn fetch_protocol_proxies(
 
     let list = items
         .into_iter()
+        .take(MAX_PROXIES_PER_SOURCE)
         .map(|item| ScrapedProxy {
             source: source.to_string(),
             host: item.ip,
@@ -239,8 +271,7 @@ pub(super) async fn sync_public_proxy_text(
     use openproxy_types::proxy_endpoint::canonical_scheme;
     use std::net::IpAddr;
 
-    const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
-    let mut res = SHARED_PROXY_CLIENT
+    let res = SHARED_PROXY_CLIENT
         .call(
             UpstreamRequest::get(url),
             TimeoutProfile::ModelDiscovery,
@@ -254,20 +285,7 @@ pub(super) async fn sync_public_proxy_text(
             res.status
         )));
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = res
-        .body
-        .next_chunk()
-        .await
-        .map_err(|e| CoreError::Internal(format!("{source} body error: {e}")))?
-    {
-        if chunk.len() > MAX_FEED_BYTES - bytes.len() {
-            return Err(CoreError::Internal(format!(
-                "{source} feed exceeds {MAX_FEED_BYTES} bytes"
-            )));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = read_bounded_body(res, MAX_FEED_BYTES, source).await?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| CoreError::Internal(format!("{source} UTF-8 error: {e}")))?;
     let proxies: Vec<_> = text
@@ -299,6 +317,7 @@ pub(super) async fn sync_public_proxy_text(
                 priority: 0,
             })
         })
+        .take(MAX_PROXIES_PER_SOURCE)
         .collect();
     if proxies.is_empty() {
         return Err(CoreError::Internal(format!(
@@ -345,10 +364,7 @@ pub async fn sync_geonode(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> 
         )));
     }
 
-    let body_bytes = res
-        .collect()
-        .await
-        .map_err(|e| crate::error::CoreError::Internal(format!("Geonode body error: {e:?}")))?;
+    let body_bytes = read_bounded_body(res, MAX_FEED_BYTES, "Geonode").await?;
     let body: GeonodeResponse = serde_json::from_slice(&body_bytes)
         .map_err(|e| crate::error::CoreError::Internal(format!("Geonode JSON error: {e}")))?;
 
@@ -373,6 +389,7 @@ pub async fn sync_geonode(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> 
                 priority: 0,
             })
         })
+        .take(MAX_PROXIES_PER_SOURCE)
         .collect();
     Ok(list)
 }
@@ -415,6 +432,7 @@ pub async fn sync_vakhov(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
                 priority: 0,
             })
         })
+        .take(MAX_PROXIES_PER_SOURCE)
         .collect();
     Ok(list)
 }
@@ -445,6 +463,7 @@ pub async fn sync_gproxynet(url: &str) -> crate::error::Result<Vec<ScrapedProxy>
                 priority: 0,
             })
         })
+        .take(MAX_PROXIES_PER_SOURCE)
         .collect();
     Ok(list)
 }

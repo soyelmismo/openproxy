@@ -417,3 +417,20 @@ fn test_streaming_restore_of_glued_placeholder_across_frames() {
         "placeholder survived the stream: {out}"
     );
 }
+
+#[test]
+fn test_bearer_and_basic_auth_redaction_is_case_insensitive() {
+    let engine = PiiEngine::new(&[PiiEntity::Secret]);
+    let cases = [
+        "Authorization: bearer tok_secret_value_1234567890",
+        "Authorization: BEARER tok_secret_value_1234567890",
+        "Authorization: basic dXNlcjpzZWNyZXRwYXNzd29yZA==",
+        "Authorization: BASIC dXNlcjpzZWNyZXRwYXNzd29yZA==",
+    ];
+    for input in cases {
+        let mut session = PiiSession::new(true);
+        let redacted = engine.redact_text(input, &mut session);
+        assert_ne!(redacted, input, "expected redaction for: {input}");
+        assert_eq!(session.restore_text(&redacted), input);
+    }
+}

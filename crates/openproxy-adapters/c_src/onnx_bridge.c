@@ -278,15 +278,16 @@ static int copy_f32_output(
         return -9;
     }
     if (element_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || rank != 2 ||
-        dimensions[1] != expected_width ||
+        dimensions[0] < 0 || dimensions[1] != expected_width ||
         element_count != (size_t)dimensions[0] * (size_t)expected_width ||
-        (!dynamic_rows && dimensions[0] != expected_rows)) {
+        (!dynamic_rows && dimensions[0] != expected_rows) ||
+        (dynamic_rows && dimensions[0] > expected_rows)) {
         char msg[224];
         snprintf(msg, sizeof(msg),
-                 "%s tensor mismatch: type=%d rank=%zu shape=[%lld,%lld], expected [%s,%lld] FLOAT",
+                 "%s tensor mismatch: type=%d rank=%zu shape=[%lld,%lld], expected [%s<=%lld,%lld] FLOAT",
                  what, (int)element_type, rank,
                  (long long)dimensions[0], (long long)dimensions[1],
-                 dynamic_rows ? "*" : "rows", (long long)expected_width);
+                 dynamic_rows ? "0.." : "", (long long)expected_rows, (long long)expected_width);
         set_error(err_buf, err_buf_len, msg);
         return -10;
     }
@@ -449,7 +450,12 @@ struct EmbedSession {
  */
 static int discover_embedding_dim(const OrtApi* ort, OrtSession* session) {
     size_t count = 0;
-    if (!ort || ort->SessionGetOutputCount(session, &count)) return 0;
+    if (!ort) return 0;
+    OrtStatus* status = ort->SessionGetOutputCount(session, &count);
+    if (status) {
+        ort->ReleaseStatus(status);
+        return 0;
+    }
     OrtAllocator* alloc = NULL;
     OrtStatus* alloc_status = ort->GetAllocatorWithDefaultOptions(&alloc);
     if (alloc_status || !alloc) {
@@ -460,21 +466,38 @@ static int discover_embedding_dim(const OrtApi* ort, OrtSession* session) {
     int dim = 0;
     for (size_t i = 0; i < count && dim == 0; ++i) {
         char* name = NULL;
-        if (ort->SessionGetOutputName(session, i, alloc, &name) || !name) continue;
+        status = ort->SessionGetOutputName(session, i, alloc, &name);
+        if (status || !name) {
+            if (status) ort->ReleaseStatus(status);
+            continue;
+        }
         int is_target = strcmp(name, "sentence_embedding") == 0;
         alloc->Free(alloc, name);
         if (!is_target) continue;
 
         OrtTypeInfo* type_info = NULL;
-        if (ort->SessionGetOutputTypeInfo(session, i, &type_info) || !type_info) continue;
+        status = ort->SessionGetOutputTypeInfo(session, i, &type_info);
+        if (status || !type_info) {
+            if (status) ort->ReleaseStatus(status);
+            continue;
+        }
         const OrtTensorTypeAndShapeInfo* shape_info = NULL;
         /* CastTypeInfoToTensorInfo returns a borrowed reference — do NOT
            release it (ReleaseTypeInfo below owns the allocation). */
-        if (!ort->CastTypeInfoToTensorInfo(type_info, &shape_info) && shape_info) {
+        status = ort->CastTypeInfoToTensorInfo(type_info, &shape_info);
+        if (status) {
+            ort->ReleaseStatus(status);
+        } else if (shape_info) {
             size_t rank = 0;
-            if (!ort->GetDimensionsCount(shape_info, &rank) && rank == 2) {
+            status = ort->GetDimensionsCount(shape_info, &rank);
+            if (status) {
+                ort->ReleaseStatus(status);
+            } else if (rank == 2) {
                 int64_t dimensions[2] = {0, 0};
-                if (!ort->GetDimensions(shape_info, dimensions, 2) && dimensions[1] > 0) {
+                status = ort->GetDimensions(shape_info, dimensions, 2);
+                if (status) {
+                    ort->ReleaseStatus(status);
+                } else if (dimensions[1] > 0) {
                     dim = (int)dimensions[1];
                 }
             }
@@ -679,6 +702,7 @@ int vision_session_run(
     const float* pixel_values,
     const int64_t* position_ids,
     float* out_features,
+    int64_t max_out_rows,
     int64_t* out_rows,
     char* err_buf,
     size_t err_buf_len
@@ -691,6 +715,7 @@ int vision_session_run(
     /* Every image in the batch is padded to the same patch budget so the
      * tensor stays rectangular; the position ids carry -1 on padding. */
     if (batch_size <= 0 || batch_size > 64 || num_patches != EMBED_IMAGE_PATCHES ||
+        max_out_rows <= 0 || max_out_rows > EMBED_MAX_IMAGE_TOKENS ||
         !pixel_values || !position_ids || !out_features || !out_rows) {
         set_error(err_buf, err_buf_len, "invalid or oversized vision buffers");
         return -1;
@@ -751,14 +776,11 @@ int vision_session_run(
     }
 
     /* Row count is dynamic: pooling collapses the patch grid, so it depends on
-     * the resized image shape. */
-    int rc = copy_f32_output(ort, out_vals[0], 0, EMBED_FEATURE_DIM, 1, "image_features",
+     * the resized image shape. Enforce max_out_rows BEFORE memcpy to prevent
+     * heap overflow of the caller-allocated out_features buffer. */
+    int rc = copy_f32_output(ort, out_vals[0], max_out_rows, EMBED_FEATURE_DIM, 1, "image_features",
                              out_features, out_rows, err_buf, err_buf_len);
     ort->ReleaseValue(out_vals[0]);
-    if (rc == 0 && (*out_rows < 0 || *out_rows > EMBED_MAX_IMAGE_TOKENS)) {
-        set_error(err_buf, err_buf_len, "image feature row count out of range");
-        return -12;
-    }
     return rc;
 }
 
@@ -804,6 +826,7 @@ int audio_session_run(
     const float* input_features,
     const uint8_t* input_features_mask,
     float* out_features,
+    int64_t max_out_rows,
     int64_t* out_rows,
     char* err_buf,
     size_t err_buf_len
@@ -815,6 +838,7 @@ int audio_session_run(
     }
     /* 480k samples at 16 kHz with a 160-sample hop caps the frame count. */
     if (batch_size <= 0 || batch_size > 64 || seq_len <= 0 || seq_len > 4096 ||
+        max_out_rows <= 0 || max_out_rows > EMBED_MAX_AUDIO_TOKENS ||
         !input_features || !input_features_mask || !out_features || !out_rows) {
         set_error(err_buf, err_buf_len, "invalid or oversized audio buffers");
         return -1;
@@ -875,13 +899,10 @@ int audio_session_run(
     }
 
     /* Row count is dynamic: the subsampling stack reduces the frame count by
-     * the audio duration. */
-    int rc = copy_f32_output(ort, out_vals[0], 0, EMBED_FEATURE_DIM, 1, "audio_features",
+     * the audio duration. Enforce max_out_rows BEFORE memcpy to prevent
+     * heap overflow of the caller-allocated out_features buffer. */
+    int rc = copy_f32_output(ort, out_vals[0], max_out_rows, EMBED_FEATURE_DIM, 1, "audio_features",
                              out_features, out_rows, err_buf, err_buf_len);
     ort->ReleaseValue(out_vals[0]);
-    if (rc == 0 && (*out_rows < 0 || *out_rows > EMBED_MAX_AUDIO_TOKENS)) {
-        set_error(err_buf, err_buf_len, "audio feature row count out of range");
-        return -12;
-    }
     return rc;
 }

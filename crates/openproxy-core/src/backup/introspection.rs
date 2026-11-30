@@ -42,8 +42,9 @@ pub const CORE_TABLES: &[&str] = &[
 
 /// Fetch all column names for a table using `PRAGMA table_info`.
 pub fn get_table_columns(conn: &Connection, table_name: &str) -> Result<Vec<String>> {
+    let safe_table = table_name.replace('"', "\"\"");
     let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info(\"{table_name}\")"))
+        .prepare(&format!("PRAGMA table_info(\"{safe_table}\")"))
         .map_err(map_db_error)?;
 
     let cols = stmt

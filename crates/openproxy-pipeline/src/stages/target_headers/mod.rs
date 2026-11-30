@@ -115,16 +115,13 @@ pub fn propagate_opencode_headers(
         .unwrap_or(&cur_ua);
     upsert_header(headers, "User-Agent", ua.to_string());
 
-    for (k, v) in request_headers {
-        if starts_with_ignore_ascii_case(k, "x-opencode-")
+    propagate_matching_headers(headers, request_headers, |k| {
+        starts_with_ignore_ascii_case(k, "x-opencode-")
             && !k.eq_ignore_ascii_case("x-opencode-session")
             && !k.eq_ignore_ascii_case("x-opencode-request")
             && !k.eq_ignore_ascii_case("x-opencode-client")
             && !k.eq_ignore_ascii_case("x-opencode-project")
-        {
-            upsert_header(headers, k, v.clone());
-        }
-    }
+    });
 }
 
 /// Forwards trace IDs, custom client extension headers and safe `x-goog-*`
@@ -481,5 +478,7 @@ pub fn propagate_claude_headers(
     }
 }
 
+#[cfg(test)]
+mod propagation_tests;
 #[cfg(test)]
 mod tests;

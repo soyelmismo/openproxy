@@ -13,6 +13,7 @@ import { html, render } from "lit-html";
 import { requestUpdate } from "../state/reactive.js";
 import { showToast } from "../components/toast.js";
 import { subscribeOAuthCode } from "./oauth-code-listener.js";
+import { safeOAuthUrl } from "../lib/url.js";
 
 interface AuthData {
   authorization_url: string;
@@ -51,7 +52,9 @@ export const OAuthLogin: OAuthLoginShape = {
     }
   },
   async pkcePopup(provider: string, authData: AuthData): Promise<void> {
-    const popup = window.open(authData.authorization_url, "oauth popup", "width=600,height=700,top=100,left=100");
+    const safeAuthUrl = safeOAuthUrl(authData.authorization_url);
+    if (!safeAuthUrl) throw new Error("Invalid OAuth authorization URL");
+    const popup = window.open(safeAuthUrl, "oauth popup", "width=600,height=700,top=100,left=100");
     const bc = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("openproxy_oauth") : null;
     const code: string = await new Promise((resolve, reject) => {
       const cleanup = () => {
@@ -93,7 +96,8 @@ export const OAuthLogin: OAuthLoginShape = {
     const step2 = document.getElementById("oauth-manual-step2");
     if (step1) step1.style.display = "block";
     if (step2) step2.style.display = "none";
-    window.open(authData.authorization_url, "_blank");
+    const safeManualUrl = safeOAuthUrl(authData.authorization_url);
+    if (safeManualUrl) window.open(safeManualUrl, "_blank", "noopener,noreferrer");
     setTimeout(() => {
       if (step1) step1.style.display = "none";
       if (step2) step2.style.display = "block";
@@ -177,12 +181,15 @@ export const OAuthLogin: OAuthLoginShape = {
         const verificationUri = resp.verification_uri || "";
         const verificationUriComplete = resp.verification_uri_complete || "";
         const targetUrl = verificationUriComplete || verificationUri;
+        const safeTargetUrl = safeOAuthUrl(targetUrl);
         const userCode = resp.user_code || "";
         render(html`
           <div class="device-code-flow">
             <p>To log in with ${provider}:</p>
             <ol>
-              <li>Open <a href=${targetUrl} target="_blank" rel="noopener">${targetUrl}</a></li>
+              <li>Open ${safeTargetUrl
+                ? html`<a href=${safeTargetUrl} target="_blank" rel="noopener noreferrer">${safeTargetUrl}</a>`
+                : html`<span>${targetUrl}</span>`}</li>
               <li>Enter code: <strong class="copy-text">${userCode}</strong></li>
             </ol>
             <p class="polling-status">Waiting for authorization...</p>

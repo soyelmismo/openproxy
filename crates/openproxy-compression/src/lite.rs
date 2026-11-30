@@ -123,13 +123,10 @@ pub fn dedup_system_prompt(msgs: &mut Messages) -> Vec<&'static str> {
     }
     let mut applied = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut i = 0;
-    while i < msgs.len() {
-        let msg = &msgs[i];
+    msgs.retain(|msg| {
         if msg.role != "system" {
             seen.clear();
-            i += 1;
-            continue;
+            return true;
         }
         let key = match msg.content.as_ref() {
             Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
@@ -139,16 +136,14 @@ pub fn dedup_system_prompt(msgs: &mut Messages) -> Vec<&'static str> {
             _ => None,
         };
         let Some(key) = key else {
-            i += 1;
-            continue;
+            return true;
         };
         if !seen.insert(key) {
             applied.push("lite::dedup_system_prompt");
-            msgs.remove(i);
-            continue;
+            return false;
         }
-        i += 1;
-    }
+        true
+    });
     applied
 }
 
@@ -193,15 +188,21 @@ fn messages_are_redundant_duplicates(prev: &OpenAIMessage, curr: &OpenAIMessage)
 
 pub fn remove_redundant_content(msgs: &mut Messages) -> Vec<&'static str> {
     let mut applied = Vec::new();
-    let mut i = 1;
-    while i < msgs.len() {
-        if messages_are_redundant_duplicates(&msgs[i - 1], &msgs[i]) {
+    if msgs.len() <= 1 {
+        return applied;
+    }
+    let mut write = 1usize;
+    for read in 1..msgs.len() {
+        if messages_are_redundant_duplicates(&msgs[write - 1], &msgs[read]) {
             applied.push("lite::remove_redundant");
-            msgs.remove(i);
         } else {
-            i += 1;
+            if write != read {
+                msgs.swap(write, read);
+            }
+            write += 1;
         }
     }
+    msgs.truncate(write);
     applied
 }
 

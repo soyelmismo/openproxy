@@ -62,9 +62,7 @@ impl UpstreamDispatcher {
                 .await;
         }
 
-        let cancel_token = openproxy_adapters::upstream::CancellationToken::from_watch(
-            tokio::sync::watch::Receiver::clone(&params.req.client_disconnected),
-        );
+        let cancel_token = build_unary_cancel_token(&params.req);
         let result = self
             .config
             .upstream_client
@@ -412,24 +410,26 @@ impl UpstreamDispatcher {
             .is_some_and(|o| o.rotation_budget_ms.is_some());
         let reason = *params.req.client_disconnected.borrow();
         let rotation_timeout = openproxy_types::CancelReason::WatchdogTimeout;
-        let expired = if rotation_enabled && reason == Some(rotation_timeout) {
-            true
+        let sink_failure = if rotation_enabled && reason == Some(rotation_timeout) {
+            Some((CoreError::Cancelled(rotation_timeout), 504))
         } else if let Some(sink) = params.req.stream_sink.as_ref() {
-            matches!(
-                emit_unary_response_to_stream_sink(sink, &openai_response).await,
-                Err(crate::StreamSinkError::RotationDeadline)
-            )
+            match emit_unary_response_to_stream_sink(sink, &openai_response).await {
+                Ok(()) => None,
+                Err(sink_err) => Some(map_unary_sink_error(
+                    sink_err,
+                    *params.req.client_disconnected.borrow(),
+                )),
+            }
         } else {
-            false
+            None
         };
-        if expired {
-            let err = CoreError::Cancelled(rotation_timeout);
+        if let Some((err, status)) = sink_failure {
             return self
                 .record_and_fail(
                     params.req,
                     params.combo,
                     params.target,
-                    dctx.fail_ctx_code(&err, Some(connect_and_send_ms), Some(ttft_ms), 504),
+                    dctx.fail_ctx_code(&err, Some(connect_and_send_ms), Some(ttft_ms), status),
                 )
                 .await;
         }
@@ -449,5 +449,89 @@ impl UpstreamDispatcher {
             },
         )
         .await
+    }
+}
+
+pub(crate) fn build_unary_cancel_token(
+    req: &crate::PipelineRequest,
+) -> openproxy_adapters::upstream::CancellationToken {
+    if let Some(rc) = req.race_cancel.as_ref() {
+        openproxy_adapters::upstream::CancellationToken::from_watch_and_token(
+            tokio::sync::watch::Receiver::clone(&req.client_disconnected),
+            rc,
+        )
+    } else {
+        openproxy_adapters::upstream::CancellationToken::from_watch(
+            tokio::sync::watch::Receiver::clone(&req.client_disconnected),
+        )
+    }
+}
+
+pub(crate) fn map_unary_sink_error(
+    sink_err: crate::StreamSinkError,
+    cancel_reason: Option<openproxy_types::CancelReason>,
+) -> (CoreError, u16) {
+    match sink_err {
+        crate::StreamSinkError::RotationDeadline => (
+            CoreError::Cancelled(openproxy_types::CancelReason::WatchdogTimeout),
+            504,
+        ),
+        crate::StreamSinkError::Lost => {
+            let err = CoreError::RaceLost;
+            let status = err.http_status();
+            (err, status)
+        }
+        crate::StreamSinkError::Closed => match cancel_reason {
+            Some(r @ openproxy_types::CancelReason::WatchdogTimeout) => {
+                (CoreError::Cancelled(r), 504)
+            }
+            Some(r) => (CoreError::Cancelled(r), 499),
+            None => (
+                CoreError::Cancelled(openproxy_types::CancelReason::ClientDisconnected),
+                499,
+            ),
+        },
+        crate::StreamSinkError::DeliveryNotRecorded => (
+            CoreError::Internal("prepaid stream: delivered bytes could not be checkpointed".into()),
+            500,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unary_cancel_token_propagates_race_cancel() {
+        let (mut req, _tx) = crate::test_utils::make_request(openproxy_types::ids::ComboId(1));
+        let race_token = openproxy_adapters::upstream::CancellationToken::new();
+        req.race_cancel = Some(race_token.clone());
+
+        let token = build_unary_cancel_token(&req);
+        assert!(!token.is_cancelled());
+        race_token.cancel();
+        tokio::time::timeout(std::time::Duration::from_millis(200), token.cancelled())
+            .await
+            .expect("race_cancel must cancel unary upstream token");
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn map_unary_sink_error_classifies_lost_closed_and_delivery_failures() {
+        let (err, status) = map_unary_sink_error(crate::StreamSinkError::Lost, None);
+        assert!(matches!(err, CoreError::RaceLost));
+        assert_eq!(status, CoreError::RaceLost.http_status());
+
+        let (err, status) = map_unary_sink_error(crate::StreamSinkError::Closed, None);
+        assert!(matches!(
+            err,
+            CoreError::Cancelled(openproxy_types::CancelReason::ClientDisconnected)
+        ));
+        assert_eq!(status, 499);
+
+        let (err, status) = map_unary_sink_error(crate::StreamSinkError::DeliveryNotRecorded, None);
+        assert!(matches!(err, CoreError::Internal(_)));
+        assert_eq!(status, 500);
     }
 }

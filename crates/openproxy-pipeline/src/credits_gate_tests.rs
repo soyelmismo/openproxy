@@ -578,6 +578,110 @@ impl Drop for Harness {
 
 // ── lifecycle ───────────────────────────────────────────────────────
 
+#[tokio::test]
+async fn settle_drains_journal_before_posting_debit_for_delivered_and_cancel() {
+    let upstream = Upstream::start(UpstreamMode::Ok).await;
+    // Start without a background worker so journaled usage rows stay pending
+    // until settle_credit_request explicitly drains the journal.
+    let h = Harness::start(&upstream, Some(KEY_GRANT_UNITS), false);
+    let (req, _cancel) = h.request();
+    let request_id = req.request_id;
+    let lane = match h.pipeline.admit_credit_request(&req).await {
+        CreditAdmission::Open(Some(lane)) => lane,
+        _ => panic!("expected open prepaid lane"),
+    };
+
+    let usage = openproxy_types::usage::UsageInput {
+        request_id,
+        trace_id: "credit-gate-drain-order".into(),
+        attempt: 1,
+        provider_id: openproxy_types::ids::ProviderId::new("mock-openai"),
+        account_id: None,
+        combo_id: Some(h.combo_id),
+        combo_target_id: Some(h.target_id),
+        model_row_id: None,
+        upstream_model_id: "m".into(),
+        prompt_tokens: Some(200),
+        completion_tokens: Some(0),
+        cached_tokens: None,
+        connect_ms: None,
+        ttft_ms: None,
+        total_ms: 1,
+        status_code: 200,
+        error_msg: None,
+        race_total: 1,
+        api_key_id: Some(ApiKeyId(h.key_id)),
+        request_body_json: None,
+        response_body_json: None,
+        request_headers: None,
+        response_headers: None,
+        error_message: None,
+        race_attempts: 1,
+        stop_reason: None,
+        compression_savings_pct: None,
+        compression_techniques: None,
+        pii_redacted: None,
+        endpoint_kind: openproxy_types::endpoint::EndpointKind::Chat,
+        proxy_url: None,
+        proxy_status: None,
+        flags: 0,
+        audio_ms: None,
+        session_hash: None,
+        max_chunk_gap_ms: None,
+        avg_chunk_gap_ms: None,
+    };
+    let writer = h.pool.writer_arc();
+    crate::worker::admit_job(
+        &writer,
+        &crate::worker::BackgroundJob::RecordUsage(Box::new(usage)),
+    )
+    .expect("journal usage row");
+
+    let result = PipelineResult {
+        status_code: 200,
+        error: None,
+        final_response: None,
+        attempts: 1,
+        usage_tuple: Some((request_id, 1, h.target_id)),
+    };
+    let before = h.balance();
+    h.pipeline.settle_credit_request(lane, &result).await;
+    assert!(
+        h.balance() < before,
+        "journaled usage row must be drained before post_debit so credits are debited"
+    );
+    let open = openproxy_db::reservations::open(&h.pool.writer(), h.key_id).unwrap();
+    assert!(open.is_empty(), "debited reservation must close as settled");
+}
+
+#[tokio::test]
+async fn settle_keeps_reservation_open_when_delivered_usage_row_is_missing() {
+    let upstream = Upstream::start(UpstreamMode::Ok).await;
+    let h = Harness::start(&upstream, Some(KEY_GRANT_UNITS), false);
+    let (req, _cancel) = h.request();
+    let request_id = req.request_id;
+    let lane = match h.pipeline.admit_credit_request(&req).await {
+        CreditAdmission::Open(Some(lane)) => lane,
+        _ => panic!("expected open prepaid lane"),
+    };
+
+    // Delivered 2xx with a usage_tuple whose row was never written to `usage`.
+    let result = PipelineResult {
+        status_code: 200,
+        error: None,
+        final_response: None,
+        attempts: 1,
+        usage_tuple: Some((request_id, 1, h.target_id)),
+    };
+    h.pipeline.settle_credit_request(lane, &result).await;
+    let open = openproxy_db::reservations::open(&h.pool.writer(), h.key_id).unwrap();
+    assert_eq!(
+        open.len(),
+        1,
+        "delivered response without durable usage evidence must stay open for reconciliation"
+    );
+}
+
 #[path = "credits_gate/recovery_tests.rs"]
 mod recovery_tests;
 #[path = "credits_gate_tests/serialization_tests.rs"]

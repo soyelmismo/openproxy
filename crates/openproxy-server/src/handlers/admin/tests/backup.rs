@@ -418,3 +418,46 @@ async fn test_restore_invalidates_the_api_key_cache() {
         "a key deleted by the restore must not authenticate from the stale cache"
     );
 }
+
+#[tokio::test]
+async fn test_validate_backup_runs_via_blocking_pool() {
+    let tmp = tempdir();
+    let (state, token) = make_state_with_key(tmp.path()).await;
+
+    let app = crate::router::build_router(state.clone()).layer(axum::Extension(
+        axum::extract::connect_info::ConnectInfo(
+            "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+        ),
+    ));
+
+    let bundle = openproxy_core::backup::encrypt_bundle_payload(
+        &openproxy_types::backup::BackupPayload::default(),
+        "test-passphrase-123",
+    )
+    .unwrap();
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/admin/api/backup/validate")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-backup-passphrase", "test-passphrase-123")
+        .body(Body::from(serde_json::to_vec(&bundle).unwrap()))
+        .unwrap();
+
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Wrong passphrase fails cleanly without panicking.
+    let bad_req = Request::builder()
+        .method("POST")
+        .uri("/admin/api/backup/validate")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-backup-passphrase", "wrong-passphrase")
+        .body(Body::from(serde_json::to_vec(&bundle).unwrap()))
+        .unwrap();
+
+    let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+    assert!(bad_resp.status().is_client_error());
+}

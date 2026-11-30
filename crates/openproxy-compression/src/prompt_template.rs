@@ -30,6 +30,46 @@ pub(crate) const QWEN3_CODER_NEXT_TEMPLATE_SHA256: &str =
 /// fall back to the cheap estimate instead of spending unbounded CPU/memory
 /// on a template render.
 const MAX_RENDER_INPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of messages accepted for template rendering.
+const MAX_RENDER_MESSAGES: usize = 4_096;
+/// Maximum total tool calls across all messages accepted for template rendering.
+const MAX_RENDER_TOOL_CALLS: usize = 1_024;
+/// Conservative per-message / per-tool-call framing overhead in bytes.
+const MESSAGE_FRAMING_OVERHEAD_BYTES: usize = 32;
+
+fn add_input_bytes(input_bytes: &mut usize, delta: usize) -> Result<(), PromptRenderError> {
+    *input_bytes = input_bytes.saturating_add(delta);
+    if *input_bytes > MAX_RENDER_INPUT_BYTES {
+        return Err(PromptRenderError::Oversized);
+    }
+    Ok(())
+}
+
+fn account_json_bytes(value: &Value, input_bytes: &mut usize) -> Result<(), PromptRenderError> {
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Null => add_input_bytes(input_bytes, 4)?,
+            Value::Bool(_) => add_input_bytes(input_bytes, 5)?,
+            Value::Number(_) => add_input_bytes(input_bytes, 16)?,
+            Value::String(s) => add_input_bytes(input_bytes, s.len().saturating_add(2))?,
+            Value::Array(items) => {
+                add_input_bytes(input_bytes, items.len().saturating_add(2))?;
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                add_input_bytes(input_bytes, map.len().saturating_mul(2).saturating_add(2))?;
+                for (k, val) in map {
+                    add_input_bytes(input_bytes, k.len().saturating_add(3))?;
+                    stack.push(val);
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptRenderError {
@@ -104,7 +144,7 @@ fn content_for_template(
     let text = match &msg.content {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => {
-            *input_bytes = input_bytes.saturating_add(s.len());
+            add_input_bytes(input_bytes, s.len())?;
             s.clone()
         }
         Some(Value::Array(parts)) => {
@@ -114,10 +154,10 @@ fn content_for_template(
                     return Err(PromptRenderError::UnsupportedMedia);
                 }
                 if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    *input_bytes = input_bytes.saturating_add(text.len());
+                    add_input_bytes(input_bytes, text.len())?;
                     texts.push(text);
                 } else if let Some(text) = part.get("content").and_then(Value::as_str) {
-                    *input_bytes = input_bytes.saturating_add(text.len());
+                    add_input_bytes(input_bytes, text.len())?;
                     texts.push(text);
                 } else {
                     return Err(PromptRenderError::UnsupportedContent);
@@ -133,11 +173,18 @@ fn content_for_template(
 /// The Qwen template iterates `tool_call.arguments|items`, i.e. it expects a
 /// mapping. OpenAI clients send a JSON *string*; parse it once here. Anything
 /// that is not a JSON object is rejected instead of being guessed.
-fn arguments_for_template(args: Option<&Value>) -> Result<Value, PromptRenderError> {
+fn arguments_for_template(
+    args: Option<&Value>,
+    input_bytes: &mut usize,
+) -> Result<Value, PromptRenderError> {
     match args {
         None | Some(Value::Null) => Ok(json!({})),
-        Some(Value::Object(_)) => args.cloned().ok_or(PromptRenderError::MalformedToolCall),
+        Some(val @ Value::Object(_)) => {
+            account_json_bytes(val, input_bytes)?;
+            Ok(val.clone())
+        }
         Some(Value::String(raw)) => {
+            add_input_bytes(input_bytes, raw.len())?;
             let parsed: Value =
                 serde_json::from_str(raw).map_err(|_| PromptRenderError::MalformedToolCall)?;
             if parsed.is_object() {
@@ -153,7 +200,14 @@ fn arguments_for_template(args: Option<&Value>) -> Result<Value, PromptRenderErr
 fn message_for_template(
     msg: &OpenAIMessage,
     input_bytes: &mut usize,
+    total_tool_calls: &mut usize,
 ) -> Result<Value, PromptRenderError> {
+    add_input_bytes(
+        input_bytes,
+        msg.role
+            .len()
+            .saturating_add(MESSAGE_FRAMING_OVERHEAD_BYTES),
+    )?;
     let mut object = serde_json::Map::with_capacity(4);
     object.insert("role".to_string(), Value::String(msg.role.clone()));
     object.insert(
@@ -161,9 +215,14 @@ fn message_for_template(
         content_for_template(msg, input_bytes)?,
     );
     if let Some(name) = &msg.name {
+        add_input_bytes(input_bytes, name.len())?;
         object.insert("name".to_string(), Value::String(name.clone()));
     }
     if let Some(calls) = &msg.tool_calls {
+        *total_tool_calls = total_tool_calls.saturating_add(calls.len());
+        if *total_tool_calls > MAX_RENDER_TOOL_CALLS {
+            return Err(PromptRenderError::Oversized);
+        }
         let mut rendered_calls = Vec::with_capacity(calls.len());
         for call in calls {
             let function = call
@@ -173,7 +232,14 @@ fn message_for_template(
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or(PromptRenderError::MalformedToolCall)?;
-            let arguments = arguments_for_template(function.get("arguments"))?;
+            add_input_bytes(
+                input_bytes,
+                name.len().saturating_add(MESSAGE_FRAMING_OVERHEAD_BYTES),
+            )?;
+            if let Some(id) = call.get("id") {
+                account_json_bytes(id, input_bytes)?;
+            }
+            let arguments = arguments_for_template(function.get("arguments"), input_bytes)?;
             let mut function_obj = serde_json::Map::with_capacity(2);
             function_obj.insert("name".to_string(), Value::String(name.to_string()));
             function_obj.insert("arguments".to_string(), arguments);
@@ -199,21 +265,25 @@ pub(crate) fn render_qwen3_coder_next_prompt(
     messages: &[OpenAIMessage],
     tools: Option<&[Value]>,
 ) -> Result<String, PromptRenderError> {
+    if messages.len() > MAX_RENDER_MESSAGES {
+        return Err(PromptRenderError::Oversized);
+    }
     let mut input_bytes = 0usize;
+    let mut total_tool_calls = 0usize;
     let mut rendered_messages = Vec::with_capacity(messages.len());
     for msg in messages {
-        rendered_messages.push(message_for_template(msg, &mut input_bytes)?);
-        if input_bytes > MAX_RENDER_INPUT_BYTES {
-            return Err(PromptRenderError::Oversized);
+        rendered_messages.push(message_for_template(
+            msg,
+            &mut input_bytes,
+            &mut total_tool_calls,
+        )?);
+    }
+    if let Some(tools) = tools {
+        for tool in tools {
+            account_json_bytes(tool, &mut input_bytes)?;
         }
     }
     let tools_value = tools.map_or_else(|| json!([]), |tools| Value::Array(tools.to_vec()));
-    if let Ok(serialized) = serde_json::to_string(&tools_value) {
-        input_bytes = input_bytes.saturating_add(serialized.len());
-    }
-    if input_bytes > MAX_RENDER_INPUT_BYTES {
-        return Err(PromptRenderError::Oversized);
-    }
 
     let context = json!({
         "messages": rendered_messages,
@@ -329,6 +399,82 @@ mod tests {
         assert_eq!(
             render_qwen3_coder_next_prompt(&[bad_call], None),
             Err(PromptRenderError::MalformedToolCall)
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_tool_call_arguments_before_parsing() {
+        let huge_raw = format!(
+            "{{\"blob\":\"{}\"}}",
+            "a".repeat(MAX_RENDER_INPUT_BYTES + 64)
+        );
+        let oversized_str_call = OpenAIMessage {
+            role: "assistant".to_string(),
+            content: Some(Value::Null),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![json!({
+                "id": "call_big",
+                "type": "function",
+                "function": {"name": "write_file", "arguments": huge_raw}
+            })]),
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(
+            render_qwen3_coder_next_prompt(&[oversized_str_call], None),
+            Err(PromptRenderError::Oversized)
+        );
+
+        let oversized_obj_call = OpenAIMessage {
+            role: "assistant".to_string(),
+            content: Some(Value::Null),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![json!({
+                "id": "call_obj",
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": {"blob": "b".repeat(MAX_RENDER_INPUT_BYTES + 64)}
+                }
+            })]),
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(
+            render_qwen3_coder_next_prompt(&[oversized_obj_call], None),
+            Err(PromptRenderError::Oversized)
+        );
+    }
+
+    #[test]
+    fn rejects_excessive_empty_messages_and_tool_calls() {
+        let many_empty: Vec<OpenAIMessage> =
+            (0..=MAX_RENDER_MESSAGES).map(|_| msg("user", "")).collect();
+        assert_eq!(
+            render_qwen3_coder_next_prompt(&many_empty, None),
+            Err(PromptRenderError::Oversized)
+        );
+
+        let many_calls: Vec<Value> = (0..=MAX_RENDER_TOOL_CALLS)
+            .map(|i| {
+                json!({
+                    "id": format!("call_{i}"),
+                    "type": "function",
+                    "function": {"name": "ping", "arguments": "{}"}
+                })
+            })
+            .collect();
+        let msg_many_calls = OpenAIMessage {
+            role: "assistant".to_string(),
+            content: Some(Value::Null),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(many_calls),
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(
+            render_qwen3_coder_next_prompt(&[msg_many_calls], None),
+            Err(PromptRenderError::Oversized)
         );
     }
 

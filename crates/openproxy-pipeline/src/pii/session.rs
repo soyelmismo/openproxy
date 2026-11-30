@@ -615,15 +615,21 @@ impl PiiSession {
         if !self.reversible || self.reverse.is_empty() {
             return;
         }
+        self.restore_json_value_with_depth(val, 0);
+    }
+
+    fn restore_json_value_with_depth(&self, val: &mut serde_json::Value, depth: usize) {
+        const MAX_JSON_RECURSION_DEPTH: usize = 64;
 
         match val {
             serde_json::Value::String(s) => {
                 let trimmed = s.trim();
-                if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-                    || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+                if depth < MAX_JSON_RECURSION_DEPTH
+                    && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
                     && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(s)
                 {
-                    self.restore_json_value(&mut parsed);
+                    self.restore_json_value_with_depth(&mut parsed, depth + 1);
                     if let Ok(serialized) = serde_json::to_string(&parsed) {
                         *s = serialized;
                         return;
@@ -633,27 +639,34 @@ impl PiiSession {
                 *s = restored;
             }
             serde_json::Value::Array(arr) => {
+                if depth >= MAX_JSON_RECURSION_DEPTH {
+                    return;
+                }
                 for item in arr {
-                    self.restore_json_value(item);
+                    self.restore_json_value_with_depth(item, depth + 1);
                 }
             }
             serde_json::Value::Object(map) => {
+                if depth >= MAX_JSON_RECURSION_DEPTH {
+                    return;
+                }
                 for (_k, v) in map.iter_mut() {
-                    self.restore_json_value(v);
+                    self.restore_json_value_with_depth(v, depth + 1);
                 }
             }
             serde_json::Value::Number(number)
                 // IDs/cards can be JSON numbers, not just strings. Never use
                 // substring replacement or convert them into quoted strings.
-                if (number.is_i64() || number.is_u64()) => {
-                    let token = number.to_string();
-                    if let Some(original) = self.restoration_mapping().get(&token)
-                        && let Ok(restored) = original.parse::<serde_json::Number>()
-                        && (restored.is_i64() || restored.is_u64())
-                    {
-                        *number = restored;
-                    }
+                if (number.is_i64() || number.is_u64()) =>
+            {
+                let token = number.to_string();
+                if let Some(original) = self.restoration_mapping().get(&token)
+                    && let Ok(restored) = original.parse::<serde_json::Number>()
+                    && (restored.is_i64() || restored.is_u64())
+                {
+                    *number = restored;
                 }
+            }
             _ => {}
         }
     }

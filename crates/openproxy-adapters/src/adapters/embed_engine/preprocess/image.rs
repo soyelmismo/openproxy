@@ -10,6 +10,13 @@ use super::{IMAGE_PATCH_PIXELS, ImageSettings};
 /// Bicubic kernel coefficient used by the reference resize.
 const CUBIC_A: f64 = -0.75;
 
+/// Upper bound on any single image dimension so extreme aspect ratios cannot
+/// amplify intermediate resize allocations inside the worker sandbox.
+pub const MAX_IMAGE_SIDE: u32 = 16_384;
+
+/// Maximum float count for the intermediate separable resize buffer (256 MiB).
+const MAX_RESIZE_INTERMEDIATE_FLOATS: usize = 64 * 1024 * 1024;
+
 fn cubic_convolution(x: f64) -> f64 {
     let ax = x.abs();
     if ax <= 1.0 {
@@ -116,20 +123,12 @@ fn axis_weights(in_len: usize, out_len: usize, o: usize) -> Vec<(usize, f32)> {
 ///
 /// Two explicit passes: columns first, then rows. Each pass keeps its own input
 /// and output stride, so no transposition is implied by the indexing.
-fn resize_bicubic_aa(
-    src: &[f32],
-    src_w: usize,
-    src_h: usize,
-    dst_w: usize,
-    dst_h: usize,
-) -> Vec<f32> {
+fn resize_horizontal_pass(src: &[f32], h: usize, src_w: usize, dst_w: usize) -> Vec<f32> {
     const CHANNELS: usize = 3;
-
-    // Columns: [src_h, src_w] -> [src_h, dst_w].
-    let mut horizontal = vec![0.0f32; src_h * dst_w * CHANNELS];
-    for row in 0..src_h {
+    let mut out = vec![0.0f32; h * dst_w * CHANNELS];
+    for row in 0..h {
         let src_row = &src[row * src_w * CHANNELS..][..src_w * CHANNELS];
-        let dst_row = &mut horizontal[row * dst_w * CHANNELS..][..dst_w * CHANNELS];
+        let dst_row = &mut out[row * dst_w * CHANNELS..][..dst_w * CHANNELS];
         for (col, out_pixel) in dst_row.chunks_exact_mut(CHANNELS).enumerate() {
             for (i, weight) in axis_weights(src_w, dst_w, col) {
                 let src_pixel = &src_row[i * CHANNELS..][..CHANNELS];
@@ -139,13 +138,16 @@ fn resize_bicubic_aa(
             }
         }
     }
+    out
+}
 
-    // Rows: [src_h, dst_w] -> [dst_h, dst_w].
-    let mut out = vec![0.0f32; dst_h * dst_w * CHANNELS];
+fn resize_vertical_pass(src: &[f32], w: usize, src_h: usize, dst_h: usize) -> Vec<f32> {
+    const CHANNELS: usize = 3;
+    let mut out = vec![0.0f32; dst_h * w * CHANNELS];
     for row in 0..dst_h {
-        let dst_row = &mut out[row * dst_w * CHANNELS..][..dst_w * CHANNELS];
+        let dst_row = &mut out[row * w * CHANNELS..][..w * CHANNELS];
         for (i, weight) in axis_weights(src_h, dst_h, row) {
-            let src_row = &horizontal[i * dst_w * CHANNELS..][..dst_w * CHANNELS];
+            let src_row = &src[i * w * CHANNELS..][..w * CHANNELS];
             for (out_pixel, src_pixel) in dst_row
                 .chunks_exact_mut(CHANNELS)
                 .zip(src_row.chunks_exact(CHANNELS))
@@ -157,6 +159,22 @@ fn resize_bicubic_aa(
         }
     }
     out
+}
+
+fn resize_bicubic_aa(
+    src: &[f32],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<f32> {
+    if dst_h.saturating_mul(src_w) < src_h.saturating_mul(dst_w) {
+        let vertical = resize_vertical_pass(src, src_w, src_h, dst_h);
+        resize_horizontal_pass(&vertical, dst_h, src_w, dst_w)
+    } else {
+        let horizontal = resize_horizontal_pass(src, src_h, src_w, dst_w);
+        resize_vertical_pass(&horizontal, dst_w, src_h, dst_h)
+    }
 }
 
 /// Patchify a decoded RGB image.
@@ -174,6 +192,11 @@ pub fn image_tensors(
     use super::CoreError;
 
     settings.validate()?;
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return Err(CoreError::Validation(format!(
+            "image dimensions {width}x{height} outside 1..={MAX_IMAGE_SIDE}"
+        )));
+    }
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or_else(|| CoreError::Validation("image dimensions overflow pixel budget".into()))?;
@@ -193,6 +216,15 @@ pub fn image_tensors(
         )));
     }
     let (target_height, target_width) = resized_dimensions(height, width, settings)?;
+    let intermediate_floats = (height as usize)
+        .saturating_mul(target_width as usize)
+        .min((target_height as usize).saturating_mul(width as usize))
+        .saturating_mul(3);
+    if intermediate_floats > MAX_RESIZE_INTERMEDIATE_FLOATS {
+        return Err(CoreError::Validation(
+            "image resize intermediate buffer exceeds memory budget".into(),
+        ));
+    }
 
     // Rescale to [0, 1] and resize, both in f32.
     let mut source = vec![0.0f32; expected];
@@ -414,5 +446,27 @@ mod tests {
         for (i, want) in expected.iter().enumerate() {
             assert!((out[i * 3] - want).abs() < 1e-4, "{} != {want}", out[i * 3]);
         }
+    }
+
+    #[test]
+    fn resize_vertical_first_matches_horizontal_first_on_tall_aspect() {
+        let (src_w, src_h, dst_w, dst_h) = (2, 16, 8, 4);
+        let src: Vec<f32> = (0..src_w * src_h * 3)
+            .map(|i| (i % 19) as f32 / 19.0)
+            .collect();
+        let auto_out = resize_bicubic_aa(&src, src_w, src_h, dst_w, dst_h);
+        let horiz = resize_horizontal_pass(&src, src_h, src_w, dst_w);
+        let ref_out = resize_vertical_pass(&horiz, dst_w, src_h, dst_h);
+        assert_eq!(auto_out.len(), ref_out.len());
+        for (a, b) in auto_out.iter().zip(&ref_out) {
+            assert!((a - b).abs() < 1e-5, "{a} != {b}");
+        }
+    }
+
+    #[test]
+    fn extreme_side_dimensions_are_rejected_without_oom() {
+        let err = image_tensors(settings(), 1, MAX_IMAGE_SIDE + 1, &[])
+            .expect_err("oversized side must be rejected");
+        assert!(matches!(err, openproxy_types::CoreError::Validation(_)));
     }
 }

@@ -50,12 +50,37 @@ pub(crate) fn default_region() -> String {
         .unwrap_or_else(|| DEFAULT_REGION.to_string())
 }
 
+/// Strict AWS region identifier validator (`[a-z0-9-]`, 1..=32 chars, no leading/trailing `-`).
+/// Prevents URL authority/path/fragment injection when interpolating regions into AWS hostnames.
+pub fn is_valid_aws_region(region: &str) -> bool {
+    let bytes = region.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Returns `region` if it passes [`is_valid_aws_region`], otherwise falls back to [`DEFAULT_REGION`].
+pub fn sanitize_aws_region(region: &str) -> &str {
+    if is_valid_aws_region(region) {
+        region
+    } else {
+        DEFAULT_REGION
+    }
+}
+
 pub fn kiro_codewhisperer_host(region: &str) -> String {
     if let Ok(host) = std::env::var("OPENPROXY_KIRO_HOST")
         && !host.trim().is_empty()
     {
         return host.trim().trim_end_matches('/').to_string();
     }
+    let region = sanitize_aws_region(region);
     if region == "us-east-1" {
         "https://codewhisperer.us-east-1.amazonaws.com".to_string()
     } else {
@@ -243,8 +268,6 @@ pub fn read_profile_meta(
         return Ok(Some(KiroProviderMeta::default()));
     }
     let mut meta = parse_kiro_provider_specific(Some(&raw), master_key().as_ref())?;
-    if meta.region.is_empty() {
-        meta.region = DEFAULT_REGION.to_string();
-    }
+    meta.region = sanitize_aws_region(&meta.region).to_string();
     Ok(Some(meta))
 }

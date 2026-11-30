@@ -212,6 +212,7 @@ impl UpstreamDispatcher {
         } else {
             None
         };
+        let is_client_response = !params.req.race_cancelled;
         let usage_tuple = match crate::usage_tracker::UsageRecordBuilder::new(
             &self.tracker,
             params.req,
@@ -238,7 +239,7 @@ impl UpstreamDispatcher {
         .response_headers(args.response_headers)
         .is_streaming(false)
         .stream_complete(true)
-        .client_response(true)
+        .client_response(is_client_response)
         .usage_estimated(args.usage_fill.estimated)
         .stop_reason(None)
         .record()

@@ -74,22 +74,18 @@ pub static REGEX_IPV6: LazyLock<Regex> = LazyLock::new(|| {
 pub static REGEX_PHONE_INTL: LazyLock<Regex> = LazyLock::new(|| {
     // Security: use `\p{Nd}` (any Unicode decimal digit) instead of `\d`
     // (ASCII-only) so FULLWIDTH DIGITS U+FF11..U+FF19 are matched. Include
-    // the Unicode hyphen/dash family U+2010..U+2015 + U+2212 as alternatives
-    // to ASCII `-`, so `+1\u2010800\u2010555\u20100199` (HYPHEN U+2010) is
-    // detected instead of leaking verbatim to the upstream provider. The
-    // leading country-code digit class also accepts fullwidth 1-9
-    // (U+FF11..U+FF19) so an all-fullwidth number like
-    // `+\uFF11\uFF12\uFF13-\uFF15\uFF15\uFF15-\uFF10\uFF11\uFF19\uFF19`
-    // is matched end-to-end.
+    // fullwidth `+` (U+FF0B), Unicode hyphens U+2010..U+2015 + U+2212 + U+FF0D,
+    // and zero-width characters U+200B..U+200D + U+FEFF so obfuscated numbers
+    // cannot leak verbatim to the upstream provider.
     openproxy_types::static_regex!(
-        r"\+(?:[1-9\u{FF11}-\u{FF19}]\p{Nd}{0,2})[ \-.\u2010-\u2015\u2212]?(?:\(?\p{Nd}{1,4}\)?[ \-.\u2010-\u2015\u2212]?)?\p{Nd}{2,4}[ \-.\u2010-\u2015\u2212]?\p{Nd}{2,4}(?:[ \-.\u2010-\u2015\u2212]?\p{Nd}{1,4})?"
+        r"[+\u{FF0B}][\u200B\u200C\u200D\uFEFF]*(?:[1-9\u{FF11}-\u{FF19}](?:[\u200B\u200C\u200D\uFEFF]*\p{Nd}){0,2})[ \-.\u2010-\u2015\u2212\uFF0D\u200B\u200C\u200D\uFEFF]*(?:\(?\p{Nd}(?:[\u200B\u200C\u200D\uFEFF]*\p{Nd}){0,3}\)?[ \-.\u2010-\u2015\u2212\uFF0D\u200B\u200C\u200D\uFEFF]*)?\p{Nd}(?:[\u200B\u200C\u200D\uFEFF]*\p{Nd}){1,3}[ \-.\u2010-\u2015\u2212\uFF0D\u200B\u200C\u200D\uFEFF]*\p{Nd}(?:[\u200B\u200C\u200D\uFEFF]*\p{Nd}){1,3}(?:[ \-.\u2010-\u2015\u2212\uFF0D\u200B\u200C\u200D\uFEFF]*\p{Nd}(?:[\u200B\u200C\u200D\uFEFF]*\p{Nd}){0,3})?"
     )
 });
 
 pub static REGEX_PHONE_REGIONAL: LazyLock<Regex> = LazyLock::new(|| {
-    // Security: same `\p{Nd}` + Unicode hyphen extension as REGEX_PHONE_INTL.
+    // Security: same `\p{Nd}`, Unicode hyphen, and zero-width extension as REGEX_PHONE_INTL.
     openproxy_types::static_regex!(
-        r"(?:(?:\b1[-. \u2010-\u2015\u2212])?(?:\(\p{Nd}{3}\)\s*|\b\p{Nd}{3}[-. \u2010-\u2015\u2212]))\p{Nd}{3}[-. \u2010-\u2015\u2212]\p{Nd}{4}\b"
+        r"(?:(?:\b1[-. \u2010-\u2015\u2212\uFF0D\u200B\u200C\u200D\uFEFF]+)?(?:\(\p{Nd}(?:[\u200B\u200C\u200D\uFEFF]*\p{Nd}){2}\)\s*|\b\p{Nd}(?:[\u200B\u200C\u200D\uFEFF]*\p{Nd}){2}[-. \u2010-\u2015\u2212\uFF0D\u200B\u200C\u200D\uFEFF]+))\p{Nd}(?:[\u200B\u200C\u200D\uFEFF]*\p{Nd}){2}[-. \u2010-\u2015\u2212\uFF0D\u200B\u200C\u200D\uFEFF]+\p{Nd}(?:[\u200B\u200C\u200D\uFEFF]*\p{Nd}){3}\b"
     )
 });
 
@@ -97,11 +93,14 @@ pub static REGEX_DATE_OR_TIME: LazyLock<Regex> = LazyLock::new(|| {
     openproxy_types::static_regex!(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b|\b\d{2}:\d{2}(?::\d{2})?\b")
 });
 
-pub static REGEX_CREDIT_CARD_CANDIDATE: LazyLock<Regex> =
-    LazyLock::new(|| openproxy_types::static_regex!(r"\b(?:\d[ -]*?){13,19}\b"));
+pub static REGEX_CREDIT_CARD_CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
+    openproxy_types::static_regex!(
+        r"\b(?:\p{Nd}[ \-\u2010-\u2015\u2212\uFF0D\u200B\u200C\u200D\uFEFF]*?){12,18}\p{Nd}\b"
+    )
+});
 
 pub static REGEX_SECRET_BEARER: LazyLock<Regex> =
-    LazyLock::new(|| openproxy_types::static_regex!(r"\bBearer\s+([a-zA-Z0-9_\-\.\+/=]{20,})"));
+    LazyLock::new(|| openproxy_types::static_regex!(r"(?i)\bBearer\s+([a-zA-Z0-9_\-\.\+/=]{20,})"));
 
 pub static REGEX_SECRET_AWS: LazyLock<Regex> =
     LazyLock::new(|| openproxy_types::static_regex!(r"\b(?:AKIA|ASIA|AROA)[0-9A-Z]{16}\b"));
@@ -140,7 +139,7 @@ pub static REGEX_SECRET_PRIVATE_KEY_PEM: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub static REGEX_SECRET_BASIC_AUTH: LazyLock<Regex> =
-    LazyLock::new(|| openproxy_types::static_regex!(r"\bBasic\s+([a-zA-Z0-9+/=]{16,})\b"));
+    LazyLock::new(|| openproxy_types::static_regex!(r"(?i)\bBasic\s+([a-zA-Z0-9+/=]{16,})\b"));
 
 pub static REGEX_SECRET_AI_CLOUD_PLATFORMS: LazyLock<Regex> = LazyLock::new(|| {
     openproxy_types::static_regex!(

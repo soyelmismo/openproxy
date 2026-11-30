@@ -108,6 +108,7 @@ int vision_session_run(
     const float* pixel_values,
     const int64_t* position_ids,
     float* out_features,
+    int64_t max_out_rows,
     int64_t* out_rows,
     char* err_buf,
     size_t err_buf_len
@@ -130,6 +131,7 @@ int audio_session_run(
     const float* input_features,
     const uint8_t* input_features_mask,
     float* out_features,
+    int64_t max_out_rows,
     int64_t* out_rows,
     char* err_buf,
     size_t err_buf_len

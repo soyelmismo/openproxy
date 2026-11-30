@@ -53,6 +53,20 @@ fn err(status: StatusCode, code: &str, message: &str) -> Response {
         .into_response()
 }
 
+/// Log the full error server-side and return a sanitized client message via
+/// [`crate::error::ApiError::sanitized_message`] so SQLite/internal details
+/// never leak into HTTP responses (including customer-facing `/credits/quota`).
+fn core_err(
+    op: &'static str,
+    status: StatusCode,
+    code: &str,
+    error: openproxy_types::CoreError,
+) -> Response {
+    tracing::warn!(error = %error, op, "admin credits handler failed");
+    let sanitized = crate::error::ApiError(error).sanitized_message();
+    err(status, code, &sanitized)
+}
+
 /// Session key of the caller: the admin identity's key, or `?key_id=` for
 /// an operator acting on someone else's key.
 ///
@@ -92,10 +106,11 @@ async fn quota_status(
         .await;
     match res {
         Ok(s) => Json(s).into_response(),
-        Err(e) => err(
+        Err(e) => core_err(
+            "quota_status",
             StatusCode::INTERNAL_SERVER_ERROR,
             "quota_status_failed",
-            &format!("quota status failed: {e}"),
+            e,
         ),
     }
 }
@@ -109,10 +124,11 @@ async fn list_tiers(State(state): State<AppState>) -> Response {
         .await
     {
         Ok(rows) => Json(rows).into_response(),
-        Err(e) => err(
+        Err(e) => core_err(
+            "list_tiers",
             StatusCode::INTERNAL_SERVER_ERROR,
             "tiers_failed",
-            &format!("{e}"),
+            e,
         ),
     }
 }
@@ -146,7 +162,7 @@ async fn create_tier(State(state): State<AppState>, Json(req): Json<TierRequest>
         .await
     {
         Ok(tier) => (StatusCode::CREATED, Json(tier)).into_response(),
-        Err(e) => err(StatusCode::BAD_REQUEST, "tier_failed", &format!("{e}")),
+        Err(e) => core_err("create_tier", StatusCode::BAD_REQUEST, "tier_failed", e),
     }
 }
 
@@ -263,7 +279,7 @@ async fn update_tier(
         .await;
     match res {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => err(StatusCode::BAD_REQUEST, "tier_failed", &format!("{e}")),
+        Err(e) => core_err("update_tier", StatusCode::BAD_REQUEST, "tier_failed", e),
     }
 }
 
@@ -274,7 +290,7 @@ async fn delete_tier(State(state): State<AppState>, Path(id): Path<i64>) -> Resp
         .await
     {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => err(StatusCode::BAD_REQUEST, "tier_failed", &format!("{e}")),
+        Err(e) => core_err("delete_tier", StatusCode::BAD_REQUEST, "tier_failed", e),
     }
 }
 
@@ -376,10 +392,11 @@ async fn list_orders(
         .await;
     match res {
         Ok(v) => Json(v).into_response(),
-        Err(e) => err(
+        Err(e) => core_err(
+            "list_orders",
             StatusCode::INTERNAL_SERVER_ERROR,
             "orders_failed",
-            &format!("{e}"),
+            e,
         ),
     }
 }
@@ -437,10 +454,11 @@ async fn admin_catalog(State(state): State<AppState>) -> Response {
         .await;
     match res {
         Ok(v) => Json(v).into_response(),
-        Err(e) => err(
+        Err(e) => core_err(
+            "admin_catalog",
             StatusCode::INTERNAL_SERVER_ERROR,
             "catalog_failed",
-            &format!("{e}"),
+            e,
         ),
     }
 }
@@ -476,10 +494,11 @@ async fn set_gateway(
         .await;
     match res {
         Ok(()) => Json(json!({ "enabled": req.enabled })).into_response(),
-        Err(e) => err(
+        Err(e) => core_err(
+            "set_gateway",
             StatusCode::INTERNAL_SERVER_ERROR,
             "gateway_failed",
-            &format!("{e}"),
+            e,
         ),
     }
 }
@@ -498,10 +517,11 @@ async fn registration_quota(State(state): State<AppState>) -> Response {
     });
     match res.await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => err(
+        Err(e) => core_err(
+            "registration_quota",
             StatusCode::INTERNAL_SERVER_ERROR,
             "registration_quota_failed",
-            &format!("{e}"),
+            e,
         ),
     }
 }
@@ -526,10 +546,11 @@ async fn set_registration_quota(
         .await;
     match res {
         Ok(()) => Json(json!({ "max": max })).into_response(),
-        Err(e) => err(
+        Err(e) => core_err(
+            "set_registration_quota",
             StatusCode::INTERNAL_SERVER_ERROR,
             "registration_quota_failed",
-            &format!("{e}"),
+            e,
         ),
     }
 }
@@ -565,10 +586,62 @@ async fn set_renewals(
         .await;
     match res {
         Ok(()) => Json(json!({ "enabled": req.enabled })).into_response(),
-        Err(e) => err(
+        Err(e) => core_err(
+            "set_renewals",
             StatusCode::INTERNAL_SERVER_ERROR,
             "renewals_failed",
-            &format!("{e}"),
+            e,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use openproxy_types::CoreError;
+
+    #[tokio::test]
+    async fn core_err_masks_database_and_internal_errors() {
+        let db_resp = core_err(
+            "quota_status",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "quota_status_failed",
+            CoreError::Database {
+                message: "sqlite error: no such table: internal_secret_table".into(),
+                source: None,
+            },
+        );
+        assert_eq!(db_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let db_body = to_bytes(db_resp.into_body(), usize::MAX).await.unwrap();
+        let db_json: serde_json::Value = serde_json::from_slice(&db_body).unwrap();
+        assert_eq!(db_json["error"]["code"], "quota_status_failed");
+        assert_eq!(db_json["error"]["message"], "Internal server error");
+
+        let int_resp = core_err(
+            "list_orders",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "orders_failed",
+            CoreError::Internal("db file /root/openproxy.db locked".into()),
+        );
+        let int_body = to_bytes(int_resp.into_body(), usize::MAX).await.unwrap();
+        let int_json: serde_json::Value = serde_json::from_slice(&int_body).unwrap();
+        assert_eq!(int_json["error"]["code"], "orders_failed");
+        assert_eq!(int_json["error"]["message"], "Internal server error");
+    }
+
+    #[tokio::test]
+    async fn core_err_keeps_sanitized_validation_message() {
+        let resp = core_err(
+            "create_tier",
+            StatusCode::BAD_REQUEST,
+            "tier_failed",
+            CoreError::Validation("tier name already exists".into()),
+        );
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"]["code"], "tier_failed");
+        assert_eq!(json["error"]["message"], "tier name already exists");
     }
 }

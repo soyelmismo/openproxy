@@ -6,6 +6,7 @@ import { html, type TemplateResult } from 'lit-html';
 import { showToast } from '../../components/toast.js';
 import { requestUpdate } from '../../state/reactive.js';
 import { icons } from '../../lib/icons.js';
+import { safeHttpUrl } from '../../lib/url.js';
 import { t } from '../../i18n/index.js';
 import type { PlaygroundState } from './shared.js';
 import { extractThinkingProcess, copyText } from './shared.js';
@@ -145,7 +146,11 @@ async function sendImageToInpainting(st: PlaygroundState, b64OrUrl: string, isBa
       const blob = new Blob([byteArray], { type: 'image/png' });
       file = new File([blob], `inpaint-${Date.now()}.png`, { type: 'image/png' });
     } else {
-      const res = await fetch(b64OrUrl);
+      const safeUrl = safeHttpUrl(b64OrUrl);
+      if (!safeUrl) {
+        throw new Error('Invalid image URL scheme');
+      }
+      const res = await fetch(safeUrl);
       const blob = await res.blob();
       file = new File([blob], `inpaint-${Date.now()}.png`, { type: blob.type || 'image/png' });
     }
@@ -167,11 +172,12 @@ function renderImageResponse(st: PlaygroundState): TemplateResult {
   return html`
     <div class="playground-image-gallery">
       ${data.map((item, idx) => {
-        const imgSrc = item.b64_json ? `data:image/png;base64,${item.b64_json}` : (item.url || '');
         const isB64 = Boolean(item.b64_json);
+        const safeUrl = isB64 ? null : safeHttpUrl(item.url);
+        const imgSrc = isB64 ? `data:image/png;base64,${item.b64_json}` : (safeUrl ?? '');
         return html`
           <div class="playground-image-card">
-            <div class="img-preview-wrap" @click=${() => { st.lightboxImageUrl = imgSrc; requestUpdate(); }}>
+            <div class="img-preview-wrap" @click=${() => { if (imgSrc) { st.lightboxImageUrl = imgSrc; requestUpdate(); } }}>
               <img src=${imgSrc} alt="Generated image ${idx + 1}" loading="lazy" />
               <span class="zoom-hint">${icons.search()} ${t('playground.image.zoom_hint')}</span>
             </div>
@@ -181,7 +187,8 @@ function renderImageResponse(st: PlaygroundState): TemplateResult {
             <div class="image-actions">
               <button
                 class="button small"
-                @click=${() => sendImageToInpainting(st, item.b64_json || item.url || '', isB64)}
+                ?disabled=${!imgSrc}
+                @click=${() => sendImageToInpainting(st, isB64 ? (item.b64_json || '') : (safeUrl || ''), isB64)}
                 title=${t('playground.image.inpaint_title')}
               >
                 ${t('playground.image.send_to_inpaint')}
@@ -193,9 +200,13 @@ function renderImageResponse(st: PlaygroundState): TemplateResult {
               >
                  ${icons.copy()} ${t('playground.image.copy_data')}
               </button>
-              <a class="button small primary" href=${imgSrc} download="generated-image-${idx + 1}.png" target="_blank">
-                ${icons.export()} Download PNG
-              </a>
+              ${imgSrc
+                ? html`<a class="button small primary" href=${imgSrc} download="generated-image-${idx + 1}.png" target="_blank" rel="noopener noreferrer">
+                    ${icons.export()} Download PNG
+                  </a>`
+                : html`<button type="button" class="button small primary" disabled>
+                    ${icons.export()} Download PNG
+                  </button>`}
             </div>
           </div>
         `;

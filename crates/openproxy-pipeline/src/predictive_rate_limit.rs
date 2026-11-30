@@ -175,14 +175,21 @@ impl TargetPredictiveState {
         match self.state {
             TargetRateState::Open => false,
             TargetRateState::HalfOpen if self.probe_lease_free(now_ms) => {
-                self.in_flight += 1;
-                self.window_count += 1;
+                let lease_expired =
+                    self.in_flight > 0 && now_ms >= self.reset_at_ms.saturating_add(PROBE_LEASE_MS);
+                self.reset_at_ms = now_ms;
+                self.in_flight = if lease_expired {
+                    1
+                } else {
+                    self.in_flight.saturating_add(1)
+                };
+                self.window_count = self.window_count.saturating_add(1);
                 true
             }
             TargetRateState::HalfOpen => false,
             TargetRateState::Closed if self.window_count < self.learned_burst => {
-                self.window_count += 1;
-                self.in_flight += 1;
+                self.window_count = self.window_count.saturating_add(1);
+                self.in_flight = self.in_flight.saturating_add(1);
                 true
             }
             TargetRateState::Closed => false,

@@ -370,3 +370,66 @@ fn test_recover_from_half_open_min_recovered_burst() {
     assert_eq!(state.state, TargetRateState::Closed);
     assert_eq!(state.learned_burst, MIN_RECOVERED_BURST);
 }
+
+#[test]
+fn test_half_open_probe_renews_lease_and_blocks_concurrent_stampede() {
+    let limiter = PredictiveRateLimiter::new();
+    let (combo, target) = (ComboId(11), ComboTargetId(1101));
+    let t0 = 10_000_000;
+
+    assert!(limiter.acquire_target(combo, target, t0));
+    limiter.report_rate_limited(combo, target, Some(3), t0);
+
+    // Target sits idle longer than PROBE_LEASE_MS past reset_at_ms.
+    let idle_return = t0 + 3_000 + PROBE_LEASE_MS + 5_000;
+    assert!(
+        limiter.acquire_target(combo, target, idle_return),
+        "first probe after idle expiry must be admitted"
+    );
+    assert!(
+        !limiter.acquire_target(combo, target, idle_return + 1),
+        "second concurrent request in HalfOpen must be rejected while probe lease is active"
+    );
+    assert!(
+        limiter
+            .evaluate_target(combo, target, idle_return + 1)
+            .is_saturated()
+    );
+
+    // After PROBE_LEASE_MS elapses without report, lease expires and resets in_flight to 1.
+    let after_second_lease = idle_return + PROBE_LEASE_MS;
+    assert!(
+        limiter.acquire_target(combo, target, after_second_lease),
+        "expired probe lease must admit exactly one replacement probe"
+    );
+    assert!(
+        !limiter.acquire_target(combo, target, after_second_lease + 1),
+        "replacement probe must renew lease and block concurrent requests"
+    );
+}
+
+#[test]
+fn test_try_acquire_saturates_u16_counters_without_overflow() {
+    let mut state = TargetPredictiveState {
+        state: TargetRateState::Closed,
+        learned_burst: u16::MAX,
+        window_count: u16::MAX - 1,
+        in_flight: u16::MAX,
+        ..Default::default()
+    };
+    assert!(state.try_acquire(1_000));
+    assert_eq!(state.in_flight, u16::MAX);
+    assert_eq!(state.window_count, u16::MAX);
+
+    let mut half_open = TargetPredictiveState {
+        state: TargetRateState::HalfOpen,
+        reset_at_ms: 1_000,
+        in_flight: u16::MAX,
+        window_count: u16::MAX,
+        ..Default::default()
+    };
+    assert!(half_open.try_acquire(1_000 + PROBE_LEASE_MS));
+    assert_eq!(half_open.in_flight, 1);
+    assert_eq!(half_open.window_count, u16::MAX);
+    assert_eq!(half_open.reset_at_ms, 1_000 + PROBE_LEASE_MS);
+}

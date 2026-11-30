@@ -113,22 +113,18 @@ pub async fn run_proxy_race(
 
     let mut set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
-    let original_tx = match req.stream_sink.as_ref() {
-        Some(crate::race_sink::StreamSink::Direct(tx)) => tx.clone(),
-        _ => {
-            tracing::warn!("run_proxy_race: non-direct stream sink, using dummy channel");
-            let (tx, _rx) = tokio::sync::mpsc::channel(32);
-            tx.into()
-        }
-    };
-
-    let (race_sink, worker_tokens) = crate::race_sink::RaceSink::new(original_tx, num_workers);
+    let (race_sink, worker_tokens, preserve_discard_sink) =
+        build_proxy_race_sink(req.stream_sink.as_ref(), num_workers);
 
     for (worker_idx, (proxy_id, proxy_url)) in candidate_proxies.into_iter().enumerate() {
         let mut worker_req = req.clone();
-        let handle = race_sink.handle(worker_idx);
         worker_req.proxy_override = Some((proxy_id.clone(), proxy_url));
-        worker_req.stream_sink = Some(crate::race_sink::StreamSink::Race(handle));
+        worker_req.stream_sink = if preserve_discard_sink {
+            req.stream_sink.clone()
+        } else {
+            let handle = race_sink.handle(worker_idx);
+            Some(crate::race_sink::StreamSink::Race(handle))
+        };
         worker_req.race_cancel = Some(openproxy_adapters::upstream::CancellationToken::clone(
             &worker_tokens[worker_idx],
         ));
@@ -177,5 +173,65 @@ pub async fn run_proxy_race(
             attempts: overall_attempt,
             usage_tuple: None,
         },
+    }
+}
+
+fn build_proxy_race_sink(
+    original_sink: Option<&crate::race_sink::StreamSink>,
+    num_workers: usize,
+) -> (
+    Arc<crate::race_sink::RaceSink>,
+    Vec<openproxy_adapters::upstream::CancellationToken>,
+    bool,
+) {
+    match original_sink {
+        Some(crate::race_sink::StreamSink::Direct(tx)) => {
+            let (sink, tokens) = crate::race_sink::RaceSink::new(tx.clone(), num_workers);
+            (sink, tokens, false)
+        }
+        Some(crate::race_sink::StreamSink::Discard) | None => {
+            // Preserve `Discard`/`None` on worker requests so `stream_outcomes`
+            // materializes `final_response` for non-streaming callers without
+            // routing chunks into a closed dummy MPSC channel.
+            let (sink, tokens) = crate::race_sink::RaceSink::new_discard(num_workers);
+            (sink, tokens, true)
+        }
+        Some(crate::race_sink::StreamSink::Race(_)) => {
+            tracing::warn!("run_proxy_race: nested race stream sink, using discard race sink");
+            let (sink, tokens) = crate::race_sink::RaceSink::new_discard(num_workers);
+            (sink, tokens, false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn discard_sink_in_proxy_race_never_creates_closed_dummy_channel() {
+        let (sink, tokens, preserve_discard) =
+            build_proxy_race_sink(Some(&crate::race_sink::StreamSink::Discard), 2);
+        assert!(preserve_discard);
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(
+            sink.handle(0).send(bytes::Bytes::from_static(b"ok")).await,
+            Ok(())
+        );
+        assert!(tokens[1].is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn direct_sink_in_proxy_race_forwards_to_client_channel() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let direct = crate::race_sink::StreamSink::direct(tx);
+        let (sink, tokens, preserve_discard) = build_proxy_race_sink(Some(&direct), 2);
+        assert!(!preserve_discard);
+        assert_eq!(tokens.len(), 2);
+        sink.handle(0)
+            .send(bytes::Bytes::from_static(b"hello"))
+            .await
+            .expect("direct sink send must succeed");
+        assert_eq!(rx.recv().await.expect("chunk received"), "hello");
     }
 }

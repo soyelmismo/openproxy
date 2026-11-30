@@ -153,8 +153,13 @@ impl ChunkProcessor<'_> {
             return Ok(event);
         }
         if let Some(residual) = self.state.normalizer.finalize() {
-            let sse_bytes = crate::sse::build_sse_frame(&residual);
-            let _ = self.send_to_sink(ctx, sse_bytes).await;
+            if let Some(a) = self.state.acc.as_mut() {
+                a.append_openai_raw(&residual);
+            }
+            let deliver_res = self.deliver_payload_through_pii(ctx, &residual).await?;
+            if let crate::streaming::ChunkEvent::Return(_) = deliver_res {
+                return Ok(deliver_res);
+            }
         }
         self.finish_chat_stream(ctx).await
     }
@@ -248,6 +253,7 @@ impl ChunkProcessor<'_> {
         };
         let final_payload = match &pii_action {
             StreamAction::Mutate(s) => s.as_str(),
+            StreamAction::Skip => return Ok(crate::streaming::ChunkEvent::Skip),
             _ => payload_str,
         };
 

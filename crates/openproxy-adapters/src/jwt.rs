@@ -81,12 +81,11 @@ pub fn exp_rfc3339(token: &str) -> Option<String> {
 /// as "unknown deadline" rather than "no deadline".
 pub fn expires_at_for_token(expires_in: Option<u64>, access_token: &str) -> Option<String> {
     exp_rfc3339(access_token).or_else(|| {
-        expires_in.map(|secs| {
-            (chrono::Utc::now()
-                + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX)))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string()
-        })
+        expires_in
+            .and_then(|secs| i64::try_from(secs).ok())
+            .and_then(chrono::TimeDelta::try_seconds)
+            .and_then(|delta| chrono::Utc::now().checked_add_signed(delta))
+            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
     })
 }
 
@@ -191,5 +190,14 @@ mod tests {
         assert_eq!(claim_i64(&token, "exp"), Some(1_792_998_934));
         assert_eq!(claim_i64(&token, "iat"), None);
         assert_eq!(claim_i64(&token, "nbf"), None);
+    }
+
+    #[test]
+    fn overflowing_expires_in_returns_none_without_panicking() {
+        assert_eq!(expires_at_for_token(Some(u64::MAX), "opaque-token"), None);
+        assert_eq!(
+            expires_at_for_token(Some(i64::MAX as u64), "opaque-token"),
+            None
+        );
     }
 }

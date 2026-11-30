@@ -266,7 +266,7 @@ pub fn delivered_usage(
 ) -> openproxy_types::Result<Option<UsageEvidence>> {
     conn.query_row(
         "SELECT id, attempt, combo_target_id, \
-                CAST(ROUND(COALESCE(cost_usd, 0) * 1000000) AS INTEGER), credits_debited, \
+                COALESCE(cost_usd, 0.0), credits_debited, \
                 client_response \
          FROM usage \
          WHERE request_id = ?1 AND api_key_id = ?2 \
@@ -275,11 +275,12 @@ pub fn delivered_usage(
          ORDER BY client_response DESC, id DESC LIMIT 1",
         params![request_id, api_key_id],
         |row| {
+            let cost_usd: f64 = row.get(3)?;
             Ok(UsageEvidence {
                 row_id: row.get(0)?,
                 attempt: u8::try_from(row.get::<_, i64>(1)?).unwrap_or(1),
                 target_id: row.get(2)?,
-                cost_units: row.get(3)?,
+                cost_units: crate::credits_billing::usd_to_micro_units_ceil(cost_usd),
                 debited: row.get::<_, i64>(4)? != 0,
                 client_response: row.get::<_, i64>(5)? != 0,
             })
@@ -461,5 +462,24 @@ mod tests {
             "another tenant's rows are never billed"
         );
         assert!(delivered_usage(&conn, "missing", 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn delivered_usage_rounds_sub_micro_usd_cost_up_to_one_unit() {
+        let conn = db();
+        conn.execute(
+            "INSERT INTO usage(request_id, trace_id, provider_id, upstream_model_id, attempt, \
+             combo_target_id, race_total, race_lost, total_ms, status_code, cost_usd, api_key_id) \
+             VALUES ('req-tiny', 'fixture', 'fixture', 'fixture', 1, 9, 1, 0, 1, 200, 0.0000002, 1)",
+            [],
+        )
+        .unwrap();
+        let evidence = delivered_usage(&conn, "req-tiny", 1)
+            .unwrap()
+            .expect("evidence");
+        assert_eq!(
+            evidence.cost_units, 1,
+            "sub-0.5-micro-USD cost must round up to 1 micro-USD during recovery"
+        );
     }
 }

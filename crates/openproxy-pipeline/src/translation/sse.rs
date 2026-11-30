@@ -250,6 +250,7 @@ pub struct OpenAIToAnthropicSseStream<S> {
     parser: crate::sse::SseParser,
     out_queue: std::collections::VecDeque<Bytes>,
     output_tokens: u32,
+    pending_finish_reason: Option<String>,
 }
 
 impl<S> OpenAIToAnthropicSseStream<S> {
@@ -267,6 +268,7 @@ impl<S> OpenAIToAnthropicSseStream<S> {
             parser: crate::sse::SseParser::new(crate::sse::MAX_SSE_LINE_BYTES),
             out_queue: std::collections::VecDeque::new(),
             output_tokens: 0,
+            pending_finish_reason: None,
         }
     }
 
@@ -406,6 +408,7 @@ impl<S> OpenAIToAnthropicSseStream<S> {
     }
 
     fn process_openai_probe(&mut self, v: OpenAISseProbe<'_>, out: &mut BytesMut) {
+        let has_usage = v.usage.is_some();
         if let Some(u) = &v.usage {
             let out_toks = u.completion_tokens.or(u.output_tokens).unwrap_or(0);
             if out_toks > self.output_tokens {
@@ -413,6 +416,10 @@ impl<S> OpenAIToAnthropicSseStream<S> {
             }
         }
         self.emit_message_start(out);
+        if has_usage && let Some(pending) = self.pending_finish_reason.take() {
+            self.handle_finish_reason(&pending, out);
+            return;
+        }
         let Some(first) = v.choices.as_ref().and_then(|c| c.first()) else {
             return;
         };
@@ -429,7 +436,11 @@ impl<S> OpenAIToAnthropicSseStream<S> {
         }
 
         if let Some(finish_reason) = first.finish_reason.as_deref() {
-            self.handle_finish_reason(finish_reason, out);
+            if has_usage {
+                self.handle_finish_reason(finish_reason, out);
+            } else {
+                self.pending_finish_reason = Some(finish_reason.to_string());
+            }
         }
     }
 
@@ -456,7 +467,11 @@ impl<S> OpenAIToAnthropicSseStream<S> {
             if self.has_started && !self.has_finished {
                 self.scratch.clear();
                 let mut out = std::mem::take(&mut self.scratch);
-                self.handle_finish_reason("stop", &mut out);
+                let reason = self
+                    .pending_finish_reason
+                    .take()
+                    .unwrap_or_else(|| "stop".to_string());
+                self.handle_finish_reason(&reason, &mut out);
                 let frozen = out.split().freeze();
                 self.scratch = out;
                 if !frozen.is_empty() {
@@ -508,7 +523,11 @@ impl<S: Stream<Item = Bytes> + Unpin> Stream for OpenAIToAnthropicSseStream<S> {
                     if this.has_started && !this.has_finished {
                         this.scratch.clear();
                         let mut out = std::mem::take(&mut this.scratch);
-                        this.handle_finish_reason("stop", &mut out);
+                        let reason = this
+                            .pending_finish_reason
+                            .take()
+                            .unwrap_or_else(|| "stop".to_string());
+                        this.handle_finish_reason(&reason, &mut out);
                         let frozen = out.split().freeze();
                         this.scratch = out;
                         if !frozen.is_empty() {

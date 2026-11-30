@@ -382,3 +382,35 @@ fn anthropic_sse_forwards_tool_calls_finish_reason() {
         assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
     }
 }
+
+#[tokio::test]
+async fn openai_to_anthropic_sse_stream_preserves_trailing_usage_after_finish_reason() {
+    use futures_util::StreamExt;
+    let chunks = vec![
+        bytes::Bytes::from("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n"),
+        bytes::Bytes::from("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n"),
+        bytes::Bytes::from(
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":42,\"total_tokens\":52}}\n\n",
+        ),
+        bytes::Bytes::from("data: [DONE]\n\n"),
+    ];
+    let sse_stream = OpenAIToAnthropicSseStream::new(
+        futures_util::stream::iter(chunks),
+        "msg_usage".into(),
+        "claude-3".into(),
+    );
+    let results: Vec<bytes::Bytes> = sse_stream.map(|r| r.unwrap()).collect().await;
+    let joined: String = results
+        .iter()
+        .map(|b| std::str::from_utf8(b).unwrap())
+        .collect();
+    assert!(
+        joined.contains("\"stop_reason\":\"max_tokens\""),
+        "missing mapped stop_reason: {joined}"
+    );
+    assert!(
+        joined.contains("\"output_tokens\":42"),
+        "trailing usage output_tokens lost: {joined}"
+    );
+    assert!(joined.contains("event: message_stop"));
+}

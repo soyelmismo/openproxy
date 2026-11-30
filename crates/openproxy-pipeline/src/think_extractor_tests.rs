@@ -209,3 +209,17 @@ fn stream_multibyte_and_emoji_tests() {
     assert_eq!(find_safe_split_point("35 × 63"), 8);
     assert_eq!(find_safe_split_point_close("35 × 63", "</think>"), 8);
 }
+
+#[test]
+fn deeply_repeated_think_tags_do_not_overflow_stack() {
+    let mut ext = ThinkStreamExtractor::new();
+    let reps = 20_000;
+    let payload = "<think>a</think>b".repeat(reps);
+    let (content, reasoning) = ext.process(&payload);
+    assert_eq!(content.len(), reps);
+    assert_eq!(reasoning.len(), reps);
+    assert!(content.bytes().all(|b| b == b'b'));
+    assert!(reasoning.bytes().all(|b| b == b'a'));
+    let (fc, fr) = ext.flush();
+    assert!(fc.is_empty() && fr.is_empty());
+}

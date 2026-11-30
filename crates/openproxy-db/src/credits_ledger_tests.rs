@@ -86,3 +86,70 @@ fn checkout_migration_links_historical_mints_and_prevents_usage_recharge() {
             .is_consistent()
     );
 }
+
+#[test]
+fn nested_transaction_rolls_back_partial_lot_updates_via_savepoint() {
+    let mut conn = db();
+    conn.execute_batch(
+        "INSERT INTO credit_transactions(id, api_key_id, kind, amount_units, remaining_units, expires_at) VALUES
+            (1, 1, 'grant', 50, 50, datetime('now', '+1 day')),
+            (2, 1, 'grant', 50, 50, datetime('now', '+2 days'));
+         CREATE TRIGGER fail_second_lot BEFORE UPDATE ON credit_transactions
+         WHEN NEW.id = 2
+         BEGIN
+             SELECT RAISE(ABORT, 'injected second-lot failure');
+         END;",
+    )
+    .unwrap();
+
+    // Caller owns an outer transaction and commits even if `record_spend` fails
+    // (mirroring recovery paths that catch spend errors).
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    crate::credits_ledger::set_last_scanned_block(&tx, 777).unwrap();
+
+    // Attempting to spend 75 updates lot 1 (50 -> 0) and fails on lot 2.
+    assert!(crate::credits_ledger::record_spend(&tx, 1, 75).is_err());
+    tx.commit().unwrap();
+
+    // The savepoint rolled back lot 1's partial decrement while preserving the
+    // outer transaction's own write.
+    let lots: Vec<(i64, String)> = conn
+        .prepare("SELECT remaining_units, status FROM credit_transactions ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        lots,
+        vec![(50, "active".to_string()), (50, "active".to_string())]
+    );
+    assert_eq!(
+        crate::credits_ledger::last_scanned_block(&conn).unwrap(),
+        777
+    );
+}
+
+#[test]
+fn record_spend_saturates_large_lot_sum_without_overflow() {
+    let conn = db();
+    let half = i64::MAX - 10;
+    conn.execute_batch(&format!(
+        "INSERT INTO credit_transactions(api_key_id, kind, amount_units, remaining_units) VALUES
+            (1, 'grant', {half}, {half}),
+            (1, 'grant', {half}, {half});"
+    ))
+    .unwrap();
+    let spent = crate::credits_ledger::record_spend(&conn, 1, 25).unwrap();
+    assert_eq!(spent, 25);
+    let first_remaining: i64 = conn
+        .query_row(
+            "SELECT remaining_units FROM credit_transactions ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(first_remaining, i64::MAX - 35);
+}

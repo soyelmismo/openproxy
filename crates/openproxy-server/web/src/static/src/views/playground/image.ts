@@ -5,6 +5,7 @@
 import { html, type TemplateResult } from 'lit-html';
 import { requestUpdate } from '../../state/reactive.js';
 import { t } from '../../i18n/index.js';
+import { safeHttpUrl } from '../../lib/url.js';
 import type { PlaygroundState } from './shared.js';
 import { renderResponseInspector } from './inspector.js';
 
@@ -163,22 +164,28 @@ export function renderImageStudioWorkspace(st: PlaygroundState): TemplateResult 
       </div>
 
       <!-- Lightbox Modal Viewer -->
-      ${st.lightboxImageUrl
-        ? html`
-            <div class="playground-lightbox-overlay" @click=${() => { st.lightboxImageUrl = null; requestUpdate(); }}>
-              <div class="playground-lightbox-modal" @click=${(e: Event) => e.stopPropagation()}>
-                <div class="lightbox-header">
-                   <span>${t('playground.image.view')}</span>
-                  <button class="icon-btn" @click=${() => { st.lightboxImageUrl = null; requestUpdate(); }}>✕</button>
-                </div>
-                <img src=${st.lightboxImageUrl} alt="High resolution preview" class="lightbox-img" />
-                <div class="lightbox-footer">
-                   <a class="button small primary" href=${st.lightboxImageUrl} download="image.png" target="_blank">${t('playground.image.download')}</a>
+      ${(() => {
+        const rawLightbox = st.lightboxImageUrl;
+        const safeLightbox = rawLightbox
+          ? (rawLightbox.startsWith('data:image/png;base64,') ? rawLightbox : safeHttpUrl(rawLightbox))
+          : null;
+        return safeLightbox
+          ? html`
+              <div class="playground-lightbox-overlay" @click=${() => { st.lightboxImageUrl = null; requestUpdate(); }}>
+                <div class="playground-lightbox-modal" @click=${(e: Event) => e.stopPropagation()}>
+                  <div class="lightbox-header">
+                     <span>${t('playground.image.view')}</span>
+                    <button class="icon-btn" @click=${() => { st.lightboxImageUrl = null; requestUpdate(); }}>✕</button>
+                  </div>
+                  <img src=${safeLightbox} alt="High resolution preview" class="lightbox-img" />
+                  <div class="lightbox-footer">
+                     <a class="button small primary" href=${safeLightbox} download="image.png" target="_blank" rel="noopener noreferrer">${t('playground.image.download')}</a>
+                  </div>
                 </div>
               </div>
-            </div>
-          `
-        : html``}
+            `
+          : html``;
+      })()}
 
       <!-- Integrated Response / Gallery Inspector -->
       ${renderResponseInspector(st)}

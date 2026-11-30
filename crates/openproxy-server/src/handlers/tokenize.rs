@@ -34,10 +34,16 @@ pub fn router(state: &crate::state::AppState) -> axum::Router<crate::state::AppS
     use axum::middleware;
     axum::Router::new().route(
         "/tokenize",
-        axum::routing::post(tokenize).route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::middleware::auth::auth_middleware,
-        )),
+        axum::routing::post(tokenize)
+            // Security (OP-03): rate limit + per-key/global concurrency cap.
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                crate::middleware::rate_limit::rate_limit_middleware,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                crate::middleware::auth::auth_middleware,
+            )),
     )
 }
 
@@ -419,5 +425,33 @@ mod tests {
             adapters,
         );
         let _app: axum::Router<AppState> = router(&state);
+    }
+
+    #[tokio::test]
+    async fn test_tokenize_enforces_rate_limit_and_concurrency_cap() {
+        let (state, app, pool, _mk, key) = make_test_app().await;
+        let key_hash = openproxy_core::api_keys::hash_key(&key);
+        let key_id = {
+            let r = pool.reader();
+            openproxy_core::api_keys::get_by_hash(&r, &key_hash)
+                .expect("query key")
+                .expect("key exists")
+                .id
+        };
+
+        // Pin the per-key concurrency cap to 1 and occupy the single slot.
+        state.set_max_concurrent_per_key(1);
+        let _guard = state
+            .inflight_limiter()
+            .try_acquire(openproxy_core::rate_limit::RateLimitKey::Key(key_id))
+            .expect("first slot available");
+
+        let body = r#"{"model":"ghost","messages":[{"role":"user","content":"hi"}]}"#;
+        let resp = post(&app, "/tokenize", Some(&key), body).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "POST /v1/tokenize must enforce rate_limit_middleware concurrency cap"
+        );
     }
 }

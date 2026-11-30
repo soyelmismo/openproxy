@@ -173,18 +173,15 @@ fn push_entity_filters(
 ///    name is the catalog `model_id` the key sees in /v1/models, restricted
 ///    to the key's provider/model whitelists.
 ///
-/// provider_id (internal) is deliberately not filterable: the projection
-/// never exposes it, so probing it via filters must not reveal row counts.
+/// `provider_id` and `account_id` (internal upstream entities) are
+/// deliberately not filterable: the projection never exposes them, so
+/// probing them via filters must not reveal row counts.
 fn push_public_entity_filters(
     f: &UsageFilter,
     scope: &PublicScope,
     clauses: &mut Vec<String>,
     params: &mut Vec<Box<dyn ToSql>>,
 ) {
-    if let Some(aid) = f.account_id {
-        clauses.push("account_id = ?".into());
-        params.push(Box::new(aid.0));
-    }
     if let Some(cid) = f.combo_id {
         clauses.push("combo_id = ?".into());
         params.push(Box::new(cid.0));
@@ -511,6 +508,35 @@ mod wave1_fail_closed_whitelist_tests {
             where_providers.sql.contains("1 = 0") || where_providers.sql.contains("1=0"),
             "empty allowed_providers must fail closed, got SQL: {}",
             where_providers.sql
+        );
+    }
+
+    #[test]
+    fn scope_public_ignores_internal_account_id_and_provider_id_filters() {
+        let f = UsageFilter {
+            provider_id: Some(ProviderId::new("openai")),
+            account_id: Some(AccountId(42)),
+            scope_public: Some(PublicScope {
+                excluded_public: vec![],
+                allowed_providers: None,
+                allowed_models: None,
+            }),
+            ..UsageFilter::default()
+        };
+        let built = BuiltWhere::from_filter(&f);
+        assert!(
+            !built.sql.contains("account_id"),
+            "scope_public must not allow filtering by internal account_id, got SQL: {}",
+            built.sql
+        );
+        assert!(
+            !built.sql.contains("provider_id = ?"),
+            "scope_public must not allow filtering by internal provider_id, got SQL: {}",
+            built.sql
+        );
+        assert!(
+            built.params.is_empty(),
+            "internal filters must not bind params under scope_public"
         );
     }
 }

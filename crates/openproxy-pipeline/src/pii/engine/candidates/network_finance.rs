@@ -20,6 +20,17 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+#[inline]
+fn normalize_decimal_digit(c: char) -> Option<char> {
+    if c.is_ascii_digit() {
+        Some(c)
+    } else if ('\u{FF10}'..='\u{FF19}').contains(&c) {
+        char::from_u32(u32::from(b'0') + (c as u32 - 0xFF10))
+    } else {
+        c.to_digit(10).and_then(|d| char::from_digit(d, 10))
+    }
+}
+
 pub(crate) fn collect_network_finance_candidates<'a>(
     entities: &[PiiEntity],
     text: &'a str,
@@ -72,7 +83,7 @@ pub(crate) fn collect_network_finance_candidates<'a>(
                 }
             }
             let s = m.as_str();
-            let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+            let digits: String = s.chars().filter_map(normalize_decimal_digit).collect();
             if luhn_check(&digits) && !is_in_protected_range(syntax_protected, m.start(), m.end()) {
                 candidates.push(Candidate {
                     start: m.start(),
@@ -236,7 +247,7 @@ pub(crate) fn collect_network_finance_candidates<'a>(
                 let s = m.as_str();
                 let digit_count = s
                     .chars()
-                    .filter(|c| c.is_ascii_digit() || ('\u{FF10}'..='\u{FF19}').contains(c))
+                    .filter(|&c| normalize_decimal_digit(c).is_some())
                     .count();
                 if (7..=15).contains(&digit_count)
                     && !REGEX_DATE_OR_TIME.is_match(s)
@@ -280,7 +291,7 @@ pub(crate) fn collect_network_finance_candidates<'a>(
             let s = m.as_str();
             let digit_count = s
                 .chars()
-                .filter(|c| c.is_ascii_digit() || ('\u{FF10}'..='\u{FF19}').contains(c))
+                .filter(|&c| normalize_decimal_digit(c).is_some())
                 .count();
             if (7..=15).contains(&digit_count)
                 && !REGEX_DATE_OR_TIME.is_match(s)

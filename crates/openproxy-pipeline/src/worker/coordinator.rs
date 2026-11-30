@@ -334,7 +334,11 @@ pub async fn enqueue_with_backpressure(
         }
 
         // Register interest BEFORE attempting admission to eliminate lost-wakeup race.
+        // Tokio's `Notify::notify_waiters()` only wakes already-registered waiters,
+        // so `Notified` must be pinned and enabled before awaiting `coord.admit`.
         let drain_wait = coord.subscribe();
+        tokio::pin!(drain_wait);
+        drain_wait.as_mut().enable();
 
         let admission_result = coord.admit(conn, payload.clone()).await;
 
@@ -353,7 +357,7 @@ pub async fn enqueue_with_backpressure(
                             "usage worker closed while journal at capacity".into(),
                         ));
                     }
-                    () = drain_wait => {
+                    () = &mut drain_wait => {
                         continue;
                     }
                 }

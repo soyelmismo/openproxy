@@ -415,11 +415,7 @@ impl ThinkStreamExtractor {
         let mut input = std::mem::take(&mut self.tag_buffer);
         input.push_str(delta);
 
-        if self.inside_think {
-            self.process_inside_think(&input)
-        } else {
-            self.process_outside_think(&input)
-        }
+        self.process_iterative(&input)
     }
 
     /// Flush any remaining buffer. Call this when the stream ends.
@@ -490,75 +486,62 @@ impl crate::streaming::StreamingChunkStage for ThinkStreamExtractor {
 }
 
 impl ThinkStreamExtractor {
-    fn process_outside_think(&mut self, input: &str) -> (String, String) {
-        let Some((tag_pos, tag_str)) = find_earliest_tag(input, THINK_OPEN_TAGS) else {
-            let safe_len = find_safe_split_point(input);
-            let content = safe_slice_to(input, safe_len).to_string();
-            let tail = safe_slice_from(input, safe_len);
-            if !tail.is_empty() {
-                self.tag_buffer.push_str(tail);
-            }
-            let cleaned = strip_orphaned_close_tags(content);
-            return (cleaned, String::new());
-        };
+    fn process_iterative(&mut self, input: &str) -> (String, String) {
+        let mut content_out = String::new();
+        let mut reasoning_out = String::new();
+        let mut remaining = input;
 
-        let mut content_before = safe_slice_to(input, tag_pos).to_string();
-        let after_tag = safe_slice_from(input, tag_pos);
+        while !remaining.is_empty() {
+            if self.inside_think {
+                let Some(close_tag) = self.close_tag else {
+                    self.inside_think = false;
+                    content_out.push_str(remaining);
+                    break;
+                };
 
-        let close_tag = THINK_OPEN_TAGS
-            .iter()
-            .position(|&ot| tag_str.eq_ignore_ascii_case(ot))
-            .map(|i| THINK_CLOSE_TAGS[i]);
-
-        self.close_tag = close_tag;
-        self.inside_think = true;
-
-        let after_tag_content = after_tag.get(tag_str.len()..).unwrap_or("");
-
-        if after_tag_content.is_empty() {
-            return (content_before, String::new());
-        }
-
-        let (more_content, reasoning) = self.process_inside_think(after_tag_content);
-        if !more_content.is_empty() {
-            content_before.push_str(&more_content);
-        }
-        (content_before, reasoning)
-    }
-
-    fn process_inside_think(&mut self, input: &str) -> (String, String) {
-        let Some(close_tag) = self.close_tag else {
-            self.inside_think = false;
-            return (input.to_string(), String::new());
-        };
-
-        match find_ignore_ascii_case(input, close_tag) {
-            Some(pos) => {
-                let mut reasoning = safe_slice_to(input, pos).to_string();
-                let after_close = safe_slice_from(input, pos + close_tag.len());
-                self.inside_think = false;
-                self.close_tag = None;
-
-                if after_close.is_empty() {
-                    return (String::new(), reasoning);
+                match find_ignore_ascii_case(remaining, close_tag) {
+                    Some(pos) => {
+                        reasoning_out.push_str(safe_slice_to(remaining, pos));
+                        remaining = safe_slice_from(remaining, pos + close_tag.len());
+                        self.inside_think = false;
+                        self.close_tag = None;
+                    }
+                    None => {
+                        let safe_len = find_safe_split_point_close(remaining, close_tag);
+                        reasoning_out.push_str(safe_slice_to(remaining, safe_len));
+                        let tail = safe_slice_from(remaining, safe_len);
+                        if !tail.is_empty() {
+                            self.tag_buffer.push_str(tail);
+                        }
+                        break;
+                    }
                 }
+            } else {
+                let Some((tag_pos, tag_str)) = find_earliest_tag(remaining, THINK_OPEN_TAGS) else {
+                    let safe_len = find_safe_split_point(remaining);
+                    let content = safe_slice_to(remaining, safe_len).to_string();
+                    let tail = safe_slice_from(remaining, safe_len);
+                    if !tail.is_empty() {
+                        self.tag_buffer.push_str(tail);
+                    }
+                    content_out.push_str(&strip_orphaned_close_tags(content));
+                    break;
+                };
 
-                let (more_content, more_reasoning) = self.process_outside_think(after_close);
-                if !more_reasoning.is_empty() {
-                    reasoning.push_str(&more_reasoning);
-                }
-                (more_content, reasoning)
-            }
-            None => {
-                let safe_len = find_safe_split_point_close(input, close_tag);
-                let reasoning = safe_slice_to(input, safe_len).to_string();
-                let tail = safe_slice_from(input, safe_len);
-                if !tail.is_empty() {
-                    self.tag_buffer.push_str(tail);
-                }
-                (String::new(), reasoning)
+                content_out.push_str(safe_slice_to(remaining, tag_pos));
+                let after_tag = safe_slice_from(remaining, tag_pos);
+
+                self.close_tag = THINK_OPEN_TAGS
+                    .iter()
+                    .position(|&ot| tag_str.eq_ignore_ascii_case(ot))
+                    .map(|i| THINK_CLOSE_TAGS[i]);
+                self.inside_think = true;
+
+                remaining = after_tag.get(tag_str.len()..).unwrap_or("");
             }
         }
+
+        (content_out, reasoning_out)
     }
 }
 

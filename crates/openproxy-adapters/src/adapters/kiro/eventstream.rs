@@ -20,20 +20,35 @@ pub struct KiroFrameEvent {
     pub payload: Bytes,
 }
 
+/// Maximum valid AWS EventStream frame size (16 MiB).
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+/// Maximum buffered bytes accumulated across `push()` calls (32 MiB).
+const MAX_BUFFER_LEN: usize = 32 * 1024 * 1024;
+
 /// Incremental deframer for AWS EventStream binary chunks.
 #[derive(Debug, Default)]
 pub struct KiroDeframer {
     buf: BytesMut,
+    overflow: bool,
 }
 
 impl KiroDeframer {
     pub fn new() -> Self {
         Self {
             buf: BytesMut::new(),
+            overflow: false,
         }
     }
 
     pub fn push(&mut self, chunk: &[u8]) {
+        if self.overflow {
+            return;
+        }
+        if self.buf.len().saturating_add(chunk.len()) > MAX_BUFFER_LEN {
+            self.overflow = true;
+            self.buf.clear();
+            return;
+        }
         self.buf.extend_from_slice(chunk);
     }
 
@@ -46,6 +61,11 @@ impl KiroDeframer {
     }
 
     pub fn next_frame(&mut self) -> Result<Option<KiroFrameEvent>, CoreError> {
+        if self.overflow {
+            return Err(CoreError::UpstreamConnection(format!(
+                "kiro eventstream buffer exceeds {MAX_BUFFER_LEN} bytes"
+            )));
+        }
         if self.buf.len() < 12 {
             return Ok(None);
         }
@@ -80,6 +100,12 @@ impl KiroDeframer {
         if prelude_crc != calc_prelude_crc {
             return Err(CoreError::UpstreamConnection(format!(
                 "kiro eventstream prelude crc mismatch: expected {prelude_crc}, got {calc_prelude_crc}"
+            )));
+        }
+
+        if !(16..=MAX_FRAME_LEN).contains(&total_len) {
+            return Err(CoreError::UpstreamConnection(format!(
+                "kiro eventstream frame length {total_len} outside 16..={MAX_FRAME_LEN}"
             )));
         }
 
@@ -199,5 +225,40 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
         assert_eq!(json["content"], "¡Hola!");
         assert!(deframer.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_kiro_deframer_rejects_invalid_and_oversized_frame_len() {
+        for bad_len in [8u32, 15u32, (MAX_FRAME_LEN + 1) as u32] {
+            let mut prelude = Vec::with_capacity(12);
+            prelude.extend_from_slice(&bad_len.to_be_bytes());
+            prelude.extend_from_slice(&0u32.to_be_bytes());
+            let crc = crc32fast::hash(&prelude);
+            prelude.extend_from_slice(&crc.to_be_bytes());
+
+            let mut deframer = KiroDeframer::new();
+            deframer.push(&prelude);
+            let err = deframer
+                .next_frame()
+                .expect_err("invalid frame length must fail immediately");
+            assert!(
+                matches!(err, CoreError::UpstreamConnection(ref msg) if msg.contains("outside 16..=")),
+                "unexpected error for {bad_len}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_kiro_deframer_caps_buffered_bytes_on_push() {
+        let mut deframer = KiroDeframer::new();
+        let chunk = vec![0u8; MAX_FRAME_LEN];
+        deframer.push(&chunk);
+        deframer.push(&chunk);
+        deframer.push(&[1u8]);
+        assert!(deframer.is_empty());
+        let err = deframer
+            .next_frame()
+            .expect_err("overflowed buffer must surface error");
+        assert!(matches!(err, CoreError::UpstreamConnection(ref msg) if msg.contains("exceeds")));
     }
 }

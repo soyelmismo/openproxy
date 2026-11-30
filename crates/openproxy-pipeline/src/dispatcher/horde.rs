@@ -6,7 +6,7 @@ use super::UpstreamDispatcher;
 use super::types::{DispatchContext, DispatchParams};
 use crate::PipelineResult;
 use crate::translation::OpenAIResponse;
-use openproxy_adapters::upstream::{CancellationToken, UpstreamRequest};
+use openproxy_adapters::upstream::UpstreamRequest;
 use openproxy_types::Model;
 use openproxy_types::combos::ComboTarget;
 use openproxy_types::error::CoreError;
@@ -66,9 +66,7 @@ impl UpstreamDispatcher {
         };
 
         let send_start = Instant::now();
-        let cancel_token = CancellationToken::from_watch(tokio::sync::watch::Receiver::clone(
-            &req.client_disconnected,
-        ));
+        let cancel_token = super::unary::send::build_unary_cancel_token(&req);
         let api_key = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("apikey"))
@@ -168,13 +166,30 @@ impl UpstreamDispatcher {
             let mut buf1 = String::with_capacity(chunk1_str.len() + 8);
             use std::fmt::Write;
             let _ = write!(&mut buf1, "data: {chunk1_str}\n\n");
-            let _ = sink.send(bytes::Bytes::from(buf1)).await;
-
             let chunk2_str = serde_json::to_string(&chunk2).unwrap_or_default();
             let mut buf2 = String::with_capacity(chunk2_str.len() + 8);
             let _ = write!(&mut buf2, "data: {chunk2_str}\n\n");
-            let _ = sink.send(bytes::Bytes::from(buf2)).await;
-            let _ = sink.send(crate::pipeline::SSE_DONE_BYTES).await;
+
+            let send_res = async {
+                sink.send(bytes::Bytes::from(buf1)).await?;
+                sink.send(bytes::Bytes::from(buf2)).await?;
+                sink.send(crate::pipeline::SSE_DONE_BYTES).await
+            }
+            .await;
+            if let Err(sink_err) = send_res {
+                let (err, status) = super::unary::send::map_unary_sink_error(
+                    sink_err,
+                    *req.client_disconnected.borrow(),
+                );
+                return self
+                    .record_and_fail(
+                        req,
+                        combo,
+                        target,
+                        dctx.fail_ctx_code(&err, Some(connect_and_send_ms), None, status),
+                    )
+                    .await;
+            }
         }
 
         let total_ms_now = started.elapsed().as_millis() as u64;
@@ -197,6 +212,7 @@ impl UpstreamDispatcher {
         }
 
         let resp_json = serde_json::to_value(&openai_response).unwrap_or_default();
+        let is_client_response = !req.race_cancelled;
         let usage_tuple =
             match crate::usage_tracker::UsageRecordBuilder::new(&self.tracker, req, combo, target)
                 .proxy_url(upstream_request.proxy)
@@ -219,7 +235,7 @@ impl UpstreamDispatcher {
                 .response_headers(None)
                 .is_streaming(false)
                 .stream_complete(true)
-                .client_response(true)
+                .client_response(is_client_response)
                 .stop_reason(None)
                 .record()
                 .await

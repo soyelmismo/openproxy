@@ -113,19 +113,7 @@ impl OAuthProvider for KiroOAuthProvider {
         )
         .await?;
 
-        let cid = client.client_id;
-        let csec = client.client_secret;
-        tokio::task::spawn_blocking(move || {
-            if let Ok(mut slot) = LAST_KIRO_CLIENT.lock() {
-                *slot = Some(LastKiroClient {
-                    client_id: cid,
-                    client_secret: csec,
-                    stored_at: std::time::Instant::now(),
-                });
-            }
-        })
-        .await
-        .ok();
+        store_client_for_device(&dar.device_code, client.client_id, client.client_secret);
 
         Ok(dar)
     }
@@ -135,7 +123,7 @@ impl OAuthProvider for KiroOAuthProvider {
         device_code: &str,
         upstream_client: &Arc<UpstreamClient>,
     ) -> Result<Option<TokenResponse>> {
-        let (cid, csec) = peek_last_client().unwrap_or_default();
+        let (cid, csec) = peek_client_for_device(device_code).unwrap_or_default();
         let body = serde_json::json!({
             "clientId": cid,
             "clientSecret": csec,

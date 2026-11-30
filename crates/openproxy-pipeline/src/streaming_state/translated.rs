@@ -165,8 +165,13 @@ impl ChunkProcessor<'_> {
             true,
         );
         if let Some(residual) = self.state.normalizer.finalize() {
-            let sse_bytes = crate::sse::build_sse_frame(&residual);
-            let _ = self.send_to_sink(ctx, sse_bytes).await;
+            if let Some(a) = self.state.acc.as_mut() {
+                a.append_openai_raw(&residual);
+            }
+            let deliver_res = self.deliver_payload_through_pii(ctx, &residual).await?;
+            if let crate::streaming::ChunkEvent::Return(_) = deliver_res {
+                return Ok(deliver_res);
+            }
         }
 
         // Forward the client-facing merged usage (prefix discount applied) in

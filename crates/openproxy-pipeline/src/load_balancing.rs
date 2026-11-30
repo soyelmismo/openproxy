@@ -109,31 +109,6 @@ fn sample_lkgp_exploration_target(
     }
 }
 
-fn compare_lkgp_targets(
-    a: &ComboTarget,
-    b: &ComboTarget,
-    window_secs: u64,
-    registry: &SelectionRegistry,
-) -> std::cmp::Ordering {
-    let la = registry.last_success_within(a.id, window_secs);
-    let lb = registry.last_success_within(b.id, window_secs);
-
-    if la != lb {
-        return lb.cmp(&la);
-    }
-
-    let fa = registry.last_activity_within(a.id, window_secs);
-    let fb = registry.last_activity_within(b.id, window_secs);
-    let a_has_failed = fa > 0;
-    let b_has_failed = fb > 0;
-
-    match (a_has_failed, b_has_failed) {
-        (false, true) => std::cmp::Ordering::Less,
-        (true, false) => std::cmp::Ordering::Greater,
-        _ => a.priority_order.cmp(&b.priority_order),
-    }
-}
-
 /// LKGP: prefer the target whose most recent success is the newest.
 fn resolve_lkgp(
     mut targets: Vec<ComboTarget>,
@@ -156,7 +131,15 @@ fn resolve_lkgp(
         return targets;
     }
 
-    targets.sort_by(|a, b| compare_lkgp_targets(a, b, window_secs, registry));
+    targets.sort_by_cached_key(|t| {
+        let last_success = registry.last_success_within(t.id, window_secs);
+        let has_failed = registry.last_activity_within(t.id, window_secs) > 0;
+        (
+            std::cmp::Reverse(last_success),
+            has_failed,
+            t.priority_order,
+        )
+    });
     targets
 }
 
@@ -201,11 +184,11 @@ fn resolve_least_used(
     window_secs: u64,
     registry: &SelectionRegistry,
 ) -> Vec<ComboTarget> {
-    targets.sort_by(|a, b| {
-        let ca = registry.request_count_within(a.id, window_secs);
-        let cb = registry.request_count_within(b.id, window_secs);
-        ca.cmp(&cb)
-            .then_with(|| a.priority_order.cmp(&b.priority_order))
+    targets.sort_by_cached_key(|t| {
+        (
+            registry.request_count_within(t.id, window_secs),
+            t.priority_order,
+        )
     });
     targets
 }
@@ -429,5 +412,42 @@ mod tests {
             res4.iter().map(|t| t.id.0).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
+    }
+
+    #[test]
+    fn test_lkgp_and_least_used_do_not_panic_under_concurrent_registry_updates() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let registry = Arc::new(SelectionRegistry::new());
+        let combo = make_combo(PriorityMode::Lkgp);
+        let targets: Vec<ComboTarget> = (1..=32).map(|i| make_target(i, i as i32)).collect();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let reg_writer = Arc::clone(&registry);
+        let stop_writer = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop_writer.load(Ordering::Relaxed) {
+                let id = ComboTargetId(((n % 32) + 1) as i64);
+                reg_writer.record_request(id);
+                if n.is_multiple_of(2) {
+                    reg_writer.record_success(id);
+                } else {
+                    reg_writer.record_failure(id);
+                }
+                n = n.wrapping_add(1);
+            }
+        });
+
+        for _ in 0..200 {
+            let lkgp = resolve_lkgp(targets.clone(), &combo, &registry);
+            assert_eq!(lkgp.len(), 32);
+            let lu = resolve_least_used(targets.clone(), 3600, &registry);
+            assert_eq!(lu.len(), 32);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().expect("writer thread joined");
     }
 }

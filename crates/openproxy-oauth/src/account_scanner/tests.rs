@@ -414,3 +414,172 @@ fn adv_scan_external_accounts_returns_vec() {
         "scan_external_accounts returns a Vec (never panics)"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn write_antigravity_credentials_rejects_symlink_and_tightens_existing_0644_to_0600() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempdir();
+    let _guard = lock();
+    let _home = HomeGuard::set(tmp.path());
+
+    let gemini_dir = tmp.path().join(".gemini");
+    let cli_dir = gemini_dir.join("antigravity-cli");
+    std::fs::create_dir_all(&cli_dir).expect("mkdir");
+
+    // 1. Pre-existing permissive file (0644) must be tightened to 0600 and dir to 0700.
+    let token_file = cli_dir.join("antigravity-oauth-token");
+    std::fs::write(&token_file, "{}").expect("seed");
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+    write_antigravity_credentials(AntigravityWriteOptions {
+        access_token: "tok-tightened",
+        refresh_token: Some("rt-tightened"),
+        expires_at: Some("2099-01-01T00:00:00Z"),
+        email: Some("alice@example.com"),
+    })
+    .expect("write should succeed");
+
+    let file_mode = std::fs::metadata(&token_file)
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600, "token file must be tightened to 0600");
+
+    let dir_mode = std::fs::metadata(&cli_dir)
+        .expect("dir meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "cli_dir must be tightened to 0700");
+
+    let creds_mode = std::fs::metadata(gemini_dir.join("oauth_creds.json"))
+        .expect("creds meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(creds_mode, 0o600, "oauth_creds.json must be 0600");
+
+    // 2. Symlink at destination must be rejected without modifying the symlink target.
+    let victim = tmp.path().join("victim.txt");
+    std::fs::write(&victim, "untouched").expect("seed victim");
+    std::fs::remove_file(&token_file).expect("rm");
+    symlink(&victim, &token_file).expect("symlink");
+
+    let err = write_antigravity_credentials(AntigravityWriteOptions {
+        access_token: "tok-symlink",
+        refresh_token: Some("rt-symlink"),
+        expires_at: None,
+        email: None,
+    });
+    assert!(err.is_err(), "writing to symlink destination must fail");
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("read victim"),
+        "untouched",
+        "symlink target must not be overwritten"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn write_claude_code_credentials_rejects_symlink_and_enforces_0600_on_all_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempdir();
+    let _guard = lock();
+    let _home = HomeGuard::set(tmp.path());
+
+    let claude_dir = tmp.path().join(".claude");
+    let cswap_dir = tmp.path().join(".claude-swap-backup");
+    std::fs::create_dir_all(&claude_dir).expect("mkdir claude");
+    std::fs::create_dir_all(&cswap_dir).expect("mkdir cswap");
+
+    let creds_file = claude_dir.join(".credentials.json");
+    std::fs::write(&creds_file, "{}").expect("seed");
+    std::fs::set_permissions(&creds_file, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+    write_claude_code_credentials(ClaudeCodeWriteOptions {
+        access_token: "sk-ant-at",
+        refresh_token: Some("sk-ant-rt"),
+        expires_at: Some("2099-01-01T00:00:00Z"),
+        email: Some("bob@example.com"),
+        account_uuid: Some("acc-1"),
+        org_uuid: Some("org-1"),
+        subscription_type: Some("pro"),
+        rate_limit_tier: None,
+    })
+    .expect("write claude creds");
+
+    for path in [
+        creds_file.clone(),
+        tmp.path().join(".claude.json"),
+        cswap_dir.join("account-bob_example.com.json"),
+    ] {
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{} must have mode 0600", path.display());
+    }
+
+    let dir_mode = std::fs::metadata(&claude_dir)
+        .expect("dir meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "~/.claude must have mode 0700");
+
+    // Symlink at .credentials.json must be rejected.
+    let victim = tmp.path().join("victim-claude.txt");
+    std::fs::write(&victim, "keep-me").expect("seed victim");
+    std::fs::remove_file(&creds_file).expect("rm");
+    symlink(&victim, &creds_file).expect("symlink");
+
+    let res = write_claude_code_credentials(ClaudeCodeWriteOptions {
+        access_token: "sk-ant-evil",
+        ..Default::default()
+    });
+    assert!(res.is_err(), "writing credentials to symlink must fail");
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("read victim"),
+        "keep-me"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_claude_swap_backups_ignores_symlinks_and_oversized_files() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir();
+    let _guard = lock();
+    let _home = HomeGuard::set(tmp.path());
+
+    let cswap_dir = tmp.path().join(".claude-swap-backup");
+    std::fs::create_dir_all(&cswap_dir).expect("mkdir");
+
+    // Valid external file linked via symlink must be skipped.
+    let outside = tmp.path().join("outside-secret.json");
+    std::fs::write(
+        &outside,
+        r#"{"claudeAiOauth":{"accessToken":"tok-from-symlink"}}"#,
+    )
+    .expect("write outside");
+    symlink(&outside, cswap_dir.join("linked.json")).expect("symlink");
+
+    // Oversized regular file (> 256 KiB) must be skipped.
+    let mut big = String::from(r#"{"claudeAiOauth":{"accessToken":"tok-big"},"pad":""#);
+    big.push_str(&"a".repeat(300 * 1024));
+    big.push_str(r#""}"#);
+    std::fs::write(cswap_dir.join("oversized.json"), big).expect("write big");
+
+    // Small regular file must still be discovered.
+    std::fs::write(
+        cswap_dir.join("valid.json"),
+        r#"{"claudeAiOauth":{"accessToken":"tok-valid"}}"#,
+    )
+    .expect("write valid");
+
+    let found = scan_claude_swap_backups();
+    assert_eq!(found.len(), 1, "only the small regular file should be read");
+    assert_eq!(found[0].access_token, "tok-valid");
+}

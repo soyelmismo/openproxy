@@ -381,4 +381,31 @@ async fn a_server_error_is_a_source_unavailable_error() {
     );
 }
 
+#[tokio::test]
+async fn nested_tag_with_non_sha_object_is_rejected() {
+    let transport = MapTransport::with(vec![
+        (
+            CODEX_RELEASES_LATEST_URL.to_string(),
+            ok_json(&format!(
+                r#"{{"tag_name":"{PINNED_TAG}","name":"{PINNED_TAG}","prerelease":false,"draft":false}}"#
+            )),
+        ),
+        (
+            format!("https://api.github.com/repos/openai/codex/git/refs/tags/{PINNED_TAG}"),
+            ok_json(&format!(
+                r#"{{"object":{{"sha":"{TAG_OBJECT_SHA}","type":"tag"}}}}"#
+            )),
+        ),
+        (
+            format!("https://api.github.com/repos/openai/codex/git/tags/{TAG_OBJECT_SHA}"),
+            ok_json(r#"{"object":{"sha":"../../evil","type":"tag"}}"#),
+        ),
+    ]);
+    let error = driver(transport).refresh().await.unwrap_err();
+    assert!(
+        matches!(error, ContractError::Rejected(ref msg) if msg.contains("no es un sha completo")),
+        "got {error:?}"
+    );
+}
+
 mod tests_extraction;

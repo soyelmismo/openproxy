@@ -4,6 +4,7 @@ import { api } from "../../state/api.js";
 import { showToast } from "../../components/toast.js";
 import { OAuthLogin } from "../oauth-handlers.js";
 import { subscribeOAuthCode } from "../oauth-code-listener.js";
+import { safeOAuthUrl } from "../../lib/url.js";
 import type { Provider } from "../../lib/types/api.js";
 import {
   renderOAuthContent,
@@ -125,8 +126,12 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
     codeVerifier: string,
     authState?: string | null,
   ): Promise<void> => {
+    const safeAuthUrl = safeOAuthUrl(authUrl);
+    if (!safeAuthUrl) {
+      throw new Error("Invalid OAuth authorization URL");
+    }
     const popup = window.open(
-      authUrl,
+      safeAuthUrl,
       "oauth popup",
       "width=600,height=700,top=100,left=100",
     );
@@ -315,8 +320,10 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
                       codeVerifier: "",
                       state: authState,
                     };
+                    const safeManualOAuthUrl = safeOAuthUrl(oauthUrl);
+                    if (!safeManualOAuthUrl) throw new Error("Invalid OAuth authorization URL");
                     status = "manual_paste";
-                    window.open(oauthUrl, "_blank");
+                    window.open(safeManualOAuthUrl, "_blank", "noopener,noreferrer");
                     setupAutoCallbackDetection();
                     requestRender();
                   }
@@ -401,8 +408,10 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
           codeVerifier: resp.code_verifier || "",
           state: resp.state ?? null,
         };
+        const safeManualUrl = safeOAuthUrl(authUrl);
+        if (!safeManualUrl) throw new Error("Invalid OAuth authorization URL");
         status = "manual_paste";
-        window.open(authUrl, "_blank");
+        window.open(safeManualUrl, "_blank", "noopener,noreferrer");
         setupAutoCallbackDetection();
         requestRender();
       }
@@ -508,8 +517,10 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
         codeVerifier: resp.code_verifier || "",
         state: resp.state ?? null,
       };
+      const safeManualUrl = safeOAuthUrl(authUrl);
+      if (!safeManualUrl) throw new Error("Invalid OAuth authorization URL");
       status = "manual_paste";
-      window.open(authUrl, "_blank");
+      window.open(safeManualUrl, "_blank", "noopener,noreferrer");
       setupAutoCallbackDetection();
       requestRender();
     } catch (err: unknown) {

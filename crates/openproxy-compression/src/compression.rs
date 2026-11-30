@@ -75,8 +75,6 @@ fn string_content_identity(msg: &OpenAIMessage) -> Option<(usize, usize)> {
     }
 }
 
-type PreSnapshot = (Option<(usize, usize)>, usize, usize);
-
 /// Char and token counts before and after a `TextCompressor`, as unified
 /// `CompressionStats`. Reuses pre-compression BPE token counts for messages
 /// whose string buffer pointer and length were untouched by the compressor.
@@ -84,7 +82,8 @@ pub fn measure_compression<C: TextCompressor>(
     messages: &mut Vec<OpenAIMessage>,
     compressor: &C,
 ) -> CompressionStats {
-    let mut pre_snapshots: Vec<PreSnapshot> = Vec::with_capacity(messages.len());
+    let mut pre_snapshots: std::collections::HashMap<(usize, usize), (usize, usize)> =
+        std::collections::HashMap::with_capacity(messages.len());
     let mut original_chars = 0usize;
     let mut original_tokens = 0usize;
 
@@ -94,7 +93,9 @@ pub fn measure_compression<C: TextCompressor>(
         let tokens = crate::token_estimate::estimate_single_message_tokens(msg, None) as usize;
         original_chars += chars;
         original_tokens += tokens;
-        pre_snapshots.push((id, chars, tokens));
+        if let Some(id) = id {
+            pre_snapshots.entry(id).or_insert((chars, tokens));
+        }
     }
 
     let techniques = compressor.compress(messages);
@@ -111,11 +112,8 @@ pub fn measure_compression<C: TextCompressor>(
     let mut compressed_chars = 0usize;
     let mut compressed_tokens = 0usize;
     for msg in messages.iter() {
-        let post_id = string_content_identity(msg);
-        if let Some(id) = post_id
-            && let Some(&(_, chars, tokens)) = pre_snapshots
-                .iter()
-                .find(|&&(pre_id, _, _)| pre_id == Some(id))
+        if let Some(id) = string_content_identity(msg)
+            && let Some(&(chars, tokens)) = pre_snapshots.get(&id)
         {
             compressed_chars += chars;
             compressed_tokens += tokens;
@@ -419,6 +417,24 @@ mod tests {
             "user messages should not be routed to smart_crusher, got: {:?}",
             stats.techniques
         );
+    }
+
+    #[test]
+    fn test_measure_compression_many_messages_reuses_snapshots() {
+        let mut messages = Vec::with_capacity(501);
+        for i in 0..500 {
+            messages.push(msg("user", &format!("distinct message number {i}")));
+        }
+        messages.push(msg("user", "trailing\n\n\n\nnewlines"));
+        let stats = apply_compression(&mut messages, CompressionMode::Lite);
+        assert!(
+            stats
+                .techniques
+                .iter()
+                .any(|t| t == "lite::collapse_whitespace")
+        );
+        assert!(stats.compressed_chars < stats.original_chars);
+        assert!(stats.compressed_tokens <= stats.original_tokens);
     }
 
     #[test]

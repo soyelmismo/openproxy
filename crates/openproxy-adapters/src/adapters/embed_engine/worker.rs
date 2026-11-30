@@ -34,6 +34,12 @@ pub(super) fn validate_request(req: &EmbedRequest) -> Result<(), CoreError> {
                 }
             }
             super::EmbedInput::Image { width, height, rgb } => {
+                let max_side = super::preprocess::MAX_IMAGE_SIDE;
+                if *width == 0 || *height == 0 || *width > max_side || *height > max_side {
+                    return Err(CoreError::Validation(format!(
+                        "image dimensions {width}x{height} outside 1..={max_side}"
+                    )));
+                }
                 let pixels = u64::from(*width)
                     .checked_mul(u64::from(*height))
                     .ok_or_else(|| {
@@ -179,6 +185,22 @@ mod tests {
                     width: 10,
                     height: 10,
                     rgb: vec![0u8; 5],
+                }],
+                task: EmbedTask::Document,
+                dimensions: 0,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn request_rejects_extreme_image_side_dimensions() {
+        assert!(
+            validate_request(&EmbedRequest {
+                inputs: vec![super::super::EmbedInput::Image {
+                    width: 1,
+                    height: super::super::preprocess::MAX_IMAGE_SIDE + 1,
+                    rgb: vec![],
                 }],
                 task: EmbedTask::Document,
                 dimensions: 0,
