@@ -23,6 +23,7 @@ mod tests;
 mod ws_tickets;
 
 pub(crate) use init::run_boot_backfill;
+pub use read_flights::ReadFlights;
 pub use ws_tickets::WsTicketStore;
 
 use openproxy_adapters::adapters;
@@ -34,9 +35,21 @@ use parking_lot::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// Per-process application state.
+/// Per-process application state, wrapped in a single `Arc` so `AppState::clone()`
+/// is one atomic increment with zero allocations.
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub struct AppStateInner {
     config: AppConfig,
     db_pool: Arc<db::DbPool>,
     master_key: Arc<MasterKey>,
@@ -219,6 +232,9 @@ impl AppState {
                 false
             }
         });
+        if self.api_key_cache.len().saturating_mul(4) < self.api_key_cache.capacity() {
+            self.api_key_cache.shrink_to_fit();
+        }
         pruned
     }
 

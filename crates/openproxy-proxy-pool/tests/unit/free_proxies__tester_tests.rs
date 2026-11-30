@@ -67,7 +67,7 @@ fn changed_credentials_invalidate_health_and_inflight_results() {
     assert!(current.last_validated.is_none());
     execute_proxy_batch_update(&mut conn, &[(stale, Ok(120))]).expect("write");
     let fresh = fetch_proxy_test_target(&conn, &row.id).expect("snapshot");
-    assert_eq!(fresh.1.5, "unknown");
+    assert_eq!(fresh.status.as_ref(), "unknown");
     execute_proxy_batch_update(&mut conn, &[(fresh, Ok(80))]).expect("write");
     let current = get_proxy(&conn, &row.id).expect("read").expect("proxy");
     assert_eq!(current.status, "alive");
@@ -109,8 +109,8 @@ fn test_fetch_background_test_proxies_with_limit() {
 
     let candidates = fetch_background_test_proxies_with_limit(&conn, 5);
     assert_eq!(candidates.len(), 5);
-    assert_eq!(candidates[0].0, "proxy-14");
-    assert_eq!(candidates[1].0, "proxy-13");
+    assert_eq!(&*candidates[0].id, "proxy-14");
+    assert_eq!(&*candidates[1].id, "proxy-13");
 
     let candidates_10 = fetch_background_test_proxies_with_limit(&conn, 10);
     assert_eq!(candidates_10.len(), 10);
@@ -162,7 +162,7 @@ fn test_fetch_background_test_proxies_pagination_over_150_rows() {
 
     // De 165 items: los 55 primeros deben quedar unknown.
     for item in &candidates[0..55] {
-        let id = &item.0;
+        let id = &*item.id;
         let status: String = conn
             .query_row("SELECT status FROM free_proxies WHERE id = ?1", [id], |r| {
                 r.get(0)
@@ -171,7 +171,7 @@ fn test_fetch_background_test_proxies_pagination_over_150_rows() {
         assert_eq!(status, "unknown");
     }
     for item in &candidates[55..100] {
-        let id = &item.0;
+        let id = &*item.id;
         let status: String = conn
             .query_row("SELECT status FROM free_proxies WHERE id = ?1", [id], |r| {
                 r.get(0)

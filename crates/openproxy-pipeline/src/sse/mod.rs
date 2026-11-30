@@ -91,6 +91,29 @@ pub(crate) fn build_openai_usage(
 /// OpenAI-shape `chat.completion.chunk` carrying a single text or
 /// reasoning delta. `is_reasoning=true` routes the text into
 /// `reasoning_content` and populates `delta_reasoning`.
+#[derive(serde::Serialize)]
+struct TextDeltaBody<'a> {
+    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct TextDeltaChoice<'a> {
+    index: u8,
+    delta: TextDeltaBody<'a>,
+    finish_reason: Option<()>,
+}
+
+#[derive(serde::Serialize)]
+struct TextDeltaPayload<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [TextDeltaChoice<'a>; 1],
+}
+
 #[inline]
 pub(crate) fn make_text_delta(
     chunk_id: &str,
@@ -99,25 +122,31 @@ pub(crate) fn make_text_delta(
     text: &str,
     is_reasoning: bool,
 ) -> UpstreamSseChunk {
-    let delta = if is_reasoning {
-        serde_json::json!({ "content": "", "reasoning_content": text })
-    } else {
-        serde_json::json!({ "content": text })
+    let frame = TextDeltaPayload {
+        id: chunk_id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [TextDeltaChoice {
+            index: 0,
+            delta: if is_reasoning {
+                TextDeltaBody {
+                    content: "",
+                    reasoning_content: Some(text),
+                }
+            } else {
+                TextDeltaBody {
+                    content: text,
+                    reasoning_content: None,
+                }
+            },
+            finish_reason: None,
+        }],
     };
-    let payload = serde_json::json!({
-        "id": chunk_id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": delta,
-            "finish_reason": null,
-        }]
-    });
+    let raw = serde_json::to_string(&frame).ok();
     UpstreamSseChunk {
-        raw_payload: None,
-        payload,
+        raw_payload: raw,
+        payload: Value::Null,
         done: false,
         usage: None,
         usage_presence: openproxy_types::UsagePresence::none(),

@@ -134,8 +134,9 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                     .map(ToString::to_string)
             })
             .unwrap_or_else(|| {
-                let first_user_text = cloaking::extract_first_user_message_text(&json);
-                if !first_user_text.is_empty() {
+                if let Some(first_user_text) = cloaking::extract_first_user_message_text(&json)
+                    && !first_user_text.is_empty()
+                {
                     openproxy_types::format_as_v4_uuid(&format!("{account_uuid}:{first_user_text}"))
                 } else {
                     uuid::Uuid::new_v4().to_string()
@@ -151,12 +152,8 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             &self.request_profile(),
         );
 
-        let mut body_bytes =
+        let body_bytes =
             serde_json::to_vec(&json).ctx_parse("failed to serialize claude-code request")?;
-
-        if let Err(e) = signing::sign_anthropic_messages_body(&mut body_bytes) {
-            tracing::warn!(error = %e, "claude-code: cch signing failed");
-        }
 
         Ok(bytes::Bytes::from(body_bytes))
     }
@@ -188,13 +185,13 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         let runtime_version = identity.3;
 
         // Align billing with the final User-Agent, even across a profile reload.
-        apply_claude_code_billing_version(&mut json, &version);
+        let mut mutated = apply_claude_code_billing_version_checked(&mut json, &version);
 
         // The pipeline already resolved the canonical session and applied it as
         // the X-Claude-Code-Session-Id header. Mirror that value into the body
         // metadata so the signed payload and the routing header describe the
         // same session.
-        sync_claude_session_id(&mut json, headers);
+        mutated |= sync_claude_session_id_checked(&mut json, headers);
 
         // Regenerate the Anthropic-Beta capability set from the finalized body
         // (post strip) so body-derived capabilities stay coherent with the bytes
@@ -243,9 +240,6 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         set_header_if_present(headers, "x-stainless-package-version", &package_version);
         set_header_if_present(headers, "x-stainless-runtime-version", &runtime_version);
 
-        let mut body_bytes =
-            serde_json::to_vec(&json).ctx_parse("failed to serialize claude-code request")?;
-
         // Sign the CCH over the exact finalized bytes. This runs after
         // formatting, wrapping, parameter stripping and header propagation, so
         // the checksum describes the payload that is actually dispatched.
@@ -256,6 +250,16 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             .and_then(|t| t.get("type"))
             .and_then(|t| t.as_str())
             == Some("continue");
+
+        if !mutated && is_thread_continue {
+            return Ok(body);
+        }
+
+        let mut body_bytes = if mutated {
+            serde_json::to_vec(&json).ctx_parse("failed to serialize claude-code request")?
+        } else {
+            body.to_vec()
+        };
         if !is_thread_continue {
             signing::sign_anthropic_messages_body(&mut body_bytes)?;
         }
@@ -484,17 +488,24 @@ pub(crate) fn parse_claude_code_usage_response(json: &serde_json::Value) -> Acco
 /// `metadata.user_id` string with the canonical session the pipeline placed in
 /// the `X-Claude-Code-Session-Id` header, so the body and header agree.
 pub fn sync_claude_session_id(json: &mut serde_json::Value, headers: &[(String, String)]) {
+    let _ = sync_claude_session_id_checked(json, headers);
+}
+
+fn sync_claude_session_id_checked(
+    json: &mut serde_json::Value,
+    headers: &[(String, String)],
+) -> bool {
     let Some(session) = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("x-claude-code-session-id"))
-        .map(|(_, v)| v.trim().to_string())
+        .map(|(_, v)| v.trim())
         .filter(|v| !v.is_empty())
     else {
-        return;
+        return false;
     };
 
     let Some(meta) = json.get_mut("metadata").and_then(|m| m.as_object_mut()) else {
-        return;
+        return false;
     };
 
     // `user_id` is itself a JSON-encoded string, not a nested object.
@@ -505,13 +516,20 @@ pub fn sync_claude_session_id(json: &mut serde_json::Value, headers: &[(String, 
         .unwrap_or_else(|| serde_json::json!({}));
 
     if let Some(obj) = user_id.as_object_mut() {
-        obj.insert("session_id".to_string(), serde_json::Value::String(session));
+        if obj.get("session_id").and_then(|v| v.as_str()) == Some(session) {
+            return false;
+        }
+        obj.insert(
+            "session_id".to_string(),
+            serde_json::Value::String(session.to_string()),
+        );
     }
 
     meta.insert(
         "user_id".to_string(),
         serde_json::Value::String(user_id.to_string()),
     );
+    true
 }
 
 /// Aligns the billing header's `cc_version` with the pinned version used for
@@ -523,18 +541,22 @@ pub fn sync_claude_session_id(json: &mut serde_json::Value, headers: &[(String, 
 /// (which is exactly the split this guards) rewrites the block, and it rebuilds
 /// the fingerprint from the pinned version so both halves stay consistent.
 pub fn apply_claude_code_billing_version(json: &mut serde_json::Value, version: &str) {
+    let _ = apply_claude_code_billing_version_checked(json, version);
+}
+
+fn apply_claude_code_billing_version_checked(json: &mut serde_json::Value, version: &str) -> bool {
     let (existing_text, entrypoint) = {
         let Some(system) = json.get("system").and_then(|s| s.as_array()) else {
-            return;
+            return false;
         };
         let Some(first) = system.first().and_then(|b| b.as_object()) else {
-            return;
+            return false;
         };
         let Some(text) = first.get("text").and_then(|t| t.as_str()) else {
-            return;
+            return false;
         };
         if !text.starts_with("x-anthropic-billing-header:") {
-            return;
+            return false;
         }
         let entrypoint = text
             .split("cc_entrypoint=")
@@ -549,14 +571,14 @@ pub fn apply_claude_code_billing_version(json: &mut serde_json::Value, version: 
 
     // Already coherent: leave the block (and its fingerprint) untouched.
     if existing_text.contains(&format!("cc_version={version}.")) {
-        return;
+        return false;
     }
 
-    let message_text = cloaking::extract_first_user_message_text(json);
+    let message_text = cloaking::extract_first_user_message_text(json).unwrap_or("");
     let (_, prev_req, prompt_id) = super::betas::extract_claude_billing_tags(json);
     let billing_text = cloaking::generate_billing_header(
         version,
-        &message_text,
+        message_text,
         &entrypoint,
         prev_req.as_deref(),
         prompt_id.as_deref(),
@@ -570,7 +592,9 @@ pub fn apply_claude_code_billing_version(json: &mut serde_json::Value, version: 
         && let Some(text) = first.get_mut("text")
     {
         *text = serde_json::Value::String(billing_text);
+        return true;
     }
+    false
 }
 
 /// Replaces an existing header value in place when the key matches, keeping the

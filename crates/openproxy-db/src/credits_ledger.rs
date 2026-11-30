@@ -23,12 +23,11 @@ use serde::Serialize;
 /// # Errors
 /// Propagates DB failures.
 pub fn count_customer_keys(conn: &Connection) -> openproxy_types::Result<i64> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM api_keys WHERE kind = 'customer'",
-        [],
-        |row| row.get(0),
-    )
-    .map_err(crate::error::map_db_error)
+    let mut stmt = conn
+        .prepare_cached("SELECT COUNT(*) FROM api_keys WHERE kind = 'customer'")
+        .map_err(crate::error::map_db_error)?;
+    stmt.query_row([], |row| row.get(0))
+        .map_err(crate::error::map_db_error)
 }
 
 /// Effective balance in micro-USDC units.
@@ -45,17 +44,14 @@ macro_rules! active_lot_where {
 pub const ACTIVE_LOT_WHERE: &str = active_lot_where!();
 
 pub fn balance_units(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<i64> {
-    let sum: i64 = conn
-        .query_row(
-            concat!(
-                "SELECT COALESCE(SUM(remaining_units), 0) FROM credit_transactions WHERE ",
-                active_lot_where!()
-            ),
-            params![api_key_id],
-            |row| row.get(0),
-        )
+    let mut stmt = conn
+        .prepare_cached(concat!(
+            "SELECT COALESCE(SUM(remaining_units), 0) FROM credit_transactions WHERE ",
+            active_lot_where!()
+        ))
         .map_err(crate::error::map_db_error)?;
-    Ok(sum)
+    stmt.query_row(params![api_key_id], |row| row.get(0))
+        .map_err(crate::error::map_db_error)
 }
 
 /// Whether the key carries at least one ledger entry, i.e. is governed by
@@ -64,12 +60,11 @@ pub fn balance_units(conn: &Connection, api_key_id: i64) -> openproxy_types::Res
 /// # Errors
 /// Propagates DB failures.
 pub fn is_credit_based(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<bool> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM credit_transactions WHERE api_key_id = ?1)",
-            params![api_key_id],
-            |row| row.get(0),
-        )
+    let mut stmt = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM credit_transactions WHERE api_key_id = ?1)")
+        .map_err(crate::error::map_db_error)?;
+    let exists: bool = stmt
+        .query_row(params![api_key_id], |row| row.get(0))
         .optional()
         .map_err(crate::error::map_db_error)?
         .unwrap_or(false);
@@ -98,17 +93,30 @@ pub fn record_spend(
         // Fetch active lots in a single query (one evaluation of `datetime('now')`)
         // and derive the live balance from their saturated sum, eliminating any
         // TOCTOU window where a lot expires between a balance check and lot fetch.
-        let lots: Vec<(i64, i64)> = crate::db_query_all!(
-            tx,
-            concat!(
-                "SELECT id, remaining_units FROM credit_transactions WHERE ",
-                active_lot_where!(),
-                " AND remaining_units > 0                  ORDER BY (expires_at IS NULL), expires_at ASC, id ASC"
-            ),
-            params![api_key_id],
-            |row| crate::map_row_tuple!(row => ((0, i64), (1, i64))),
-            "fetch active credit lots for spend"
-        )?;
+        let lots: Vec<(i64, i64)> =
+            {
+                let mut stmt = tx
+                .prepare_cached(concat!(
+                    "SELECT id, remaining_units FROM credit_transactions WHERE ",
+                    active_lot_where!(),
+                    " AND remaining_units > 0 ORDER BY (expires_at IS NULL), expires_at ASC, id ASC"
+                ))
+                .map_err(crate::error::map_db_error_ctx("fetch active credit lots for spend"))?;
+                let rows = stmt
+                    .query_map(
+                        params![api_key_id],
+                        |row| crate::map_row_tuple!(row => ((0, i64), (1, i64))),
+                    )
+                    .map_err(crate::error::map_db_error_ctx(
+                        "fetch active credit lots for spend",
+                    ))?;
+                rows.map(|r| {
+                    r.map_err(crate::error::map_db_error_ctx(
+                        "fetch active credit lots for spend",
+                    ))
+                })
+                .collect::<openproxy_types::Result<Vec<_>>>()?
+            };
 
         let balance: i64 = lots.iter().fold(0i64, |acc, &(_, remaining)| {
             acc.saturating_add(remaining.max(0))
@@ -124,6 +132,11 @@ pub fn record_spend(
             return Ok(0);
         }
 
+        let mut update_stmt = tx
+            .prepare_cached(
+                "UPDATE credit_transactions SET remaining_units = ?1, status = ?2 WHERE id = ?3",
+            )
+            .map_err(crate::error::map_db_error)?;
         let mut need = cost_units;
         for (id, remaining) in lots {
             if need == 0 {
@@ -136,11 +149,9 @@ pub fn record_spend(
             } else {
                 "active"
             };
-            tx.execute(
-                "UPDATE credit_transactions SET remaining_units = ?1, status = ?2 WHERE id = ?3",
-                params![new_remaining, new_status, id],
-            )
-            .map_err(crate::error::map_db_error)?;
+            update_stmt
+                .execute(params![new_remaining, new_status, id])
+                .map_err(crate::error::map_db_error)?;
             need -= take;
         }
 
@@ -160,13 +171,14 @@ pub fn record_spend(
 /// # Errors
 /// Propagates DB failures.
 pub fn expire_due(conn: &Connection) -> openproxy_types::Result<usize> {
-    conn.execute(
-        "UPDATE credit_transactions SET status = 'expired' \
-         WHERE status = 'active' AND expires_at IS NOT NULL \
-           AND expires_at <= datetime('now')",
-        [],
-    )
-    .map_err(crate::error::map_db_error)
+    let mut stmt = conn
+        .prepare_cached(
+            "UPDATE credit_transactions SET status = 'expired' \
+             WHERE status = 'active' AND expires_at IS NOT NULL \
+               AND expires_at <= datetime('now')",
+        )
+        .map_err(crate::error::map_db_error)?;
+    stmt.execute([]).map_err(crate::error::map_db_error)
 }
 
 /// Last block fully scanned by the watcher.
@@ -174,14 +186,11 @@ pub fn expire_due(conn: &Connection) -> openproxy_types::Result<usize> {
 /// # Errors
 /// Propagates DB failures.
 pub fn last_scanned_block(conn: &Connection) -> openproxy_types::Result<i64> {
-    let block: i64 = conn
-        .query_row(
-            "SELECT last_scanned_block FROM credits_watcher_state WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )
+    let mut stmt = conn
+        .prepare_cached("SELECT last_scanned_block FROM credits_watcher_state WHERE id = 1")
         .map_err(crate::error::map_db_error)?;
-    Ok(block)
+    stmt.query_row([], |row| row.get(0))
+        .map_err(crate::error::map_db_error)
 }
 
 /// Persist the last scanned block.
@@ -189,11 +198,13 @@ pub fn last_scanned_block(conn: &Connection) -> openproxy_types::Result<i64> {
 /// # Errors
 /// Propagates DB failures.
 pub fn set_last_scanned_block(conn: &Connection, block: i64) -> openproxy_types::Result<()> {
-    conn.execute(
-        "UPDATE credits_watcher_state SET last_scanned_block = ?1, updated_at = datetime('now')          WHERE id = 1",
-        params![block],
-    )
-    .map_err(crate::error::map_db_error)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "UPDATE credits_watcher_state SET last_scanned_block = ?1, updated_at = datetime('now') WHERE id = 1",
+        )
+        .map_err(crate::error::map_db_error)?;
+    stmt.execute(params![block])
+        .map_err(crate::error::map_db_error)?;
     Ok(())
 }
 
@@ -270,69 +281,53 @@ pub fn prorated_credit_units(credit_units: i64, received_units: i64, quoted_unit
 /// # Errors
 /// Propagates DB failures.
 pub fn reconcile(conn: &Connection) -> openproxy_types::Result<ReconcileReport> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, amount_units, COALESCE(credit_units, base_units), tx_hash, api_key_id \
-             FROM credit_orders WHERE status IN ('paid', 'minted')",
-        )
-        .map_err(crate::error::map_db_error)?;
-    type PaidOrder = (i64, i64, i64, Option<String>, Option<i64>);
-    let orders: Vec<PaidOrder> = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        })
-        .map_err(crate::error::map_db_error)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(crate::error::map_db_error)?;
-    drop(stmt);
-
     let mut paid_orders: i64 = 0;
     let mut credited_expected: i64 = 0;
     let mut orphans: i64 = 0;
-    for (order_id, quoted_units, promised_units, tx_hash, order_key_id) in orders {
-        paid_orders += 1;
-        // The received amount of the transfer that paid this order: prefer
-        // the matcher's own linkage, fall back to the tx hash (legacy rows).
-        let received: Option<i64> = conn
-            .query_row(
-                "SELECT amount_units FROM matched_payments \
-                 WHERE order_id = ?1 OR (order_id IS NULL AND tx_hash = ?2) LIMIT 1",
-                params![order_id, tx_hash],
-                |row| row.get(0),
+    {
+        // Stream paid/minted orders joined to their matched payment and topup
+        // ledger row in a single query — no intermediate Vec and no N+1.
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT o.amount_units, COALESCE(o.credit_units, o.base_units), o.api_key_id, \
+                        (SELECT mp.amount_units FROM matched_payments mp \
+                         WHERE mp.order_id = o.id OR (mp.order_id IS NULL AND mp.tx_hash = o.tx_hash) \
+                         LIMIT 1), \
+                        ct.amount_units, ct.remaining_units, ct.api_key_id \
+                 FROM credit_orders o \
+                 LEFT JOIN credit_transactions ct \
+                   ON ct.id = (SELECT id FROM credit_transactions \
+                               WHERE order_id = o.id AND kind = 'topup' LIMIT 1) \
+                 WHERE o.status IN ('paid', 'minted')",
             )
-            .optional()
             .map_err(crate::error::map_db_error)?;
-        let expected = match received {
-            Some(recv) => prorated_credit_units(promised_units, recv, quoted_units),
-            None => promised_units,
-        };
-        credited_expected += expected;
-        let row: Option<(i64, i64, Option<i64>)> = conn
-            .query_row(
-                "SELECT amount_units, remaining_units, api_key_id \
-                 FROM credit_transactions WHERE order_id = ?1 AND kind = 'topup'",
-                params![order_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(crate::error::map_db_error)?;
-        match row {
-            Some((amount, remaining, row_key_id)) => {
-                if amount != expected
-                    || row_key_id != order_key_id
-                    || remaining < 0
-                    || remaining > amount
-                {
-                    orphans += 1;
+        let mut rows = stmt.query([]).map_err(crate::error::map_db_error)?;
+        while let Some(row) = rows.next().map_err(crate::error::map_db_error)? {
+            paid_orders += 1;
+            let quoted_units: i64 = row.get(0).map_err(crate::error::map_db_error)?;
+            let promised_units: i64 = row.get(1).map_err(crate::error::map_db_error)?;
+            let order_key_id: Option<i64> = row.get(2).map_err(crate::error::map_db_error)?;
+            let received: Option<i64> = row.get(3).map_err(crate::error::map_db_error)?;
+            let expected = match received {
+                Some(recv) => prorated_credit_units(promised_units, recv, quoted_units),
+                None => promised_units,
+            };
+            credited_expected += expected;
+            let ct_amount: Option<i64> = row.get(4).map_err(crate::error::map_db_error)?;
+            match ct_amount {
+                Some(amount) => {
+                    let remaining: i64 = row.get(5).map_err(crate::error::map_db_error)?;
+                    let row_key_id: Option<i64> = row.get(6).map_err(crate::error::map_db_error)?;
+                    if amount != expected
+                        || row_key_id != order_key_id
+                        || remaining < 0
+                        || remaining > amount
+                    {
+                        orphans += 1;
+                    }
                 }
+                None => orphans += 1,
             }
-            None => orphans += 1,
         }
     }
 

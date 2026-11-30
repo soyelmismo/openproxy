@@ -159,7 +159,11 @@ pub async fn execute_system_one(
     let mut credit = UnaryCreditLease::admit(db_pool, api_key_id).await?;
 
     let req_model = req.model.as_deref().unwrap_or("jev-latest");
-    let routing_plan = routing::resolve_routing(db_pool, req_model).await?;
+    let routing_plan =
+        match routing::snapshot::resolve_with_options_snap(db_pool, req_model, None, None) {
+            Ok(plan) => plan,
+            Err(_) => routing::resolve_routing(db_pool, req_model).await?,
+        };
     let targets = crate::unary::resolve_unary_targets_async(
         db_pool,
         routing_plan,
@@ -262,7 +266,10 @@ pub async fn execute_system_one(
                 if input_tokens.is_some() || output_tokens.is_some() {
                     args = args.with_tokens(input_tokens, output_tokens);
                 }
-                if let Err(error) = credit.settle_quoted(db_pool, &args, bound.as_ref()).await {
+                if let Err(error) = credit
+                    .settle_quoted_owned(db_pool, args, bound.as_ref())
+                    .await
+                {
                     emit("failed", Some(error.http_status()), Some(error.code()));
                     return Err(error);
                 }

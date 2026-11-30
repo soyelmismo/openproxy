@@ -69,6 +69,14 @@ impl OAuthStateStore {
         Some((verifier, redirect_uri))
     }
 
+    /// Prune expired OAuth states and shrink backing storage when occupancy drops below 25%.
+    pub fn prune_and_shrink(&self) {
+        self.evict_expired();
+        if self.entries.len().saturating_mul(4) < self.entries.capacity() {
+            self.entries.shrink_to_fit();
+        }
+    }
+
     fn evict_expired(&self) {
         self.entries
             .retain(|_, (_, _, created)| created.elapsed() <= OAUTH_STATE_TTL);

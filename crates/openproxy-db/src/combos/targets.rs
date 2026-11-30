@@ -298,7 +298,7 @@ pub fn reconnect_orphan_targets_batch(
         ));
 
         let mut stmt = conn
-            .prepare_cached(&query)
+            .prepare(&query)
             .map_err(crate::error::map_db_error_ctx(
                 "prepare batch reconnect orphan targets",
             ))?;
@@ -522,9 +522,7 @@ fn apply_target_priority_chunks(
         }
         params.push(rusqlite::types::Value::Integer(combo_id.0));
 
-        let mut stmt = tx
-            .prepare_cached(&query)
-            .map_err(crate::error::map_db_error)?;
+        let mut stmt = tx.prepare(&query).map_err(crate::error::map_db_error)?;
         stmt.execute(rusqlite::params_from_iter(params))
             .map_err(crate::error::map_db_error)?;
     }

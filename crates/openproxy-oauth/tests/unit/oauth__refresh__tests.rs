@@ -3,9 +3,9 @@ use super::*;
 #[test]
 fn mutex_for_account_serializes_same_account_id_regardless_of_provider_alias() {
     let coordinator = TokenRefreshCoordinator::new();
-    let m1 = coordinator.mutex_for_account(AccountId(42)).unwrap();
-    let m2 = coordinator.mutex_for_account(AccountId(42)).unwrap();
-    let m_other = coordinator.mutex_for_account(AccountId(43)).unwrap();
+    let m1 = coordinator.mutex_for_account(AccountId(42));
+    let m2 = coordinator.mutex_for_account(AccountId(42));
+    let m_other = coordinator.mutex_for_account(AccountId(43));
 
     assert!(
         Arc::ptr_eq(&m1, &m2),
@@ -50,9 +50,14 @@ async fn persist_discovered_cli_token_encrypts_in_sqlite_and_maps_token_response
         expires_at: Some("2099-01-01T00:00:00Z".to_string()),
     };
 
-    persist_discovered_cli_token(DbRef::Shared(&shared), account_id, &master_key, &discovered)
-        .await
-        .expect("persist discovered token");
+    persist_discovered_cli_token(
+        DbRef::Shared(&shared),
+        account_id,
+        &std::sync::Arc::new(master_key.clone()),
+        &discovered,
+    )
+    .await
+    .expect("persist discovered token");
 
     {
         let guard = shared.lock();

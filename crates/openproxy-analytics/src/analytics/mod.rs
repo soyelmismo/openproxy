@@ -12,18 +12,13 @@ mod tests;
 
 use crate::error::{CoreError, Result};
 use crate::usage::UsageFilter;
-use crate::usage::analytics::filter::{BuiltWhere, to_params};
+use crate::usage::analytics::filter::BuiltWhere;
 use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
 use tdigest::TDigest;
 
 /// Centroids per t-digest. Spec §7 prescribes 200.
 const TDIGEST_CENTROIDS: usize = 200;
-
-/// Samples buffered before merging into the running t-digest. Raw `f64` values
-/// go into one `merge_unsorted` per batch, amortizing the O(max_size) merge over
-/// the whole batch instead of paying it per row.
-const MERGE_BATCH: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LatencyPercentiles {
@@ -59,9 +54,11 @@ pub struct RaceStats {
     pub wins_by_target: Vec<(i64, u64)>,
 }
 
+/// Thin wrapper over [`TDigest`]'s built-in reusable buffer (`push` / `flush`),
+/// which sorts in-place via `sort_unstable_by(f64::total_cmp)` and reuses the
+/// same backing `Vec<f64>` across batches without re-allocating.
 struct StreamingDigest {
     digest: TDigest,
-    buffer: Vec<f64>,
     count: u64,
 }
 
@@ -69,7 +66,6 @@ impl StreamingDigest {
     fn new() -> Self {
         Self {
             digest: TDigest::new_with_size(TDIGEST_CENTROIDS),
-            buffer: Vec::with_capacity(MERGE_BATCH),
             count: 0,
         }
     }
@@ -79,26 +75,14 @@ impl StreamingDigest {
             return;
         }
         self.count += 1;
-        self.buffer.push(value);
-        if self.buffer.len() >= MERGE_BATCH {
-            self.flush();
-        }
-    }
-
-    fn flush(&mut self) {
-        if self.buffer.is_empty() {
-            return;
-        }
-        let batch = std::mem::take(&mut self.buffer);
-        self.digest = self.digest.merge_unsorted(batch);
-        self.buffer.reserve(MERGE_BATCH);
+        self.digest.push(value);
     }
 
     fn quantile(&mut self, q: f64) -> Option<f64> {
         if self.count == 0 {
             return None;
         }
-        self.flush();
+        self.digest.flush();
         self.digest.estimate_quantile(q)
     }
 }
@@ -124,9 +108,8 @@ pub fn latency_percentiles(conn: &Connection, f: &UsageFilter) -> Result<Latency
     let mut tps = StreamingDigest::new();
     let mut rows_seen: u64 = 0;
 
-    let params_slice = to_params(&w.params);
     let mut rows = stmt
-        .query(params_from_iter(params_slice.iter().copied()))
+        .query(params_from_iter(&w.params))
         .map_err(openproxy_db::error::map_db_error)?;
 
     while let Some(row) = rows.next().map_err(openproxy_db::error::map_db_error)? {
@@ -178,30 +161,52 @@ fn map_row_err(e: rusqlite::Error, column: &'static str) -> CoreError {
 }
 
 fn build_race_where_clause(where_sql: &str) -> String {
-    let mut clauses: Vec<String> = Vec::new();
-    if !where_sql.is_empty() {
-        let bare = where_sql.trim_start_matches("WHERE ");
-        // Qualify bare columns for the race join. Already-qualified tokens
-        // (usage.created_at from the builder, m.provider_id from the public
-        // sandbox subqueries) are masked out so the replace stays idempotent.
-        let qualified = bare
-            .replace("usage.created_at", "\u{1}A\u{1}")
-            .replace("m.provider_id", "\u{1}B\u{1}")
-            .replace("created_at", "usage.created_at")
-            .replace("model_row_id", "usage.model_row_id")
-            .replace("provider_id", "usage.provider_id")
-            .replace("upstream_model_id", "usage.upstream_model_id")
-            .replace("account_id", "usage.account_id")
-            .replace("combo_id", "usage.combo_id")
-            .replace("api_key_id", "usage.api_key_id")
-            .replace("race_total", "usage.race_total")
-            .replace("race_lost", "usage.race_lost")
-            .replace("\u{1}A\u{1}", "usage.created_at")
-            .replace("\u{1}B\u{1}", "m.provider_id");
-        clauses.push(format!("({qualified})"));
+    if where_sql.is_empty() {
+        return "WHERE usage.race_total > 1".to_owned();
     }
-    clauses.push("usage.race_total > 1".to_string());
-    format!("WHERE {}", clauses.join(" AND "))
+
+    let bare = where_sql.strip_prefix("WHERE ").unwrap_or(where_sql);
+    let mut out = String::with_capacity(bare.len() + 64);
+    out.push_str("WHERE (");
+
+    let bytes = bare.as_bytes();
+    let mut i = 0;
+    let mut last_copied = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
+            if !preceded_by_dot {
+                let ident = &bare[start..i];
+                if matches!(
+                    ident,
+                    "created_at"
+                        | "model_row_id"
+                        | "provider_id"
+                        | "upstream_model_id"
+                        | "account_id"
+                        | "combo_id"
+                        | "api_key_id"
+                        | "race_total"
+                        | "race_lost"
+                ) {
+                    out.push_str(&bare[last_copied..start]);
+                    out.push_str("usage.");
+                    last_copied = start;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&bare[last_copied..]);
+    out.push_str(") AND usage.race_total > 1");
+    out
 }
 
 pub fn race_stats(conn: &Connection, f: &UsageFilter) -> Result<RaceStats> {
@@ -219,11 +224,10 @@ pub fn race_stats(conn: &Connection, f: &UsageFilter) -> Result<RaceStats> {
          {where_clause}"
     );
 
-    let params_slice = to_params(&w.params);
     let (total_races, winners, losers, avg_winner_position): (u64, u64, u64, Option<f64>) = conn
         .prepare(&summary_sql)
         .map_err(openproxy_db::error::map_db_error)?
-        .query_row(params_from_iter(params_slice.iter().copied()), |row| {
+        .query_row(params_from_iter(&w.params), |row| {
             let total: i64 = row.get(0)?;
             let winners: i64 = row.get(1)?;
             let losers: i64 = row.get(2)?;
@@ -249,7 +253,7 @@ pub fn race_stats(conn: &Connection, f: &UsageFilter) -> Result<RaceStats> {
         .prepare(&targets_sql)
         .map_err(openproxy_db::error::map_db_error)?;
     let target_rows = targets_stmt
-        .query_map(params_from_iter(params_slice.iter().copied()), |row| {
+        .query_map(params_from_iter(&w.params), |row| {
             let target_id: i64 = row.get(0)?;
             let wins: i64 = row.get(1)?;
             Ok((target_id, wins.max(0) as u64))

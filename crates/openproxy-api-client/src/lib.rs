@@ -57,6 +57,7 @@ use openproxy_types::{
     ids::{AccountId, ComboId, ModelRowId, ProviderId},
 };
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 #[derive(serde::Deserialize)]
 struct IdEnvelope<T> {
@@ -68,10 +69,28 @@ struct TouchedEnvelope {
     touched: usize,
 }
 
+#[derive(serde::Serialize)]
+struct ActiveBody {
+    active: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ValidateBackupReq<'a> {
+    passphrase: Option<&'a str>,
+    bundle: &'a openproxy_types::backup::BackupBundle,
+}
+
+#[derive(serde::Serialize)]
+struct RestoreBackupReq<'a> {
+    passphrase: Option<&'a str>,
+    mode: Option<&'a str>,
+    bundle: &'a openproxy_types::backup::BackupBundle,
+}
+
 #[derive(Clone)]
 pub struct Client {
-    base_url: String,
-    http: std::sync::Arc<openproxy_adapters::upstream::UpstreamClient>,
+    base_url: Arc<str>,
+    http: Arc<openproxy_adapters::upstream::UpstreamClient>,
 }
 
 impl Client {
@@ -88,15 +107,18 @@ impl Client {
     /// Para timeouts, TLS, proxies o un pool de conexiones a nivel de aplicación.
     pub fn with_client(
         base_url: impl Into<String>,
-        http: std::sync::Arc<openproxy_adapters::upstream::UpstreamClient>,
+        http: Arc<openproxy_adapters::upstream::UpstreamClient>,
     ) -> Self {
         let base = base_url.into();
-        let base_url = base.trim_end_matches('/').to_string();
+        let base_url: Arc<str> = Arc::from(base.trim_end_matches('/'));
         Self { base_url, http }
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base_url, path)
+        let mut out = String::with_capacity(self.base_url.len() + path.len());
+        out.push_str(&self.base_url);
+        out.push_str(path);
+        out
     }
 
     async fn req(
@@ -203,11 +225,15 @@ impl Client {
         &self,
         provider: Option<&ProviderId>,
     ) -> Result<Vec<accounts::Account>, ClientError> {
-        let mut url = self.url("/admin/accounts");
+        const PATH: &str = "/admin/accounts";
+        let extra = provider.map_or(0, |p| 13 + p.as_str().len());
+        let mut url = String::with_capacity(self.base_url.len() + PATH.len() + extra);
+        url.push_str(&self.base_url);
+        url.push_str(PATH);
         if let Some(p) = provider {
-            let qs = build_query(&[("provider_id", Some(p.as_str()))]);
             url.push('?');
-            url.push_str(&qs);
+            let mut first = true;
+            push_query_str(&mut url, &mut first, "provider_id", p.as_str());
         }
         let resp = self
             .req(openproxy_adapters::upstream::UpstreamRequest::get(url))
@@ -247,9 +273,7 @@ impl Client {
     /// `POST /admin/accounts/:id/active`. Sets whether this account is active for request routing.
     pub async fn set_account_active(&self, id: AccountId, active: bool) -> Result<(), ClientError> {
         let path = format!("/admin/accounts/{}/active", id.0);
-        let resp = self
-            .post_json(&path, &serde_json::json!({ "active": active }))
-            .await?;
+        let resp = self.post_json(&path, &ActiveBody { active }).await?;
         parse_unit(resp).await
     }
 
@@ -292,7 +316,13 @@ impl Client {
     /// (inserts + updates) que reporta el server.
     pub async fn refresh_models(&self, model_row_id: ModelRowId) -> Result<usize, ClientError> {
         let path = format!("/admin/models/{}/refresh", model_row_id.0);
-        let env: TouchedEnvelope = self.post_json_resp(&path, serde_json::json!({})).await?;
+        let resp = self
+            .req(openproxy_adapters::upstream::UpstreamRequest::post_json(
+                self.url(&path),
+                bytes::Bytes::from_static(b"{}"),
+            ))
+            .await?;
+        let env: TouchedEnvelope = parse_json(resp).await?;
         Ok(env.touched)
     }
 
@@ -303,7 +333,12 @@ impl Client {
         endpoint: &str,
         filter: &UsageFilter,
     ) -> Result<T, ClientError> {
-        let url = format!("{}?{}", self.url(endpoint), usage_filter_query(filter));
+        let mut url = String::with_capacity(self.base_url.len() + endpoint.len() + 128);
+        url.push_str(&self.base_url);
+        url.push_str(endpoint);
+        url.push('?');
+        let mut first = true;
+        push_usage_filter_query(&mut url, filter, &mut first);
         let resp = self
             .req(openproxy_adapters::upstream::UpstreamRequest::get(url))
             .await?;
@@ -316,13 +351,15 @@ impl Client {
         f: &UsageFilter,
         limit: u32,
     ) -> Result<Vec<ErrorRow>, ClientError> {
-        let mut qs = usage_filter_query(f);
-        if !qs.is_empty() {
-            let _ = write!(&mut qs, "&limit={limit}");
-        } else {
-            let _ = write!(&mut qs, "limit={limit}");
-        }
-        let url = format!("{}?{}", self.url("/admin/usage/errors"), qs);
+        const PATH: &str = "/admin/usage/errors";
+        let mut url = String::with_capacity(self.base_url.len() + PATH.len() + 128);
+        url.push_str(&self.base_url);
+        url.push_str(PATH);
+        url.push('?');
+        let mut first = true;
+        push_usage_filter_query(&mut url, f, &mut first);
+        push_query_sep(&mut url, &mut first);
+        let _ = write!(&mut url, "limit={limit}");
         let resp = self
             .req(openproxy_adapters::upstream::UpstreamRequest::get(url))
             .await?;
@@ -457,11 +494,8 @@ impl Client {
         bundle: &openproxy_types::backup::BackupBundle,
         passphrase: Option<&str>,
     ) -> Result<openproxy_types::backup::BackupValidationSummary, ClientError> {
-        let body = serde_json::json!({
-            "passphrase": passphrase,
-            "bundle": bundle,
-        });
-        self.post_json_resp("/admin/api/backup/validate", body)
+        let body = ValidateBackupReq { passphrase, bundle };
+        self.post_json_resp("/admin/api/backup/validate", &body)
             .await
     }
 
@@ -475,12 +509,13 @@ impl Client {
         passphrase: Option<&str>,
         mode: Option<&str>,
     ) -> Result<openproxy_types::backup::RestoreReport, ClientError> {
-        let body = serde_json::json!({
-            "passphrase": passphrase,
-            "mode": mode,
-            "bundle": bundle,
-        });
-        self.post_json_resp("/admin/api/backup/restore", body).await
+        let body = RestoreBackupReq {
+            passphrase,
+            mode,
+            bundle,
+        };
+        self.post_json_resp("/admin/api/backup/restore", &body)
+            .await
     }
 }
 
@@ -497,7 +532,7 @@ pub enum ClientError {
     /// El `CoreError` se reconstruye a partir del `code`; el `Display`
     /// preserva el mensaje del server.
     #[error("api: {0}")]
-    Api(#[from] CoreError),
+    Api(#[source] Box<CoreError>),
 
     /// El server devolvió un status >= 400 con un body que o bien no
     /// era JSON, o bien no seguía el sobre `{"error": ...}`. Conservamos
@@ -508,6 +543,12 @@ pub enum ClientError {
     /// El body de una respuesta 2xx no deserializó al tipo pedido.
     #[error("deserialize: {0}")]
     Deserialize(#[from] serde_json::Error),
+}
+
+impl From<CoreError> for ClientError {
+    fn from(err: CoreError) -> Self {
+        Self::Api(Box::new(err))
+    }
 }
 
 // Internals
@@ -570,7 +611,7 @@ fn map_error_body(status: u16, bytes: &[u8]) -> ClientError {
         if let Some(core_err) =
             CoreError::from_code_and_message(&env.error.code, &env.error.message)
         {
-            return ClientError::Api(core_err);
+            return ClientError::Api(Box::new(core_err));
         }
         return ClientError::Status(status, format!("{}: {}", env.error.code, env.error.message));
     }
@@ -581,52 +622,71 @@ fn map_error_body(status: u16, bytes: &[u8]) -> ClientError {
     ClientError::Status(status, snippet.into_owned())
 }
 
-/// Construye un query string a partir de pares `(clave, valor)`. Las claves
-/// con valor `None` se omiten. `serde_urlencoded` no se usa para no añadir
-/// un crate al workspace.
-fn build_query(pairs: &[(&str, Option<&str>)]) -> String {
-    let mut out = String::new();
-    let mut first = true;
-    for (k, v) in pairs {
-        if let Some(val) = v {
-            if !first {
-                out.push('&');
-            }
-            first = false;
-            out.push_str(k);
-            out.push('=');
-            out.push_str(&urlencoded(val));
-        }
+fn push_query_sep(out: &mut String, first: &mut bool) {
+    if *first {
+        *first = false;
+    } else {
+        out.push('&');
     }
-    out
 }
 
-/// Serializa un [`UsageFilter`] al query string esperado por
-/// `GET /admin/usage/*`. Coincide 1:1 con los campos de
+fn push_query_str(out: &mut String, first: &mut bool, key: &str, val: &str) {
+    push_query_sep(out, first);
+    out.push_str(key);
+    out.push('=');
+    push_urlencoded(out, val);
+}
+
+fn push_query_i64(out: &mut String, first: &mut bool, key: &str, val: i64) {
+    push_query_sep(out, first);
+    let _ = write!(out, "{key}={val}");
+}
+
+fn push_query_csv(out: &mut String, first: &mut bool, key: &str, vals: &[String]) {
+    if vals.is_empty() {
+        return;
+    }
+    push_query_sep(out, first);
+    out.push_str(key);
+    out.push('=');
+    for (i, v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push_str("%2C");
+        }
+        push_urlencoded(out, v);
+    }
+}
+
+/// Serializa un [`UsageFilter`] directamente sobre `out` en el formato de query
+/// string esperado por `GET /admin/usage/*`. Coincide 1:1 con los campos de
 /// `handlers::admin::UsageQuery` en el server.
-fn usage_filter_query(f: &UsageFilter) -> String {
-    let account_id_str = f.account_id.map(|a| a.0.to_string());
-    let combo_id_str = f.combo_id.map(|c| c.0.to_string());
-    let api_key_id_str = f.api_key_id.map(|k| k.0.to_string());
-    let key_kind_str = f.key_kind.map(|k| k.as_str());
-    let exclude_models_str = (!f.exclude_models.is_empty()).then(|| f.exclude_models.join(","));
-    let exclude_providers_str =
-        (!f.exclude_providers.is_empty()).then(|| f.exclude_providers.join(","));
-
-    let pairs: [(&str, Option<&str>); 10] = [
-        ("from", f.from.as_deref()),
-        ("to", f.to.as_deref()),
-        ("provider_id", f.provider_id.as_ref().map(|p| p.0.as_str())),
-        ("model_id", f.model_id.as_deref()),
-        ("account_id", account_id_str.as_deref()),
-        ("combo_id", combo_id_str.as_deref()),
-        ("api_key_id", api_key_id_str.as_deref()),
-        ("api_key_kind", key_kind_str),
-        ("exclude_models", exclude_models_str.as_deref()),
-        ("exclude_providers", exclude_providers_str.as_deref()),
-    ];
-
-    build_query(&pairs)
+fn push_usage_filter_query(out: &mut String, f: &UsageFilter, first: &mut bool) {
+    if let Some(from) = &f.from {
+        push_query_str(out, first, "from", from);
+    }
+    if let Some(to) = &f.to {
+        push_query_str(out, first, "to", to);
+    }
+    if let Some(pid) = &f.provider_id {
+        push_query_str(out, first, "provider_id", &pid.0);
+    }
+    if let Some(mid) = &f.model_id {
+        push_query_str(out, first, "model_id", mid);
+    }
+    if let Some(aid) = f.account_id {
+        push_query_i64(out, first, "account_id", aid.0);
+    }
+    if let Some(cid) = f.combo_id {
+        push_query_i64(out, first, "combo_id", cid.0);
+    }
+    if let Some(kid) = f.api_key_id {
+        push_query_i64(out, first, "api_key_id", kid.0);
+    }
+    if let Some(kind) = f.key_kind {
+        push_query_str(out, first, "api_key_kind", kind.as_str());
+    }
+    push_query_csv(out, first, "exclude_models", &f.exclude_models);
+    push_query_csv(out, first, "exclude_providers", &f.exclude_providers);
 }
 
 fn encode_path_segment(s: &str) -> String {
@@ -644,31 +704,30 @@ fn encode_path_segment(s: &str) -> String {
     out
 }
 
-/// Percent-encoding mínimo para un único valor de query string.
+/// Percent-encoding mínimo para un único valor de query string, escribiendo
+/// directamente en `out` sin alocar un `String` intermedio.
 ///
 /// Cubre lo que aparece en identificadores, fechas ISO-8601 y nombres de
 /// modelos. Fuera de RFC 3986: preferimos un 400 limpio del server antes
 /// que añadir un crate.
-fn urlencoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.as_bytes() {
+fn push_urlencoded(out: &mut String, s: &str) {
+    for &b in s.as_bytes() {
         match b {
             // unreserved (RFC 3986 §2.3)
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*b as char)
+                out.push(b as char);
             }
             // gen-delims que no se rompen en la práctica
-            b':' | b'/' => out.push(*b as char),
+            b':' | b'/' => out.push(b as char),
             _ => {
                 out.push('%');
-                let hi = (*b >> 4) & 0x0f;
-                let lo = *b & 0x0f;
+                let hi = (b >> 4) & 0x0f;
+                let lo = b & 0x0f;
                 out.push(hex_digit(hi));
                 out.push(hex_digit(lo));
             }
         }
     }
-    out
 }
 
 fn hex_digit(n: u8) -> char {

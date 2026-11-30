@@ -1,7 +1,7 @@
 use crate::ids::ComboTargetId;
 use crate::time::now_ms;
+use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
@@ -39,14 +39,14 @@ impl SelectionRegistry {
 
     fn update_entry(&self, target_id: ComboTargetId, update: impl FnOnce(&SelectionRegistryEntry)) {
         {
-            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let g = self.inner.read();
             if let Some(e) = g.get(&target_id.0) {
                 update(e);
                 return;
             }
         }
 
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.write();
         let e = g.entry(target_id.0).or_default();
         update(e);
     }
@@ -91,7 +91,7 @@ impl SelectionRegistry {
     /// last 60s, and latency above 10s. A target with no traffic in the window
     /// scores 1.0.
     pub fn reputation_score(&self, target_id: ComboTargetId, window_secs: u64) -> f64 {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.read();
         let Some(e) = g.get(&target_id.0) else {
             return 1.0;
         };
@@ -152,7 +152,7 @@ impl SelectionRegistry {
     }
 
     pub fn target_metrics(&self, target_id: ComboTargetId) -> TargetReputationMetrics {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.read();
         if let Some(e) = g.get(&target_id.0) {
             TargetReputationMetrics {
                 success_count: e.success_count.load(Ordering::Relaxed),
@@ -172,16 +172,20 @@ impl SelectionRegistry {
         let now = now_ms();
         self.update_entry(target_id, |e| {
             e.last_activity_ms.store(now, Ordering::Relaxed);
-            let _ = e
-                .request_count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_add(1))
-                });
+            if e.request_count.load(Ordering::Relaxed) < u64::MAX - 1_000_000 {
+                e.request_count.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let _ = e
+                    .request_count
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                        Some(c.saturating_add(1))
+                    });
+            }
         });
     }
 
     pub fn last_success_within(&self, target_id: ComboTargetId, window_secs: u64) -> u64 {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.read();
         if let Some(e) = g.get(&target_id.0) {
             let success_ms = e.last_success_ms.load(Ordering::Relaxed);
             if success_ms > 0 {
@@ -196,7 +200,7 @@ impl SelectionRegistry {
     }
 
     pub fn last_activity_within(&self, target_id: ComboTargetId, window_secs: u64) -> u64 {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.read();
         if let Some(e) = g.get(&target_id.0) {
             let activity_ms = e.last_activity_ms.load(Ordering::Relaxed);
             if activity_ms > 0 {
@@ -237,13 +241,13 @@ impl SelectionRegistry {
     }
 
     pub fn request_count_within(&self, target_id: ComboTargetId, window_secs: u64) -> u64 {
-        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.read();
         g.get(&target_id.0)
             .map_or(0, |e| Self::get_entry_request_count(e, window_secs))
     }
 
     pub fn prune_stale(&self, max_age: std::time::Duration) -> usize {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.write();
         let now = now_ms();
         let cutoff = now.saturating_sub(max_age.as_millis() as u64);
         let before = g.len();
@@ -254,18 +258,19 @@ impl SelectionRegistry {
                 .max(e.last_activity_ms.load(Ordering::Relaxed));
             last_active > 0 && last_active >= cutoff
         });
-        before - g.len()
+        let removed = before - g.len();
+        if g.capacity() > g.len().saturating_mul(4) && g.capacity() > 32 {
+            g.shrink_to_fit();
+        }
+        removed
     }
 
     pub fn len(&self) -> usize {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.inner.read().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        self.inner.read().is_empty()
     }
 }
 

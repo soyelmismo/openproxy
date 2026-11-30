@@ -24,6 +24,7 @@ base64 = { workspace = true }
 uuid = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
+zeroize = { workspace = true }
 http = { workspace = true }
 governor = { workspace = true }
 parking_lot = { workspace = true }

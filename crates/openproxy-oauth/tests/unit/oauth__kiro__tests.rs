@@ -211,7 +211,7 @@ fn pending_kiro_clients_respects_max_capacity_bound() {
     let _guard = PENDING_CLIENTS_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    PENDING_KIRO_CLIENTS.clear();
+    PENDING_KIRO_CLIENTS.lock().clear();
 
     let total = MAX_PENDING_KIRO_CLIENTS + 16;
     for i in 0..total {
@@ -222,17 +222,17 @@ fn pending_kiro_clients_respects_max_capacity_bound() {
         );
     }
 
+    let current_len = PENDING_KIRO_CLIENTS.lock().len();
     assert!(
-        PENDING_KIRO_CLIENTS.len() <= MAX_PENDING_KIRO_CLIENTS,
-        "map size {} exceeded MAX_PENDING_KIRO_CLIENTS ({MAX_PENDING_KIRO_CLIENTS})",
-        PENDING_KIRO_CLIENTS.len()
+        current_len <= MAX_PENDING_KIRO_CLIENTS,
+        "map size {current_len} exceeded MAX_PENDING_KIRO_CLIENTS ({MAX_PENDING_KIRO_CLIENTS})"
     );
     let newest = format!("cap-dev-{}", total - 1);
     assert_eq!(
         peek_client_for_device(&newest),
         Some((format!("cid-{}", total - 1), format!("csec-{}", total - 1)))
     );
-    PENDING_KIRO_CLIENTS.clear();
+    PENDING_KIRO_CLIENTS.lock().clear();
 }
 
 #[test]

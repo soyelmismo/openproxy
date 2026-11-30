@@ -10,7 +10,7 @@ use super::family::{ModelFamily, family_for_model};
 
 /// A tiktoken-style BPE vocab (bytes -> rank) with its pre-tokenizer pattern.
 struct TiktokenCustom {
-    ranks: HashMap<Vec<u8>, u32>,
+    ranks: HashMap<Box<[u8]>, u32>,
     split: fancy_regex::Regex,
 }
 
@@ -304,11 +304,11 @@ fn load_claude_ranks(path: &Path) -> Option<TiktokenCustom> {
     if items.len() < 3 {
         return None;
     }
-    let literal = items[0].as_bytes().to_vec();
+    let literal: Box<[u8]> = Box::from(items[0].as_bytes());
     let reserved: usize = items[1].parse().ok()?;
-    let mut ranks: HashMap<Vec<u8>, u32> = HashMap::with_capacity(items.len() * 2);
+    let mut ranks: HashMap<Box<[u8]>, u32> = HashMap::with_capacity(items.len());
     for (i, item) in items[2..].iter().enumerate() {
-        let bytes = B64.decode(item).ok()?;
+        let bytes = B64.decode(item).ok()?.into_boxed_slice();
         let rank = if i < reserved { i as u32 } else { i as u32 + 1 };
         ranks.insert(bytes, rank);
     }
@@ -325,7 +325,7 @@ const KIMI_PAT_STR: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{
 
 fn load_kimi_ranks_bytes(raw: &[u8]) -> Option<TiktokenCustom> {
     let raw = std::str::from_utf8(raw).ok()?;
-    let mut ranks: HashMap<Vec<u8>, u32> = HashMap::with_capacity(raw.len() / 12);
+    let mut ranks: HashMap<Box<[u8]>, u32> = HashMap::with_capacity(raw.len() / 12);
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -334,7 +334,7 @@ fn load_kimi_ranks_bytes(raw: &[u8]) -> Option<TiktokenCustom> {
         let mut it = line.split(' ');
         let tok = it.next()?;
         let rank: u32 = it.next()?.parse().ok()?;
-        ranks.insert(B64.decode(tok).ok()?, rank);
+        ranks.insert(B64.decode(tok).ok()?.into_boxed_slice(), rank);
     }
     let split = fancy_regex::Regex::new(KIMI_PAT_STR).ok()?;
     Some(TiktokenCustom { ranks, split })
@@ -432,14 +432,9 @@ pub fn has_family_tokenizer(model: &str) -> bool {
     }
 }
 
-/// Count tokens of `text` with the tokenizer of `model`'s family.
-/// `model` is the best-known model id (upstream id preferred over the client
-/// name); `None` or unknown families use cl100k_base.
-pub fn count_tokens_for_model(model: Option<&str>, text: &str) -> u32 {
-    let Some(model) = model else {
-        return count_tokens_cl100k(text);
-    };
-    match family_for_model(model) {
+/// Count tokens of `text` using a pre-resolved [`ModelFamily`].
+pub(super) fn count_tokens_for_family(family: ModelFamily, text: &str) -> u32 {
+    match family {
         ModelFamily::Claude => match claude_custom() {
             Some(t) => count_custom(&t, text, true),
             None => count_tokens_cl100k(text),
@@ -471,6 +466,14 @@ pub fn count_tokens_for_model(model: Option<&str>, text: &str) -> u32 {
     }
 }
 
+/// Count tokens of `text` with the tokenizer of `model`'s family.
+/// `model` is the best-known model id (upstream id preferred over the client
+/// name); `None` or unknown families use cl100k_base.
+pub fn count_tokens_for_model(model: Option<&str>, text: &str) -> u32 {
+    let family = model.map_or(ModelFamily::Fallback, family_for_model);
+    count_tokens_for_family(family, text)
+}
+
 fn count_hf(t: &tokenizers::Tokenizer, text: &str) -> u32 {
     t.encode(text, false).map_or_else(
         |_| count_tokens_cl100k(text),
@@ -478,18 +481,22 @@ fn count_hf(t: &tokenizers::Tokenizer, text: &str) -> u32 {
     )
 }
 
-/// tiktoken-style count: NFKC-normalize (Anthropic wrapper behavior),
-/// pre-split with the vocab's pattern, then BPE-merge each piece.
+/// tiktoken-style count: NFKC-normalize (Anthropic wrapper behavior, skipped
+/// for pure ASCII), pre-split with the vocab's pattern directly via iterator,
+/// then BPE-merge each piece.
 fn count_custom(t: &TiktokenCustom, text: &str, nfkc: bool) -> u32 {
-    let normalized: std::borrow::Cow<str> = if nfkc {
+    let normalized: std::borrow::Cow<'_, str> = if nfkc && !text.is_ascii() {
         use unicode_normalization::UnicodeNormalization;
         text.nfkc().collect::<String>().into()
     } else {
         std::borrow::Cow::Borrowed(text)
     };
     let mut total: u32 = 0;
-    for piece in split_pieces(&normalized, &t.split) {
-        let bytes = piece.as_bytes();
+    for m in t.split.find_iter(&normalized) {
+        let Ok(m) = m else {
+            break;
+        };
+        let bytes = m.as_str().as_bytes();
         if bytes.is_empty() {
             continue;
         }
@@ -502,20 +509,9 @@ fn count_custom(t: &TiktokenCustom, text: &str, nfkc: bool) -> u32 {
     total
 }
 
-fn split_pieces<'a>(text: &'a str, re: &fancy_regex::Regex) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    for m in re.find_iter(text) {
-        match m {
-            Ok(m) => out.push(&text[m.start()..m.end()]),
-            Err(_) => break,
-        }
-    }
-    out
-}
-
 #[derive(PartialEq, Eq)]
 struct Merge {
-    start: usize,
+    start: u32,
     rank: u32,
 }
 
@@ -536,86 +532,118 @@ impl PartialOrd for Merge {
 }
 
 struct BpeState {
-    prev: usize,
-    end: usize,
-    next_end: usize,
+    prev: u32,
+    end: u32,
+    next_end: u32,
     next_rank: u32,
-    cur_rank: u32,
+}
+
+const MAX_BPE_SCRATCH_CAP: usize = 4096;
+
+thread_local! {
+    static BPE_SCRATCH: std::cell::RefCell<(Vec<BpeState>, std::collections::BinaryHeap<Merge>)> =
+        const { std::cell::RefCell::new((Vec::new(), std::collections::BinaryHeap::new())) };
 }
 
 /// Faithful port of tiktoken's `_byte_pair_merge_large`; returns the number of
-/// tokens the piece merges into.
-fn bpe_token_count(piece: &[u8], ranks: &HashMap<Vec<u8>, u32>) -> u32 {
+/// tokens the piece merges into. Uses compact `u32` indices and bounded
+/// thread-local scratch buffers to minimize per-piece heap allocations.
+fn bpe_token_count(piece: &[u8], ranks: &HashMap<Box<[u8]>, u32>) -> u32 {
     const MAX: u32 = u32::MAX;
-    let mut state: Vec<BpeState> = Vec::with_capacity(piece.len());
-    state.push(BpeState {
-        prev: usize::MAX,
-        end: 1,
-        next_end: 2,
-        next_rank: MAX,
-        cur_rank: MAX,
-    });
-    let mut heap = std::collections::BinaryHeap::with_capacity(piece.len());
-    for i in 0..piece.len() - 1 {
-        if let Some(&rank) = ranks.get(&piece[i..i + 2]) {
-            heap.push(Merge { start: i, rank });
-            state[i].next_rank = rank;
-        }
-        state.push(BpeState {
-            prev: i,
-            end: i + 2,
-            next_end: i + 3,
-            next_rank: MAX,
-            cur_rank: MAX,
-        });
+    if piece.len() < 2 {
+        return u32::try_from(piece.len()).unwrap_or(u32::MAX);
     }
-
-    let potential_merge = |state: &mut Vec<BpeState>,
-                           heap: &mut std::collections::BinaryHeap<Merge>,
-                           start: usize,
-                           next_end_item: usize| {
-        state[start].next_end = next_end_item;
-        state[start].next_rank = MAX; // always invalidate the old merge
-        if next_end_item <= piece.len()
-            && let Some(&rank) = ranks.get(&piece[start..next_end_item])
-        {
-            heap.push(Merge { start, rank });
-            state[start].next_rank = rank;
-        }
+    let Ok(piece_len) = u32::try_from(piece.len()) else {
+        return u32::MAX;
     };
-
-    while let Some(left) = heap.pop() {
-        if left.rank == MAX {
-            break;
-        }
-        if left.rank != state[left.start].next_rank {
-            continue; // this merge was invalidated; ignore it
-        }
-
-        let left_start = left.start;
-        let right_start = state[left_start].end;
-        let right_end = state[left_start].next_end;
-        let right_next_end = state[right_start].next_end;
-
-        // Merge left and right into a single token
-        state[left_start].cur_rank = state[left_start].next_rank;
-        state[left_start].end = right_end;
-        potential_merge(&mut state, &mut heap, left_start, right_next_end);
-        if right_end < state.len() {
-            state[right_end].prev = left_start;
-        }
-        if left_start > 0 {
-            let prev_start = state[left_start].prev;
-            potential_merge(&mut state, &mut heap, prev_start, right_end);
-        }
-        state[right_start].next_rank = MAX;
+    if piece_len > u32::MAX - 2 {
+        return u32::MAX;
     }
 
-    let mut count: u32 = 0;
-    let mut i = 0;
-    while i < state.len() {
-        count += 1;
-        i = state[i].end;
-    }
-    count
+    BPE_SCRATCH.with_borrow_mut(|(state, heap)| {
+        state.clear();
+        heap.clear();
+        state.reserve(piece.len());
+        heap.reserve(piece.len());
+
+        state.push(BpeState {
+            prev: u32::MAX,
+            end: 1,
+            next_end: 2,
+            next_rank: MAX,
+        });
+        for i in 0..piece_len - 1 {
+            let i_usize = i as usize;
+            if let Some(&rank) = ranks.get(&piece[i_usize..i_usize + 2]) {
+                heap.push(Merge { start: i, rank });
+                state[i_usize].next_rank = rank;
+            }
+            state.push(BpeState {
+                prev: i,
+                end: i + 2,
+                next_end: i + 3,
+                next_rank: MAX,
+            });
+        }
+
+        let potential_merge = |state: &mut [BpeState],
+                               heap: &mut std::collections::BinaryHeap<Merge>,
+                               start: u32,
+                               next_end_item: u32| {
+            let start_usize = start as usize;
+            state[start_usize].next_end = next_end_item;
+            state[start_usize].next_rank = MAX; // always invalidate the old merge
+            if next_end_item <= piece_len
+                && let Some(&rank) = ranks.get(&piece[start_usize..next_end_item as usize])
+            {
+                heap.push(Merge { start, rank });
+                state[start_usize].next_rank = rank;
+            }
+        };
+
+        while let Some(left) = heap.pop() {
+            if left.rank == MAX {
+                break;
+            }
+            let left_start = left.start;
+            let left_idx = left_start as usize;
+            if left.rank != state[left_idx].next_rank {
+                continue; // this merge was invalidated; ignore it
+            }
+
+            let right_start = state[left_idx].end;
+            let right_end = state[left_idx].next_end;
+            let right_next_end = state[right_start as usize].next_end;
+
+            // Merge left and right into a single token
+            state[left_idx].end = right_end;
+            potential_merge(state, heap, left_start, right_next_end);
+            if (right_end as usize) < state.len() {
+                state[right_end as usize].prev = left_start;
+            }
+            if left_start > 0 {
+                let prev_start = state[left_idx].prev;
+                potential_merge(state, heap, prev_start, right_end);
+            }
+            state[right_start as usize].next_rank = MAX;
+        }
+
+        let mut count: u32 = 0;
+        let mut i: usize = 0;
+        while i < state.len() {
+            count += 1;
+            i = state[i].end as usize;
+        }
+
+        state.clear();
+        if state.capacity() > MAX_BPE_SCRATCH_CAP {
+            state.shrink_to(MAX_BPE_SCRATCH_CAP);
+        }
+        heap.clear();
+        if heap.capacity() > MAX_BPE_SCRATCH_CAP {
+            heap.shrink_to(MAX_BPE_SCRATCH_CAP);
+        }
+
+        count
+    })
 }

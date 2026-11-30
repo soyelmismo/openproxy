@@ -215,6 +215,9 @@ fn snapshot_detects_external_writer() {
         )
         .expect("external insert");
     drop(external);
+    // Simulate expiration of the amortized external-writer check interval so the
+    // probe runs immediately in this unit test.
+    LAST_EXTERNAL_CHECK.store(0, Ordering::Release);
 
     let second =
         resolve_with_options_snap(&pool, "openrouter/ext-model", None, None).expect("snap");

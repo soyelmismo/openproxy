@@ -133,13 +133,17 @@ pub struct OpenAIMessage {
 pub fn extract_content_text_cow(content: &Option<serde_json::Value>) -> std::borrow::Cow<'_, str> {
     match content {
         Some(Value::String(s)) => std::borrow::Cow::Borrowed(s.as_str()),
-        Some(Value::Array(parts)) => {
-            let mut out = String::new();
-            for part in parts {
-                out.push_str(&extract_content_part_text(part));
+        Some(Value::Array(parts)) => match parts.as_slice() {
+            [] => std::borrow::Cow::Borrowed(""),
+            [single] => extract_content_part_text_cow(single),
+            many => {
+                let mut out = String::new();
+                for part in many {
+                    out.push_str(&extract_content_part_text_cow(part));
+                }
+                std::borrow::Cow::Owned(out)
             }
-            std::borrow::Cow::Owned(out)
-        }
+        },
         Some(Value::Null) | None => std::borrow::Cow::Borrowed(""),
         Some(value) => std::borrow::Cow::Owned(value.to_string()),
     }
@@ -177,32 +181,40 @@ pub fn is_media_content_part(part: &serde_json::Value) -> bool {
         || part.get("file").is_some()
 }
 
-/// Extracts text from a single content part JSON value.
-pub fn extract_content_part_text(part: &serde_json::Value) -> String {
-    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-        return text.to_string();
+/// Extracts text from a single content part JSON value without allocating when
+/// the part already carries a borrowed string field.
+pub fn extract_content_part_text_cow(part: &serde_json::Value) -> std::borrow::Cow<'_, str> {
+    if let Some(text) = part.get("text").and_then(Value::as_str) {
+        return std::borrow::Cow::Borrowed(text);
     }
-    if let Some(content) = part.get("content").and_then(|v| v.as_str()) {
-        return content.to_string();
+    if let Some(content) = part.get("content").and_then(Value::as_str) {
+        return std::borrow::Cow::Borrowed(content);
     }
-    if let Some(thinking) = part.get("thinking").and_then(|v| v.as_str()) {
-        return thinking.to_string();
+    if let Some(thinking) = part.get("thinking").and_then(Value::as_str) {
+        return std::borrow::Cow::Borrowed(thinking);
     }
-    if let Some(reasoning) = part.get("reasoning").and_then(|v| v.as_str()) {
-        return reasoning.to_string();
+    if let Some(reasoning) = part.get("reasoning").and_then(Value::as_str) {
+        return std::borrow::Cow::Borrowed(reasoning);
     }
 
     // Ignore media parts in text extraction so base64 payloads don't inflate
     // estimated text tokens by hundreds of thousands.
     if is_media_content_part(part) {
-        return String::new();
+        return std::borrow::Cow::Borrowed("");
     }
 
     match part {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => part.to_string(),
+        Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+        Value::Null => std::borrow::Cow::Borrowed(""),
+        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            std::borrow::Cow::Owned(part.to_string())
+        }
     }
+}
+
+/// Extracts text from a single content part JSON value.
+pub fn extract_content_part_text(part: &serde_json::Value) -> String {
+    extract_content_part_text_cow(part).into_owned()
 }
 
 impl OpenAIMessage {

@@ -26,7 +26,15 @@ use std::env;
 ///
 /// Security (OP-13): without a cap, an unauthenticated client can open an
 /// unbounded number of sockets (each pinning a tokio task + buffers).
-const MAX_CONNECTIONS: usize = 1024;
+const MAX_CONNECTIONS: usize = 16_384;
+
+fn configured_max_connections() -> usize {
+    env::var("OPENPROXY_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_CONNECTIONS)
+}
 
 /// Max time to receive the request head (request line + headers) before the
 /// connection is dropped.
@@ -47,33 +55,25 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn configure_allocator() {
     unsafe {
-        // Disallow arena allocation completely: allocate directly from OS pages
-        // which can be immediately freed and returned to the OS via MADV_DONTNEED.
-        // This prevents mimalloc from hoarding 1 GiB arenas in anonymous dirty RSS.
-        libmimalloc_sys::mi_option_set(27 /* mi_option_disallow_arena_alloc */, 1);
-        // Purge delay of 10ms for OS segments (non-zero so mi_arena_purge_delay and segment sweeps actually fire)
-        libmimalloc_sys::mi_option_set(15 /* mi_option_purge_delay */, 10);
-        // Disable eager commit
+        // mimalloc v3 `mi_option_t` indices (verified against libmimalloc-sys 0.1.49):
+        // Disallow arena allocation so freed OS pages return immediately via MADV_DONTNEED.
+        libmimalloc_sys::mi_option_set(26 /* mi_option_disallow_arena_alloc */, 1);
+        // Decommit on purge instead of reset.
+        libmimalloc_sys::mi_option_set(5 /* mi_option_purge_decommits */, 1);
+        // Disable eager commit for arenas.
         libmimalloc_sys::mi_option_set(4 /* mi_option_arena_eager_commit */, 0);
-        libmimalloc_sys::mi_option_set(3 /* mi_option_eager_commit */, 0);
-        // Reduce initial arena reservation to 64 MiB (in KiB) as fallback
-        libmimalloc_sys::mi_option_set(23 /* mi_option_arena_reserve */, 64 * 1024);
-        // Immediately purge pages when threads terminate (spawn_blocking pool)
-        libmimalloc_sys::mi_option_set(12 /* mi_option_abandoned_page_purge */, 1);
-    }
-    for (k, v) in [
-        ("MIMALLOC_DISALLOW_ARENA_ALLOC", "1"),
-        ("MIMALLOC_PURGE_DELAY", "10"),
-        ("MIMALLOC_ARENA_EAGER_COMMIT", "0"),
-        ("MIMALLOC_EAGER_COMMIT", "0"),
-        ("MIMALLOC_ARENA_RESERVE", "65536"),
-        ("MIMALLOC_ABANDONED_PAGE_PURGE", "1"),
-    ] {
-        if std::env::var_os(k).is_none() {
-            unsafe {
-                std::env::set_var(k, v);
-            }
-        }
+        // Purge delay of 10 ms for OS segments.
+        libmimalloc_sys::mi_option_set(15 /* mi_option_purge_delay */, 10);
+        // Reduce initial arena reservation to 16 MiB (in KiB) as fallback.
+        libmimalloc_sys::mi_option_set(23 /* mi_option_arena_reserve */, 16 * 1024);
+        // No extra purge delay multiplier for arenas.
+        libmimalloc_sys::mi_option_set(24 /* mi_option_arena_purge_mult */, 1);
+        // Do not retain full small pages per size class.
+        libmimalloc_sys::mi_option_set(36 /* mi_option_page_full_retain */, 0);
+        // Disable Transparent Huge Pages to prevent 2 MiB RSS inflation.
+        libmimalloc_sys::mi_option_set(43 /* mi_option_allow_thp */, 0);
+        // Minimal purge granularity: 64 KiB.
+        libmimalloc_sys::mi_option_set(44 /* mi_option_minimal_purge_size */, 64);
     }
 }
 
@@ -314,7 +314,8 @@ async fn serve_until_shutdown(
     app: axum::Router,
     signal: impl std::future::Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    let connection_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let max_connections = configured_max_connections();
+    let connection_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections));
     let shutdown = openproxy_adapters::CancellationToken::new();
     let mut connections = tokio::task::JoinSet::new();
     tokio::pin!(signal);
@@ -340,8 +341,7 @@ async fn serve_until_shutdown(
         let Ok(permit) = std::sync::Arc::clone(&connection_slots).try_acquire_owned() else {
             tracing::warn!(
                 peer = %remote_addr,
-                "connection limit reached ({}), dropping new connection",
-                MAX_CONNECTIONS
+                "connection limit reached ({max_connections}), dropping new connection",
             );
             drop(tcp);
             continue;
@@ -387,9 +387,19 @@ async fn serve_connection(
         .map_request(|req: axum::extract::Request<_>| req.map(axum::body::Body::new));
     let hyper_service = TowerToHyperService::new(tower_service);
     let mut builder = Builder::new(TokioExecutor::new());
-    builder.http2().enable_connect_protocol();
+    builder
+        .http2()
+        .enable_connect_protocol()
+        .initial_stream_window_size(64 * 1024)
+        .initial_connection_window_size(256 * 1024)
+        .max_concurrent_streams(256)
+        .adaptive_window(false)
+        .timer(hyper_util::rt::TokioTimer::new())
+        .keep_alive_interval(std::time::Duration::from_secs(30))
+        .keep_alive_timeout(std::time::Duration::from_secs(20));
     builder
         .http1()
+        .max_buf_size(32 * 1024)
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
     let conn = builder.serve_connection_with_upgrades(TokioIo::new(tcp), hyper_service);
@@ -508,7 +518,12 @@ fn run_main() -> anyhow::Result<()> {
     // address space — pages are only committed as the pipeline actually
     // descends, so the cost of the extra headroom is virtual memory, not
     // RSS.
+    builder.max_blocking_threads(32);
+    builder.thread_keep_alive(std::time::Duration::from_secs(5));
+    #[cfg(debug_assertions)]
     builder.thread_stack_size(16 * 1024 * 1024);
+    #[cfg(not(debug_assertions))]
+    builder.thread_stack_size(4 * 1024 * 1024);
     let runtime = builder.build()?;
 
     runtime.block_on(async {

@@ -355,17 +355,21 @@ impl PricingSchedule {
     /// entries against at most [`MAX_PEAK_WINDOWS`] windows, and no
     /// wrap-around arithmetic to get wrong at the Sunday/Monday seam.
     fn validate_no_overlap(&self) -> Result<()> {
-        let mut owner: Vec<Option<usize>> = vec![None; MINUTES_PER_WEEK as usize];
+        // MAX_PEAK_WINDOWS == 24 < u8::MAX, so one byte per minute (~10 KiB)
+        // suffices with `u8::MAX` as the unoccupied sentinel.
+        let mut owner: Vec<u8> = vec![u8::MAX; MINUTES_PER_WEEK as usize];
         for (index, window) in self.peak_windows.iter().enumerate() {
+            let marker = u8::try_from(index).unwrap_or(u8::MAX - 1);
             for (start, end) in window.weekly_spans() {
                 for minute in start..end {
                     let slot = &mut owner[minute as usize];
-                    if let Some(previous) = *slot {
+                    if *slot != u8::MAX {
+                        let previous = *slot;
                         return Err(CoreError::Validation(format!(
                             "pricing_schedule.peak_windows[{previous}] and pricing_schedule.peak_windows[{index}] overlap"
                         )));
                     }
-                    *slot = Some(index);
+                    *slot = marker;
                 }
             }
         }

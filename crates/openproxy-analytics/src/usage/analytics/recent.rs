@@ -11,7 +11,8 @@ use super::filter::{
 };
 
 /// Map a rusqlite Row to `RecentUsageRow`. Reads columns sequentially from
-/// col_idx 0. Used by `recent()`, `recent_desc()`, and `row_for_broadcast_by_id()`.
+/// col_idx 0. Used by `recent()`, `recent_desc()`, `recent_light()`,
+/// `recent_desc_light()`, and `row_for_broadcast_by_id()`.
 pub(crate) fn map_usage_row(row: &Row<'_>) -> rusqlite::Result<RecentUsageRow> {
     let id: i64 = row.get(0)?;
     let request_id: String = row.get(1)?;
@@ -124,10 +125,25 @@ openproxy_db::def_table_select!(
      api_key_id, audio_ms, session_hash, charged_units, credits_debited",
 );
 
+openproxy_db::def_table_select!(
+    recent_usage_select_light,
+    "usage",
+    "id, request_id, trace_id, provider_id, upstream_model_id, \
+     status_code, total_ms, prompt_tokens, completion_tokens, \
+     cost_usd, connect_ms, ttft_ms, NULL AS request_body_json, NULL AS response_body_json, \
+     NULL AS request_headers, NULL AS response_headers, error_msg_redacted, error_msg, \
+     race_total, race_attempts, is_streaming, stream_complete, \
+     race_lost, created_at, stop_reason, \
+     compression_savings_pct, compression_techniques, \
+     client_response, prompt_tokens_estimated, completion_tokens_estimated, \
+     endpoint_kind, proxy_url, proxy_status, is_proxy_rotated, cached_tokens, pii_redacted, \
+     api_key_id, audio_ms, session_hash, charged_units, credits_debited",
+);
+
 pub fn recent(conn: &Connection, since_id: i64, limit: u32) -> Result<Vec<RecentUsageRow>> {
     let limit_param: i64 = i64::from(limit);
     let mut stmt = conn
-        .prepare(recent_usage_select!(
+        .prepare_cached(recent_usage_select!(
             "WHERE id > ?1 ORDER BY id ASC LIMIT ?2"
         ))
         .map_err(openproxy_db::error::map_db_error)?;
@@ -142,7 +158,7 @@ pub fn recent(conn: &Connection, since_id: i64, limit: u32) -> Result<Vec<Recent
 pub fn recent_desc(conn: &Connection, limit: u32) -> Result<Vec<RecentUsageRow>> {
     let limit_param: i64 = i64::from(limit);
     let mut stmt = conn
-        .prepare(recent_usage_select!("ORDER BY id DESC LIMIT ?1"))
+        .prepare_cached(recent_usage_select!("ORDER BY id DESC LIMIT ?1"))
         .map_err(openproxy_db::error::map_db_error)?;
 
     let rows = stmt
@@ -152,9 +168,44 @@ pub fn recent_desc(conn: &Connection, limit: u32) -> Result<Vec<RecentUsageRow>>
     collect_rows(rows, "recent_desc")
 }
 
+/// Lightweight variant of [`recent`] that projects `NULL` for the four heavy
+/// payload/header JSON columns (`request_body_json`, `response_body_json`,
+/// `request_headers`, `response_headers`), avoiding multi-MB reads and parsing.
+pub fn recent_light(conn: &Connection, since_id: i64, limit: u32) -> Result<Vec<RecentUsageRow>> {
+    let limit_param: i64 = i64::from(limit);
+    let mut stmt = conn
+        .prepare_cached(recent_usage_select_light!(
+            "WHERE id > ?1 ORDER BY id ASC LIMIT ?2"
+        ))
+        .map_err(openproxy_db::error::map_db_error)?;
+
+    let rows = stmt
+        .query_map(params![since_id, limit_param], map_usage_row)
+        .map_err(openproxy_db::error::map_db_error)?;
+
+    collect_rows(rows, "recent_light")
+}
+
+/// Lightweight variant of [`recent_desc`] that projects `NULL` for the four
+/// heavy payload/header JSON columns (`request_body_json`,
+/// `response_body_json`, `request_headers`, `response_headers`), avoiding
+/// multi-MB reads and parsing.
+pub fn recent_desc_light(conn: &Connection, limit: u32) -> Result<Vec<RecentUsageRow>> {
+    let limit_param: i64 = i64::from(limit);
+    let mut stmt = conn
+        .prepare_cached(recent_usage_select_light!("ORDER BY id DESC LIMIT ?1"))
+        .map_err(openproxy_db::error::map_db_error)?;
+
+    let rows = stmt
+        .query_map(params![limit_param], map_usage_row)
+        .map_err(openproxy_db::error::map_db_error)?;
+
+    collect_rows(rows, "recent_desc_light")
+}
+
 pub fn row_for_broadcast_by_id(conn: &Connection, id: i64) -> Result<Option<RecentUsageRow>> {
     let mut stmt = conn
-        .prepare(recent_usage_select!("WHERE id = ?1"))
+        .prepare_cached(recent_usage_select_light!("WHERE id = ?1"))
         .map_err(openproxy_db::error::map_db_error)?;
 
     let mut rows = stmt

@@ -212,21 +212,33 @@ impl ModalityFlags {
         Self(flags)
     }
 
+    const JSON_TABLE: [&'static str; 16] = [
+        "[]",
+        r#"["text"]"#,
+        r#"["image"]"#,
+        r#"["text","image"]"#,
+        r#"["audio"]"#,
+        r#"["text","audio"]"#,
+        r#"["image","audio"]"#,
+        r#"["text","image","audio"]"#,
+        r#"["video"]"#,
+        r#"["text","video"]"#,
+        r#"["image","video"]"#,
+        r#"["text","image","video"]"#,
+        r#"["audio","video"]"#,
+        r#"["text","audio","video"]"#,
+        r#"["image","audio","video"]"#,
+        r#"["text","image","audio","video"]"#,
+    ];
+
+    /// Zero-allocation static JSON array representation of the active modality flags.
+    #[must_use]
+    pub const fn as_json_str(&self) -> &'static str {
+        Self::JSON_TABLE[(self.0 & 0x0F) as usize]
+    }
+
     pub fn to_json_string(&self) -> Box<str> {
-        let mut parts = Vec::new();
-        if self.has_text() {
-            parts.push("\"text\"");
-        }
-        if self.has_image() {
-            parts.push("\"image\"");
-        }
-        if self.has_audio() {
-            parts.push("\"audio\"");
-        }
-        if self.has_video() {
-            parts.push("\"video\"");
-        }
-        format!("[{}]", parts.join(",")).into_boxed_str()
+        Box::from(self.as_json_str())
     }
 }
 

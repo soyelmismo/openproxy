@@ -495,7 +495,7 @@ pub async fn run_test_for_model(
             race_cancel: None,
             combo_override: None,
             targets_override: None,
-            request_headers: req_headers.clone(),
+            request_headers: std::sync::Arc::new(req_headers.clone()),
             request_body_json: None,
             race_cancelled: false,
             endpoint_kind: openproxy_types::endpoint::EndpointKind::Chat,

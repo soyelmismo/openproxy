@@ -263,7 +263,7 @@ pub fn make_request(
         api_key_id: None,
         combo_override: None,
         targets_override: None,
-        request_headers: std::collections::BTreeMap::new(),
+        request_headers: std::sync::Arc::new(std::collections::BTreeMap::new()),
         request_body_json: None,
         race_cancelled: false,
         race_cancel: None,

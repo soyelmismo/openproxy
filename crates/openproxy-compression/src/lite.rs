@@ -5,6 +5,7 @@ use openproxy_types::OpenAIMessage;
 ///
 /// Cada técnica opera sobre `Vec<OpenAIMessage>` y reporta si aplicó cambios.
 use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 type Messages = Vec<OpenAIMessage>;
 
@@ -17,13 +18,17 @@ fn collapse_msg_whitespace(msg: &mut OpenAIMessage) -> bool {
     })
 }
 
-pub fn collapse_whitespace(msgs: &mut Messages) -> Vec<&'static str> {
-    let mut applied = Vec::new();
+fn collapse_whitespace_into(msgs: &mut Messages, applied: &mut Vec<&'static str>) {
     for msg in msgs.iter_mut() {
         if collapse_msg_whitespace(msg) {
             applied.push("lite::collapse_whitespace");
         }
     }
+}
+
+pub fn collapse_whitespace(msgs: &mut Messages) -> Vec<&'static str> {
+    let mut applied = Vec::new();
+    collapse_whitespace_into(msgs, &mut applied);
     applied
 }
 
@@ -118,33 +123,68 @@ fn trim_trailing_ws_in_place(out: &mut String, from: usize) {
 
 // Technique 2: Dedup system prompts
 
-pub fn dedup_system_prompt(msgs: &mut Messages) -> Vec<&'static str> {
-    if msgs.iter().filter(|m| m.role == "system").count() <= 1 {
-        return Vec::new();
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn system_content_hash(msg: &OpenAIMessage) -> Option<u64> {
+    match msg.content.as_ref() {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Some(hash_bytes(s.as_bytes())),
+        Some(serde_json::Value::Array(arr)) if arr.is_empty() => None,
+        Some(v) if !v.is_null() => serde_json::to_string(v)
+            .ok()
+            .filter(|s| !s.is_empty() && s != "[]")
+            .map(|s| hash_bytes(s.as_bytes())),
+        _ => None,
     }
-    let mut applied = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    msgs.retain(|msg| {
-        if msg.role != "system" {
+}
+
+fn system_content_eq(a: &OpenAIMessage, b: &OpenAIMessage) -> bool {
+    match (a.content.as_ref(), b.content.as_ref()) {
+        (Some(serde_json::Value::String(sa)), Some(serde_json::Value::String(sb))) => sa == sb,
+        (Some(va), Some(vb)) => va == vb,
+        _ => false,
+    }
+}
+
+fn dedup_system_prompt_into(msgs: &mut Messages, applied: &mut Vec<&'static str>) {
+    if msgs.iter().filter(|m| m.role == "system").count() <= 1 {
+        return;
+    }
+    let mut seen: Vec<(u64, usize)> = Vec::new();
+    let mut write = 0usize;
+    for read in 0..msgs.len() {
+        if msgs[read].role != "system" {
             seen.clear();
-            return true;
+            if write != read {
+                msgs.swap(write, read);
+            }
+            write += 1;
+            continue;
         }
-        let key = match msg.content.as_ref() {
-            Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
-            Some(v) if !v.is_null() => serde_json::to_string(v)
-                .ok()
-                .filter(|s| !s.is_empty() && s != "[]"),
-            _ => None,
-        };
-        let Some(key) = key else {
-            return true;
-        };
-        if !seen.insert(key) {
-            applied.push("lite::dedup_system_prompt");
-            return false;
+        if let Some(hash) = system_content_hash(&msgs[read]) {
+            let is_dup = seen
+                .iter()
+                .any(|&(h, idx)| h == hash && system_content_eq(&msgs[idx], &msgs[read]));
+            if is_dup {
+                applied.push("lite::dedup_system_prompt");
+                continue;
+            }
+            seen.push((hash, write));
         }
-        true
-    });
+        if write != read {
+            msgs.swap(write, read);
+        }
+        write += 1;
+    }
+    msgs.truncate(write);
+}
+
+pub fn dedup_system_prompt(msgs: &mut Messages) -> Vec<&'static str> {
+    let mut applied = Vec::new();
+    dedup_system_prompt_into(msgs, &mut applied);
     applied
 }
 
@@ -187,10 +227,9 @@ fn messages_are_redundant_duplicates(prev: &OpenAIMessage, curr: &OpenAIMessage)
     prev.role == curr.role && !prev_content.is_empty() && prev_content == curr_content
 }
 
-pub fn remove_redundant_content(msgs: &mut Messages) -> Vec<&'static str> {
-    let mut applied = Vec::new();
+fn remove_redundant_content_into(msgs: &mut Messages, applied: &mut Vec<&'static str>) {
     if msgs.len() <= 1 {
-        return applied;
+        return;
     }
     let mut write = 1usize;
     for read in 1..msgs.len() {
@@ -204,6 +243,11 @@ pub fn remove_redundant_content(msgs: &mut Messages) -> Vec<&'static str> {
         }
     }
     msgs.truncate(write);
+}
+
+pub fn remove_redundant_content(msgs: &mut Messages) -> Vec<&'static str> {
+    let mut applied = Vec::new();
+    remove_redundant_content_into(msgs, &mut applied);
     applied
 }
 
@@ -310,20 +354,23 @@ fn clean_text_unicode(text: &str) -> Option<String> {
     if out != text { Some(out) } else { None }
 }
 
-pub fn clean_invisible_unicode(msgs: &mut Messages) -> Vec<&'static str> {
-    let mut applied = Vec::new();
+fn clean_invisible_unicode_into(msgs: &mut Messages, applied: &mut Vec<&'static str>) {
     for msg in msgs.iter_mut() {
         if mutate_message_text(msg, clean_text_unicode) {
             applied.push("lite::clean_unicode");
         }
     }
+}
+
+pub fn clean_invisible_unicode(msgs: &mut Messages) -> Vec<&'static str> {
+    let mut applied = Vec::new();
+    clean_invisible_unicode_into(msgs, &mut applied);
     applied
 }
 
 // Technique 7: Strip ANSI escape sequences
 
-pub fn strip_ansi_escapes(msgs: &mut Messages) -> Vec<&'static str> {
-    let mut applied = Vec::new();
+fn strip_ansi_escapes_into(msgs: &mut Messages, applied: &mut Vec<&'static str>) {
     for msg in msgs.iter_mut() {
         if mutate_message_text(msg, |text| match crate::text_search::strip_ansi_csi(text) {
             Cow::Borrowed(_) => None,
@@ -332,6 +379,11 @@ pub fn strip_ansi_escapes(msgs: &mut Messages) -> Vec<&'static str> {
             applied.push("lite::strip_ansi");
         }
     }
+}
+
+pub fn strip_ansi_escapes(msgs: &mut Messages) -> Vec<&'static str> {
+    let mut applied = Vec::new();
+    strip_ansi_escapes_into(msgs, &mut applied);
     applied
 }
 
@@ -378,34 +430,40 @@ fn try_compact_json_text(text: &str) -> Option<String> {
         return None;
     }
     let minified = minify_json(trimmed);
-    if minified.len() < text.len()
-        && serde_json::from_str::<&serde_json::value::RawValue>(&minified).is_ok()
-    {
+    if minified.len() < text.len() {
         Some(minified)
     } else {
         None
     }
 }
 
-pub fn compact_json(msgs: &mut Messages) -> Vec<&'static str> {
-    let mut applied = Vec::new();
+fn compact_json_into(msgs: &mut Messages, applied: &mut Vec<&'static str>) {
     for msg in msgs.iter_mut() {
         if mutate_message_text(msg, try_compact_json_text) {
             applied.push("lite::compact_json");
         }
     }
+}
+
+pub fn compact_json(msgs: &mut Messages) -> Vec<&'static str> {
+    let mut applied = Vec::new();
+    compact_json_into(msgs, &mut applied);
     applied
 }
 
 // Technique 9: Collapse decorative ASCII separators
 
-pub fn collapse_ascii_separators(msgs: &mut Messages) -> Vec<&'static str> {
-    let mut applied = Vec::new();
+fn collapse_ascii_separators_into(msgs: &mut Messages, applied: &mut Vec<&'static str>) {
     for msg in msgs.iter_mut() {
         if mutate_message_text(msg, try_collapse_separator_runs) {
             applied.push("lite::collapse_separators");
         }
     }
+}
+
+pub fn collapse_ascii_separators(msgs: &mut Messages) -> Vec<&'static str> {
+    let mut applied = Vec::new();
+    collapse_ascii_separators_into(msgs, &mut applied);
     applied
 }
 
@@ -501,13 +559,13 @@ fn try_collapse_separator_runs(s: &str) -> Option<String> {
 /// consecutive duplicate message removal.
 pub fn apply_lite(msgs: &mut Messages) -> Vec<&'static str> {
     let mut all: Vec<&'static str> = Vec::new();
-    all.extend(clean_invisible_unicode(msgs));
-    all.extend(strip_ansi_escapes(msgs));
-    all.extend(collapse_whitespace(msgs));
-    all.extend(collapse_ascii_separators(msgs));
-    all.extend(compact_json(msgs));
-    all.extend(dedup_system_prompt(msgs));
-    all.extend(remove_redundant_content(msgs));
+    clean_invisible_unicode_into(msgs, &mut all);
+    strip_ansi_escapes_into(msgs, &mut all);
+    collapse_whitespace_into(msgs, &mut all);
+    collapse_ascii_separators_into(msgs, &mut all);
+    compact_json_into(msgs, &mut all);
+    dedup_system_prompt_into(msgs, &mut all);
+    remove_redundant_content_into(msgs, &mut all);
     all
 }
 

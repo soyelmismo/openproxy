@@ -10,7 +10,7 @@ use openproxy_types::ResultExt;
 fn map_single_content_part(part: &serde_json::Value) -> GeminiPart {
     if let Some(inline_data) = parse_media_part_to_inline_data(part) {
         return GeminiPart {
-            inline_data: Some(inline_data),
+            inline_data: Some(Box::new(inline_data)),
             ..Default::default()
         };
     }
@@ -188,7 +188,7 @@ fn partition_messages_for_gemini(
                                 }
                             });
                         parts.push(GeminiPart {
-                            function_call: Some(GeminiFunctionCall { name, args, id }),
+                            function_call: Some(Box::new(GeminiFunctionCall { name, args, id })),
                             thought_signature,
                             ..Default::default()
                         });
@@ -237,14 +237,14 @@ fn partition_messages_for_gemini(
                     Some(other) => serde_json::json!({ "output": other }),
                 };
                 let function_part = GeminiPart {
-                    function_response: Some(GeminiFunctionResponse {
+                    function_response: Some(Box::new(GeminiFunctionResponse {
                         name: name.clone(),
                         response: serde_json::json!({
                             "name": name,
                             "content": response_val,
                         }),
                         id: m.tool_call_id.clone(),
-                    }),
+                    })),
                     ..Default::default()
                 };
 

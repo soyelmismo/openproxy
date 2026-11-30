@@ -74,10 +74,7 @@ fn truncated_blob_fails() {
 fn rotation_fallback_decrypts_with_previous_key() {
     let old_key = MasterKey::generate().unwrap();
     let new_key = MasterKey::generate().unwrap();
-    let rotated_key = MasterKey {
-        current: new_key.current,
-        previous: Some(old_key.current),
-    };
+    let rotated_key = MasterKey::from_keys(new_key.current, Some(old_key.current)).unwrap();
     let blob = old_key.encrypt("secret-value").unwrap();
     let pt = rotated_key.decrypt(&blob).unwrap();
     assert_eq!(pt, "secret-value");
@@ -127,10 +124,7 @@ fn v1_blob_survives_rotation_with_slot_fallback() {
     let old_key = MasterKey::generate().unwrap();
     let new_key = MasterKey::generate().unwrap();
     let blob = old_key.encrypt_ctx("value", CTX_A).unwrap();
-    let rotated = MasterKey {
-        current: new_key.current,
-        previous: Some(old_key.current),
-    };
+    let rotated = MasterKey::from_keys(new_key.current, Some(old_key.current)).unwrap();
     let pt = rotated.decrypt_ctx(&blob, CTX_A).unwrap();
     assert_eq!(pt, "value");
 }
@@ -157,10 +151,7 @@ fn v1_blob_from_previous_key_slot_decrypts_first_try() {
     blob.extend_from_slice(&[7u8; 12]);
     blob.extend_from_slice(&ct);
 
-    let rotated = MasterKey {
-        current: new_key.current,
-        previous: Some(old_key.current),
-    };
+    let rotated = MasterKey::from_keys(new_key.current, Some(old_key.current)).unwrap();
     let pt = rotated.decrypt_ctx(&blob, CTX_A).unwrap();
     assert_eq!(pt, "prev-slot-value");
 }

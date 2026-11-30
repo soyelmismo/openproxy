@@ -50,7 +50,7 @@ fn anthropic_full_stream_simulation() {
     assert_eq!(chunks[0].payload["id"].as_str().unwrap(), "chunk-1");
 
     assert_eq!(
-        chunks[1].payload["choices"][0]["delta"]["content"]
+        chunks[1].payload_value()["choices"][0]["delta"]["content"]
             .as_str()
             .unwrap(),
         "Hi"
@@ -58,7 +58,7 @@ fn anthropic_full_stream_simulation() {
     assert!(!chunks[1].done);
 
     assert_eq!(
-        chunks[2].payload["choices"][0]["delta"]["content"]
+        chunks[2].payload_value()["choices"][0]["delta"]["content"]
             .as_str()
             .unwrap(),
         " there"

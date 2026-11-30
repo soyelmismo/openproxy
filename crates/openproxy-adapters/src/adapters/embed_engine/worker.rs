@@ -5,9 +5,7 @@
 //! embedding request per frame.
 
 use super::{CoreError, EmbedRequest, Settings, load_engine};
-use crate::adapters::native_engine_common::{
-    IpcWorkerClient, encode_ipc_frame, run_ipc_worker_loop,
-};
+use crate::adapters::native_engine_common::{IpcWorkerClient, run_ipc_worker_loop};
 #[cfg(test)]
 use crate::adapters::native_engine_common::{read_ipc_frame, write_ipc_frame};
 #[cfg(test)]
@@ -20,21 +18,24 @@ const INVALID_FRAME_MSG: &str = "Invalid embed IPC frame size";
 pub const WORKER_ARGUMENT: &str = "--embed-worker";
 
 pub(super) fn validate_request(req: &EmbedRequest) -> Result<(), CoreError> {
-    encode_ipc_frame(req, FRAME_LIMIT, IPC_LABEL, INVALID_FRAME_MSG)?;
     if req.inputs.is_empty() || req.inputs.len() > 64 {
         return Err(CoreError::Validation(
             "embed accepts 1..=64 inputs per request".into(),
         ));
     }
+    let mut estimated_bytes: usize = 128;
     for input in &req.inputs {
         match input {
             super::EmbedInput::Text { text } => {
                 if text.len() > 256 * 1024 {
                     return Err(CoreError::Validation("embed text exceeds 256 KiB".into()));
                 }
+                estimated_bytes = estimated_bytes.saturating_add(text.len().saturating_add(64));
             }
             super::EmbedInput::Image { width, height, rgb } => {
                 super::preprocess::validate_image_buffer(*width, *height, rgb.len())?;
+                estimated_bytes =
+                    estimated_bytes.saturating_add(rgb.len().saturating_mul(4).saturating_add(128));
             }
             super::EmbedInput::Audio { samples } => {
                 if samples.len() > super::preprocess::AUDIO_MAX_SAMPLES {
@@ -43,7 +44,12 @@ pub(super) fn validate_request(req: &EmbedRequest) -> Result<(), CoreError> {
                         super::preprocess::AUDIO_MAX_SAMPLES
                     )));
                 }
+                estimated_bytes = estimated_bytes
+                    .saturating_add(samples.len().saturating_mul(16).saturating_add(128));
             }
+        }
+        if estimated_bytes > FRAME_LIMIT {
+            return Err(CoreError::Validation(INVALID_FRAME_MSG.into()));
         }
     }
     Ok(())
@@ -90,6 +96,8 @@ impl Client {
                 "HOME",
                 "OPENPROXY_ONNX_LIB",
                 "OPENPROXY_EMBED_MODEL",
+                "OPENPROXY_EMBED_VISION_MODEL",
+                "OPENPROXY_EMBED_AUDIO_MODEL",
                 "OPENPROXY_EMBED_TOKENIZER",
                 "OPENPROXY_EMBED_CONFIG",
                 "OPENPROXY_EMBED_THREADS",

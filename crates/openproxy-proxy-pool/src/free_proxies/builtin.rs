@@ -6,9 +6,20 @@ use super::models::{
     VPSLAB_URL,
 };
 use super::scrapers::{
-    fetch_protocol_proxies, sync_geonode, sync_github_lists, sync_gproxynet, sync_proxifly,
-    sync_proxmint, sync_public_proxy_text, sync_vakhov,
+    fetch_protocol_proxies, fetch_protocol_proxies_with_client, sync_geonode,
+    sync_geonode_with_client, sync_github_lists, sync_github_lists_with_client, sync_gproxynet,
+    sync_gproxynet_with_client, sync_proxifly, sync_proxifly_with_client, sync_proxmint,
+    sync_proxmint_with_client, sync_public_proxy_text, sync_public_proxy_text_with_client,
+    sync_vakhov, sync_vakhov_with_client,
 };
+use openproxy_adapters::upstream::UpstreamClient;
+use std::sync::Arc;
+
+pub type SyncWithClientFn =
+    fn(
+        Arc<UpstreamClient>,
+        &str,
+    ) -> futures::future::BoxFuture<'static, crate::error::Result<Vec<ScrapedProxy>>>;
 
 pub struct BuiltinProxySourceDef {
     pub id: &'static str,
@@ -17,6 +28,7 @@ pub struct BuiltinProxySourceDef {
     pub scraped_sources: &'static [&'static str],
     pub sync_fn:
         fn(&str) -> futures::future::BoxFuture<'static, crate::error::Result<Vec<ScrapedProxy>>>,
+    pub(crate) sync_with_client: SyncWithClientFn,
 }
 
 impl BuiltinProxySourceDef {
@@ -34,6 +46,10 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
         sync_fn: |url| {
             let u = url.to_string();
             Box::pin(async move { sync_proxifly(&u).await })
+        },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move { sync_proxifly_with_client(&client, &u).await })
         },
     },
     BuiltinProxySourceDef {
@@ -53,6 +69,10 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
             let u = url.to_string();
             Box::pin(async move { sync_github_lists(&u).await })
         },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move { sync_github_lists_with_client(&client, &u).await })
+        },
     },
     BuiltinProxySourceDef {
         id: "builtin_proxmint",
@@ -62,6 +82,10 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
         sync_fn: |url| {
             let u = url.to_string();
             Box::pin(async move { sync_proxmint(&u).await })
+        },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move { sync_proxmint_with_client(&client, &u).await })
         },
     },
     BuiltinProxySourceDef {
@@ -75,6 +99,18 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
                 fetch_protocol_proxies(&u, "proxyscrape_cdn", "ProxyScrape CDN").await
             })
         },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move {
+                fetch_protocol_proxies_with_client(
+                    &client,
+                    &u,
+                    "proxyscrape_cdn",
+                    "ProxyScrape CDN",
+                )
+                .await
+            })
+        },
     },
     BuiltinProxySourceDef {
         id: "builtin_proxyscrape_v4",
@@ -84,6 +120,12 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
         sync_fn: |url| {
             let u = url.to_string();
             Box::pin(async move { sync_public_proxy_text(&u, "proxyscrape_v4", None).await })
+        },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move {
+                sync_public_proxy_text_with_client(&client, &u, "proxyscrape_v4", None).await
+            })
         },
     },
     BuiltinProxySourceDef {
@@ -97,6 +139,13 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
                 async move { sync_public_proxy_text(&u, "proxyscraper", Some("socks5")).await },
             )
         },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move {
+                sync_public_proxy_text_with_client(&client, &u, "proxyscraper", Some("socks5"))
+                    .await
+            })
+        },
     },
     BuiltinProxySourceDef {
         id: "builtin_vpslab",
@@ -106,6 +155,12 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
         sync_fn: |url| {
             let u = url.to_string();
             Box::pin(async move { sync_public_proxy_text(&u, "vpslab", Some("socks5")).await })
+        },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move {
+                sync_public_proxy_text_with_client(&client, &u, "vpslab", Some("socks5")).await
+            })
         },
     },
     BuiltinProxySourceDef {
@@ -117,6 +172,10 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
             let u = url.to_string();
             Box::pin(async move { sync_geonode(&u).await })
         },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move { sync_geonode_with_client(&client, &u).await })
+        },
     },
     BuiltinProxySourceDef {
         id: "builtin_clearproxy",
@@ -126,6 +185,12 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
         sync_fn: |url| {
             let u = url.to_string();
             Box::pin(async move { fetch_protocol_proxies(&u, "clearproxy", "ClearProxy").await })
+        },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move {
+                fetch_protocol_proxies_with_client(&client, &u, "clearproxy", "ClearProxy").await
+            })
         },
     },
     BuiltinProxySourceDef {
@@ -137,6 +202,10 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
             let u = url.to_string();
             Box::pin(async move { sync_vakhov(&u).await })
         },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move { sync_vakhov_with_client(&client, &u).await })
+        },
     },
     BuiltinProxySourceDef {
         id: "builtin_gproxynet",
@@ -146,6 +215,10 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
         sync_fn: |url| {
             let u = url.to_string();
             Box::pin(async move { sync_gproxynet(&u).await })
+        },
+        sync_with_client: |client, url| {
+            let u = url.to_string();
+            Box::pin(async move { sync_gproxynet_with_client(&client, &u).await })
         },
     },
 ];

@@ -541,7 +541,7 @@ define_oauth_provider! {
             Zai(self::zai::ZaiOAuthProvider),
         }
         custom {
-            Generic(self::generic::GenericOAuthProvider),
+            Generic(std::sync::Arc<self::generic::GenericOAuthProvider>),
         }
     }
 }

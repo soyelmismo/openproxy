@@ -1,24 +1,18 @@
 //! In-memory routing snapshot: resolves the routing plan without hitting the
 //! SQLite reader pool on the request hot path.
 //!
-//! The top submissions of the $12-server-challenge keep request-time data
-//! resident in memory. Openproxy's equivalent is this snapshot:
 //! `models`/`providers`/`accounts`/`combos`/`combo_targets` get materialised
-//! once into `HashMap`s and the per-request `resolve` path becomes a few
-//! hash lookups instead of 3-7 `SELECT`s plus a `spawn_blocking` hop.
+//! once into compact `HashMap`s and the per-request `resolve` path becomes a
+//! few hash lookups instead of 3-7 `SELECT`s plus a `spawn_blocking` hop.
 //!
-//! Freshness comes from SQLite's `PRAGMA data_version`, which increments on
-//! every external commit while the snapshot's own connection stays open. A
-//! version bump rebuilds the snapshot; an unchanged version means the cached
-//! data is current. No TTL guessing.
-//!
-//! `list_targets`' cooldown predicates (`tc.cooldown_until <= now` and the
-//! per-model `MAX(cooldown_until)` future aggregate) are evaluated at resolve
-//! time against `datetime('now')` — same string format, lexicographic compare
-//! is identical to SQLite's `datetime()` comparison.
+//! In-process freshness comes from atomic epochs bumped by SQLite's writer
+//! hooks (`routing_config_epoch`, `routing_cooldown_epoch`). External-writer
+//! detection (`file_version` / `PRAGMA data_version`) is amortised every ~2s
+//! under `REBUILD.try_lock()` and never runs while holding `SNAP.write()`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use openproxy_db::DbPool;
 use openproxy_types::combos::{Combo, ComboTarget};
@@ -28,164 +22,145 @@ use parking_lot::{Mutex, RwLock};
 
 use super::{RoutingPlan, build_synthetic_combo};
 
+const TARGET_FLAG_MODEL_ACTIVE: u8 = 1 << 0;
+const TARGET_FLAG_PROVIDER_ACTIVE: u8 = 1 << 1;
+
 /// One `combo_targets` row plus the fields `list_targets` needs for its
 /// WHERE clause, kept per-row so resolve-time filtering stays pure.
 struct TargetRow {
     target: ComboTarget,
-    cooldown_until: Option<String>,
-    model_cooldown_until: Option<String>,
-    model_active: bool,
-    provider_active: bool,
+    cooldown_until: Option<i64>,
+    model_cooldown_until: Option<i64>,
+    flags: u8,
 }
 
 #[derive(Default)]
 pub struct RoutingSnapshot {
-    /// `model_id` -> lowest-`id` active model (`ORDER BY id ASC LIMIT 1`).
-    models_by_name: HashMap<String, ModelRowIdProvider>,
     /// `provider_id` -> (`model_id` -> lowest-`id` active model).
-    models_by_provider_name: HashMap<String, HashMap<String, ModelRowIdProvider>>,
+    models_by_provider_name: HashMap<Arc<str>, HashMap<Box<str>, ModelRowId>>,
     /// provider id -> (active, rate_limit_scope).
-    providers: HashMap<String, (bool, RateLimitScope)>,
-    /// account id -> (provider_id, is_healthy).
-    accounts: HashMap<i64, (String, bool)>,
-    /// provider id -> healthy account ids ordered `priority ASC, id ASC`.
-    healthy_accounts: HashMap<String, Vec<AccountId>>,
+    providers: HashMap<Arc<str>, (bool, RateLimitScope)>,
+    /// account id -> interned `provider_id`.
+    accounts: HashMap<i64, Arc<str>>,
     /// combo name -> combo row.
     combos_by_name: HashMap<String, Combo>,
     /// combo id -> target rows sorted `priority_order, id`.
     combo_targets: HashMap<i64, Vec<TargetRow>>,
 }
 
-/// The two `Model` fields `try_resolve_direct_model` needs. Avoids hydrating
-/// the full 20-column `Model` row per request.
-#[derive(Clone)]
-struct ModelRowIdProvider {
-    row_id: ModelRowId,
-    provider_id: ProviderId,
-}
-
 struct SnapshotState {
-    /// Canonical DB path the snapshot was built against. Epochs are
-    /// process-global, so the cache key is (path, config_epoch,
-    /// cooldown_epoch): test pools and any reopened DB get their own
-    /// snapshot instead of colliding on epoch values from a different file.
     db_key: String,
     config_version: u64,
     cooldown_version: u64,
-    /// `(data.db mtime, data.db-wal mtime)` plus the pool's `write_epoch`
-    /// observed at build time. Used only to detect commits made *outside*
-    /// this pool (sqlite3 CLI, restores, other processes), which the writer
-    /// hooks cannot see: when the file moved but `write_epoch` did not, an
-    /// external writer committed. Internal writes to unrelated tables bump
-    /// `write_epoch`, so they only refresh `file_version` — no rebuild.
     file_version: (u64, u64),
     write_epoch: u64,
-    /// `PRAGMA data_version` snapshot for the ambiguous window where file +
-    /// write_epoch both moved: settles whether a foreign commit hid among
-    /// our own.
     external_version: Option<u64>,
     snap: Arc<RoutingSnapshot>,
 }
 
 static SNAP: RwLock<Option<SnapshotState>> = RwLock::new(None);
 static REBUILD: Mutex<()> = Mutex::new(());
+static LAST_REBUILT: AtomicU64 = AtomicU64::new(0);
+static LAST_EXTERNAL_CHECK: AtomicU64 = AtomicU64::new(0);
+
+const MIN_REBUILD_MS: u64 = 50;
+const EXTERNAL_CHECK_INTERVAL_MS: u64 = 2_000;
 
 fn map_err(ctx: &'static str) -> impl FnOnce(rusqlite::Error) -> CoreError {
     move |e| CoreError::Internal(format!("routing snapshot {ctx}: {e}"))
+}
+
+fn parse_sqlite_ts_epoch(raw: &str) -> Option<i64> {
+    const FORMATS: [&str; 4] = [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%SZ",
+        "%Y-%m-%dT%H:%M:%S%.fZ",
+    ];
+    FORMATS
+        .iter()
+        .find_map(|fmt| chrono::NaiveDateTime::parse_from_str(raw, fmt).ok())
+        .map(|dt| dt.and_utc().timestamp())
+}
+
+fn intern_provider(providers: &HashMap<Arc<str>, (bool, RateLimitScope)>, id: &str) -> Arc<str> {
+    providers
+        .get_key_value(id)
+        .map_or_else(|| Arc::from(id), |(k, _)| Arc::clone(k))
 }
 
 fn build(pool: &DbPool) -> Result<RoutingSnapshot> {
     let conn = pool.reader();
     let mut snap = RoutingSnapshot::default();
 
-    let mut stmt = conn
-        .prepare("SELECT id, model_id, provider_id FROM models WHERE active = 1 ORDER BY id ASC")
-        .map_err(map_err("models"))?;
-    {
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(map_err("models"))?;
-        for row in rows {
-            let (row_id, model_id, provider_id) = row.map_err(map_err("models"))?;
-            let entry = ModelRowIdProvider {
-                row_id: ModelRowId(row_id),
-                provider_id: ProviderId::new(provider_id.clone()),
-            };
-            snap.models_by_provider_name
-                .entry(provider_id)
-                .or_default()
-                .entry(model_id.clone())
-                .or_insert_with(|| entry.clone());
-            snap.models_by_name.entry(model_id).or_insert(entry);
-        }
-    }
-
+    // Load providers first so models & accounts intern against the same `Arc<str>` keys.
     let mut stmt = conn
         .prepare("SELECT id, active, rate_limit_scope FROM providers")
         .map_err(map_err("providers"))?;
     {
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(map_err("providers"))?;
-        for row in rows {
-            let (id, active, scope) = row.map_err(map_err("providers"))?;
+        let mut rows = stmt.query([]).map_err(map_err("providers"))?;
+        while let Some(r) = rows.next().map_err(map_err("providers"))? {
+            let id_str = r
+                .get_ref(0)
+                .map_err(map_err("providers"))?
+                .as_str()
+                .map_err(|e| map_err("providers")(rusqlite::Error::from(e)))?;
+            let active: i64 = r.get(1).map_err(map_err("providers"))?;
+            let scope_str = r
+                .get_ref(2)
+                .map_err(map_err("providers"))?
+                .as_str()
+                .map_err(|e| map_err("providers")(rusqlite::Error::from(e)))?;
             snap.providers.insert(
-                id,
+                Arc::from(id_str),
                 (
                     active != 0,
-                    RateLimitScope::parse(&scope).unwrap_or_default(),
+                    RateLimitScope::parse(scope_str).unwrap_or_default(),
                 ),
             );
         }
     }
 
     let mut stmt = conn
-        .prepare("SELECT id, provider_id, health_status FROM accounts")
-        .map_err(map_err("accounts"))?;
+        .prepare("SELECT id, model_id, provider_id FROM models WHERE active = 1 ORDER BY id ASC")
+        .map_err(map_err("models"))?;
     {
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(map_err("accounts"))?;
-        for row in rows {
-            let (id, provider_id, health) = row.map_err(map_err("accounts"))?;
-            snap.accounts.insert(id, (provider_id, health == "healthy"));
+        let mut rows = stmt.query([]).map_err(map_err("models"))?;
+        while let Some(r) = rows.next().map_err(map_err("models"))? {
+            let row_id: i64 = r.get(0).map_err(map_err("models"))?;
+            let model_str = r
+                .get_ref(1)
+                .map_err(map_err("models"))?
+                .as_str()
+                .map_err(|e| map_err("models")(rusqlite::Error::from(e)))?;
+            let provider_str = r
+                .get_ref(2)
+                .map_err(map_err("models"))?
+                .as_str()
+                .map_err(|e| map_err("models")(rusqlite::Error::from(e)))?;
+            let prov_arc = intern_provider(&snap.providers, provider_str);
+            snap.models_by_provider_name
+                .entry(prov_arc)
+                .or_default()
+                .entry(Box::<str>::from(model_str))
+                .or_insert(ModelRowId(row_id));
         }
     }
 
     let mut stmt = conn
-        .prepare(
-            "SELECT provider_id, id FROM accounts WHERE health_status = 'healthy' \
-             ORDER BY provider_id, priority ASC, id ASC",
-        )
-        .map_err(map_err("healthy accounts"))?;
+        .prepare("SELECT id, provider_id FROM accounts")
+        .map_err(map_err("accounts"))?;
     {
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(map_err("healthy accounts"))?;
-        for row in rows {
-            let (provider_id, id) = row.map_err(map_err("healthy accounts"))?;
-            snap.healthy_accounts
-                .entry(provider_id)
-                .or_default()
-                .push(AccountId(id));
+        let mut rows = stmt.query([]).map_err(map_err("accounts"))?;
+        while let Some(r) = rows.next().map_err(map_err("accounts"))? {
+            let id: i64 = r.get(0).map_err(map_err("accounts"))?;
+            let provider_str = r
+                .get_ref(1)
+                .map_err(map_err("accounts"))?
+                .as_str()
+                .map_err(|e| map_err("accounts")(rusqlite::Error::from(e)))?;
+            snap.accounts
+                .insert(id, intern_provider(&snap.providers, provider_str));
         }
     }
 
@@ -219,27 +194,35 @@ fn build(pool: &DbPool) -> Result<RoutingSnapshot> {
         let rows = stmt
             .query_map([], |r| {
                 let target = openproxy_db::combos::mapping::row_to_target(r)?;
+                let cooldown_until = r
+                    .get_ref(19)?
+                    .as_str_or_null()?
+                    .and_then(parse_sqlite_ts_epoch);
+                let model_cooldown_until = r
+                    .get_ref(20)?
+                    .as_str_or_null()?
+                    .and_then(parse_sqlite_ts_epoch);
+                let mut flags = 0u8;
+                if r.get::<_, Option<i64>>(21)?.unwrap_or(0) != 0 {
+                    flags |= TARGET_FLAG_MODEL_ACTIVE;
+                }
                 Ok((
                     target.combo_id.0,
                     TargetRow {
                         target,
-                        cooldown_until: r.get(19)?,
-                        model_cooldown_until: r.get(20)?,
-                        model_active: r.get::<_, Option<i64>>(21)?.unwrap_or(0) != 0,
-                        provider_active: true, // INNER JOIN p guarantees a row; `active` checked below
+                        cooldown_until,
+                        model_cooldown_until,
+                        flags,
                     },
                 ))
             })
             .map_err(map_err("targets"))?;
-        // `provider_active` needs p.active: selected implicitly via providers map.
         for row in rows {
             let (combo_id, mut trow) = row.map_err(map_err("targets"))?;
-            if let Some((p_active, scope)) = snap.providers.get(trow.target.provider_id.as_str()) {
-                trow.provider_active = *p_active;
-                // provider scope comes from the join column already; keep it.
-                let _ = scope;
-            } else {
-                trow.provider_active = false;
+            if let Some(&(p_active, _)) = snap.providers.get(trow.target.provider_id.as_str())
+                && p_active
+            {
+                trow.flags |= TARGET_FLAG_PROVIDER_ACTIVE;
             }
             snap.combo_targets.entry(combo_id).or_default().push(trow);
         }
@@ -248,130 +231,145 @@ fn build(pool: &DbPool) -> Result<RoutingSnapshot> {
     Ok(snap)
 }
 
-/// The writer's `update_hook` bumps the two epochs on every INSERT/UPDATE/
-/// DELETE to the routing tables, catching every write path in the process —
-/// including raw `conn.execute` calls that bypass helper functions. The
-/// third component (`file_version`) catches commits made by other processes
-/// on the same file, which the hooks cannot see.
-fn probe_versions(pool: &DbPool) -> (u64, u64, (u64, u64), u64) {
-    (
-        openproxy_db::routing_config_epoch(),
-        openproxy_db::routing_cooldown_epoch(),
-        pool.file_version(),
-        pool.write_epoch(),
-    )
-}
-
-/// Cooldown inserts bump the routing epoch, which would otherwise rebuild
-/// the whole 8k-model snapshot on every failed request. This interval keeps
-/// rebuilds bounded while a cooldown write becomes visible within ~50ms.
-/// Models/providers/combo changes see the same delay: acceptable, admin
-/// operations are seconds-apart anyway.
-const MIN_REBUILD: std::time::Duration = std::time::Duration::from_millis(50);
-
-fn last_rebuilt() -> &'static std::sync::atomic::AtomicU64 {
-    static T: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    &T
-}
-
 fn millis_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Current snapshot, rebuilding when `data_version` moved since the last
-/// build. Uses a shared `SNAP.read()` lock on the hot path when versions
-/// match, escalating to `SNAP.write()` and `REBUILD.lock()` only when state
-/// or file metadata drifts.
-fn get_snapshot(pool: &DbPool) -> Result<Arc<RoutingSnapshot>> {
-    let path_str = pool.path_str();
-    let (config_v, cooldown_v, file_v, write_v) = probe_versions(pool);
+/// Amortised external-writer probe, run at most once every ~2s under
+/// `REBUILD.try_lock()` and never holding `SNAP.write()` across SQLite I/O.
+fn maybe_check_external_writer(
+    pool: &DbPool,
+    path_str: &str,
+    cached_snap: Arc<RoutingSnapshot>,
+    now_ms: u64,
+) -> Result<Arc<RoutingSnapshot>> {
+    let Some(_build_guard) = REBUILD.try_lock() else {
+        return Ok(cached_snap);
+    };
+    if now_ms.saturating_sub(LAST_EXTERNAL_CHECK.load(Ordering::Acquire))
+        < EXTERNAL_CHECK_INTERVAL_MS
     {
-        let guard = SNAP.read();
-        if let Some(st) = guard.as_ref()
-            && st.db_key == path_str
-            && st.file_version == file_v
-            && st.config_version == config_v
-            && (st.cooldown_version == cooldown_v
-                || millis_now()
-                    .saturating_sub(last_rebuilt().load(std::sync::atomic::Ordering::Acquire))
-                    < MIN_REBUILD.as_millis() as u64)
-        {
-            return Ok(Arc::clone(&st.snap));
-        }
+        return Ok(cached_snap);
     }
-    {
+    LAST_EXTERNAL_CHECK.store(now_ms, Ordering::Release);
+
+    let file_v = pool.file_version();
+    let write_v = pool.write_epoch();
+    let baseline = {
+        let guard = SNAP.read();
+        guard.as_ref().filter(|st| st.db_key == path_str).map(|st| {
+            (
+                st.file_version,
+                st.write_epoch,
+                st.external_version,
+                Arc::clone(&st.snap),
+            )
+        })
+    };
+    let Some((prev_file_v, prev_write_v, prev_ext_v, current_snap)) = baseline else {
+        return Ok(cached_snap);
+    };
+    if prev_file_v == file_v {
+        return Ok(current_snap);
+    }
+
+    // Call `pool.external_version()` (`PRAGMA data_version`) outside `SNAP.write()`.
+    let external_write = if prev_write_v == write_v {
+        true
+    } else {
+        prev_ext_v != pool.external_version()
+    };
+    if !external_write {
         let mut guard = SNAP.write();
         if let Some(st) = guard.as_mut()
             && st.db_key == path_str
         {
-            // External-writer probe. The file moved; classify the change:
-            //   - write_epoch also moved -> our own commit explains the
-            //     mtime; refresh the baseline silently (no rebuild needed
-            //     for non-routing tables).
-            //   - write_epoch still -> nothing committed through us, so a
-            //     foreign connection wrote: rebuild.
-            //   - ambiguous both-moved case: `PRAGMA data_version` settles
-            //     it — it only ticks on foreign commits.
-            let file_moved = st.file_version != file_v;
-            let external_write = file_moved
-                && (st.write_epoch == write_v
-                    // Internal + external commits raced in one window:
-                    // data_version only ticks on foreign commits.
-                    || st.external_version != pool.external_version());
-            if external_write {
-                // fall through to rebuild
-            } else {
-                // Internal commit to an unrelated table (usage records,
-                // journal): refresh the file baseline without rebuilding.
-                if st.file_version != file_v {
-                    st.file_version = file_v;
-                    st.write_epoch = write_v;
-                }
-                if st.config_version == config_v && st.cooldown_version == cooldown_v {
-                    return Ok(Arc::clone(&st.snap));
-                }
-                // Cooldown-only drift within the debounce window: serve the
-                // snapshot; its stored timestamps still filter correctly,
-                // only a *newly written* cooldown row is invisible for up to
-                // MIN_REBUILD.
-                if st.config_version == config_v
-                    && millis_now()
-                        .saturating_sub(last_rebuilt().load(std::sync::atomic::Ordering::Acquire))
-                        < MIN_REBUILD.as_millis() as u64
-                {
-                    return Ok(Arc::clone(&st.snap));
-                }
+            st.file_version = file_v;
+            st.write_epoch = write_v;
+        }
+        return Ok(current_snap);
+    }
+
+    let config_v = openproxy_db::routing_config_epoch();
+    let cooldown_v = openproxy_db::routing_cooldown_epoch();
+    let ext_v = pool.external_version();
+    let snap = Arc::new(build(pool)?);
+    *SNAP.write() = Some(SnapshotState {
+        db_key: path_str.to_owned(),
+        config_version: config_v,
+        cooldown_version: cooldown_v,
+        file_version: file_v,
+        write_epoch: write_v,
+        external_version: ext_v,
+        snap: Arc::clone(&snap),
+    });
+    LAST_REBUILT.store(millis_now(), Ordering::Release);
+    Ok(snap)
+}
+
+/// Current snapshot, using a lock-free atomic check + shared `SNAP.read()` on
+/// the hot path (no `stat(2)` per request).
+fn get_snapshot(pool: &DbPool) -> Result<Arc<RoutingSnapshot>> {
+    let path_str = pool.path_str();
+    let config_v = openproxy_db::routing_config_epoch();
+    let cooldown_v = openproxy_db::routing_cooldown_epoch();
+
+    {
+        let guard = SNAP.read();
+        if let Some(st) = guard.as_ref()
+            && st.db_key == path_str
+            && st.config_version == config_v
+            && (st.cooldown_version == cooldown_v
+                || millis_now().saturating_sub(LAST_REBUILT.load(Ordering::Acquire))
+                    < MIN_REBUILD_MS)
+        {
+            let snap = Arc::clone(&st.snap);
+            drop(guard);
+            let now_ms = millis_now();
+            if now_ms.saturating_sub(LAST_EXTERNAL_CHECK.load(Ordering::Relaxed))
+                >= EXTERNAL_CHECK_INTERVAL_MS
+            {
+                return maybe_check_external_writer(pool, path_str, snap, now_ms);
             }
+            return Ok(snap);
         }
     }
+
     let key = path_str.to_owned();
     let _build_guard = REBUILD.lock();
-    let (config_v, cooldown_v, file_v, write_v) = probe_versions(pool);
+    let config_v = openproxy_db::routing_config_epoch();
+    let cooldown_v = openproxy_db::routing_cooldown_epoch();
     {
         let guard = SNAP.read();
         if let Some(st) = guard.as_ref()
             && st.db_key == key
-            && st.file_version == file_v
-            && st.write_epoch == write_v
             && st.config_version == config_v
-            && st.cooldown_version == cooldown_v
+            && (st.cooldown_version == cooldown_v
+                || millis_now().saturating_sub(LAST_REBUILT.load(Ordering::Acquire))
+                    < MIN_REBUILD_MS)
         {
             return Ok(Arc::clone(&st.snap));
         }
     }
+
+    let file_v = pool.file_version();
+    let write_v = pool.write_epoch();
+    let ext_v = pool.external_version();
     let snap = Arc::new(build(pool)?);
+    let now_ms = millis_now();
     *SNAP.write() = Some(SnapshotState {
         db_key: key,
         config_version: config_v,
         cooldown_version: cooldown_v,
         file_version: file_v,
         write_epoch: write_v,
-        external_version: pool.external_version(),
+        external_version: ext_v,
         snap: Arc::clone(&snap),
     });
-    last_rebuilt().store(millis_now(), std::sync::atomic::Ordering::Release);
+    LAST_REBUILT.store(now_ms, Ordering::Release);
+    LAST_EXTERNAL_CHECK.store(now_ms, Ordering::Release);
     Ok(snap)
 }
 
@@ -392,36 +390,26 @@ fn strip_prefix<'a>(snap: &RoutingSnapshot, model_str: &'a str) -> (&'a str, Opt
     }
 }
 
-fn target_row_active(snap: &RoutingSnapshot, r: &TargetRow, now: Option<&str>) -> bool {
-    if !r.target.active || !r.provider_active {
+fn target_row_active(r: &TargetRow, now_ts: Option<i64>) -> bool {
+    if !r.target.active || (r.flags & TARGET_FLAG_PROVIDER_ACTIVE) == 0 {
         return false;
     }
-    // `ct.model_row_id IS NULL OR m.active = 1`; NULL model + NULL sub_combo
-    // rows are dead config and excluded by list_targets too.
     match (r.target.model_row_id, r.target.sub_combo_id) {
         (None, None) => return false,
-        (Some(_), _) if !r.model_active => return false,
+        (Some(_), _) if (r.flags & TARGET_FLAG_MODEL_ACTIVE) == 0 => return false,
         _ => {}
     }
-    if let (Some(c), Some(now_val)) = (r.cooldown_until.as_deref(), now)
-        && c > now_val
+    if let (Some(c), Some(now)) = (r.cooldown_until, now_ts)
+        && c > now
     {
         return false;
     }
-    if let (Some(mc), Some(now_val)) = (r.model_cooldown_until.as_deref(), now)
-        && mc > now_val
+    if let (Some(mc), Some(now)) = (r.model_cooldown_until, now_ts)
+        && mc > now
     {
         return false;
     }
-    let _ = snap;
     true
-}
-
-/// Current UTC timestamp in SQLite's `YYYY-MM-DD HH:MM:SS` format, computed
-/// in-memory without acquiring a SQLite reader connection.
-#[inline]
-fn now_utc_str() -> String {
-    chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 /// Snapshot-based `resolve_with_options`. Falls back to `Err` only when the
@@ -443,8 +431,8 @@ pub fn resolve_with_options_snap(
     // Mirror of the SQL policy in `resolve_with_options`: bare names resolve
     // only as the same-named combo; direct dispatch needs an explicit
     // provider prefix or pin.
-    if provider_prefix.is_some()
-        && let Some(plan) = try_resolve_direct(&snap, stripped, provider_prefix, account_override)
+    if let Some(prefix) = provider_prefix
+        && let Some(plan) = try_resolve_direct(&snap, stripped, prefix, account_override)
     {
         return Ok(plan);
     }
@@ -455,13 +443,13 @@ pub fn resolve_with_options_snap(
             .combo_targets
             .get(&combo.id.0)
             .map_or(&[][..], Vec::as_slice);
-        let now = rows
+        let now_ts = rows
             .iter()
             .any(|r| r.cooldown_until.is_some() || r.model_cooldown_until.is_some())
-            .then(now_utc_str);
+            .then(|| chrono::Utc::now().timestamp());
         let mut targets: Vec<ComboTarget> = rows
             .iter()
-            .filter(|r| target_row_active(&snap, r, now.as_deref()))
+            .filter(|r| target_row_active(r, now_ts))
             .map(|r| r.target.clone())
             .collect();
         if let Some(aid) = account_override {
@@ -490,19 +478,16 @@ pub fn resolve_with_options_snap(
 fn try_resolve_direct(
     snap: &RoutingSnapshot,
     model_id: &str,
-    provider_prefix: Option<&str>,
+    prefix: &str,
     account_override: Option<AccountId>,
 ) -> Option<RoutingPlan> {
-    let model = if let Some(prefix) = provider_prefix {
-        snap.models_by_provider_name
-            .get(prefix)
-            .and_then(|by_model| by_model.get(model_id))
-    } else {
-        snap.models_by_name.get(model_id)
-    }?;
+    let row_id = *snap
+        .models_by_provider_name
+        .get(prefix)
+        .and_then(|by_model| by_model.get(model_id))?;
     let (active, scope) = snap
         .providers
-        .get(model.provider_id.as_str())
+        .get(prefix)
         .copied()
         .unwrap_or((false, RateLimitScope::default()));
     if !active {
@@ -510,11 +495,11 @@ fn try_resolve_direct(
     }
     let account_id = if let Some(aid) = account_override {
         match snap.accounts.get(&aid.0) {
-            Some((prov, _)) if prov == model.provider_id.as_str() => Some(aid),
+            Some(prov) if prov.as_ref() == prefix => Some(aid),
             Some(_) => {
                 tracing::warn!(
                     account_id = aid.0,
-                    provider_id = model.provider_id.as_str(),
+                    provider_id = prefix,
                     "pinned account does not belong to provider, falling back to auto-rotation"
                 );
                 None
@@ -525,7 +510,7 @@ fn try_resolve_direct(
         None
     };
     let (combo, targets) =
-        build_synthetic_combo(model.provider_id.clone(), account_id, model.row_id, scope);
+        build_synthetic_combo(ProviderId::new(prefix), account_id, row_id, scope);
     Some(RoutingPlan::Combo {
         combo_id: combo.id,
         combo_name: combo.name,
@@ -536,9 +521,10 @@ fn try_resolve_direct(
 }
 
 fn pin_account(snap: &RoutingSnapshot, targets: &mut Vec<ComboTarget>, aid: AccountId) {
-    let Some((prov, _)) = snap.accounts.get(&aid.0) else {
+    let Some(prov) = snap.accounts.get(&aid.0) else {
         return;
     };
+    let prov = prov.as_ref();
     if targets.iter().any(|t| t.provider_id.as_str() == prov) {
         for t in targets.iter_mut() {
             if t.provider_id.as_str() == prov {

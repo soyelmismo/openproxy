@@ -2,13 +2,6 @@ use super::*;
 use openproxy_db::maintenance::DbTable;
 
 #[test]
-fn test_json_text_success() {
-    let val = serde_json::json!({ "hello": "world" });
-    let res = json_text(&val);
-    assert_eq!(res.unwrap(), r#"{"hello":"world"}"#);
-}
-
-#[test]
 fn test_json_text_error_redaction() {
     // Verify that ApiError for internal json_text failure uses generic message
     let err = ApiError(CoreError::Internal(

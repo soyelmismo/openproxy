@@ -53,12 +53,13 @@ pub const BETA_FALLBACKS: [&str; 2] = [
 /// Computes the 3-character build fingerprint embedded in cc_version:
 /// SHA256(salt + messageText[4] + messageText[7] + messageText[20] + version)[:3]
 pub fn compute_build_fingerprint(message_text: &str, version: &str) -> String {
-    let utf16_units: Vec<u16> = message_text.encode_utf16().collect();
-    let sample_indices = [4, 7, 20];
-    let mut sampled_units = [b'0' as u16; 3];
-    for (i, &idx) in sample_indices.iter().enumerate() {
-        if idx < utf16_units.len() {
-            sampled_units[i] = utf16_units[idx];
+    let mut sampled_units = [u16::from(b'0'); 3];
+    for (idx, unit) in message_text.encode_utf16().take(21).enumerate() {
+        match idx {
+            4 => sampled_units[0] = unit,
+            7 => sampled_units[1] = unit,
+            20 => sampled_units[2] = unit,
+            _ => {}
         }
     }
     let sampled_str = String::from_utf16_lossy(&sampled_units);
@@ -92,27 +93,25 @@ pub fn generate_billing_header(
 }
 
 /// Extracts text from the first user message for fingerprint calculation.
-pub fn extract_first_user_message_text(json: &serde_json::Value) -> String {
-    let Some(messages) = json.get("messages").and_then(|m| m.as_array()) else {
-        return String::new();
-    };
+pub fn extract_first_user_message_text(json: &serde_json::Value) -> Option<&str> {
+    let messages = json.get("messages").and_then(|m| m.as_array())?;
     for msg in messages {
         if msg.get("role").and_then(|r| r.as_str()) == Some("user") {
             if let Some(content_str) = msg.get("content").and_then(|c| c.as_str()) {
-                return content_str.to_string();
+                return Some(content_str);
             }
             if let Some(content_arr) = msg.get("content").and_then(|c| c.as_array()) {
                 for part in content_arr {
                     if part.get("type").and_then(|t| t.as_str()) == Some("text")
                         && let Some(t) = part.get("text").and_then(|txt| txt.as_str())
                     {
-                        return t.to_string();
+                        return Some(t);
                     }
                 }
             }
         }
     }
-    String::new()
+    None
 }
 
 /// Collects any caller-supplied system prompt blocks from `system`.
@@ -517,14 +516,14 @@ pub fn cloak_claude_request_body_from_profile(
                 .iter()
                 .find_map(|block| block.get("cache_control")?.get("ttl").cloned())
         });
-    let first_user_text = extract_first_user_message_text(json);
+    let first_user_text = extract_first_user_message_text(json).unwrap_or("");
 
     let effective_version = caller_version
         .unwrap_or_else(|| crate::spoofer::claude_code::current_claude_code_version_from(profile));
 
     let billing_text = generate_billing_header(
         &effective_version,
-        &first_user_text,
+        first_user_text,
         "cli",
         prev_req.as_deref(),
         prompt_id.as_deref(),

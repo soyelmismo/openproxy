@@ -42,13 +42,7 @@ pub async fn execute_image_generation(
     req: ImageGenerationRequest,
     api_key_id: Option<ApiKeyId>,
 ) -> Result<ImageGenerationResponse> {
-    // The image count is the only persistible billable quantity: the image
-    // price multiplies the `prompt_tokens` slot. An absent or zero `n` is the
-    // API default of one image, which is what the upstream will generate.
-    let images = req.n.filter(|count| *count > 0).unwrap_or(1);
-    let req_ref = &req;
-
-    execute_image_targets(
+    execute_image_generation_with_recording(
         UnaryDeps {
             db_pool,
             adapters,
@@ -56,6 +50,30 @@ pub async fn execute_image_generation(
             circuit_breaker,
             master_key,
         },
+        req,
+        api_key_id,
+        false,
+    )
+    .await
+}
+
+/// Like [`execute_image_generation`], allowing callers to skip serializing
+/// request/response JSON bodies when payload recording is disabled.
+pub async fn execute_image_generation_with_recording(
+    deps: UnaryDeps<'_>,
+    req: ImageGenerationRequest,
+    api_key_id: Option<ApiKeyId>,
+    recording: bool,
+) -> Result<ImageGenerationResponse> {
+    // The image count is the only persistible billable quantity: the image
+    // price multiplies the `prompt_tokens` slot. An absent or zero `n` is the
+    // API default of one image, which is what the upstream will generate.
+    let images = req.n.filter(|count| *count > 0).unwrap_or(1);
+    let req_ref = &req;
+    let upstream_client = deps.upstream_client;
+
+    execute_image_targets(
+        deps,
         ImageTargetExecConfig {
             model_name: &req.model,
             api_key_id,
@@ -69,7 +87,7 @@ pub async fn execute_image_generation(
             let upstream_url = dt.adapter.build_image_url();
             let resp = dispatch_image_request(
                 upstream_client,
-                &dt.adapter,
+                dt.adapter,
                 &upstream_url,
                 &dt.api_key,
                 &dt.effective_upstream_model,
@@ -78,7 +96,7 @@ pub async fn execute_image_generation(
             .await?;
             Ok((resp, upstream_url))
         },
-        |parsed| crate::unary::serialize_recorded_bodies(true, req_ref, parsed),
+        |parsed| crate::unary::serialize_recorded_bodies(recording, req_ref, parsed),
     )
     .await
 }

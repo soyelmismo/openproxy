@@ -90,62 +90,114 @@ impl UsageDetailRow {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct UsageDetailRowSerde {
-    pub id: UsageId,
-    pub request_id: String,
-    pub trace_id: String,
-    pub attempt: i64,
-    pub provider_id: ProviderId,
-    pub account_id: Option<AccountId>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub account_label: Option<String>,
-    pub combo_id: Option<ComboId>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub combo_name: Option<String>,
-    pub combo_target_id: Option<ComboTargetId>,
-    pub model_row_id: Option<ModelRowId>,
-    pub upstream_model_id: String,
-    pub prompt_tokens: Option<i64>,
-    pub completion_tokens: Option<i64>,
-    pub connect_ms: Option<i64>,
-    pub ttft_ms: Option<i64>,
-    pub total_ms: i64,
-    pub tokens_per_sec: Option<f64>,
-    pub status_code: u16,
-    pub error_msg: Option<String>,
-    pub error_msg_redacted: Option<String>,
-    pub request_body_json: Option<Value>,
-    pub response_body_json: Option<Value>,
-    pub request_headers: Option<BTreeMap<String, String>>,
-    pub response_headers: Option<BTreeMap<String, String>>,
-    pub error_message: Option<String>,
-    pub race_total: i64,
-    pub race_attempts: i64,
-    pub race_lost: bool,
-    pub is_streaming: bool,
-    pub stream_complete: bool,
-    pub api_key_id: Option<ApiKeyId>,
-    pub client_response: bool,
-    pub prompt_tokens_estimated: bool,
-    pub completion_tokens_estimated: bool,
-    pub proxy_url: Option<String>,
-    pub proxy_status: Option<String>,
-    pub is_proxy_rotated: bool,
-    pub endpoint_kind: EndpointKind,
-    pub pii_redacted: Option<String>,
-    pub created_at: String,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub audio_ms: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub charged_units: Option<i64>,
+#[derive(Serialize)]
+struct UsageDetailRowSerialize<'a> {
+    id: UsageId,
+    request_id: &'a str,
+    trace_id: &'a str,
+    attempt: i64,
+    provider_id: &'a ProviderId,
+    account_id: Option<AccountId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_label: Option<&'a str>,
+    combo_id: Option<ComboId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    combo_name: Option<&'a str>,
+    combo_target_id: Option<ComboTargetId>,
+    model_row_id: Option<ModelRowId>,
+    upstream_model_id: &'a str,
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
+    connect_ms: Option<i64>,
+    ttft_ms: Option<i64>,
+    total_ms: i64,
+    tokens_per_sec: Option<f64>,
+    status_code: u16,
+    error_msg: Option<&'a str>,
+    error_msg_redacted: Option<&'a str>,
+    request_body_json: Option<&'a Value>,
+    response_body_json: Option<&'a Value>,
+    request_headers: Option<&'a BTreeMap<String, String>>,
+    response_headers: Option<&'a BTreeMap<String, String>>,
+    error_message: Option<&'a str>,
+    race_total: i64,
+    race_attempts: i64,
+    race_lost: bool,
+    is_streaming: bool,
+    stream_complete: bool,
+    api_key_id: Option<ApiKeyId>,
+    client_response: bool,
+    prompt_tokens_estimated: bool,
+    completion_tokens_estimated: bool,
+    proxy_url: Option<&'a str>,
+    proxy_status: Option<&'a str>,
+    is_proxy_rotated: bool,
+    endpoint_kind: EndpointKind,
+    pii_redacted: Option<&'a str>,
+    created_at: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    charged_units: Option<i64>,
+    credits_debited: bool,
+    charge_state: ChargeState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_usd: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct UsageDetailRowDeserialize {
+    id: UsageId,
+    request_id: String,
+    trace_id: String,
+    attempt: i64,
+    provider_id: ProviderId,
+    account_id: Option<AccountId>,
     #[serde(default)]
-    pub credits_debited: bool,
-    /// Derived from the two fields above; ignored on the way in.
+    account_label: Option<String>,
+    combo_id: Option<ComboId>,
     #[serde(default)]
-    pub charge_state: ChargeState,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub cost_usd: Option<f64>,
+    combo_name: Option<String>,
+    combo_target_id: Option<ComboTargetId>,
+    model_row_id: Option<ModelRowId>,
+    upstream_model_id: String,
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
+    connect_ms: Option<i64>,
+    ttft_ms: Option<i64>,
+    total_ms: i64,
+    tokens_per_sec: Option<f64>,
+    status_code: u16,
+    error_msg: Option<String>,
+    error_msg_redacted: Option<String>,
+    request_body_json: Option<Value>,
+    response_body_json: Option<Value>,
+    request_headers: Option<BTreeMap<String, String>>,
+    response_headers: Option<BTreeMap<String, String>>,
+    error_message: Option<String>,
+    race_total: i64,
+    race_attempts: i64,
+    race_lost: bool,
+    is_streaming: bool,
+    stream_complete: bool,
+    api_key_id: Option<ApiKeyId>,
+    client_response: bool,
+    prompt_tokens_estimated: bool,
+    completion_tokens_estimated: bool,
+    proxy_url: Option<String>,
+    proxy_status: Option<String>,
+    is_proxy_rotated: bool,
+    endpoint_kind: EndpointKind,
+    pii_redacted: Option<String>,
+    created_at: String,
+    #[serde(default)]
+    audio_ms: Option<i64>,
+    #[serde(default)]
+    charged_units: Option<i64>,
+    #[serde(default)]
+    credits_debited: bool,
+    #[serde(default)]
+    cost_usd: Option<f64>,
 }
 
 impl Serialize for UsageDetailRow {
@@ -153,19 +205,19 @@ impl Serialize for UsageDetailRow {
     where
         S: serde::Serializer,
     {
-        let shadow = UsageDetailRowSerde {
+        let shadow = UsageDetailRowSerialize {
             id: self.id,
-            request_id: self.request_id.clone(),
-            trace_id: self.trace_id.clone(),
+            request_id: &self.request_id,
+            trace_id: &self.trace_id,
             attempt: self.attempt,
-            provider_id: self.provider_id.clone(),
+            provider_id: &self.provider_id,
             account_id: self.account_id,
-            account_label: self.account_label.clone(),
+            account_label: self.account_label.as_deref(),
             combo_id: self.combo_id,
-            combo_name: self.combo_name.clone(),
+            combo_name: self.combo_name.as_deref(),
             combo_target_id: self.combo_target_id,
             model_row_id: self.model_row_id,
-            upstream_model_id: self.upstream_model_id.clone(),
+            upstream_model_id: &self.upstream_model_id,
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
             connect_ms: self.connect_ms,
@@ -173,13 +225,13 @@ impl Serialize for UsageDetailRow {
             total_ms: self.total_ms,
             tokens_per_sec: self.tokens_per_sec,
             status_code: self.status_code,
-            error_msg: self.error_msg.clone(),
-            error_msg_redacted: self.error_msg_redacted.clone(),
-            request_body_json: self.request_body_json.clone(),
-            response_body_json: self.response_body_json.clone(),
-            request_headers: self.request_headers.clone(),
-            response_headers: self.response_headers.clone(),
-            error_message: self.error_message.clone(),
+            error_msg: self.error_msg.as_deref(),
+            error_msg_redacted: self.error_msg_redacted.as_deref(),
+            request_body_json: self.request_body_json.as_ref(),
+            response_body_json: self.response_body_json.as_ref(),
+            request_headers: self.request_headers.as_ref(),
+            response_headers: self.response_headers.as_ref(),
+            error_message: self.error_message.as_deref(),
             race_total: self.race_total,
             race_attempts: self.race_attempts,
             race_lost: self.has_flag(USAGE_FLAG_RACE_LOST),
@@ -189,12 +241,12 @@ impl Serialize for UsageDetailRow {
             client_response: self.has_flag(USAGE_FLAG_CLIENT_RESPONSE),
             prompt_tokens_estimated: self.has_flag(USAGE_FLAG_PROMPT_ESTIMATED),
             completion_tokens_estimated: self.has_flag(USAGE_FLAG_COMPLETION_ESTIMATED),
-            proxy_url: self.proxy_url.clone(),
-            proxy_status: self.proxy_status.clone(),
+            proxy_url: self.proxy_url.as_deref(),
+            proxy_status: self.proxy_status.as_deref(),
             is_proxy_rotated: self.has_flag(USAGE_FLAG_PROXY_ROTATED),
             endpoint_kind: self.endpoint_kind,
-            pii_redacted: self.pii_redacted.clone(),
-            created_at: self.created_at.clone(),
+            pii_redacted: self.pii_redacted.as_deref(),
+            created_at: &self.created_at,
             audio_ms: self.audio_ms,
             charged_units: self.charged_units,
             credits_debited: self.credits_debited,
@@ -210,7 +262,7 @@ impl<'de> Deserialize<'de> for UsageDetailRow {
     where
         D: serde::Deserializer<'de>,
     {
-        let shadow = UsageDetailRowSerde::deserialize(deserializer)?;
+        let shadow = UsageDetailRowDeserialize::deserialize(deserializer)?;
         let flags = pack_usage_flags(&UsageFlagBits {
             race_lost: shadow.race_lost,
             is_streaming: shadow.is_streaming,
@@ -367,16 +419,36 @@ fn row_to_usage_detail(row: &Row<'_>) -> rusqlite::Result<UsageDetailRow> {
     })
 }
 
-const USAGE_DETAIL_SELECT: &str = "SELECT u.id, u.request_id, u.trace_id, u.attempt, u.provider_id, u.account_id,             u.combo_id, u.combo_target_id, u.model_row_id, u.upstream_model_id,             u.prompt_tokens, u.completion_tokens, u.connect_ms, u.ttft_ms,             u.total_ms, u.tokens_per_sec, u.status_code, u.error_msg,             u.error_msg_redacted, u.race_total, u.race_attempts, u.race_lost,             u.api_key_id, u.created_at, u.is_streaming, u.stream_complete,             u.request_body_json, u.response_body_json, u.request_headers,             u.response_headers, u.error_message, u.client_response,             u.prompt_tokens_estimated, u.completion_tokens_estimated,             u.endpoint_kind, u.proxy_url, u.proxy_status, u.is_proxy_rotated,             u.pii_redacted, u.audio_ms, a.label, c.name,             u.charged_units, u.credits_debited, u.cost_usd      FROM usage u      LEFT JOIN accounts a ON u.account_id = a.id      LEFT JOIN combos c ON u.combo_id = c.id ";
+macro_rules! usage_detail_select {
+    ($tail:expr) => {
+        concat!(
+            "SELECT u.id, u.request_id, u.trace_id, u.attempt, u.provider_id, u.account_id, \
+             u.combo_id, u.combo_target_id, u.model_row_id, u.upstream_model_id, \
+             u.prompt_tokens, u.completion_tokens, u.connect_ms, u.ttft_ms, \
+             u.total_ms, u.tokens_per_sec, u.status_code, u.error_msg, \
+             u.error_msg_redacted, u.race_total, u.race_attempts, u.race_lost, \
+             u.api_key_id, u.created_at, u.is_streaming, u.stream_complete, \
+             u.request_body_json, u.response_body_json, u.request_headers, \
+             u.response_headers, u.error_message, u.client_response, \
+             u.prompt_tokens_estimated, u.completion_tokens_estimated, \
+             u.endpoint_kind, u.proxy_url, u.proxy_status, u.is_proxy_rotated, \
+             u.pii_redacted, u.audio_ms, a.label, c.name, \
+             u.charged_units, u.credits_debited, u.cost_usd \
+             FROM usage u \
+             LEFT JOIN accounts a ON u.account_id = a.id \
+             LEFT JOIN combos c ON u.combo_id = c.id ",
+            $tail
+        )
+    };
+}
 
 fn query_detail_one(
     conn: &Connection,
-    clause: &str,
+    sql: &'static str,
     param: impl rusqlite::ToSql,
 ) -> Result<Option<UsageDetailRow>> {
-    let sql = format!("{USAGE_DETAIL_SELECT}{clause}");
     let mut stmt = conn
-        .prepare(&sql)
+        .prepare_cached(sql)
         .map_err(openproxy_db::error::map_db_error)?;
 
     stmt.query_row(params![param], row_to_usage_detail)
@@ -385,13 +457,15 @@ fn query_detail_one(
 }
 
 pub fn detail_by_id(conn: &Connection, id: i64) -> Result<Option<UsageDetailRow>> {
-    query_detail_one(conn, "WHERE u.id = ?1", id)
+    query_detail_one(conn, usage_detail_select!("WHERE u.id = ?1"), id)
 }
 
 pub fn detail_by_trace_id(conn: &Connection, trace_id: &str) -> Result<Option<UsageDetailRow>> {
     query_detail_one(
         conn,
-        "WHERE u.trace_id = ?1 ORDER BY u.client_response DESC, u.id DESC LIMIT 1",
+        usage_detail_select!(
+            "WHERE u.trace_id = ?1 ORDER BY u.client_response DESC, u.id DESC LIMIT 1"
+        ),
         trace_id,
     )
 }
@@ -408,7 +482,7 @@ pub fn prune_expired_recording_bodies(conn: &Connection, ttl_secs: i64) -> Resul
              WHERE created_at <= datetime(?1, ?2)",
             params![
                 chrono::Utc::now().to_rfc3339(),
-                format!("-{} seconds", ttl_secs)
+                format!("-{ttl_secs} seconds")
             ],
         )
         .map_err(openproxy_db::error::map_db_error)?;
@@ -421,10 +495,7 @@ pub fn prune_expired_usage_rows(conn: &Connection, ttl_days: i64) -> Result<usiz
         .execute(
             "DELETE FROM usage \
              WHERE created_at <= datetime(?1, ?2)",
-            params![
-                chrono::Utc::now().to_rfc3339(),
-                format!("-{} days", ttl_days)
-            ],
+            params![chrono::Utc::now().to_rfc3339(), format!("-{ttl_days} days")],
         )
         .map_err(openproxy_db::error::map_db_error)?;
     Ok(n)

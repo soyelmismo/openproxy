@@ -4,6 +4,7 @@
 //! a DashMap for O(1) lookups, with entries cleaned lazily on insert.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -47,12 +48,24 @@ pub trait RateLimiter: Send + Sync {
     fn cleanup(&self);
 }
 
+struct EvictGuard<'a>(&'a AtomicBool);
+
+impl Drop for EvictGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// A per-key rate limiter. Keyed on [`RateLimitKey`] (typically the API key id
 /// or the client IP).
 pub struct SlidingWindowRateLimiter {
     config: RateLimitConfig,
     /// Map of key -> (count, window_start).
     windows: Arc<DashMap<RateLimitKey, (u32, Instant)>>,
+    /// Approximate entry count to avoid scanning all DashMap shards per new key.
+    count: AtomicUsize,
+    /// Single-flight guard serializing capacity eviction.
+    evicting: AtomicBool,
 }
 
 impl SlidingWindowRateLimiter {
@@ -60,16 +73,17 @@ impl SlidingWindowRateLimiter {
         Self {
             config,
             windows: Arc::new(DashMap::new()),
+            count: AtomicUsize::new(0),
+            evicting: AtomicBool::new(false),
         }
     }
 
     /// Drop the `n` window entries with the LOWEST request count, but ONLY
-    /// those that have not yet tripped the rate limit (`count < max`). Only
-    /// invoked when [`cleanup`] could not free enough slots — i.e. every
-    /// surviving entry is still inside its window. Entries that have already
-    /// tripped the rate limit (`count >= max`) are preserved so the throttle
-    /// they back survives the spoofed-key flood.
+    /// those that have not yet tripped the rate limit (`count < max`).
     fn evict_lowest_count_windows(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
         let max = self.config.max_requests;
         let mut lowest: Vec<(u32, RateLimitKey)> = self
             .windows
@@ -77,29 +91,53 @@ impl SlidingWindowRateLimiter {
             .filter(|e| e.value().0 < max) // never evict a throttled entry
             .map(|e| (e.value().0, *e.key()))
             .collect();
-        lowest.sort_unstable_by_key(|a| a.0);
-        for (_, key) in lowest.into_iter().take(n) {
-            self.windows.remove(&key);
+        if lowest.len() > n {
+            lowest.select_nth_unstable_by_key(n, |a| a.0);
+            lowest.truncate(n);
+        }
+        let mut removed = 0usize;
+        for (_, key) in lowest {
+            if self.windows.remove(&key).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let _ = self
+                .count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    Some(c.saturating_sub(removed))
+                });
         }
     }
 
     /// Last-resort eviction when the map is still full after `cleanup` and
-    /// `evict_lowest_count_windows` (i.e. every entry is currently
-    /// throttled). We drop the OLDEST entries because they are closest to
-    /// their window expiring naturally, so the unblock window is shortest.
-    /// Without this the map could grow unboundedly under a sustained flood
-    /// of unique keys, which is a memory DoS vector that outweighs the
-    /// short-lived unblock.
+    /// `evict_lowest_count_windows` (i.e. every entry is currently throttled).
     fn evict_oldest_throttled_windows(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
         let now = Instant::now();
-        let mut oldest: Vec<(std::time::Duration, RateLimitKey)> = self
+        let mut oldest: Vec<(Duration, RateLimitKey)> = self
             .windows
             .iter()
             .map(|e| (now.duration_since(e.value().1), *e.key()))
             .collect();
-        oldest.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
-        for (_, key) in oldest.into_iter().take(n) {
-            self.windows.remove(&key);
+        if oldest.len() > n {
+            oldest.select_nth_unstable_by_key(n, |b| std::cmp::Reverse(b.0));
+            oldest.truncate(n);
+        }
+        let mut removed = 0usize;
+        for (_, key) in oldest {
+            if self.windows.remove(&key).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let _ = self
+                .count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    Some(c.saturating_sub(removed))
+                });
         }
     }
 }
@@ -111,11 +149,18 @@ impl RateLimiter for SlidingWindowRateLimiter {
         let max = self.config.max_requests;
         let window = self.config.window;
 
-        if !self.windows.contains_key(&key) && self.windows.len() >= self.config.max_capacity {
+        if self.count.load(Ordering::Relaxed) >= self.config.max_capacity
+            && !self.windows.contains_key(&key)
+            && self
+                .evicting
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let _guard = EvictGuard(&self.evicting);
             self.cleanup();
-            if self.windows.len() >= self.config.max_capacity {
+            if self.count.load(Ordering::Relaxed) >= self.config.max_capacity {
                 self.evict_lowest_count_windows(10_000);
-                if self.windows.len() >= self.config.max_capacity {
+                if self.count.load(Ordering::Relaxed) >= self.config.max_capacity {
                     self.evict_oldest_throttled_windows(1_000);
                 }
             }
@@ -140,6 +185,7 @@ impl RateLimiter for SlidingWindowRateLimiter {
                     return false;
                 }
                 v.insert((1, now));
+                self.count.fetch_add(1, Ordering::Relaxed);
                 true
             }
         }
@@ -150,62 +196,44 @@ impl RateLimiter for SlidingWindowRateLimiter {
         let window = self.config.window;
         self.windows
             .retain(|_, (_, start)| now.duration_since(*start) < window);
+        let len = self.windows.len();
+        self.count.store(len, Ordering::Relaxed);
+        if len.saturating_mul(4) < self.windows.capacity() {
+            self.windows.shrink_to_fit();
+        }
     }
 }
 
 /// Default cap on concurrently in-flight requests per rate-limit key
 /// (API key or client IP).
-///
-/// Security (OP-03): the request-per-minute limiter only counts request
-/// *starts*, so a key could otherwise hold an unbounded number of concurrent
-/// requests — each retaining a parsed body, channels and an upstream
-/// connection for up to the 300 s SSE stream lifetime.
-///
-/// The per-key cap is a fairness bound, not a memory guard: it stops one
-/// client from monopolising the global pool. It is deliberately small so a
-/// single key cannot crowd out everyone else.
 pub const DEFAULT_MAX_CONCURRENT_PER_KEY: usize = 10;
 
 /// Default cap on concurrently in-flight requests across the whole proxy.
-///
-/// This is the memory/socket guard: every in-flight request retains a parsed
-/// body, channels and (for streaming) an upstream connection for up to the
-/// 300 s SSE lifetime. Sized so a burst of a few hundred concurrent clients
-/// is served rather than dropped.
 pub const DEFAULT_MAX_CONCURRENT_GLOBAL: usize = 512;
 
-/// Tracks the number of concurrently in-flight requests per
-/// [`RateLimitKey`].
-///
-/// A request acquires a slot before the handler runs and releases it only
-/// when its response body has fully finished streaming (see the
-/// `InFlightBody` wrapper in the server crate), which is what bounds
-/// long-lived SSE streams.
+struct InFlightInner {
+    in_flight: DashMap<RateLimitKey, usize>,
+    global: AtomicUsize,
+}
+
+/// Tracks the number of concurrently in-flight requests per [`RateLimitKey`].
 pub struct InFlightLimiter {
-    /// Live per-key cap. Atomic so the admin API can retune it without a
-    /// restart and without tearing down the in-flight counters (a rebuild
-    /// would silently release every held slot).
-    max_per_key: std::sync::atomic::AtomicUsize,
-    /// Live proxy-wide cap across every key.
-    max_global: std::sync::atomic::AtomicUsize,
-    in_flight: Arc<DashMap<RateLimitKey, usize>>,
-    /// Total in-flight requests across all keys.
-    global: Arc<std::sync::atomic::AtomicUsize>,
+    max_per_key: AtomicUsize,
+    max_global: AtomicUsize,
+    inner: Arc<InFlightInner>,
 }
 
 /// Releases one in-flight slot when dropped.
 pub struct InFlightGuard {
     key: RateLimitKey,
-    in_flight: Arc<DashMap<RateLimitKey, usize>>,
-    global: Arc<std::sync::atomic::AtomicUsize>,
+    inner: Arc<InFlightInner>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         use dashmap::mapref::entry::Entry;
-        self.global
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        match self.in_flight.entry(self.key) {
+        self.inner.global.fetch_sub(1, Ordering::AcqRel);
+        match self.inner.in_flight.entry(self.key) {
             Entry::Occupied(mut o) => {
                 if *o.get() <= 1 {
                     o.remove();
@@ -226,57 +254,51 @@ impl InFlightLimiter {
     /// Construct with explicit per-key and proxy-wide caps.
     pub fn with_global_limit(max_concurrent_per_key: usize, max_concurrent_global: usize) -> Self {
         Self {
-            max_per_key: std::sync::atomic::AtomicUsize::new(max_concurrent_per_key.max(1)),
-            max_global: std::sync::atomic::AtomicUsize::new(max_concurrent_global.max(1)),
-            in_flight: Arc::new(DashMap::new()),
-            global: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_per_key: AtomicUsize::new(max_concurrent_per_key.max(1)),
+            max_global: AtomicUsize::new(max_concurrent_global.max(1)),
+            inner: Arc::new(InFlightInner {
+                in_flight: DashMap::with_shard_amount(32),
+                global: AtomicUsize::new(0),
+            }),
         }
     }
 
     /// Current per-key concurrency cap.
     pub fn max_concurrent_per_key(&self) -> usize {
-        self.max_per_key.load(std::sync::atomic::Ordering::Relaxed)
+        self.max_per_key.load(Ordering::Relaxed)
     }
 
     /// Current proxy-wide concurrency cap.
     pub fn max_concurrent_global(&self) -> usize {
-        self.max_global.load(std::sync::atomic::Ordering::Relaxed)
+        self.max_global.load(Ordering::Relaxed)
     }
 
     /// Total requests currently in flight across every key.
     pub fn global_active(&self) -> usize {
-        self.global.load(std::sync::atomic::Ordering::Relaxed)
+        self.inner.global.load(Ordering::Relaxed)
     }
 
-    /// Retune the per-key cap live. In-flight counters are preserved, so
-    /// requests already holding a slot keep it; the new cap applies to the
-    /// next `try_acquire`. Lowering it below the current in-flight count does
-    /// not evict anything — it just refuses new slots until the count drains.
+    /// Retune the per-key cap live.
     pub fn set_max_concurrent_per_key(&self, max_concurrent_per_key: usize) {
-        self.max_per_key.store(
-            max_concurrent_per_key.max(1),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.max_per_key
+            .store(max_concurrent_per_key.max(1), Ordering::Relaxed);
     }
 
-    /// Retune the proxy-wide cap live (same semantics as the per-key setter).
+    /// Retune the proxy-wide cap live.
     pub fn set_max_concurrent_global(&self, max_concurrent_global: usize) {
-        self.max_global.store(
-            max_concurrent_global.max(1),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.max_global
+            .store(max_concurrent_global.max(1), Ordering::Relaxed);
     }
 
     /// Number of requests currently in flight for `key`.
     pub fn active(&self, key: RateLimitKey) -> usize {
-        self.in_flight.get(&key).map_or(0, |e| *e.value())
+        self.inner.in_flight.get(&key).map_or(0, |e| *e.value())
     }
 
     /// Acquire one in-flight slot for `key`, or `None` when the key already
     /// holds `max_concurrent_per_key` requests.
     pub fn try_acquire(&self, key: RateLimitKey) -> Option<InFlightGuard> {
         use dashmap::mapref::entry::Entry;
-        use std::sync::atomic::Ordering;
         let max = self.max_per_key.load(Ordering::Relaxed);
         let global_max = self.max_global.load(Ordering::Relaxed);
 
@@ -286,6 +308,7 @@ impl InFlightLimiter {
         // Reserve the proxy-wide slot atomically via CAS so concurrent callers on
         // distinct keys cannot slip past `global_max`.
         if self
+            .inner
             .global
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 (cur < global_max).then_some(cur + 1)
@@ -294,20 +317,16 @@ impl InFlightLimiter {
         {
             return None;
         }
-        if self.in_flight.len() >= 100_000 {
-            self.in_flight.retain(|_, count| *count > 0);
-        }
-        match self.in_flight.entry(key) {
+        match self.inner.in_flight.entry(key) {
             Entry::Occupied(mut o) => {
                 if *o.get() >= max {
-                    self.global.fetch_sub(1, Ordering::AcqRel);
+                    self.inner.global.fetch_sub(1, Ordering::AcqRel);
                     None
                 } else {
                     *o.get_mut() += 1;
                     Some(InFlightGuard {
                         key,
-                        in_flight: Arc::clone(&self.in_flight),
-                        global: Arc::clone(&self.global),
+                        inner: Arc::clone(&self.inner),
                     })
                 }
             }
@@ -315,8 +334,7 @@ impl InFlightLimiter {
                 v.insert(1);
                 Some(InFlightGuard {
                     key,
-                    in_flight: Arc::clone(&self.in_flight),
-                    global: Arc::clone(&self.global),
+                    inner: Arc::clone(&self.inner),
                 })
             }
         }

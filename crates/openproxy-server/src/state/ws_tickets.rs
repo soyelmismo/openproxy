@@ -116,6 +116,14 @@ impl WsTicketStore {
         self.len() == 0
     }
 
+    /// Prune expired tickets and shrink backing storage when occupancy drops below 25%.
+    pub fn prune_and_shrink(&self) {
+        self.prune_expired();
+        if self.tickets.len().saturating_mul(4) < self.tickets.capacity() {
+            self.tickets.shrink_to_fit();
+        }
+    }
+
     fn prune_expired(&self) {
         self.last_prune_secs
             .store(current_time_secs(), Ordering::Relaxed);

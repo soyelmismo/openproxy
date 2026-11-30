@@ -82,13 +82,13 @@ pub fn resolve_audio_targets(
 pub use crate::unary::sanitize_header_token;
 use crate::unary::{MultipartFilePart, MultipartUpstreamPayload, call_unary_multipart_upstream};
 
-pub async fn dispatch_audio_request(
+async fn dispatch_audio_request_ref(
     upstream_client: &Arc<UpstreamClient>,
-    adapter: ProviderAdapterEnum,
+    adapter: &ProviderAdapterEnum,
     upstream_url: &str,
     api_key: &str,
     upstream_model_id: &str,
-    body: ParsedAudioBody,
+    body: &ParsedAudioBody,
 ) -> Result<UpstreamResponse> {
     if adapter.build_auth_header(api_key).is_none() {
         return Err(CoreError::Validation("Invalid API Key".into()));
@@ -101,7 +101,7 @@ pub async fn dispatch_audio_request(
     };
     call_unary_multipart_upstream(
         upstream_client,
-        &adapter,
+        adapter,
         upstream_url,
         api_key,
         upstream_model_id,
@@ -114,12 +114,31 @@ pub async fn dispatch_audio_request(
     .await
 }
 
+pub async fn dispatch_audio_request(
+    upstream_client: &Arc<UpstreamClient>,
+    adapter: ProviderAdapterEnum,
+    upstream_url: &str,
+    api_key: &str,
+    upstream_model_id: &str,
+    body: ParsedAudioBody,
+) -> Result<UpstreamResponse> {
+    dispatch_audio_request_ref(
+        upstream_client,
+        &adapter,
+        upstream_url,
+        api_key,
+        upstream_model_id,
+        &body,
+    )
+    .await
+}
+
 async fn dispatch_single_transcribe(
     db_pool: &DbPool,
     upstream_client: &Arc<UpstreamClient>,
     circuit_breaker: &CircuitBreakerRegistry,
     master_key: &MasterKey,
-    adapter: ProviderAdapterEnum,
+    adapter: &ProviderAdapterEnum,
     target: &crate::unary::AudioTarget,
     parsed_body: &ParsedAudioBody,
 ) -> Result<AudioTranscriptionResponse> {
@@ -134,15 +153,14 @@ async fn dispatch_single_transcribe(
         &target.provider,
     )
     .await?;
-    let body_clone = parsed_body.clone();
 
-    let response = dispatch_audio_request(
+    let response = dispatch_audio_request_ref(
         upstream_client,
         adapter,
         &upstream_url,
         &api_key,
         &target.upstream_model,
-        body_clone,
+        parsed_body,
     )
     .await
     .map_err(|e| {
@@ -203,7 +221,15 @@ pub async fn execute_transcribe(
         circuit_breaker,
         master_key,
     };
-    let routing_plan = routing::resolve_routing(db_pool, &parsed_body.model_name).await?;
+    let routing_plan = match routing::snapshot::resolve_with_options_snap(
+        db_pool,
+        &parsed_body.model_name,
+        None,
+        None,
+    ) {
+        Ok(plan) => plan,
+        Err(_) => routing::resolve_routing(db_pool, &parsed_body.model_name).await?,
+    };
     let targets = crate::unary::resolve_unary_targets_async(
         db_pool,
         routing_plan,
@@ -249,7 +275,7 @@ pub async fn execute_transcribe(
                 }
                 runner
                     .credit
-                    .settle_quoted(db_pool, &args, next.bound.as_ref())
+                    .settle_quoted_owned(db_pool, args, next.bound.as_ref())
                     .await?;
                 tracing::info!("Audio request succeeded after {} attempts", next.attempt);
                 return Ok(resp);
@@ -260,12 +286,27 @@ pub async fn execute_transcribe(
     Err(runner.into_error())
 }
 
+#[derive(serde::Serialize)]
+struct SpeechWire<'a> {
+    model: &'a str,
+    input: &'a str,
+    voice: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_format: Option<&'a str>,
+}
+
 async fn dispatch_single_speech(
     db_pool: &DbPool,
     upstream_client: &Arc<UpstreamClient>,
     circuit_breaker: &CircuitBreakerRegistry,
     master_key: &MasterKey,
-    adapter: ProviderAdapterEnum,
+    adapter: &ProviderAdapterEnum,
     target: &crate::unary::AudioTarget,
     req: &SpeechRequest,
 ) -> Result<AudioSpeechResponse> {
@@ -278,15 +319,22 @@ async fn dispatch_single_speech(
     )
     .await?;
 
-    let mut payload_req = req.clone();
-    payload_req.model = target.upstream_model.clone();
-    let payload = serde_json::to_vec(&payload_req)
+    let wire = SpeechWire {
+        model: &target.upstream_model,
+        input: &req.input,
+        voice: &req.voice,
+        response_format: req.response_format.as_deref(),
+        speed: req.speed,
+        instructions: req.instructions.as_deref(),
+        stream_format: req.stream_format.as_deref(),
+    };
+    let payload = serde_json::to_vec(&wire)
         .map(Bytes::from)
         .map_err(|e| CoreError::Internal(format!("serialize speech request: {e}")))?;
 
     let response = crate::unary::call_unary_upstream(
         upstream_client,
-        &adapter,
+        adapter,
         &upstream_url,
         &api_key,
         &target.upstream_model,
@@ -393,7 +441,7 @@ pub async fn execute_speech(
                 }
                 runner
                     .credit
-                    .settle_quoted(db_pool, &args, next.bound.as_ref())
+                    .settle_quoted_owned(db_pool, args, next.bound.as_ref())
                     .await?;
                 tracing::info!("Speech request succeeded after {} attempts", next.attempt);
                 return Ok(resp);

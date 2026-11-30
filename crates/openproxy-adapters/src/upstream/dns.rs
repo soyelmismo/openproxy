@@ -80,6 +80,7 @@ static DNS_CACHE: std::sync::LazyLock<
 > = std::sync::LazyLock::new(dashmap::DashMap::new);
 static SWEEP_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 const DNS_TTL: std::time::Duration = std::time::Duration::from_mins(5);
+const MAX_DNS_CACHE_ENTRIES: usize = 2048;
 
 fn get_cached_dns(cache_key: &str) -> Option<Vec<SocketAddr>> {
     let entry = DNS_CACHE.get(cache_key)?;
@@ -87,6 +88,26 @@ fn get_cached_dns(cache_key: &str) -> Option<Vec<SocketAddr>> {
         Some(entry.0.clone())
     } else {
         None
+    }
+}
+
+fn evict_dns_cache_if_full(now: std::time::Instant) {
+    if DNS_CACHE.len() < MAX_DNS_CACHE_ENTRIES {
+        return;
+    }
+    DNS_CACHE.retain(|_, (_, expiry)| *expiry > now);
+    while DNS_CACHE.len() >= MAX_DNS_CACHE_ENTRIES {
+        let Some(oldest_key) = DNS_CACHE
+            .iter()
+            .min_by_key(|entry| entry.value().1)
+            .map(|entry| entry.key().clone())
+        else {
+            break;
+        };
+        DNS_CACHE.remove(&oldest_key);
+    }
+    if DNS_CACHE.len().saturating_mul(4) < DNS_CACHE.capacity() {
+        DNS_CACHE.shrink_to_fit();
     }
 }
 
@@ -101,6 +122,9 @@ fn ensure_dns_sweep_started() {
                 let before = DNS_CACHE.len();
                 DNS_CACHE.retain(|_, (_, expiry)| *expiry > now);
                 let after = DNS_CACHE.len();
+                if after.saturating_mul(4) < DNS_CACHE.capacity() {
+                    DNS_CACHE.shrink_to_fit();
+                }
                 if before != after {
                     tracing::debug!(before, after, evicted = before - after, "DNS cache sweep");
                 }
@@ -187,6 +211,7 @@ pub(crate) async fn resolve_host(host: &str, port: u16) -> io::Result<Vec<Socket
     }
     if addrs.iter().all(|a| !is_private_or_reserved(&a.ip())) {
         let now = std::time::Instant::now();
+        evict_dns_cache_if_full(now);
         DNS_CACHE.insert(key, (addrs.clone(), now + DNS_TTL));
         ensure_dns_sweep_started();
     }

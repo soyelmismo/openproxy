@@ -109,6 +109,16 @@ impl UpstreamSseChunk {
         })
     }
 
+    /// Materialize the JSON payload as a `serde_json::Value` (parsing
+    /// `raw_payload` on demand when present).
+    pub fn payload_value(&self) -> Value {
+        if let Some(raw) = self.raw_payload.as_deref() {
+            serde_json::from_str(raw).unwrap_or(Value::Null)
+        } else {
+            self.payload.clone()
+        }
+    }
+
     /// Pre-formatted `data: {json}\n\n` frame, ready for a direct socket write
     /// with no intermediate `String`.
     pub fn into_sse_bytes(self) -> bytes::Bytes {
@@ -166,7 +176,11 @@ pub fn format_sse_line(payload: &serde_json::Value) -> String {
 }
 
 /// Append a named SSE event frame (`event: <name>\ndata: <payload>\n\n`) to a byte buffer.
-pub fn append_sse_event(out: &mut bytes::BytesMut, event_name: &str, payload: &serde_json::Value) {
+pub fn append_sse_event<T: serde::Serialize + ?Sized>(
+    out: &mut bytes::BytesMut,
+    event_name: &str,
+    payload: &T,
+) {
     use bytes::BufMut;
     out.extend_from_slice(b"event: ");
     out.extend_from_slice(event_name.as_bytes());

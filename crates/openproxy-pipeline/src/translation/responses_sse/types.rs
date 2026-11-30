@@ -11,23 +11,22 @@ pub(crate) struct StreamToolCall {
     pub(crate) done_emitted: bool,
 }
 
-#[derive(Deserialize)]
-pub(crate) struct ErrorProbe<'a> {
-    pub(crate) error: Option<serde_json::Value>,
-    #[serde(borrow)]
-    pub(crate) r#type: Option<std::borrow::Cow<'a, str>>,
-    #[serde(borrow)]
-    pub(crate) message: Option<std::borrow::Cow<'a, str>>,
-    pub(crate) code: Option<serde_json::Value>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponsesSseProbe<'a> {
-    #[serde(borrow)]
+    #[serde(borrow, default)]
     pub id: Option<std::borrow::Cow<'a, str>>,
-    #[serde(borrow)]
+    #[serde(borrow, default)]
     pub choices: Option<Vec<ResponsesChoiceProbe<'a>>>,
+    #[serde(default)]
     pub usage: Option<ResponsesUsageProbe>,
+    #[serde(default)]
+    pub error: Option<serde_json::Value>,
+    #[serde(borrow, default)]
+    pub r#type: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, default)]
+    pub message: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    pub code: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

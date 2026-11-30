@@ -1,10 +1,5 @@
 //! Domain models and URL constants for free proxies and sources.
 
-use openproxy_adapters::upstream::UpstreamClient;
-use std::sync::{Arc, LazyLock};
-
-pub static SHARED_PROXY_CLIENT: LazyLock<Arc<UpstreamClient>> = LazyLock::new(UpstreamClient::new);
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FreeProxy {
     pub id: String,

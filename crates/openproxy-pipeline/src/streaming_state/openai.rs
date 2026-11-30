@@ -59,9 +59,15 @@ impl ChunkProcessor<'_> {
             _ => None,
         };
         let payload_str = effective_payload.as_deref().unwrap_or(json_payload);
-        if !is_skip && let Some(a) = self.state.acc.as_mut() {
-            a.process_chunk(payload_str);
-            let _ = chunk.delta_reasoning.take();
+        if !is_skip {
+            if let Some(a) = self.state.acc.as_mut() {
+                a.process_chunk(payload_str);
+                let _ = chunk.delta_reasoning.take();
+            } else {
+                self.state
+                    .light_counter
+                    .record_chunk(payload_str, chunk.has_content);
+            }
         }
         (effective_payload, is_skip)
     }
@@ -122,6 +128,10 @@ impl ChunkProcessor<'_> {
 
         if let Some(a) = self.state.acc.as_mut() {
             a.process_chunk(normalized_payload);
+        } else {
+            self.state
+                .light_counter
+                .record_chunk(normalized_payload, true);
         }
 
         let pii_action = match &mut self.state.pii_stage {

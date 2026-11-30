@@ -18,7 +18,7 @@ impl ChunkInterceptor for ChunkProcessor<'_> {
         let crate::streaming::ChunkEvent::Data(line_bytes) = event else {
             return Ok(event);
         };
-        if self.state.done_sent {
+        if self.state.done_sent() {
             return Ok(crate::streaming::ChunkEvent::Done);
         }
 
@@ -119,7 +119,7 @@ impl ChunkProcessor<'_> {
             let sse_bytes = crate::sse::build_sse_frame(&residual);
             let _ = self.state.send_gated(ctx.sink, sse_bytes).await;
         }
-        if !self.state.meaningful_token_sent {
+        if !self.state.meaningful_token_sent() {
             self.state.pre_token_buf.clear();
             return Ok(crate::streaming::ChunkEvent::Done);
         }
@@ -133,7 +133,7 @@ impl ChunkProcessor<'_> {
                     .await,
             )));
         }
-        self.state.done_sent = true;
+        self.state.set_done_sent();
         Ok(crate::streaming::ChunkEvent::Done)
     }
 

@@ -4,7 +4,7 @@ use super::*;
 fn test_git_status_strips_advice_lines() {
     let filter = get_builtin_filter("git-status").unwrap();
     let input = "On branch main\n  (use \"git add\" to update)\n\tmodified: foo.rs\n";
-    let (result, rules) = apply_line_filter(input, &filter);
+    let (result, rules) = apply_line_filter(input, filter);
     assert!(!rules.is_empty());
     assert!(result.contains("On branch main"));
     assert!(result.contains("modified: foo.rs"));
@@ -15,7 +15,7 @@ fn test_git_status_strips_advice_lines() {
 fn test_cargo_test_match_output_short_circuits() {
     let filter = get_builtin_filter("cargo-test").unwrap();
     let input = "running 5 tests\ntest result: ok. 5 passed\n";
-    let (result, rules) = apply_line_filter(input, &filter);
+    let (result, rules) = apply_line_filter(input, filter);
     assert!(rules.contains(&"cargo-test::match_output"));
     assert_eq!(result, "✓ all tests passed");
 }
@@ -58,17 +58,17 @@ fn builtin_filters_registry_contains_all_eight_ids() {
 }
 
 #[test]
-fn builtin_filters_share_one_instance_via_arc() {
+fn builtin_filters_share_one_static_instance() {
     let a = get_builtin_filter("git-status").unwrap();
     let b = get_builtin_filter("git-status").unwrap();
-    assert!(Arc::ptr_eq(&a, &b));
+    assert!(std::ptr::eq(a, b));
 }
 
 #[test]
 fn generic_filter_is_static_singleton() {
     let a = get_generic_filter();
     let b = get_generic_filter();
-    assert!(Arc::ptr_eq(&a, &b));
+    assert!(std::ptr::eq(a, b));
 }
 
 #[test]

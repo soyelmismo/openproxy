@@ -9,6 +9,7 @@
 //! - `Rtk`: Command-aware filtering for CLI tool output (git, test, build, etc.).
 //! - `LiteRtk`: Both Lite and Rtk, in that order.
 
+use crate::token_estimate::{ModelFamily, estimate_single_message_tokens_with_text};
 use crate::{content_router, lite, rtk, stats};
 use stats::CompressionStats;
 
@@ -34,10 +35,9 @@ impl TextCompressor for LiteCompressor {
 fn apply_content_routing_and_rtk(messages: &mut [OpenAIMessage], techniques: &mut Vec<String>) {
     let mut routed = vec![false; messages.len()];
     for (idx, msg) in messages.iter_mut().enumerate() {
-        let applied = content_router::apply_content_routing(std::slice::from_mut(msg));
-        if !applied.is_empty() {
+        if let Some(tech) = content_router::route_single_message(msg) {
             routed[idx] = true;
-            techniques.extend(applied);
+            techniques.push(tech);
         }
     }
     techniques.extend(rtk::apply_rtk_skipping(messages, &routed));
@@ -86,6 +86,40 @@ fn string_content_identity(msg: &OpenAIMessage) -> Option<(usize, usize)> {
     }
 }
 
+struct PreSnapshot {
+    id: (usize, usize),
+    chars: usize,
+    tokens: usize,
+}
+
+fn find_snapshot(
+    pre_snapshots: &[Option<PreSnapshot>],
+    id: (usize, usize),
+    cursor: &mut usize,
+) -> Option<(usize, usize)> {
+    if let Some(Some(snap)) = pre_snapshots.get(*cursor)
+        && snap.id == id
+    {
+        *cursor += 1;
+        return Some((snap.chars, snap.tokens));
+    }
+    if let Some((offset, snap)) = pre_snapshots
+        .get(*cursor..)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .find_map(|(i, s)| s.as_ref().filter(|s| s.id == id).map(|s| (i, s)))
+    {
+        *cursor += offset + 1;
+        return Some((snap.chars, snap.tokens));
+    }
+    pre_snapshots[..(*cursor).min(pre_snapshots.len())]
+        .iter()
+        .flatten()
+        .find(|s| s.id == id)
+        .map(|s| (s.chars, s.tokens))
+}
+
 /// Char and token counts before and after a `TextCompressor`, as unified
 /// `CompressionStats`. Reuses pre-compression BPE token counts for messages
 /// whose string buffer pointer and length were untouched by the compressor.
@@ -93,20 +127,19 @@ pub fn measure_compression<C: TextCompressor>(
     messages: &mut Vec<OpenAIMessage>,
     compressor: &C,
 ) -> CompressionStats {
-    let mut pre_snapshots: std::collections::HashMap<(usize, usize), (usize, usize)> =
-        std::collections::HashMap::with_capacity(messages.len());
+    let mut pre_snapshots: Vec<Option<PreSnapshot>> = Vec::with_capacity(messages.len());
     let mut original_chars = 0usize;
     let mut original_tokens = 0usize;
 
     for msg in messages.iter() {
         let id = string_content_identity(msg);
-        let chars = msg.extract_text_cow().len();
-        let tokens = crate::token_estimate::estimate_single_message_tokens(msg, None) as usize;
+        let cow = msg.extract_text_cow();
+        let chars = cow.len();
+        let tokens =
+            estimate_single_message_tokens_with_text(msg, &cow, ModelFamily::Fallback) as usize;
         original_chars += chars;
         original_tokens += tokens;
-        if let Some(id) = id {
-            pre_snapshots.entry(id).or_insert((chars, tokens));
-        }
+        pre_snapshots.push(id.map(|id| PreSnapshot { id, chars, tokens }));
     }
 
     let techniques = compressor.compress(messages);
@@ -122,16 +155,18 @@ pub fn measure_compression<C: TextCompressor>(
 
     let mut compressed_chars = 0usize;
     let mut compressed_tokens = 0usize;
+    let mut cursor = 0usize;
     for msg in messages.iter() {
         if let Some(id) = string_content_identity(msg)
-            && let Some(&(chars, tokens)) = pre_snapshots.get(&id)
+            && let Some((chars, tokens)) = find_snapshot(&pre_snapshots, id, &mut cursor)
         {
             compressed_chars += chars;
             compressed_tokens += tokens;
         } else {
-            compressed_chars += msg.extract_text_cow().len();
+            let cow = msg.extract_text_cow();
+            compressed_chars += cow.len();
             compressed_tokens +=
-                crate::token_estimate::estimate_single_message_tokens(msg, None) as usize;
+                estimate_single_message_tokens_with_text(msg, &cow, ModelFamily::Fallback) as usize;
         }
     }
 

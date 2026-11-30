@@ -17,9 +17,10 @@ pub use identity::{resolve_membership_info, resolve_user_identity};
 #[path = "../../../tests/unit/oauth__minimax__tests.rs"]
 mod tests;
 
-use dashmap::DashMap;
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
+use zeroize::Zeroize;
 
 use self::matrix::MiniMaxRegion;
 use crate::error::{CoreError, Result};
@@ -35,15 +36,26 @@ pub const SCOPE: &str = "agent.default";
 pub const AUDIENCE: &str = "agent-backend";
 pub const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
+const MAX_PENDING_AUTH: usize = 256;
+const PENDING_AUTH_TTL_SECS: u64 = 600;
+
 struct PendingDeviceAuth {
     verifier: String,
-    region: MiniMaxRegion,
-    created_at: Instant,
-    uses_user_code: bool,
     user_code: String,
+    paired_key: Option<String>,
+    created_at: Instant,
+    region: MiniMaxRegion,
+    uses_user_code: bool,
 }
 
-static PENDING_AUTH: LazyLock<DashMap<String, PendingDeviceAuth>> = LazyLock::new(DashMap::new);
+impl Drop for PendingDeviceAuth {
+    fn drop(&mut self) {
+        self.verifier.zeroize();
+    }
+}
+
+static PENDING_AUTH: LazyLock<parking_lot::Mutex<HashMap<String, PendingDeviceAuth>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MiniMaxAccountMeta {
@@ -167,28 +179,65 @@ impl OAuthProvider for MiniMaxOAuthProvider {
             .and_then(serde_json::Value::as_u64)
             .or(Some(5));
 
-        PENDING_AUTH.insert(
-            device_code.clone(),
-            PendingDeviceAuth {
-                verifier: verifier.clone(),
-                region,
-                created_at: Instant::now(),
-                uses_user_code: is_user_code_polling,
-                user_code: user_code.clone(),
-            },
-        );
+        {
+            let mut map = PENDING_AUTH.lock();
+            clean_expired_pending_auth_locked(&mut map);
+            let needed = if device_code == user_code { 1 } else { 2 };
+            while map.len() + needed > MAX_PENDING_AUTH {
+                let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(removed) = map.remove(&oldest_key)
+                    && let Some(paired) = &removed.paired_key
+                {
+                    map.remove(paired);
+                }
+            }
 
-        // polling may key on user_code instead
-        PENDING_AUTH.insert(
-            user_code.clone(),
-            PendingDeviceAuth {
-                verifier,
-                region,
-                created_at: Instant::now(),
-                uses_user_code: true,
-                user_code: user_code.clone(),
-            },
-        );
+            let now = Instant::now();
+            if device_code == user_code {
+                map.insert(
+                    device_code.clone(),
+                    PendingDeviceAuth {
+                        verifier,
+                        user_code: user_code.clone(),
+                        paired_key: None,
+                        created_at: now,
+                        region,
+                        uses_user_code: true,
+                    },
+                );
+            } else {
+                map.insert(
+                    device_code.clone(),
+                    PendingDeviceAuth {
+                        verifier: verifier.clone(),
+                        user_code: user_code.clone(),
+                        paired_key: Some(user_code.clone()),
+                        created_at: now,
+                        region,
+                        uses_user_code: is_user_code_polling,
+                    },
+                );
+
+                // polling may key on user_code instead
+                map.insert(
+                    user_code.clone(),
+                    PendingDeviceAuth {
+                        verifier,
+                        user_code: user_code.clone(),
+                        paired_key: Some(device_code.clone()),
+                        created_at: now,
+                        region,
+                        uses_user_code: true,
+                    },
+                );
+            }
+        }
 
         Ok(DeviceAuthorizationResponse {
             device_code,
@@ -205,8 +254,9 @@ impl OAuthProvider for MiniMaxOAuthProvider {
         device_code: &str,
         upstream_client: &Arc<UpstreamClient>,
     ) -> Result<Option<TokenResponse>> {
-        let (verifier, region, uses_user_code, user_code_val) =
-            PENDING_AUTH.get(device_code).map_or_else(
+        let (verifier, region, uses_user_code, user_code_val) = {
+            let map = PENDING_AUTH.lock();
+            map.get(device_code).map_or_else(
                 || {
                     let is_uc = device_code.contains('-') && device_code.len() <= 12;
                     (
@@ -224,7 +274,8 @@ impl OAuthProvider for MiniMaxOAuthProvider {
                         entry.user_code.clone(),
                     )
                 },
-            );
+            )
+        };
 
         let endpoint = format!("{}/oauth2/token", region.resolved_account_origin());
         let code_key = if uses_user_code {
@@ -312,7 +363,17 @@ impl OAuthProvider for MiniMaxOAuthProvider {
         let token: TokenResponse = serde_json::from_value(json)
             .map_err(|e| CoreError::Parse(format!("minimax token response parse: {e}")))?;
 
-        PENDING_AUTH.remove(device_code);
+        {
+            let mut map = PENDING_AUTH.lock();
+            if let Some(removed) = map.remove(device_code)
+                && let Some(paired) = &removed.paired_key
+            {
+                map.remove(paired);
+            }
+            if map.capacity() > map.len().saturating_mul(4) && map.capacity() > 32 {
+                map.shrink_to_fit();
+            }
+        }
         Ok(Some(token))
     }
 
@@ -502,7 +563,16 @@ fn resolve_default_region() -> MiniMaxRegion {
 }
 
 fn clean_expired_pending_auth() {
-    PENDING_AUTH.retain(|_, val| val.created_at.elapsed().as_secs() < 600);
+    let mut map = PENDING_AUTH.lock();
+    clean_expired_pending_auth_locked(&mut map);
+}
+
+fn clean_expired_pending_auth_locked(map: &mut HashMap<String, PendingDeviceAuth>) {
+    let before = map.len();
+    map.retain(|_, val| val.created_at.elapsed().as_secs() < PENDING_AUTH_TTL_SECS);
+    if map.len() < before || (map.capacity() > map.len().saturating_mul(4) && map.capacity() > 32) {
+        map.shrink_to_fit();
+    }
 }
 
 pub fn build_complete_verification_uri(base_uri: &str, user_code: &str) -> String {

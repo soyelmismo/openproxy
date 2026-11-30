@@ -138,12 +138,26 @@ pub async fn security_headers(State(state): State<AppState>, req: Request, next:
     let path = req.uri().path();
     let allow_frame_self = is_panel_path(path);
     let public_money_surface = is_public_money_surface(path);
-    let csp = if public_money_surface {
-        CSP_PUBLIC_MONEY_SURFACE.to_string()
-    } else if allow_frame_self {
-        build_csp_with_frame_ancestors_self(sanitized_host(&req))
+    let csp_value = if public_money_surface {
+        HeaderValue::from_static(CSP_PUBLIC_MONEY_SURFACE)
     } else {
-        build_csp(sanitized_host(&req))
+        let csp = if allow_frame_self {
+            build_csp_with_frame_ancestors_self(sanitized_host(&req))
+        } else {
+            build_csp(sanitized_host(&req))
+        };
+        // `build_csp` only interpolates a host that passed `sanitized_host`,
+        // so the value is always visible ASCII; fall back to the static
+        // policy lazily only if header conversion ever fails.
+        HeaderValue::from_str(&csp).unwrap_or_else(|_| {
+            let fallback_prefix = if allow_frame_self {
+                build_csp_with_frame_ancestors_self(None)
+            } else {
+                build_csp(None)
+            };
+            HeaderValue::from_str(&fallback_prefix)
+                .unwrap_or_else(|_| HeaderValue::from_static("default-src 'self'"))
+        })
     };
     // Security (OP-21): HSTS is only meaningful when the deployment actually
     // serves TLS. The binary itself is plain HTTP, so emit the header only
@@ -195,18 +209,6 @@ pub async fn security_headers(State(state): State<AppState>, req: Request, next:
     } else {
         headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     }
-    // `build_csp` only interpolates a host that passed `sanitized_host`,
-    // so the value is always visible ASCII; fall back to the static
-    // policy rather than emitting no CSP at all.
-    let fallback_prefix = if allow_frame_self {
-        build_csp_with_frame_ancestors_self(None)
-    } else {
-        build_csp(None)
-    };
-    let csp_value = HeaderValue::from_str(&csp).unwrap_or_else(|_| {
-        HeaderValue::from_str(&fallback_prefix)
-            .unwrap_or_else(|_| HeaderValue::from_static("default-src 'self'"))
-    });
     headers.insert(header::CONTENT_SECURITY_POLICY, csp_value);
     response
 }

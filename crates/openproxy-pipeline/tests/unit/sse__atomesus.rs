@@ -7,7 +7,7 @@ fn atomesus_parses_content_chunk() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        chunk.payload["choices"][0]["delta"]["content"].as_str(),
+        chunk.payload_value()["choices"][0]["delta"]["content"].as_str(),
         Some("Hola")
     );
     assert!(chunk.has_content);
@@ -20,7 +20,7 @@ fn atomesus_parses_thinking_chunk() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        chunk.payload["choices"][0]["delta"]["reasoning_content"].as_str(),
+        chunk.payload_value()["choices"][0]["delta"]["reasoning_content"].as_str(),
         Some("razonando...")
     );
     assert_eq!(chunk.delta_reasoning.as_deref(), Some("razonando..."));

@@ -1,11 +1,11 @@
 //! Background and on-demand proxy probe and testing execution.
 
 use super::crud::get_proxy;
-use super::models::{FreeProxy, SHARED_PROXY_CLIENT};
+use super::models::FreeProxy;
 use super::validate_public_http_url;
 use futures::StreamExt;
 use openproxy_adapters::upstream::{
-    ResolvedTimeouts, TimeoutProfile, UpstreamError, UpstreamRequest,
+    ResolvedTimeouts, TimeoutProfile, UpstreamClient, UpstreamError, UpstreamRequest,
 };
 use openproxy_db::DbPool;
 use openproxy_types::proxy_endpoint::{canonical_host, canonical_scheme, valid_auth};
@@ -52,10 +52,13 @@ impl ProbeFailure {
     }
 }
 
-async fn run_probe(test_url: &str, proxy_url: Option<&str>) -> ProbeResult {
-    let client = &*SHARED_PROXY_CLIENT;
+async fn run_probe(
+    client: &Arc<UpstreamClient>,
+    test_url: &str,
+    proxy_url: Option<String>,
+) -> ProbeResult {
     let req = match proxy_url {
-        Some(url) => build_probe_request(test_url, url.to_owned()),
+        Some(url) => build_probe_request(test_url, url),
         None => UpstreamRequest::get(test_url),
     };
 
@@ -88,7 +91,7 @@ async fn run_probe(test_url: &str, proxy_url: Option<&str>) -> ProbeResult {
     }
 }
 
-async fn healthy_probe_targets(primary: &str) -> Vec<String> {
+async fn healthy_probe_targets(client: &Arc<UpstreamClient>, primary: &str) -> Vec<String> {
     let checks = [primary, FALLBACK_PROBE_URL];
     let results =
         futures::future::join_all(checks.into_iter().enumerate().map(|(i, url)| async move {
@@ -97,7 +100,7 @@ async fn healthy_probe_targets(primary: &str) -> Vec<String> {
             }
             // Direct controls prevent a public target outage from poisoning the pool.
             let url = validated_probe_target(url).await?;
-            match run_probe(&url, None).await {
+            match run_probe(client, &url, None).await {
                 Ok(_) => Some(url),
                 Err(reason) => {
                     tracing::warn!(category = reason.label(), "Proxy probe control failed");
@@ -109,49 +112,69 @@ async fn healthy_probe_targets(primary: &str) -> Vec<String> {
     results.into_iter().flatten().collect()
 }
 
-async fn test_proxy_candidate(targets: &[String], proxy: &ParsedProxyTuple) -> ProbeResult {
-    let (scheme, host, port, username, password, status) = proxy;
-    let scheme = canonical_scheme(scheme).ok_or(ProbeFailure::Invalid)?;
-    let host = canonical_host(host)
-        .filter(|_| *port != 0)
+pub(crate) struct ProxyTestCandidate {
+    pub(crate) id: Box<str>,
+    scheme: Box<str>,
+    host: Box<str>,
+    username: Option<Box<str>>,
+    password: Option<Box<str>>,
+    status: Box<str>,
+    last_validated: Option<Box<str>>,
+    port: u16,
+}
+
+async fn test_proxy_candidate(
+    client: &Arc<UpstreamClient>,
+    targets: &[String],
+    candidate: &ProxyTestCandidate,
+) -> ProbeResult {
+    let scheme = canonical_scheme(&candidate.scheme).ok_or(ProbeFailure::Invalid)?;
+    let host = canonical_host(&candidate.host)
+        .filter(|_| candidate.port != 0)
         .ok_or(ProbeFailure::Invalid)?;
-    if !valid_auth(scheme, username.as_deref(), password.as_deref()) {
+    if !valid_auth(
+        scheme,
+        candidate.username.as_deref(),
+        candidate.password.as_deref(),
+    ) {
         return Err(ProbeFailure::Invalid);
     }
     let proxy_url = openproxy_db::free_proxies::format_proxy_url(
         scheme,
         &host,
-        i64::from(*port),
-        username.as_deref(),
-        password.as_deref(),
+        i64::from(candidate.port),
+        candidate.username.as_deref(),
+        candidate.password.as_deref(),
     );
-    let first = run_probe(&targets[0], Some(&proxy_url)).await;
+    let first = run_probe(client, &targets[0], Some(proxy_url)).await;
     let retry = matches!(first, Err(ProbeFailure::Status(_)))
-        || (status == "alive"
+        || (&*candidate.status == "alive"
             && matches!(first, Err(ProbeFailure::Timeout | ProbeFailure::Transport)));
     if retry {
         let fallback = targets.get(1).unwrap_or(&targets[0]);
-        return run_probe(fallback, Some(&proxy_url)).await;
+        let retry_url = openproxy_db::free_proxies::format_proxy_url(
+            scheme,
+            &host,
+            i64::from(candidate.port),
+            candidate.username.as_deref(),
+            candidate.password.as_deref(),
+        );
+        return run_probe(client, fallback, Some(retry_url)).await;
     }
     first
 }
 
-type ParsedProxyTuple = (String, String, u16, Option<String>, Option<String>, String);
-type ProxyTestCandidate = (String, ParsedProxyTuple, Option<String>);
-
 fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProxyTestCandidate> {
-    Ok((
-        row.get(0)?,
-        (
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-            row.get(5)?,
-            row.get(6)?,
-        ),
-        row.get(7)?,
-    ))
+    Ok(ProxyTestCandidate {
+        id: row.get::<_, String>(0)?.into_boxed_str(),
+        scheme: row.get::<_, String>(1)?.into_boxed_str(),
+        host: row.get::<_, String>(2)?.into_boxed_str(),
+        port: row.get(3)?,
+        username: row.get::<_, Option<String>>(4)?.map(String::into_boxed_str),
+        password: row.get::<_, Option<String>>(5)?.map(String::into_boxed_str),
+        status: row.get::<_, String>(6)?.into_boxed_str(),
+        last_validated: row.get::<_, Option<String>>(7)?.map(String::into_boxed_str),
+    })
 }
 
 fn fetch_proxy_test_target(
@@ -177,7 +200,6 @@ fn apply_proxy_test_result(
     result: &ProbeResult,
     now: &str,
 ) -> crate::error::Result<()> {
-    let (id, (scheme, host, port, user, pass, previous), last_validated) = candidate;
     let (status, latency) = match result {
         Ok(ms) => ("alive", Some(*ms)),
         Err(_) => ("dead", None),
@@ -186,51 +208,53 @@ fn apply_proxy_test_result(
         status,
         latency,
         now,
-        id,
-        scheme,
-        host,
-        port,
-        user,
-        pass,
-        previous,
-        last_validated
+        &*candidate.id,
+        &*candidate.scheme,
+        &*candidate.host,
+        candidate.port,
+        candidate.username.as_deref(),
+        candidate.password.as_deref(),
+        &*candidate.status,
+        candidate.last_validated.as_deref(),
     ])
     .map_err(openproxy_db::error::map_db_error)?;
     Ok(())
 }
 
 pub async fn test_single_proxy(db_pool: Arc<DbPool>, id: &str) -> crate::error::Result<FreeProxy> {
-    const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     let id_owned = id.to_string();
 
     let id_for_read = id_owned.clone();
-    let (raw_test_url, type_host_port_user_pass) = db_pool
-        .spawn_read_with_timeout(LOCK_TIMEOUT, "test_single_proxy", move |r| {
+    let (raw_test_url, candidate) = db_pool
+        .spawn_read(move |r| {
             let test_url = openproxy_db::app_config::load_proxy_test_url(r)
                 .unwrap_or_else(|_| openproxy_db::app_config::PROXY_TEST_URL_DEFAULT.to_string());
-            let type_host_port_user_pass = fetch_proxy_test_target(r, &id_for_read)?;
-            Ok((test_url, type_host_port_user_pass))
+            let candidate = fetch_proxy_test_target(r, &id_for_read)?;
+            Ok((test_url, candidate))
         })
         .await?;
+
+    // Ephemeral client scoped strictly to this probe (zero idle RSS).
+    let client = UpstreamClient::new();
 
     // Security (audit H-2): revalidate the stored probe target at every use
     // — a value planted via a restored backup or written straight to the DB
     // must never turn the probe into an internal scanner.
-    let targets = healthy_probe_targets(&raw_test_url).await;
+    let targets = healthy_probe_targets(&client, &raw_test_url).await;
     if targets.is_empty() {
         return Err(crate::error::CoreError::ServiceUnavailable(
             "No healthy proxy probe target".into(),
         ));
     }
-    let candidate = type_host_port_user_pass;
-    let test_res = test_proxy_candidate(&targets, &candidate.1).await;
+    let test_res = test_proxy_candidate(&client, &targets, &candidate).await;
+    drop(client);
     if let Err(reason) = &test_res {
         tracing::info!(proxy_id = %id, category = reason.label(), "Manual proxy probe failed");
     }
 
     let id = id_owned;
     let p = db_pool
-        .spawn_write_with_timeout(LOCK_TIMEOUT, "test_single_proxy", move |w| {
+        .spawn_write(move |w| {
             let mut stmt = w
                 .prepare_cached(UPDATE_PROBE)
                 .map_err(openproxy_db::error::map_db_error)?;
@@ -256,7 +280,7 @@ pub(crate) fn fetch_background_test_proxies_with_limit(
     conn: &Connection,
     limit: usize,
 ) -> Vec<ProxyTestCandidate> {
-    let mut stmt = match conn.prepare(
+    let mut stmt = match conn.prepare_cached(
         "
         SELECT id, type, host, port, username, password, status, last_validated FROM free_proxies
         WHERE 
@@ -344,12 +368,11 @@ pub async fn test_all_proxies(db_pool: Arc<DbPool>) {
 
     let _guard = ActiveGuard;
 
-    const READER_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     const CONCURRENT_PROBES: usize = 60;
     const MAX_BATCHES: usize = 30;
 
     let raw_test_url = match db_pool
-        .spawn_read_with_timeout(READER_LOCK_TIMEOUT, "test_all_proxies", |r| {
+        .spawn_read(|r| {
             Ok(openproxy_db::app_config::load_proxy_test_url(r)
                 .unwrap_or_else(|_| openproxy_db::app_config::PROXY_TEST_URL_DEFAULT.to_string()))
         })
@@ -362,13 +385,15 @@ pub async fn test_all_proxies(db_pool: Arc<DbPool>) {
         }
     };
 
+    // Ephemeral client scoped strictly to this validation pass (zero idle RSS).
+    let client = UpstreamClient::new();
     let mut targets = None;
     let mut checked = 0;
     let mut failures = std::collections::BTreeMap::new();
     let started = std::time::Instant::now();
     for _ in 0..MAX_BATCHES {
         let proxies = match db_pool
-            .spawn_read_with_timeout(READER_LOCK_TIMEOUT, "test_all_proxies", |r| {
+            .spawn_read(|r| {
                 Ok(fetch_background_test_proxies_with_limit(
                     r,
                     CANDIDATE_BATCH_LIMIT,
@@ -389,16 +414,17 @@ pub async fn test_all_proxies(db_pool: Arc<DbPool>) {
 
         let targets = targets.get_or_insert_with(Vec::new);
         if targets.is_empty() {
-            *targets = healthy_probe_targets(&raw_test_url).await;
+            *targets = healthy_probe_targets(&client, &raw_test_url).await;
             if targets.is_empty() {
                 return;
             }
         }
         let batch_count = proxies.len();
         let targets = targets.as_slice();
+        let client_ref = &client;
         let batch = futures::stream::iter(proxies)
             .map(|candidate| async move {
-                let result = test_proxy_candidate(targets, &candidate.1).await;
+                let result = test_proxy_candidate(client_ref, targets, &candidate).await;
                 (candidate, result)
             })
             .buffer_unordered(CONCURRENT_PROBES)
@@ -410,9 +436,7 @@ pub async fn test_all_proxies(db_pool: Arc<DbPool>) {
             }
         }
         if let Err(e) = db_pool
-            .spawn_write_with_timeout(READER_LOCK_TIMEOUT, "test_all_proxies", move |w| {
-                execute_proxy_batch_update(w, &batch)
-            })
+            .spawn_write(move |w| execute_proxy_batch_update(w, &batch))
             .await
         {
             tracing::error!(error = %e, "Proxy validation batch write failed");

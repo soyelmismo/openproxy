@@ -1,6 +1,12 @@
 use super::*;
 use serde_json::json;
 
+fn urlencoded_to_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_urlencoded(&mut out, s);
+    out
+}
+
 #[test]
 fn trims_trailing_slash() {
     let c = Client::new("http://example.com/");
@@ -9,24 +15,26 @@ fn trims_trailing_slash() {
 
 #[test]
 fn urlencoded_keeps_unreserved() {
-    assert_eq!(urlencoded("openrouter"), "openrouter");
-    assert_eq!(urlencoded("openai/gpt-4o"), "openai/gpt-4o");
-    assert_eq!(urlencoded("2026-01-15T00:00:00Z"), "2026-01-15T00:00:00Z");
+    assert_eq!(urlencoded_to_string("openrouter"), "openrouter");
+    assert_eq!(urlencoded_to_string("openai/gpt-4o"), "openai/gpt-4o");
+    assert_eq!(
+        urlencoded_to_string("2026-01-15T00:00:00Z"),
+        "2026-01-15T00:00:00Z"
+    );
 }
 
 #[test]
 fn urlencoded_escapes_spaces_and_amp() {
-    assert_eq!(urlencoded("a b"), "a%20b");
-    assert_eq!(urlencoded("a&b"), "a%26b");
+    assert_eq!(urlencoded_to_string("a b"), "a%20b");
+    assert_eq!(urlencoded_to_string("a&b"), "a%26b");
 }
 
 #[test]
-fn build_query_skips_nones() {
-    let q = build_query(&[
-        ("from", Some("2026-01-01T00:00:00Z")),
-        ("to", None),
-        ("provider_id", Some("openrouter")),
-    ]);
+fn push_query_str_joins_with_ampersand() {
+    let mut q = String::new();
+    let mut first = true;
+    push_query_str(&mut q, &mut first, "from", "2026-01-01T00:00:00Z");
+    push_query_str(&mut q, &mut first, "provider_id", "openrouter");
     assert_eq!(q, "from=2026-01-01T00:00:00Z&provider_id=openrouter");
 }
 
@@ -45,7 +53,9 @@ fn usage_filter_query_serializes_known_fields() {
         exclude_providers: Vec::new(),
         scope_public: None,
     };
-    let q = usage_filter_query(&f);
+    let mut q = String::new();
+    let mut first = true;
+    push_usage_filter_query(&mut q, &f, &mut first);
     assert!(q.contains("from=2026-01-01T00:00:00Z"));
     assert!(q.contains("provider_id=openrouter"));
     assert!(q.contains("model_id=openai/gpt-4o"));
@@ -63,8 +73,11 @@ fn map_error_body_recognizes_known_codes() {
     let bytes = body.as_bytes();
     let err = map_error_body(400, bytes);
     match err {
-        ClientError::Api(CoreError::Validation(msg)) => assert_eq!(msg, "bad input"),
-        other => panic!("expected Validation, got {other:?}"),
+        ClientError::Api(inner) => match *inner {
+            CoreError::Validation(msg) => assert_eq!(msg, "bad input"),
+            other => panic!("expected Validation, got {other:?}"),
+        },
+        other => panic!("expected Api(Validation), got {other:?}"),
     }
 }
 

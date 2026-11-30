@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AnthropicSseEvent {
     MessageStart {
-        message: AnthropicResponse,
+        message: Box<AnthropicResponse>,
     },
     ContentBlockStart {
         index: u32,
@@ -267,7 +267,7 @@ impl<S> OpenAIToAnthropicSseStream<S> {
             block_index: 0,
             in_text_block: false,
             in_tool_block: false,
-            scratch: BytesMut::with_capacity(4096),
+            scratch: BytesMut::new(),
             parser: crate::sse::SseParser::new(crate::sse::MAX_SSE_LINE_BYTES),
             out_queue: std::collections::VecDeque::new(),
             output_tokens: 0,
@@ -309,60 +309,153 @@ impl<S> OpenAIToAnthropicSseStream<S> {
     }
 
     fn handle_content_delta(&mut self, content: &str, out: &mut BytesMut) {
+        #[derive(Serialize)]
+        struct BlockStop {
+            r#type: &'static str,
+            index: u32,
+        }
+        #[derive(Serialize)]
+        struct EmptyTextBlock {
+            r#type: &'static str,
+            text: &'static str,
+        }
+        #[derive(Serialize)]
+        struct TextBlockStart {
+            r#type: &'static str,
+            index: u32,
+            content_block: EmptyTextBlock,
+        }
+        #[derive(Serialize)]
+        struct TextDelta<'a> {
+            r#type: &'static str,
+            text: &'a str,
+        }
+        #[derive(Serialize)]
+        struct TextDeltaEvent<'a> {
+            r#type: &'static str,
+            index: u32,
+            delta: TextDelta<'a>,
+        }
+
         if content.is_empty() {
             return;
         }
         if self.in_tool_block {
-            let stop = serde_json::json!({"type": "content_block_stop", "index": self.block_index});
-            append_sse_event(out, "content_block_stop", &stop);
+            append_sse_event(
+                out,
+                "content_block_stop",
+                &BlockStop {
+                    r#type: "content_block_stop",
+                    index: self.block_index,
+                },
+            );
             self.in_tool_block = false;
             self.block_index += 1;
         }
         if !self.in_text_block {
             self.in_text_block = true;
-            let start = serde_json::json!({
-                "type": "content_block_start",
-                "index": self.block_index,
-                "content_block": {"type": "text", "text": ""}
-            });
-            append_sse_event(out, "content_block_start", &start);
+            append_sse_event(
+                out,
+                "content_block_start",
+                &TextBlockStart {
+                    r#type: "content_block_start",
+                    index: self.block_index,
+                    content_block: EmptyTextBlock {
+                        r#type: "text",
+                        text: "",
+                    },
+                },
+            );
         }
-        let block_delta = serde_json::json!({
-            "type": "content_block_delta",
-            "index": self.block_index,
-            "delta": {"type": "text_delta", "text": content}
-        });
-        append_sse_event(out, "content_block_delta", &block_delta);
+        append_sse_event(
+            out,
+            "content_block_delta",
+            &TextDeltaEvent {
+                r#type: "content_block_delta",
+                index: self.block_index,
+                delta: TextDelta {
+                    r#type: "text_delta",
+                    text: content,
+                },
+            },
+        );
     }
 
     fn transition_tool_block(&mut self, id: &str, name: &str, out: &mut BytesMut) {
+        #[derive(Serialize)]
+        struct BlockStop {
+            r#type: &'static str,
+            index: u32,
+        }
+        #[derive(Serialize)]
+        struct EmptyMap {}
+        #[derive(Serialize)]
+        struct ToolUseBlock<'a> {
+            r#type: &'static str,
+            id: &'a str,
+            name: &'a str,
+            input: EmptyMap,
+        }
+        #[derive(Serialize)]
+        struct ToolBlockStart<'a> {
+            r#type: &'static str,
+            index: u32,
+            content_block: ToolUseBlock<'a>,
+        }
+
         if self.in_text_block || self.in_tool_block {
-            let stop = serde_json::json!({"type": "content_block_stop", "index": self.block_index});
-            append_sse_event(out, "content_block_stop", &stop);
+            append_sse_event(
+                out,
+                "content_block_stop",
+                &BlockStop {
+                    r#type: "content_block_stop",
+                    index: self.block_index,
+                },
+            );
             self.in_text_block = false;
             self.block_index += 1;
         }
         self.in_tool_block = true;
-        let start = serde_json::json!({
-            "type": "content_block_start",
-            "index": self.block_index,
-            "content_block": {
-                "type": "tool_use",
-                "id": id,
-                "name": name,
-                "input": {}
-            }
-        });
-        append_sse_event(out, "content_block_start", &start);
+        append_sse_event(
+            out,
+            "content_block_start",
+            &ToolBlockStart {
+                r#type: "content_block_start",
+                index: self.block_index,
+                content_block: ToolUseBlock {
+                    r#type: "tool_use",
+                    id,
+                    name,
+                    input: EmptyMap {},
+                },
+            },
+        );
     }
 
     fn append_tool_call_arguments_delta(&self, args: &str, out: &mut BytesMut) {
-        let block_delta = serde_json::json!({
-            "type": "content_block_delta",
-            "index": self.block_index,
-            "delta": {"type": "input_json_delta", "partial_json": args}
-        });
-        append_sse_event(out, "content_block_delta", &block_delta);
+        #[derive(Serialize)]
+        struct InputJsonDelta<'a> {
+            r#type: &'static str,
+            partial_json: &'a str,
+        }
+        #[derive(Serialize)]
+        struct InputJsonDeltaEvent<'a> {
+            r#type: &'static str,
+            index: u32,
+            delta: InputJsonDelta<'a>,
+        }
+        append_sse_event(
+            out,
+            "content_block_delta",
+            &InputJsonDeltaEvent {
+                r#type: "content_block_delta",
+                index: self.block_index,
+                delta: InputJsonDelta {
+                    r#type: "input_json_delta",
+                    partial_json: args,
+                },
+            },
+        );
     }
 
     fn handle_tool_call_item(&mut self, tc: &OpenAIToolCallProbe<'_>, out: &mut BytesMut) {
@@ -480,7 +573,9 @@ impl<S> OpenAIToAnthropicSseStream<S> {
             #[serde(borrow, default)]
             r#type: Option<std::borrow::Cow<'a, str>>,
         }
-        if !payload.starts_with('{') {
+        if !payload.starts_with('{')
+            || (!payload.contains("\"error\"") && !payload.contains("\"type\""))
+        {
             return false;
         }
         let Ok(probe) = serde_json::from_str::<ErrorPayloadProbe<'_>>(payload) else {
@@ -532,7 +627,11 @@ impl<S> OpenAIToAnthropicSseStream<S> {
             let mut out = std::mem::take(&mut self.scratch);
             self.process_openai_probe(v, &mut out);
             let frozen = out.split().freeze();
-            self.scratch = out;
+            self.scratch = if out.capacity() > 16_384 {
+                BytesMut::new()
+            } else {
+                out
+            };
             if !frozen.is_empty() {
                 self.out_queue.push_back(frozen);
             }
@@ -549,7 +648,11 @@ impl<S> OpenAIToAnthropicSseStream<S> {
                 .unwrap_or_else(|| "stop".to_string());
             self.handle_finish_reason(&reason, &mut out);
             let frozen = out.split().freeze();
-            self.scratch = out;
+            self.scratch = if out.capacity() > 16_384 {
+                BytesMut::new()
+            } else {
+                out
+            };
             if !frozen.is_empty() {
                 self.out_queue.push_back(frozen);
             }

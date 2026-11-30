@@ -18,10 +18,13 @@ use openproxy_types::{EndpointKind, Result, ids::ApiKeyId};
 
 use crate::routing::RoutingPlan;
 
-pub use dispatch::{dispatch_image_request, execute_image_generation};
+pub use dispatch::{
+    dispatch_image_request, execute_image_generation, execute_image_generation_with_recording,
+};
 pub use multipart::{
     ImageMultipartKind, ImageServiceContext, MultipartFile, ParsedImageMultipartBody,
-    dispatch_image_multipart_request, execute_image_edit, execute_image_variation,
+    dispatch_image_multipart_request, execute_image_edit, execute_image_edit_with_recording,
+    execute_image_variation, execute_image_variation_with_recording,
 };
 pub use png_mask::extract_png_alpha_mask;
 

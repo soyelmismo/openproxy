@@ -5,7 +5,8 @@ use openproxy_db::secrets::MasterKey;
 use std::sync::Arc;
 
 pub struct OAuthProviderRegistry {
-    inner: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, OAuthProviderEnum>>>,
+    inner:
+        std::sync::Arc<parking_lot::RwLock<std::collections::HashMap<String, OAuthProviderEnum>>>,
 }
 
 impl Default for OAuthProviderRegistry {
@@ -18,7 +19,7 @@ impl OAuthProviderRegistry {
     /// Registry with no providers.
     pub fn new() -> Self {
         Self {
-            inner: std::sync::Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            inner: std::sync::Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -42,7 +43,7 @@ impl OAuthProviderRegistry {
     /// built-in at runtime.
     pub fn register_arc(&self, provider: OAuthProviderEnum) {
         let name = provider.name().to_string();
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         guard.insert(name, provider);
     }
 
@@ -50,13 +51,13 @@ impl OAuthProviderRegistry {
     /// `antigravity-cli` pointing at the `antigravity` impl. An existing entry
     /// with the same key is replaced.
     pub fn register_arc_with_name(&self, name: &str, provider: OAuthProviderEnum) {
-        let mut guard = self.inner.lock();
+        let mut guard = self.inner.write();
         guard.insert(name.to_string(), provider);
     }
 
     /// Provider registered under `name`, if any.
     pub fn get(&self, name: &str) -> Option<OAuthProviderEnum> {
-        let guard = self.inner.lock();
+        let guard = self.inner.read();
         guard.get(name).cloned()
     }
 

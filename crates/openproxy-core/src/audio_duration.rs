@@ -111,8 +111,9 @@ fn wav_duration_ms(b: &[u8]) -> Option<u32> {
 fn ogg_duration_ms(b: &[u8]) -> Option<u32> {
     let rate = ogg_sample_rate(b)?;
 
-    // Find the last page header. Scanning backwards keeps this cheap and avoids
-    // trusting a page count we cannot verify.
+    // Find the last page header within the trailing 64 KiB (max Ogg page size is 65,307 bytes).
+    const MAX_OGG_TAIL_SCAN: usize = 65_536;
+    let floor = b.len().saturating_sub(MAX_OGG_TAIL_SCAN);
     let mut last: Option<usize> = None;
     let mut i = b.len().saturating_sub(4);
     loop {
@@ -120,7 +121,7 @@ fn ogg_duration_ms(b: &[u8]) -> Option<u32> {
             last = Some(i);
             break;
         }
-        if i == 0 {
+        if i <= floor {
             break;
         }
         i -= 1;
@@ -433,10 +434,12 @@ fn mp3_duration_ms(b: &[u8]) -> Option<u32> {
     u32::try_from(ms).ok().filter(|m| *m > 0)
 }
 
-/// Scan forward for the first valid MPEG audio frame header.
+/// Scan forward for the first valid MPEG audio frame header (bounded to 256 KiB).
 fn find_mpeg_frame(b: &[u8], from: usize) -> Option<usize> {
+    const MAX_MPEG_SCAN_BYTES: usize = 256 * 1024;
+    let limit = from.saturating_add(MAX_MPEG_SCAN_BYTES).min(b.len());
     let mut i = from;
-    while i + 4 <= b.len() {
+    while i + 4 <= limit {
         if b[i] == 0xFF
             && b.get(i + 1).is_some_and(|v| v & 0xE0 == 0xE0)
             && let Some(h) = be_u32(b, i)

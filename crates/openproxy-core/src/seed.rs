@@ -181,6 +181,9 @@ fn modalities_are_stale(stored: Option<&str>, inferred: &str) -> bool {
     let Some(stored) = stored else {
         return false;
     };
+    if stored.trim() == inferred {
+        return false;
+    }
     let Ok(stored_list) = serde_json::from_str::<Vec<String>>(stored) else {
         return false;
     };
@@ -196,11 +199,37 @@ fn modalities_are_stale(stored: Option<&str>, inferred: &str) -> bool {
     covers_everything_stored && adds_something_new
 }
 
-fn update_single_model_metadata(conn: &Connection, m: &crate::models::Model) -> Result<usize> {
-    if m.custom {
-        return Ok(0);
-    }
-    let model_id = m.model_id.as_ref();
+struct BackfillModelRow {
+    row_id: i64,
+    model_id: String,
+    context_length: Option<i64>,
+    capabilities_json: Option<String>,
+    model_type: String,
+    input_modalities_json: Option<String>,
+}
+
+const BACKFILL_UPDATE_COALESCE_SQL: &str = "UPDATE models SET \
+    context_length         = COALESCE(?1, context_length), \
+    max_output_tokens      = COALESCE(?2, max_output_tokens), \
+    capabilities_json      = COALESCE(?3, capabilities_json), \
+    model_type             = ?4, \
+    input_modalities_json  = COALESCE(?5, input_modalities_json), \
+    output_modalities_json = ?6, \
+    family                 = COALESCE(?7, family) \
+ WHERE id = ?8";
+
+const BACKFILL_UPDATE_OVERWRITE_SQL: &str = "UPDATE models SET \
+    context_length         = COALESCE(?1, context_length), \
+    max_output_tokens      = COALESCE(?2, max_output_tokens), \
+    capabilities_json      = COALESCE(?3, capabilities_json), \
+    model_type             = ?4, \
+    input_modalities_json  = ?5, \
+    output_modalities_json = ?6, \
+    family                 = COALESCE(?7, family) \
+ WHERE id = ?8";
+
+fn update_single_model_metadata(conn: &Connection, m: &BackfillModelRow) -> Result<usize> {
+    let model_id = m.model_id.as_str();
     let inferred_model_type = capabilities::infer_model_type(model_id);
     let model_type_needs_fix = needs_model_type_fix(&m.model_type, inferred_model_type);
     let input_mods = capabilities::infer_input_modalities_json(model_id);
@@ -223,40 +252,33 @@ fn update_single_model_metadata(conn: &Connection, m: &crate::models::Model) -> 
     let model_type = if model_type_needs_fix {
         inferred_model_type
     } else {
-        &m.model_type
+        m.model_type.as_str()
     };
     let family = capabilities::infer_family(model_id);
 
     // A stale row must be overwritten, not preserved by COALESCE.
-    let input_modalities_assignment = if modalities_stale {
-        "?5"
+    let sql = if modalities_stale {
+        BACKFILL_UPDATE_OVERWRITE_SQL
     } else {
-        "COALESCE(?5, input_modalities_json)"
+        BACKFILL_UPDATE_COALESCE_SQL
     };
 
-    conn.execute(
-        &format!(
-            "UPDATE models SET
-            context_length         = COALESCE(?1, context_length),
-            max_output_tokens      = COALESCE(?2, max_output_tokens),
-            capabilities_json      = COALESCE(?3, capabilities_json),
-            model_type             = ?4,
-            input_modalities_json  = {input_modalities_assignment},
-            output_modalities_json = ?6,
-            family                 = COALESCE(?7, family)
-         WHERE id = ?8"
-        ),
-        params![
-            context_length,
-            max_output_tokens,
-            caps_json,
-            model_type,
-            input_mods,
-            output_mods,
-            family,
-            m.row_id.0,
-        ],
-    )
+    let mut stmt = conn
+        .prepare_cached(sql)
+        .map_err(|e| crate::error::CoreError::Database {
+            message: format!("backfill_model_metadata for {model_id}: {e}"),
+            source: Some(std::sync::Arc::new(e)),
+        })?;
+    stmt.execute(params![
+        context_length,
+        max_output_tokens,
+        caps_json,
+        model_type,
+        input_mods,
+        output_mods,
+        family,
+        m.row_id,
+    ])
     .map_err(|e| crate::error::CoreError::Database {
         message: format!("backfill_model_metadata for {model_id}: {e}"),
         source: Some(std::sync::Arc::new(e)),
@@ -265,10 +287,32 @@ fn update_single_model_metadata(conn: &Connection, m: &crate::models::Model) -> 
 
 /// Backfill model-metadata columns for rows inserted before migration 000014.
 pub fn backfill_model_metadata(conn: &Connection) -> Result<u64> {
-    let models = crate::models::list_all(conn)?;
-    let mut updated = 0u64;
+    let rows: Vec<BackfillModelRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, model_id, context_length, capabilities_json, model_type, input_modalities_json \
+                 FROM models WHERE custom = 0",
+            )
+            .map_err(openproxy_db::error::map_db_error)?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok(BackfillModelRow {
+                    row_id: r.get(0)?,
+                    model_id: r.get(1)?,
+                    context_length: r.get(2)?,
+                    capabilities_json: r.get(3)?,
+                    model_type: r.get(4)?,
+                    input_modalities_json: r.get(5)?,
+                })
+            })
+            .map_err(openproxy_db::error::map_db_error)?;
+        mapped
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(openproxy_db::error::map_db_error)?
+    };
 
-    for m in &models {
+    let mut updated = 0u64;
+    for m in &rows {
         updated += update_single_model_metadata(conn, m)? as u64;
     }
 

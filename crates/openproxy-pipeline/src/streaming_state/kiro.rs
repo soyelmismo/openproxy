@@ -34,7 +34,7 @@ impl ChunkProcessor<'_> {
         super::processor::record_ttft_if_first(ctx, self.state);
 
         match kiro_sse::kiro_frame_to_chunk(
-            &mut self.state.kiro,
+            self.state.kiro_mut(),
             &frame,
             ctx.chunk_id,
             ctx.created,

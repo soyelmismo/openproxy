@@ -15,7 +15,7 @@ use std::time::Instant;
 
 pub(crate) async fn run_one_tick(
     provider: ProviderId,
-    adapter: openproxy_adapters::adapters::ProviderAdapterEnum,
+    adapter: Arc<ProviderAdapterEnum>,
     db_pool: &Arc<DbPool>,
     master_key: &Arc<MasterKey>,
     upstream_client: &Arc<UpstreamClient>,
@@ -44,25 +44,33 @@ pub(crate) async fn run_one_tick(
         return;
     }
 
-    let mut adapter = match (&adapter, &provider_row) {
-        (ProviderAdapterEnum::Custom(_), Some(row)) => ProviderAdapterEnum::Custom(Box::new(
-            openproxy_adapters::adapters::CustomAdapter::from_provider_row(row),
-        )),
-        _ => adapter,
+    // Avoid cloning the shared adapter unless it is a Custom adapter that must
+    // be rebuilt from the live DB row or needs per-provider `allow_loopback`.
+    let owned_adapter = if matches!(&*adapter, ProviderAdapterEnum::Custom(_)) {
+        let mut custom = ProviderAdapterEnum::Custom(Box::new(
+            openproxy_adapters::adapters::CustomAdapter::from_provider_row(p_row),
+        ));
+        if let Some(cfg) = custom.config_mut() {
+            cfg.allow_loopback = p_row.allow_loopback;
+        }
+        Some(custom)
+    } else if p_row.allow_loopback {
+        let mut cloned = ProviderAdapterEnum::clone(&adapter);
+        if let Some(cfg) = cloned.config_mut() {
+            cfg.allow_loopback = true;
+        }
+        Some(cloned)
+    } else {
+        None
     };
-    // The scheduler builds builtin adapters from defaults; apply the
-    // per-provider loopback opt-in from the live row so discovery dials obey
-    // the same SSRF policy as the chat dispatch path (migration 000135).
-    if let Some(cfg) = adapter.config_mut() {
-        cfg.allow_loopback = p_row.allow_loopback;
-    }
+    let adapter_ref: &ProviderAdapterEnum = owned_adapter.as_ref().unwrap_or(&adapter);
 
     let is_anonymous = matches!(p_row.auth_type, AuthType::None);
     let result = if provider.as_str() == "zai" && !accounts_list.is_empty() {
         refresh_zai_models(
             db_pool,
             &provider,
-            &adapter,
+            adapter_ref,
             upstream_client,
             &accounts_list,
         )
@@ -83,7 +91,7 @@ pub(crate) async fn run_one_tick(
             db_pool,
             &provider,
             &api_key,
-            &adapter,
+            adapter_ref,
             upstream_client,
             DISCOVERY_TTL_SECONDS,
             &account_label,
@@ -122,12 +130,30 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "linux")]
+static MI_COLLECT: std::sync::OnceLock<Option<unsafe extern "C" fn(bool)>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
 pub(crate) fn trim_allocator() {
+    let mi_collect = *MI_COLLECT.get_or_init(|| {
+        // SAFETY: `dlsym(RTLD_DEFAULT, "mi_collect")` resolves mimalloc's
+        // `void mi_collect(bool force)` symbol if linked into the process.
+        unsafe {
+            let sym = dlsym(std::ptr::null_mut(), c"mi_collect".as_ptr());
+            if sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    unsafe extern "C" fn(bool),
+                >(sym))
+            }
+        }
+    });
+    // SAFETY: Invokes either the resolved `mi_collect(true)` or glibc `malloc_trim(0)`.
     unsafe {
-        let sym = dlsym(std::ptr::null_mut(), c"mi_collect".as_ptr());
-        if !sym.is_null() {
-            let mi_collect: unsafe extern "C" fn(bool) = std::mem::transmute(sym);
-            mi_collect(true);
+        if let Some(collect) = mi_collect {
+            collect(true);
         } else {
             malloc_trim(0);
         }

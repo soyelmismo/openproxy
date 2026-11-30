@@ -19,4 +19,4 @@ pub use detail::{
     prune_expired_usage_rows,
 };
 pub use filter::UsageFilter;
-pub use recent::{recent, recent_desc, row_for_broadcast_by_id};
+pub use recent::{recent, recent_desc, recent_desc_light, recent_light, row_for_broadcast_by_id};

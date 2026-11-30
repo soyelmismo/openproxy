@@ -134,59 +134,96 @@ type ScheduledUsageRow = (
     u16,
 );
 
+const SCHEDULED_COMBO_PAGE_SIZE: usize = 1000;
+
+const SCHEDULED_COMBO_PAGE_SQL: &str = "SELECT id, created_at, prompt_tokens, completion_tokens, cached_tokens, status_code \
+     FROM usage \
+     WHERE combo_id = ?1 AND id > ?2 AND (prompt_tokens > 0 OR completion_tokens > 0) \
+       AND (cost_usd = 0.0 OR cost_usd IS NULL) \
+       AND ((status_code >= 200 AND status_code < 400) OR status_code = 499) \
+     ORDER BY id ASC LIMIT 1000";
+
+const UPDATE_USAGE_COST_SQL: &str = "UPDATE usage SET cost_usd = ?1 WHERE id = ?2";
+
 fn backfill_scheduled_combo(conn: &Connection, combo_id: i64) -> openproxy_types::Result<usize> {
-    let rows: Vec<ScheduledUsageRow> = {
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT id, created_at, prompt_tokens, completion_tokens, cached_tokens, status_code \
-                 FROM usage \
-                 WHERE combo_id = ?1 AND (prompt_tokens > 0 OR completion_tokens > 0) \
-                   AND (cost_usd = 0.0 OR cost_usd IS NULL) {BILLABLE_STATUS_SQL}"
-            ))
-            .map_err(crate::error::map_db_error)?;
-        let mapped = stmt
-            .query_map(params![combo_id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })
-            .map_err(crate::error::map_db_error)?;
-        mapped.filter_map(std::result::Result::ok).collect()
-    };
-    let mut updated = 0;
-    for (usage_id, created_at, prompt_tokens, completion_tokens, cached_tokens, status_code) in rows
-    {
-        let billed_at = created_at
-            .as_deref()
-            .and_then(pricing::parse_usage_timestamp);
-        let Some(price) = pricing::lookup_for_usage_at(conn, "", "", Some(combo_id), billed_at)
-        else {
-            continue;
-        };
-        let eff_cached = if status_code == 499 {
-            None
-        } else {
-            cached_tokens
-        };
-        let Some(cost) = pricing::compute_cost_opt_with_cache(
-            Some(price),
-            prompt_tokens.unwrap_or(0),
-            completion_tokens.unwrap_or(0),
-            eff_cached,
-        ) else {
-            continue;
-        };
-        conn.execute(
-            "UPDATE usage SET cost_usd = ?1 WHERE id = ?2",
-            params![cost, usage_id],
-        )
-        .map_err(crate::error::map_db_error)?;
-        updated += 1;
+    let mut updated = 0usize;
+    let mut last_id = 0i64;
+    let mut page: Vec<ScheduledUsageRow> = Vec::with_capacity(SCHEDULED_COMBO_PAGE_SIZE);
+
+    loop {
+        page.clear();
+        {
+            let mut stmt = conn
+                .prepare_cached(SCHEDULED_COMBO_PAGE_SQL)
+                .map_err(crate::error::map_db_error)?;
+            let mapped = stmt
+                .query_map(params![combo_id, last_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .map_err(crate::error::map_db_error)?;
+            for row in mapped.flatten() {
+                page.push(row);
+            }
+        }
+        if page.is_empty() {
+            break;
+        }
+        if let Some(&(tail_id, ..)) = page.last() {
+            last_id = tail_id;
+        }
+        let batch_updated = crate::immediate_transaction(conn, |tx| {
+            let mut batch_count = 0usize;
+            for (
+                usage_id,
+                created_at,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                status_code,
+            ) in &page
+            {
+                let billed_at = created_at
+                    .as_deref()
+                    .and_then(pricing::parse_usage_timestamp);
+                let Some(price) =
+                    pricing::lookup_for_usage_at(tx, "", "", Some(combo_id), billed_at)
+                else {
+                    continue;
+                };
+                let eff_cached = if *status_code == 499 {
+                    None
+                } else {
+                    *cached_tokens
+                };
+                let Some(cost) = pricing::compute_cost_opt_with_cache(
+                    Some(price),
+                    prompt_tokens.unwrap_or(0),
+                    completion_tokens.unwrap_or(0),
+                    eff_cached,
+                ) else {
+                    continue;
+                };
+                let mut update_stmt = tx
+                    .prepare_cached(UPDATE_USAGE_COST_SQL)
+                    .map_err(crate::error::map_db_error)?;
+                update_stmt
+                    .execute(params![cost, usage_id])
+                    .map_err(crate::error::map_db_error)?;
+                batch_count += 1;
+            }
+            Ok(batch_count)
+        })?;
+        updated += batch_updated;
+        if page.len() < SCHEDULED_COMBO_PAGE_SIZE {
+            break;
+        }
     }
     Ok(updated)
 }

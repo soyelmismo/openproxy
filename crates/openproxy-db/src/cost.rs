@@ -56,120 +56,119 @@ fn prepare_usage_error_msg(error_msg: Option<&String>) -> Option<String> {
     error_msg.map(|msg| redact_error_msg(msg))
 }
 
+const API_KEY_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = ?1)";
+
+const INSERT_USAGE_SQL: &str = "INSERT INTO usage (\
+    request_id, trace_id, attempt, provider_id, account_id, combo_id, \
+    model_row_id, upstream_model_id, combo_target_id, prompt_tokens, \
+    completion_tokens, cost_usd, connect_ms, ttft_ms, total_ms, \
+    tokens_per_sec, status_code, error_msg, error_msg_redacted, \
+    race_total, race_attempts, race_lost, api_key_id, created_at, \
+    request_body_json, response_body_json, request_headers, \
+    response_headers, error_message, is_streaming, stream_complete, \
+    stop_reason, compression_savings_pct, compression_techniques, \
+    client_response, prompt_tokens_estimated, completion_tokens_estimated, \
+    endpoint_kind, proxy_url, proxy_status, is_proxy_rotated, cached_tokens, pii_redacted, \
+    was_winner, audio_ms, session_hash, max_chunk_gap_ms, avg_chunk_gap_ms\
+ ) VALUES (\
+    ?1,  ?2,  ?3,  ?4,  ?5,  ?6,  ?7,  ?8,  ?9,  ?10, \
+    ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
+    ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, \
+    ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48\
+ )";
+
 fn insert_usage_record(
     conn: &Connection,
     input: &UsageInput,
+    request_id: &str,
     cost_usd: Option<f64>,
     tps: Option<f64>,
     error_msg_for_db: Option<&str>,
-    error_msg_redacted_for_db: Option<&str>,
     created_at: &str,
 ) -> openproxy_types::Result<i64> {
-    let request_id = input.request_id.to_string();
-
     let mut api_key_id = input.api_key_id.map(|k| k.0);
     if let Some(id) = api_key_id {
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM api_keys WHERE id = ?1)",
-                rusqlite::params![id],
-                |row| row.get(0),
-            )
+        let mut exists_stmt = conn
+            .prepare_cached(API_KEY_EXISTS_SQL)
+            .map_err(crate::error::map_db_error)?;
+        let exists: bool = exists_stmt
+            .query_row(rusqlite::params![id], |row| row.get(0))
             .map_err(crate::error::map_db_error)?;
         if !exists {
             api_key_id = None;
         }
     }
 
-    let execute_insert = |key_id: Option<i64>| {
-        conn.execute(
-            "INSERT INTO usage (\
-                request_id, trace_id, attempt, provider_id, account_id, combo_id, \
-                model_row_id, upstream_model_id, combo_target_id, prompt_tokens, \
-                completion_tokens, cost_usd, connect_ms, ttft_ms, total_ms, \
-                tokens_per_sec, status_code, error_msg, error_msg_redacted, \
-                race_total, race_attempts, race_lost, api_key_id, created_at, \
-                request_body_json, response_body_json, request_headers, \
-                response_headers, error_message, is_streaming, stream_complete, \
-                stop_reason, compression_savings_pct, compression_techniques, \
-                client_response, prompt_tokens_estimated, completion_tokens_estimated, \
-                endpoint_kind, proxy_url, proxy_status, is_proxy_rotated, cached_tokens, pii_redacted, \
-                was_winner, audio_ms, session_hash, max_chunk_gap_ms, avg_chunk_gap_ms\
-             ) VALUES (\
-                ?1,  ?2,  ?3,  ?4,  ?5,  ?6,  ?7,  ?8,  ?9,  ?10, \
-                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
-                ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, \
-                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48\
-             )",
-            params![
-                request_id,
-                input.trace_id.as_str(),
-                i64::from(input.attempt),
-                input.provider_id.as_str(),
-                input.account_id.map(|a| a.0),
-                input.combo_id.map(|c| c.0),
-                input.model_row_id.map(|m| m.0),
-                input.upstream_model_id,
-                input.combo_target_id.map(|c| c.0),
-                input.prompt_tokens.map(i64::from),
-                input.completion_tokens.map(i64::from),
-                cost_usd,
-                input.connect_ms.map(|c| c as i64),
-                input.ttft_ms.map(|t| t as i64),
-                input.total_ms as i64,
-                tps,
-                i64::from(input.status_code),
-                error_msg_for_db,
-                error_msg_redacted_for_db,
-                i64::from(input.race_total),
-                i64::from(input.race_attempts),
-                i64::from(input.has_flag(USAGE_FLAG_RACE_LOST)),
-                key_id,
-                created_at,
-                input
-                    .request_body_json
-                    .as_ref()
-                    .and_then(|j| std::str::from_utf8(j).ok()),
-                input
-                    .response_body_json
-                    .as_ref()
-                    .and_then(|j| serde_json::to_string(j).ok()),
-                input
-                    .request_headers
-                    .as_ref()
-                    .and_then(|h| { serde_json::to_string(h).ok() }),
-                input
-                    .response_headers
-                    .as_ref()
-                    .and_then(|h| { serde_json::to_string(h).ok() }),
-                prepare_usage_error_msg(input.error_message.as_ref()).as_deref(),
-                i64::from(input.has_flag(USAGE_FLAG_IS_STREAMING)),
-                i64::from(input.has_flag(USAGE_FLAG_STREAM_COMPLETE)),
-                input.stop_reason,
-                input.compression_savings_pct,
-                input.compression_techniques,
-                i64::from(input.has_flag(USAGE_FLAG_CLIENT_RESPONSE)),
-                i64::from(input.has_flag(USAGE_FLAG_PROMPT_ESTIMATED)),
-                i64::from(input.has_flag(USAGE_FLAG_COMPLETION_ESTIMATED)),
-                input.endpoint_kind.as_str(),
-                input.proxy_url,
-                input.proxy_status,
-                i64::from(input.has_flag(USAGE_FLAG_PROXY_ROTATED)),
-                input.cached_tokens.map(i64::from),
-                input.pii_redacted,
-                i64::from(input.has_flag(USAGE_FLAG_CLIENT_RESPONSE)),
-                input.audio_ms.map(i64::from),
-                input.session_hash.map(|h| h as i64),
-                input.max_chunk_gap_ms.map(|g| g as i64),
-                input.avg_chunk_gap_ms.map(|g| g as i64),
-            ],
-        )
-    };
-
     // Missing keys were resolved above. Any other insert failure must retain
     // attribution and propagate: retrying as anonymous can bypass a trigger
     // failure and turn a prepaid response into unbilled usage.
-    execute_insert(api_key_id).map_err(crate::error::map_db_error)?;
+    let mut insert_stmt = conn
+        .prepare_cached(INSERT_USAGE_SQL)
+        .map_err(crate::error::map_db_error)?;
+    insert_stmt
+        .execute(params![
+            request_id,
+            input.trace_id.as_str(),
+            i64::from(input.attempt),
+            input.provider_id.as_str(),
+            input.account_id.map(|a| a.0),
+            input.combo_id.map(|c| c.0),
+            input.model_row_id.map(|m| m.0),
+            input.upstream_model_id,
+            input.combo_target_id.map(|c| c.0),
+            input.prompt_tokens.map(i64::from),
+            input.completion_tokens.map(i64::from),
+            cost_usd,
+            input.connect_ms.map(|c| c as i64),
+            input.ttft_ms.map(|t| t as i64),
+            input.total_ms as i64,
+            tps,
+            i64::from(input.status_code),
+            error_msg_for_db,
+            error_msg_for_db,
+            i64::from(input.race_total),
+            i64::from(input.race_attempts),
+            i64::from(input.has_flag(USAGE_FLAG_RACE_LOST)),
+            api_key_id,
+            created_at,
+            input
+                .request_body_json
+                .as_ref()
+                .and_then(|j| std::str::from_utf8(j).ok()),
+            input
+                .response_body_json
+                .as_ref()
+                .and_then(|j| serde_json::to_string(j).ok()),
+            input
+                .request_headers
+                .as_ref()
+                .and_then(|h| { serde_json::to_string(h).ok() }),
+            input
+                .response_headers
+                .as_ref()
+                .and_then(|h| { serde_json::to_string(h).ok() }),
+            prepare_usage_error_msg(input.error_message.as_ref()).as_deref(),
+            i64::from(input.has_flag(USAGE_FLAG_IS_STREAMING)),
+            i64::from(input.has_flag(USAGE_FLAG_STREAM_COMPLETE)),
+            input.stop_reason,
+            input.compression_savings_pct,
+            input.compression_techniques,
+            i64::from(input.has_flag(USAGE_FLAG_CLIENT_RESPONSE)),
+            i64::from(input.has_flag(USAGE_FLAG_PROMPT_ESTIMATED)),
+            i64::from(input.has_flag(USAGE_FLAG_COMPLETION_ESTIMATED)),
+            input.endpoint_kind.as_str(),
+            input.proxy_url,
+            input.proxy_status,
+            i64::from(input.has_flag(USAGE_FLAG_PROXY_ROTATED)),
+            input.cached_tokens.map(i64::from),
+            input.pii_redacted,
+            i64::from(input.has_flag(USAGE_FLAG_CLIENT_RESPONSE)),
+            input.audio_ms.map(i64::from),
+            input.session_hash.map(|h| h as i64),
+            input.max_chunk_gap_ms.map(|g| g as i64),
+            input.avg_chunk_gap_ms.map(|g| g as i64),
+        ])
+        .map_err(crate::error::map_db_error)?;
     Ok(conn.last_insert_rowid())
 }
 
@@ -197,10 +196,18 @@ fn warn_missing_pricing_once(provider_id: &str, upstream_model_id: &str) {
     }
 }
 
-/// The `usage.created_at` column format (UTC, whole seconds), matching what
-/// [`pricing::parse_usage_timestamp`] reads back.
-fn usage_created_at(billed_at: chrono::DateTime<chrono::Utc>) -> String {
-    billed_at.format("%Y-%m-%d %H:%M:%S").to_string()
+/// Formats `billed_at` once into RFC-3339 (`YYYY-MM-DDTHH:MM:SSZ`) and derives
+/// the SQLite `usage.created_at` form (`YYYY-MM-DD HH:MM:SS`) in a stack buffer.
+fn format_billed_at(billed_at: chrono::DateTime<chrono::Utc>) -> ([u8; 19], String) {
+    use std::fmt::Write as _;
+    let mut rfc = String::with_capacity(20);
+    let _ = write!(rfc, "{}", billed_at.format("%Y-%m-%dT%H:%M:%SZ"));
+    let mut db_buf = [0u8; 19];
+    if rfc.len() >= 19 {
+        db_buf.copy_from_slice(&rfc.as_bytes()[..19]);
+        db_buf[10] = b' ';
+    }
+    (db_buf, rfc)
 }
 
 /// Persists a usage row and returns `(UsageId, RecentUsageRow)` so callers can release
@@ -227,7 +234,9 @@ pub fn record_row_at(
 ) -> openproxy_types::Result<(UsageId, RecentUsageRow)> {
     use chrono::Timelike;
     let billed_at = billed_at.with_nanosecond(0).unwrap_or(billed_at);
-    let created_at = usage_created_at(billed_at);
+    let (created_at_buf, created_at_rfc) = format_billed_at(billed_at);
+    let created_at_db = std::str::from_utf8(&created_at_buf).unwrap_or("");
+    let request_id = input.request_id.to_string();
     // A combo with its own price bills at that price; otherwise the target
     // model's rate applies. Never a blend of both. A combo whose schedule is
     // unreadable yields no price at all, which records `cost_usd = NULL`
@@ -277,11 +286,11 @@ pub fn record_row_at(
         let id = insert_usage_record(
             conn,
             input,
+            &request_id,
             cost_usd,
             tps,
             error_msg_for_db.as_deref(),
-            error_msg_for_db.as_deref(),
-            &created_at,
+            created_at_db,
         )?;
         // Same transaction: the row can never carry a debit marker without the
         // amount that debit actually moved (`None` = no debit was attempted).
@@ -294,7 +303,7 @@ pub fn record_row_at(
 
     let row = RecentUsageRow {
         id: UsageId(rowid),
-        request_id: input.request_id.to_string(),
+        request_id,
         trace_id: input.trace_id.clone(),
         provider_id: input.provider_id.clone(),
         upstream_model_id: input.upstream_model_id.clone(),
@@ -304,7 +313,7 @@ pub fn record_row_at(
         completion_tokens: input.completion_tokens,
         cached_tokens: input.cached_tokens,
         cost_usd,
-        created_at: billed_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        created_at: created_at_rfc,
         connect_ms: input.connect_ms,
         ttft_ms: input.ttft_ms,
         request_body_json: None,
@@ -334,13 +343,7 @@ pub fn record_row_at(
 
 #[inline]
 fn broadcast_usage_row(row: RecentUsageRow) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            publish_usage_row(row);
-        });
-    } else {
-        publish_usage_row(row);
-    }
+    publish_usage_row(row);
 }
 
 pub fn record(conn: &Connection, input: &UsageInput) -> openproxy_types::Result<UsageId> {

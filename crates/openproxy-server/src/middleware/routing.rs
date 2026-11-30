@@ -73,21 +73,20 @@ pub async fn routing_middleware(
 
     let openai_req = parsed_chat_req.parsed;
     let worker_state = state.clone();
-    let headers = req.headers().clone();
-    let request = Arc::clone(&openai_req);
+    let req_headers = req.headers();
     let (plan, has_key_restrictions) = if let Some(pre) =
         req.extensions().get::<PreResolvedRoutingPlan>()
         && pre.matches_request(
             &openai_req.model,
-            headers
+            req_headers
                 .get("x-openproxy-combo")
                 .and_then(|v| v.to_str().ok()),
-            headers
+            req_headers
                 .get("x-openproxy-provider")
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
-            headers
+            req_headers
                 .get("x-openproxy-account")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<i64>().ok())
@@ -118,6 +117,8 @@ pub async fn routing_middleware(
             None => (plan, false),
         }
     } else {
+        let headers = req.headers().clone();
+        let request = Arc::clone(&openai_req);
         crate::error::run_blocking(move || {
             resolve_routing_plan(&worker_state, &headers, &request, auth_token.as_ref())
         })

@@ -204,7 +204,7 @@ fn first_activity_log_emits_once() {
         DATA_HIDDEN,
         "",
     ]);
-    assert!(state.reasoning_first_logged);
+    assert!(state.reasoning_first_logged());
     assert_eq!(state.reasoning_progress.hidden_events, 3);
 }
 
@@ -212,7 +212,7 @@ fn first_activity_log_emits_once() {
 fn no_hidden_means_no_first_log() {
     let state = run_lines(&[EV_TEXT, DATA_TEXT, "", EV_VISIBLE, DATA_VISIBLE, ""]);
     assert!(
-        !state.reasoning_first_logged,
+        !state.reasoning_first_logged(),
         "el info de primera actividad oculta no debe emitirse sin progreso oculto"
     );
 }

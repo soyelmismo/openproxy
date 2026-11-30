@@ -429,6 +429,21 @@ async fn test_admin_api_fallback_404_json() {
 #[tokio::test]
 async fn test_transport_compression_json_gzip() {
     let (state, api_key) = make_state_with_key().await;
+    {
+        let conn = state.db_pool().writer();
+        conn.execute(
+            "INSERT OR IGNORE INTO providers (id, name, base_url, auth_type, format, active) VALUES ('openai', 'OpenAI', 'https://api.openai.com/v1', 'bearer', 'openai', 1)",
+            [],
+        )
+        .unwrap();
+        for i in 0..25 {
+            conn.execute(
+                "INSERT OR IGNORE INTO models (provider_id, model_id, display_name, target_format, active) VALUES ('openai', ?1, ?2, 'openai', 1)",
+                rusqlite::params![format!("gpt-4o-test-model-{i:02}"), format!("GPT-4o Test Model {i:02}")],
+            )
+            .unwrap();
+        }
+    }
     let app = build_router(state);
 
     let response = app
@@ -456,6 +471,21 @@ async fn test_transport_compression_json_gzip() {
 #[tokio::test]
 async fn test_transport_compression_json_gzip_fallback_or_bypass() {
     let (state, api_key) = make_state_with_key().await;
+    {
+        let conn = state.db_pool().writer();
+        conn.execute(
+            "INSERT OR IGNORE INTO providers (id, name, base_url, auth_type, format, active) VALUES ('openai', 'OpenAI', 'https://api.openai.com/v1', 'bearer', 'openai', 1)",
+            [],
+        )
+        .unwrap();
+        for i in 0..25 {
+            conn.execute(
+                "INSERT OR IGNORE INTO models (provider_id, model_id, display_name, target_format, active) VALUES ('openai', ?1, ?2, 'openai', 1)",
+                rusqlite::params![format!("gpt-4o-test-model-{i:02}"), format!("GPT-4o Test Model {i:02}")],
+            )
+            .unwrap();
+        }
+    }
     let app = build_router(state);
 
     let response = app

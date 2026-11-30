@@ -12,16 +12,30 @@ use super::preprocess::{self, AudioSettings, ImageSettings};
 use super::types::{EmbedInput, EmbedRequest, EmbedResponse};
 use super::{
     EmbedConfig, FEATURE_DIM, SafeAudio, SafeEmbed, SafeVision, audio_session_create,
-    audio_session_run, embed_session_create, embed_session_destroy, embed_session_embedding_dim,
-    embed_session_run, ffi_error, vision_session_create, vision_session_destroy,
-    vision_session_run, worker_sandbox,
+    audio_session_run, embed_session_create, embed_session_embedding_dim, embed_session_run,
+    ffi_error, vision_session_create, vision_session_run, worker_sandbox,
 };
 
-/// Loaded engine: tokenizer plus one ORT session per modality tower.
+unsafe extern "C" {
+    fn worker_sandbox_with_extra(
+        model: *const std::ffi::c_char,
+        tokenizer: *const std::ffi::c_char,
+        config: *const std::ffi::c_char,
+        allow_model_dir: std::ffi::c_int,
+        extra_paths: *const *const std::ffi::c_char,
+        extra_count: usize,
+    ) -> std::ffi::c_int;
+}
+
+/// Loaded engine: tokenizer plus text backbone; vision and audio ONNX towers
+/// initialize lazily on the first input of their respective modality.
 pub struct EmbedEngine {
     text: SafeEmbed,
-    vision: SafeVision,
-    audio: SafeAudio,
+    vision: parking_lot::Mutex<Option<SafeVision>>,
+    audio: parking_lot::Mutex<Option<SafeAudio>>,
+    vision_path: CString,
+    audio_path: CString,
+    num_threads: std::ffi::c_int,
     tokenizer: Tokenizer,
     pad_id: u32,
     max_len: usize,
@@ -86,6 +100,11 @@ pub(crate) fn load_engine(
         .filter(|n| (1..=64).contains(n))
         .ok_or_else(|| CoreError::Validation("embed threads must be in 1..=64".into()))?;
 
+    let same_tower_dir = {
+        let model_dir = std::path::Path::new(&model_path).parent();
+        std::path::Path::new(&vision_path).parent() == model_dir
+            && std::path::Path::new(&audio_path).parent() == model_dir
+    };
     let c_model = CString::new(model_path)
         .map_err(|e| CoreError::Validation(format!("Invalid model path: {e}")))?;
     let c_vision = CString::new(vision_path)
@@ -112,45 +131,13 @@ pub(crate) fn load_engine(
         )));
     }
 
-    let vision_ptr = unsafe {
-        vision_session_create(
-            std::ptr::null(),
-            c_vision.as_ptr(),
-            num_threads,
-            err_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
-            err_buf.len(),
-        )
-    };
-    if vision_ptr.is_null() {
-        unsafe { embed_session_destroy(text_ptr) };
-        return Err(CoreError::Internal(format!(
-            "Failed to initialize vision ONNX session: {}",
-            ffi_error(&err_buf)
-        )));
-    }
-
-    let audio_ptr = unsafe {
-        audio_session_create(
-            std::ptr::null(),
-            c_audio.as_ptr(),
-            num_threads,
-            err_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
-            err_buf.len(),
-        )
-    };
-    if audio_ptr.is_null() {
-        unsafe { embed_session_destroy(text_ptr) };
-        unsafe { vision_session_destroy(vision_ptr) };
-        return Err(CoreError::Internal(format!(
-            "Failed to initialize audio ONNX session: {}",
-            ffi_error(&err_buf)
-        )));
-    }
-
     let engine = EmbedEngine {
         text: SafeEmbed(text_ptr),
-        vision: SafeVision(vision_ptr),
-        audio: SafeAudio(audio_ptr),
+        vision: parking_lot::Mutex::new(None),
+        audio: parking_lot::Mutex::new(None),
+        vision_path: c_vision,
+        audio_path: c_audio,
+        num_threads,
         tokenizer,
         pad_id,
         max_len: config.max_len.min(8192),
@@ -169,8 +156,21 @@ pub(crate) fn load_engine(
     // `.onnx_data` weights) for the weight mapping.
     let c_config = CString::new(config_path)
         .map_err(|e| CoreError::Validation(format!("Invalid config path: {e}")))?;
-    let rc =
-        unsafe { worker_sandbox(c_model.as_ptr(), c_tokenizer.as_ptr(), c_config.as_ptr(), 1) };
+    let rc = if same_tower_dir {
+        unsafe { worker_sandbox(c_model.as_ptr(), c_tokenizer.as_ptr(), c_config.as_ptr(), 1) }
+    } else {
+        let extra_paths = [engine.vision_path.as_ptr(), engine.audio_path.as_ptr()];
+        unsafe {
+            worker_sandbox_with_extra(
+                c_model.as_ptr(),
+                c_tokenizer.as_ptr(),
+                c_config.as_ptr(),
+                1,
+                extra_paths.as_ptr(),
+                extra_paths.len(),
+            )
+        }
+    };
     if rc != 0 {
         return Err(CoreError::Internal(format!(
             "sandbox unavailable (code {rc}); refusing native inference"
@@ -195,6 +195,135 @@ impl EmbedEngine {
     pub fn embedding_dim(&self) -> usize {
         let dim = unsafe { embed_session_embedding_dim(self.text.0) };
         dim.max(0) as usize
+    }
+
+    fn run_vision(
+        &self,
+        pixels: &[f32],
+        positions: &[i64],
+        soft_tokens: usize,
+    ) -> Result<(Vec<f32>, usize), CoreError> {
+        let patches = pixels.len() / preprocess::IMAGE_PATCH_PIXELS;
+        let mut features = vec![0.0f32; soft_tokens * FEATURE_DIM];
+        let mut rows: i64 = 0;
+        let mut err_buf = vec![0u8; 1024];
+        let mut guard = self.vision.lock();
+        if guard.is_none() {
+            let ptr = unsafe {
+                vision_session_create(
+                    std::ptr::null(),
+                    self.vision_path.as_ptr(),
+                    self.num_threads,
+                    err_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if ptr.is_null() {
+                return Err(CoreError::Internal(format!(
+                    "Failed to initialize vision ONNX session: {}",
+                    ffi_error(&err_buf)
+                )));
+            }
+            *guard = Some(SafeVision(ptr));
+        }
+        let Some(vision) = guard.as_ref() else {
+            return Err(CoreError::Internal(
+                "vision ONNX session missing after initialization".into(),
+            ));
+        };
+        let rc = unsafe {
+            vision_session_run(
+                vision.0,
+                1,
+                patches as i64,
+                pixels.as_ptr(),
+                positions.as_ptr(),
+                features.as_mut_ptr(),
+                soft_tokens as i64,
+                &raw mut rows,
+                err_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(CoreError::Internal(format!(
+                "vision inference failed (code {rc}): {}",
+                ffi_error(&err_buf)
+            )));
+        }
+        let rows = usize::try_from(rows)
+            .map_err(|_| CoreError::Internal("negative vision row count".into()))?;
+        if rows == 0 || rows > soft_tokens {
+            return Err(CoreError::Internal(format!(
+                "vision tower returned {rows} feature rows for {soft_tokens} soft tokens"
+            )));
+        }
+        features.truncate(rows * FEATURE_DIM);
+        Ok((features, rows))
+    }
+
+    fn run_audio(
+        &self,
+        spectrogram: &[f32],
+        mask: &[u8],
+        frames: usize,
+    ) -> Result<(Vec<f32>, usize), CoreError> {
+        let mut features = vec![0.0f32; preprocess::MAX_AUDIO_TOKENS * FEATURE_DIM];
+        let mut rows: i64 = 0;
+        let mut err_buf = vec![0u8; 1024];
+        let mut guard = self.audio.lock();
+        if guard.is_none() {
+            let ptr = unsafe {
+                audio_session_create(
+                    std::ptr::null(),
+                    self.audio_path.as_ptr(),
+                    self.num_threads,
+                    err_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if ptr.is_null() {
+                return Err(CoreError::Internal(format!(
+                    "Failed to initialize audio ONNX session: {}",
+                    ffi_error(&err_buf)
+                )));
+            }
+            *guard = Some(SafeAudio(ptr));
+        }
+        let Some(audio) = guard.as_ref() else {
+            return Err(CoreError::Internal(
+                "audio ONNX session missing after initialization".into(),
+            ));
+        };
+        let rc = unsafe {
+            audio_session_run(
+                audio.0,
+                1,
+                frames as i64,
+                spectrogram.as_ptr(),
+                mask.as_ptr(),
+                features.as_mut_ptr(),
+                preprocess::MAX_AUDIO_TOKENS as i64,
+                &raw mut rows,
+                err_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(CoreError::Internal(format!(
+                "audio inference failed (code {rc}): {}",
+                ffi_error(&err_buf)
+            )));
+        }
+        let rows = usize::try_from(rows)
+            .map_err(|_| CoreError::Internal("negative audio row count".into()))?;
+        if rows == 0 {
+            return Err(CoreError::Internal(
+                "audio tower returned no feature rows".into(),
+            ));
+        }
+        features.truncate(rows * FEATURE_DIM);
+        Ok((features, rows))
     }
 
     /// Turn a multimodal batch into the tensors the backbone consumes.
@@ -236,40 +365,7 @@ impl EmbedEngine {
                 EmbedInput::Image { width, height, rgb } => {
                     let (pixels, positions, soft_tokens) =
                         preprocess::image_tensors(self.image, *width, *height, rgb)?;
-                    // The graph is fed exactly the patches the preprocessing
-                    // produced, so the row count must come from the tensor.
-                    let patches = pixels.len() / preprocess::IMAGE_PATCH_PIXELS;
-                    let mut features = vec![0.0f32; soft_tokens * FEATURE_DIM];
-                    let mut rows: i64 = 0;
-                    let mut err_buf = vec![0u8; 1024];
-                    let rc = unsafe {
-                        vision_session_run(
-                            self.vision.0,
-                            1,
-                            patches as i64,
-                            pixels.as_ptr(),
-                            positions.as_ptr(),
-                            features.as_mut_ptr(),
-                            soft_tokens as i64,
-                            &raw mut rows,
-                            err_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
-                            err_buf.len(),
-                        )
-                    };
-                    if rc != 0 {
-                        return Err(CoreError::Internal(format!(
-                            "vision inference failed (code {rc}): {}",
-                            ffi_error(&err_buf)
-                        )));
-                    }
-                    let rows = usize::try_from(rows)
-                        .map_err(|_| CoreError::Internal("negative vision row count".into()))?;
-                    if rows == 0 || rows > soft_tokens {
-                        return Err(CoreError::Internal(format!(
-                            "vision tower returned {rows} feature rows for {soft_tokens} soft tokens"
-                        )));
-                    }
-                    features.truncate(rows * FEATURE_DIM);
+                    let (features, rows) = self.run_vision(&pixels, &positions, soft_tokens)?;
                     ids.extend(preprocess::image_placeholders(rows));
                     image_features.extend_from_slice(&features);
                 }
@@ -283,42 +379,12 @@ impl EmbedEngine {
                     let predicted = preprocess::audio_soft_tokens(&mask);
                     // ORT models a bool tensor as one byte per element.
                     let mask: Vec<u8> = mask.iter().map(|&flag| u8::from(flag)).collect();
-                    let mut features = vec![0.0f32; preprocess::MAX_AUDIO_TOKENS * FEATURE_DIM];
-                    let mut rows: i64 = 0;
-                    let mut err_buf = vec![0u8; 1024];
-                    let rc = unsafe {
-                        audio_session_run(
-                            self.audio.0,
-                            1,
-                            frames as i64,
-                            spectrogram.as_ptr(),
-                            mask.as_ptr(),
-                            features.as_mut_ptr(),
-                            preprocess::MAX_AUDIO_TOKENS as i64,
-                            &raw mut rows,
-                            err_buf.as_mut_ptr().cast::<std::ffi::c_char>(),
-                            err_buf.len(),
-                        )
-                    };
-                    if rc != 0 {
-                        return Err(CoreError::Internal(format!(
-                            "audio inference failed (code {rc}): {}",
-                            ffi_error(&err_buf)
-                        )));
-                    }
-                    let rows = usize::try_from(rows)
-                        .map_err(|_| CoreError::Internal("negative audio row count".into()))?;
-                    if rows == 0 {
-                        return Err(CoreError::Internal(
-                            "audio tower returned no feature rows".into(),
-                        ));
-                    }
+                    let (features, rows) = self.run_audio(&spectrogram, &mask, frames)?;
                     if predicted != rows {
                         return Err(CoreError::Internal(format!(
                             "audio tower returned {rows} feature rows but the mask implies {predicted}"
                         )));
                     }
-                    features.truncate(rows * FEATURE_DIM);
                     ids.extend(preprocess::audio_placeholders(rows));
                     audio_features.extend_from_slice(&features);
                 }

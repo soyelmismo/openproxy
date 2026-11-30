@@ -20,7 +20,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 
 use std::sync::OnceLock;
@@ -32,7 +32,7 @@ pub const KIND_MODEL_GONE: &str = "model_gone";
 pub const KIND_MODEL_AUTO_ACTIVATED: &str = "model_auto_activated";
 pub const KIND_SYSTEM: &str = "system";
 
-pub const BROADCAST_CAPACITY: usize = 256;
+pub const BROADCAST_CAPACITY: usize = 64;
 
 // System notification codes. `code` is the stable machine-readable identifier
 // the frontend maps to an icon/color/body template, and it also selects the
@@ -112,7 +112,9 @@ pub fn init_broadcast() -> &'static broadcast::Sender<NotificationEvent> {
         let tx_clone = broadcast::Sender::clone(&tx);
         let _ =
             openproxy_types::notifications::NOTIFICATION_PUBLISHER.set(Box::new(move |event| {
-                let _ = tx_clone.send(event);
+                if tx_clone.receiver_count() > 0 {
+                    let _ = tx_clone.send(event);
+                }
             }));
         tx
     })
@@ -171,6 +173,14 @@ pub struct SystemPayload {
     pub details: Option<serde_json::Value>,
 }
 
+#[derive(Serialize)]
+struct SystemPayloadRef<'a> {
+    code: &'a str,
+    message: &'a str,
+    provider_id: Option<&'a str>,
+    details: Option<&'a serde_json::Value>,
+}
+
 // DB operations, re-exported from openproxy-db.
 
 pub use openproxy_db::notifications::{
@@ -206,11 +216,8 @@ pub fn insert_and_broadcast(
 /// broadcast from within the tx (the row isn't visible to other connections
 /// until commit). Called AFTER the transaction commits.
 ///
-/// Dispatches broadcast asynchronously if a Tokio runtime is present, releasing
-/// the caller and its database connection lock before channel transmission (AGENTS.md §4.3).
-///
-/// Never bubbles: `send` errors from an empty receiver set are expected during
-/// cold start and unit tests.
+/// Early-returns before querying `created_at` or cloning `payload` when no
+/// broadcast subscribers are connected.
 pub fn broadcast_one(
     conn: &Connection,
     id: i64,
@@ -221,9 +228,15 @@ pub fn broadcast_one(
     if !is_enabled() {
         return Ok(());
     }
+    let Some(tx) = try_get_tx() else {
+        return Ok(());
+    };
+    if tx.receiver_count() == 0 {
+        return Ok(());
+    }
     let created_at = openproxy_db::notifications::get_created_at(conn, id)?
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-    broadcast_event(NotificationEvent {
+    let _ = tx.send(NotificationEvent {
         id,
         kind: kind.to_string(),
         payload: payload.to_owned(),
@@ -232,17 +245,13 @@ pub fn broadcast_one(
     Ok(())
 }
 
-/// Broadcast a [`NotificationEvent`] to subscribers, offloading transmission to the
-/// background runtime when available to decouple channel delivery from database locks.
+/// Broadcast a [`NotificationEvent`] directly to active subscribers.
+/// No-ops immediately when the channel is uninitialized or has no receivers.
 pub fn broadcast_event(event: NotificationEvent) {
-    if let Some(tx) = try_get_tx() {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = tx.send(event);
-            });
-        } else {
-            let _ = tx.send(event);
-        }
+    if let Some(tx) = try_get_tx()
+        && tx.receiver_count() > 0
+    {
+        let _ = tx.send(event);
     }
 }
 
@@ -259,13 +268,46 @@ pub fn record_system(
     if !is_enabled() {
         return Ok(None);
     }
-    let payload = serde_json::json!({
-        "code": code,
-        "message": message,
-        "provider_id": provider_id,
-        "details": details,
-    });
-    insert_and_broadcast(conn, KIND_SYSTEM, &payload, Some(code), provider_id)
+    let payload_ref = SystemPayloadRef {
+        code,
+        message,
+        provider_id,
+        details,
+    };
+    let payload_str = serde_json::to_string(&payload_ref)?;
+    let changed = conn
+        .prepare_cached(
+            "INSERT OR IGNORE INTO notifications (kind, payload_json, dedup_key, provider_id) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![KIND_SYSTEM, payload_str, Some(code), provider_id])?;
+    let id = if changed == 0 {
+        conn.prepare_cached(
+            "SELECT id FROM notifications \
+             WHERE kind = ?1 AND dedup_key = ?2 AND date(created_at) = date('now') \
+             LIMIT 1",
+        )?
+        .query_row(params![KIND_SYSTEM, code], |row| row.get(0))
+        .optional()?
+    } else {
+        Some(conn.last_insert_rowid())
+    };
+
+    if let Some(id) = id
+        && let Some(tx) = try_get_tx()
+        && tx.receiver_count() > 0
+    {
+        let created_at = openproxy_db::notifications::get_created_at(conn, id)?
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+        let payload = serde_json::to_value(&payload_ref)?;
+        let _ = tx.send(NotificationEvent {
+            id,
+            kind: KIND_SYSTEM.to_owned(),
+            payload,
+            created_at,
+        });
+    }
+    Ok(id)
 }
 
 /// [`insert_many`] plus the global gate: returns an empty result when

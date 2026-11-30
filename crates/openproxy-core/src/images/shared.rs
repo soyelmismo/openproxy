@@ -221,7 +221,9 @@ pub(crate) async fn settle_image_usage(
     .with_tokens(prompt_tokens, completion_tokens)
     .with_json(args.request_body_json, args.response_body_json);
     // The debit rides on this row; persist it before releasing the key.
-    credit.settle_quoted(db_pool, &usage_args, args.bound).await
+    credit
+        .settle_quoted_owned(db_pool, usage_args, args.bound)
+        .await
 }
 
 pub(crate) struct ImageTargetExecConfig<'a> {
@@ -234,8 +236,8 @@ pub(crate) struct ImageTargetExecConfig<'a> {
     pub(crate) success_label: &'static str,
 }
 
-pub(crate) struct ImageDispatchTarget {
-    pub(crate) adapter: ProviderAdapterEnum,
+pub(crate) struct ImageDispatchTarget<'a> {
+    pub(crate) adapter: &'a ProviderAdapterEnum,
     pub(crate) api_key: String,
     pub(crate) target: UnaryTarget,
     pub(crate) effective_upstream_model: String,
@@ -243,14 +245,14 @@ pub(crate) struct ImageDispatchTarget {
 
 /// Shared image target resolution, credit admission, failover loop, Horde polling,
 /// and usage settlement used by both generation and multipart edit/variation endpoints.
-pub(crate) async fn execute_image_targets<F, Fut, R>(
-    deps: UnaryDeps<'_>,
+pub(crate) async fn execute_image_targets<'a, F, Fut, R>(
+    deps: UnaryDeps<'a>,
     cfg: ImageTargetExecConfig<'_>,
     mut dispatch_target: F,
     record_bodies: R,
 ) -> Result<ImageGenerationResponse>
 where
-    F: FnMut(ImageDispatchTarget) -> Fut,
+    F: FnMut(ImageDispatchTarget<'a>) -> Fut,
     Fut: std::future::Future<Output = Result<(UpstreamResponse, String)>>,
     R: Fn(&ImageGenerationResponse) -> (Option<bytes::Bytes>, Option<serde_json::Value>),
 {
@@ -261,7 +263,15 @@ where
     // this request's debit is persisted.
     let credit = UnaryCreditLease::admit(deps.db_pool, cfg.api_key_id).await?;
 
-    let routing_plan = crate::routing::resolve_routing(deps.db_pool, cfg.model_name).await?;
+    let routing_plan = match crate::routing::snapshot::resolve_with_options_snap(
+        deps.db_pool,
+        cfg.model_name,
+        None,
+        None,
+    ) {
+        Ok(plan) => plan,
+        Err(_) => crate::routing::resolve_routing(deps.db_pool, cfg.model_name).await?,
+    };
 
     let targets = super::resolve_image_targets_async(
         deps.db_pool,
@@ -320,7 +330,7 @@ where
         let effective_upstream_model = effective_horde_model(runner.targets(), target);
 
         let (response, upstream_url) = match dispatch_target(ImageDispatchTarget {
-            adapter: next.adapter.clone(),
+            adapter: next.adapter,
             api_key: api_key.clone(),
             target: target.clone(),
             effective_upstream_model,
@@ -365,7 +375,7 @@ where
         };
         let horde_args = HordePollArgs {
             upstream_client: deps.upstream_client,
-            adapter: &next.adapter,
+            adapter: next.adapter,
             api_key: &api_key,
             response_format: cfg.response_format,
             has_alternatives,

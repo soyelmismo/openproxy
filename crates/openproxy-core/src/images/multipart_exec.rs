@@ -52,10 +52,19 @@ pub(crate) async fn dispatch_horde_img2img(
         .find(|f| f.name == "mask")
         .map(|f| base64::engine::general_purpose::STANDARD.encode(&f.bytes));
 
-    let source_mask_b64 = explicit_mask_b64.or_else(|| {
-        extract_png_alpha_mask(&source_image.bytes)
-            .map(|m| base64::engine::general_purpose::STANDARD.encode(&m))
-    });
+    let source_mask_b64 = match explicit_mask_b64 {
+        Some(mask) => Some(mask),
+        None => {
+            let src_bytes = source_image.bytes.clone();
+            tokio::task::spawn_blocking(move || {
+                extract_png_alpha_mask(&src_bytes)
+                    .map(|m| base64::engine::general_purpose::STANDARD.encode(&m))
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+    };
 
     let mut prompt = String::new();
     let (mut negative_prompt, mut size, mut quality) = (None, None, None);
@@ -167,6 +176,7 @@ pub(crate) async fn execute_image_multipart(
     body: ParsedImageMultipartBody,
     kind: ImageMultipartKind,
     api_key_id: Option<ApiKeyId>,
+    recording: bool,
 ) -> Result<ImageGenerationResponse> {
     // The requested image count is the only persistible billable quantity for
     // this endpoint. `None` means the field was present but not a number: a
@@ -201,7 +211,7 @@ pub(crate) async fn execute_image_multipart(
             if dt.target.provider.as_str() == "horde" {
                 dispatch_horde_img2img(
                     upstream_client,
-                    &dt.adapter,
+                    dt.adapter,
                     &dt.api_key,
                     &dt.effective_upstream_model,
                     body_ref,
@@ -215,7 +225,7 @@ pub(crate) async fn execute_image_multipart(
                 };
                 let resp = dispatch_image_multipart_request(
                     upstream_client,
-                    &dt.adapter,
+                    dt.adapter,
                     &target_url,
                     &dt.api_key,
                     &dt.target.upstream_model,
@@ -225,7 +235,13 @@ pub(crate) async fn execute_image_multipart(
                 Ok((resp, target_url))
             }
         },
-        |parsed| (None, serde_json::to_value(parsed).ok()),
+        |parsed| {
+            if recording {
+                (None, serde_json::to_value(parsed).ok())
+            } else {
+                (None, None)
+            }
+        },
     )
     .await
 }

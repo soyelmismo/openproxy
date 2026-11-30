@@ -84,16 +84,20 @@ pub fn hold(
     reserved_units: i64,
     quoted: bool,
 ) -> openproxy_types::Result<i64> {
-    let reopened: Option<i64> = conn
-        .query_row(
-            "INSERT INTO credit_reservations(api_key_id, request_id, attempt, reserved_units, quoted) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT(request_id, attempt) DO UPDATE SET \
-                 reserved_units = excluded.reserved_units, \
-                 quoted = excluded.quoted \
-             WHERE credit_reservations.api_key_id = excluded.api_key_id \
-               AND credit_reservations.state = 'held' \
-             RETURNING id",
+    let reopened: Option<i64> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO credit_reservations(api_key_id, request_id, attempt, reserved_units, quoted) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(request_id, attempt) DO UPDATE SET \
+                     reserved_units = excluded.reserved_units, \
+                     quoted = excluded.quoted \
+                 WHERE credit_reservations.api_key_id = excluded.api_key_id \
+                   AND credit_reservations.state = 'held' \
+                 RETURNING id",
+            )
+            .map_err(crate::error::map_db_error_ctx("credit reservation hold"))?;
+        stmt.query_row(
             params![
                 api_key_id,
                 request_id,
@@ -104,21 +108,26 @@ pub fn hold(
             |row| row.get(0),
         )
         .optional()
-        .map_err(crate::error::map_db_error_ctx("credit reservation hold"))?;
+        .map_err(crate::error::map_db_error_ctx("credit reservation hold"))?
+    };
     if let Some(id) = reopened {
         return Ok(id);
     }
 
     // No update: the row is closed (idempotent retry) or belongs to another key.
-    let existing: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT id, api_key_id FROM credit_reservations \
-             WHERE request_id = ?1 AND attempt = ?2",
-            params![request_id, i64::from(attempt)],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+    let existing: Option<(i64, i64)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, api_key_id FROM credit_reservations \
+                 WHERE request_id = ?1 AND attempt = ?2",
+            )
+            .map_err(crate::error::map_db_error_ctx("credit reservation lookup"))?;
+        stmt.query_row(params![request_id, i64::from(attempt)], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()
-        .map_err(crate::error::map_db_error_ctx("credit reservation lookup"))?;
+        .map_err(crate::error::map_db_error_ctx("credit reservation lookup"))?
+    };
     match existing {
         Some((id, owner)) if owner == api_key_id => Ok(id),
         Some((_, owner)) => Err(CoreError::Internal(format!(
@@ -135,11 +144,17 @@ pub fn hold(
 /// # Errors
 /// Propagates DB failures.
 pub fn open(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<Vec<OpenReservation>> {
-    crate::db_query_all!(
-        conn,
-        "SELECT id, request_id, attempt, reserved_units, delivery_started, generated_units,                 created_at          FROM credit_reservations WHERE api_key_id = ?1 AND state = 'held' ORDER BY id ASC",
-        params![api_key_id],
-        |row| {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, request_id, attempt, reserved_units, delivery_started, generated_units, \
+                    created_at \
+             FROM credit_reservations WHERE api_key_id = ?1 AND state = 'held' ORDER BY id ASC",
+        )
+        .map_err(crate::error::map_db_error_ctx(
+            "list open credit reservations",
+        ))?;
+    let rows = stmt
+        .query_map(params![api_key_id], |row| {
             crate::map_row_struct!(row, OpenReservation {
                 id: 0,
                 request_id: 1,
@@ -149,9 +164,16 @@ pub fn open(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<Vec<O
                 generated_units: 5,
                 created_at: 6,
             })
-        },
-        "list open credit reservations"
-    )
+        })
+        .map_err(crate::error::map_db_error_ctx(
+            "list open credit reservations",
+        ))?;
+    rows.map(|r| {
+        r.map_err(crate::error::map_db_error_ctx(
+            "list open credit reservations",
+        ))
+    })
+    .collect()
 }
 
 /// Close an open intent exactly once. Returns `false` when it was already
@@ -167,12 +189,14 @@ pub fn close(
     charged_units: i64,
     note: &str,
 ) -> openproxy_types::Result<bool> {
-    let changed = conn
-        .execute(
+    let mut stmt = conn
+        .prepare_cached(
             "UPDATE credit_reservations SET state = ?1, outcome = ?2, charged_units = ?3, \
              note = ?4, closed_at = datetime('now') WHERE id = ?5 AND state = 'held'",
-            params![state, outcome, charged_units, note, id],
         )
+        .map_err(crate::error::map_db_error_ctx("credit reservation close"))?;
+    let changed = stmt
+        .execute(params![state, outcome, charged_units, note, id])
         .map_err(crate::error::map_db_error_ctx("credit reservation close"))?;
     Ok(changed != 0)
 }
@@ -191,15 +215,19 @@ pub fn mark_delivery_started(
     request_id: &str,
     attempt: u8,
 ) -> openproxy_types::Result<()> {
-    conn.execute(
-        "UPDATE credit_reservations SET delivery_started = 1, \
-         delivery_started_at = datetime('now') \
-         WHERE request_id = ?1 AND attempt = ?2 AND state = 'held' AND delivery_started = 0",
-        params![request_id, i64::from(attempt)],
-    )
-    .map_err(crate::error::map_db_error_ctx(
-        "credit reservation delivery_started",
-    ))?;
+    let mut stmt = conn
+        .prepare_cached(
+            "UPDATE credit_reservations SET delivery_started = 1, \
+             delivery_started_at = datetime('now') \
+             WHERE request_id = ?1 AND attempt = ?2 AND state = 'held' AND delivery_started = 0",
+        )
+        .map_err(crate::error::map_db_error_ctx(
+            "credit reservation delivery_started",
+        ))?;
+    stmt.execute(params![request_id, i64::from(attempt)])
+        .map_err(crate::error::map_db_error_ctx(
+            "credit reservation delivery_started",
+        ))?;
     Ok(())
 }
 
@@ -223,21 +251,25 @@ pub fn checkpoint(
     attempt: u8,
     delivered_units: i64,
 ) -> openproxy_types::Result<bool> {
-    let changed = conn
-        .execute(
+    let mut stmt = conn
+        .prepare_cached(
             "UPDATE credit_reservations SET \
                  generated_units = MAX(generated_units, ?4), \
                  generated_at = datetime('now'), \
                  delivery_started = 1, \
                  delivery_started_at = COALESCE(delivery_started_at, datetime('now')) \
              WHERE api_key_id = ?1 AND request_id = ?2 AND attempt = ?3 AND state = 'held'",
-            params![
-                api_key_id,
-                request_id,
-                i64::from(attempt),
-                delivered_units.max(0)
-            ],
         )
+        .map_err(crate::error::map_db_error_ctx(
+            "credit reservation checkpoint",
+        ))?;
+    let changed = stmt
+        .execute(params![
+            api_key_id,
+            request_id,
+            i64::from(attempt),
+            delivered_units.max(0)
+        ])
         .map_err(crate::error::map_db_error_ctx(
             "credit reservation checkpoint",
         ))?;
@@ -258,28 +290,31 @@ pub fn delivered_usage(
     request_id: &str,
     api_key_id: i64,
 ) -> openproxy_types::Result<Option<UsageEvidence>> {
-    conn.query_row(
-        "SELECT id, attempt, combo_target_id, \
-                COALESCE(cost_usd, 0.0), credits_debited, \
-                client_response \
-         FROM usage \
-         WHERE request_id = ?1 AND api_key_id = ?2 \
-           AND (status_code BETWEEN 200 AND 299 OR status_code = 499) \
-           AND race_lost = 0 \
-         ORDER BY client_response DESC, id DESC LIMIT 1",
-        params![request_id, api_key_id],
-        |row| {
-            let cost_usd: f64 = row.get(3)?;
-            crate::map_row_struct!(row, UsageEvidence {
-                row_id: 0,
-                attempt: @expr(u8::try_from(row.get::<_, i64>(1)?).unwrap_or(1)),
-                target_id: 2,
-                cost_units: @expr(crate::credits_billing::usd_to_micro_units_ceil(cost_usd)),
-                debited: @bool(4),
-                client_response: @bool(5),
-            })
-        },
-    )
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, attempt, combo_target_id, \
+                    COALESCE(cost_usd, 0.0), credits_debited, \
+                    client_response \
+             FROM usage \
+             WHERE request_id = ?1 AND api_key_id = ?2 \
+               AND (status_code BETWEEN 200 AND 299 OR status_code = 499) \
+               AND race_lost = 0 \
+             ORDER BY client_response DESC, id DESC LIMIT 1",
+        )
+        .map_err(crate::error::map_db_error_ctx(
+            "credit reservation usage evidence",
+        ))?;
+    stmt.query_row(params![request_id, api_key_id], |row| {
+        let cost_usd: f64 = row.get(3)?;
+        crate::map_row_struct!(row, UsageEvidence {
+            row_id: 0,
+            attempt: @expr(u8::try_from(row.get::<_, i64>(1)?).unwrap_or(1)),
+            target_id: 2,
+            cost_units: @expr(crate::credits_billing::usd_to_micro_units_ceil(cost_usd)),
+            debited: @bool(4),
+            client_response: @bool(5),
+        })
+    })
     .optional()
     .map_err(crate::error::map_db_error_ctx(
         "credit reservation usage evidence",
@@ -292,13 +327,14 @@ pub fn delivered_usage(
 /// # Errors
 /// Propagates DB failures.
 pub fn reserved_units(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<i64> {
-    conn.query_row(
-        "SELECT COALESCE(SUM(reserved_units), 0) FROM credit_reservations \
-         WHERE api_key_id = ?1 AND state = 'held'",
-        params![api_key_id],
-        |row| row.get(0),
-    )
-    .map_err(crate::error::map_db_error)
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT COALESCE(SUM(reserved_units), 0) FROM credit_reservations \
+             WHERE api_key_id = ?1 AND state = 'held'",
+        )
+        .map_err(crate::error::map_db_error)?;
+    stmt.query_row(params![api_key_id], |row| row.get(0))
+        .map_err(crate::error::map_db_error)
 }
 
 /// Fail-closed helper: a database that cannot record the intent must not

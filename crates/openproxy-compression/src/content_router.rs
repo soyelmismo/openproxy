@@ -42,7 +42,6 @@ use crate::visitor::mutate_message_text;
 use crate::{diff_compressor, log_compressor, smart_crusher};
 use openproxy_types::OpenAIMessage;
 use regex::Regex;
-use serde_json::Value;
 use std::sync::LazyLock;
 
 /// Detected content type based on content shape (not command).
@@ -154,7 +153,7 @@ pub fn route_content(content: &str) -> Option<(String, &'static str)> {
     None
 }
 
-fn route_single_message(msg: &mut OpenAIMessage) -> Option<String> {
+pub(crate) fn route_single_message(msg: &mut OpenAIMessage) -> Option<String> {
     if msg.role != "tool" && msg.role != "assistant" {
         return None;
     }
@@ -189,18 +188,50 @@ pub fn apply_content_routing(messages: &mut [OpenAIMessage]) -> Vec<String> {
 
 // Per-type detectors
 
+/// Zero-allocation JSON array length counter via `serde::de::Visitor` +
+/// `serde::de::IgnoredAny`.
+struct JsonArrayLen(usize);
+
+impl<'de> serde::Deserialize<'de> for JsonArrayLen {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SeqCountVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SeqCountVisitor {
+            type Value = usize;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut count = 0usize;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    count += 1;
+                }
+                Ok(count)
+            }
+        }
+
+        deserializer.deserialize_seq(SeqCountVisitor).map(Self)
+    }
+}
+
 /// `JsonArray`: first non-whitespace char is `[` *and* the string parses as
-/// a `Value::Array` with ≥ [`JSON_ARRAY_MIN_ITEMS`] items.
+/// a JSON array with ≥ [`JSON_ARRAY_MIN_ITEMS`] items (zero DOM allocations).
 fn is_json_array(content: &str) -> bool {
     let trimmed = content.trim_start();
     if !trimmed.starts_with('[') {
         return false;
     }
-    // serde_json is lenient about leading/trailing whitespace, so parsing
-    // the original `content` is equivalent to parsing `trimmed`.
     matches!(
-        serde_json::from_str::<Value>(content),
-        Ok(Value::Array(a)) if a.len() >= JSON_ARRAY_MIN_ITEMS
+        serde_json::from_str::<JsonArrayLen>(content),
+        Ok(JsonArrayLen(count)) if count >= JSON_ARRAY_MIN_ITEMS
     )
 }
 

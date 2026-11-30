@@ -31,7 +31,7 @@ const MAX_TOOL_BUFFER_BYTES: usize = 262_144; // 256 KiB safety cap
 #[derive(Debug, Default, Clone)]
 pub struct InlineToolStreamExtractor {
     pub inside_tool_call: bool,
-    pub expected_close_tag: Option<String>,
+    pub expected_close_tag: Option<&'static str>,
     pub tool_buffer: String,
     pub partial_tag_buffer: String,
     pub emitted_tool_call: bool,
@@ -169,15 +169,15 @@ impl StreamingChunkStage for InlineToolStreamExtractor {
                 self.inside_tool_call = false;
                 self.expected_close_tag = None;
             } else {
-                let close_tag = self
-                    .expected_close_tag
-                    .clone()
-                    .unwrap_or_else(|| "</tool_call>".to_string());
+                let close_tag = self.expected_close_tag.unwrap_or("</tool_call>");
 
-                if let Some(close_pos) = find_close_tag_in_buffer(&self.tool_buffer, &close_tag) {
+                if let Some(close_pos) = find_close_tag_in_buffer(&self.tool_buffer, close_tag) {
                     let tool_block = self.tool_buffer[..close_pos].to_string();
                     let remainder = self.tool_buffer[close_pos..].to_string();
                     self.tool_buffer.clear();
+                    if self.tool_buffer.capacity() > 4096 {
+                        self.tool_buffer.shrink_to(4096);
+                    }
                     self.inside_tool_call = false;
                     self.expected_close_tag = None;
 
@@ -231,7 +231,7 @@ impl StreamingChunkStage for InlineToolStreamExtractor {
                         cursor += full_tool_end;
                     } else {
                         self.inside_tool_call = true;
-                        self.expected_close_tag = Some(close_tag.to_string());
+                        self.expected_close_tag = Some(close_tag);
                         self.tool_buffer.push_str(&slice[open_start..]);
                         break;
                     }
@@ -295,6 +295,9 @@ impl StreamingChunkStage for InlineToolStreamExtractor {
         let mut residual = std::mem::take(&mut self.partial_tag_buffer);
         residual.push_str(&self.tool_buffer);
         self.tool_buffer.clear();
+        if self.tool_buffer.capacity() > 4096 {
+            self.tool_buffer.shrink_to(4096);
+        }
         self.inside_tool_call = false;
         self.expected_close_tag = None;
 

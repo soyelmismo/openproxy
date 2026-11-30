@@ -69,23 +69,30 @@ pub(crate) fn extract_bearer_or_api_key_token(headers: &HeaderMap) -> Option<&st
 ///
 /// Payments-disabled build: no quota tables exist, so no key can ever have a
 /// cap and the check no-ops.
-async fn enforce_key_quota(state: &AppState, key_id: ApiKeyId) -> Result<(), ApiError> {
-    #[cfg(not(feature = "payments"))]
-    {
-        let _ = (state, key_id);
-        Ok(())
-    }
+/// Check both plan-quota caps (when `payments` is enabled) and prepaid credit
+/// balance in a single `spawn_read` round-trip.
+async fn enforce_key_quota_and_balance(state: &AppState, key_id: ApiKeyId) -> Result<(), ApiError> {
+    #[cfg(feature = "payments")]
+    let (mut quota_outcome, balance_outcome) = state
+        .db_pool()
+        .spawn_read(move |r| {
+            let quota = api_key_quotas::check(r, key_id)?;
+            let balance = if openproxy_db::credits_ledger::is_credit_based(r, key_id.0)? {
+                Some(openproxy_db::credits_ledger::balance_units(r, key_id.0)?)
+            } else {
+                None
+            };
+            Ok((quota, balance))
+        })
+        .await
+        .map_err(|e| {
+            tracing::error!(%e, "db error checking api key quota and credit balance");
+            ApiError(CoreError::Internal("quota/balance check failed".into()))
+        })?;
+
     #[cfg(feature = "payments")]
     {
-        let mut outcome = state
-            .db_pool()
-            .spawn_read(move |r| api_key_quotas::check(r, key_id))
-            .await
-            .map_err(|e| {
-                tracing::error!(%e, "db error checking api key quota");
-                ApiError(CoreError::Internal("quota check failed".into()))
-            })?;
-        if matches!(outcome, api_key_quotas::QuotaCheck::ReanchorNeeded) {
+        if matches!(quota_outcome, api_key_quotas::QuotaCheck::ReanchorNeeded) {
             state
                 .db_pool()
                 .spawn_write(move |w| api_key_quotas::anchor_five_hour_window(w, key_id))
@@ -94,7 +101,7 @@ async fn enforce_key_quota(state: &AppState, key_id: ApiKeyId) -> Result<(), Api
                     tracing::error!(%e, "db error anchoring the 5h quota window");
                     ApiError(CoreError::Internal("quota window anchor failed".into()))
                 })?;
-            outcome = state
+            quota_outcome = state
                 .db_pool()
                 .spawn_read(move |r| api_key_quotas::check(r, key_id))
                 .await
@@ -103,32 +110,27 @@ async fn enforce_key_quota(state: &AppState, key_id: ApiKeyId) -> Result<(), Api
                     ApiError(CoreError::Internal("quota check failed".into()))
                 })?;
         }
-        let api_key_quotas::QuotaCheck::Violated(violation) = outcome else {
-            return Ok(());
-        };
-        tracing::warn!(
-            key_id = key_id.0,
-            window = violation.window,
-            spent = violation.spent_usd,
-            cap = violation.cap_usd,
-            "api key quota exceeded"
-        );
-        Err(ApiError(CoreError::QuotaExceeded {
-            window: violation.window.to_string(),
-            spent_usd: violation.spent_usd,
-            cap_usd: violation.cap_usd,
-            resets_at: violation
-                .resets_at
-                .unwrap_or_else(|| "unknown reset".into()),
-        }))
+        if let api_key_quotas::QuotaCheck::Violated(violation) = quota_outcome {
+            tracing::warn!(
+                key_id = key_id.0,
+                window = violation.window,
+                spent = violation.spent_usd,
+                cap = violation.cap_usd,
+                "api key quota exceeded"
+            );
+            return Err(ApiError(CoreError::QuotaExceeded {
+                window: violation.window.to_string(),
+                spent_usd: violation.spent_usd,
+                cap_usd: violation.cap_usd,
+                resets_at: violation
+                    .resets_at
+                    .unwrap_or_else(|| "unknown reset".into()),
+            }));
+        }
     }
-}
 
-/// Reject the request with 402 when the key is credit-based (carries at
-/// least one ledger entry) and its effective prepaid balance is zero.
-/// Keys without ledger rows are not governed by the balance system.
-async fn enforce_key_balance(state: &AppState, key_id: ApiKeyId) -> Result<(), ApiError> {
-    let outcome = state
+    #[cfg(not(feature = "payments"))]
+    let balance_outcome = state
         .db_pool()
         .spawn_read(move |r| {
             if !openproxy_db::credits_ledger::is_credit_based(r, key_id.0)? {
@@ -141,16 +143,16 @@ async fn enforce_key_balance(state: &AppState, key_id: ApiKeyId) -> Result<(), A
             tracing::error!(%e, "db error checking credit balance");
             ApiError(CoreError::Internal("credit balance check failed".into()))
         })?;
-    let Some(balance_units) = outcome else {
-        return Ok(());
-    };
-    if balance_units > 0 {
-        return Ok(());
+
+    if let Some(balance_units) = balance_outcome
+        && balance_units <= 0
+    {
+        tracing::warn!(key_id = key_id.0, "credit balance exhausted");
+        return Err(ApiError(CoreError::InsufficientCredits {
+            balance_usd: 0.0,
+        }));
     }
-    tracing::warn!(key_id = key_id.0, "credit balance exhausted");
-    Err(ApiError(CoreError::InsufficientCredits {
-        balance_usd: 0.0,
-    }))
+    Ok(())
 }
 
 pub(crate) async fn authenticate(
@@ -207,8 +209,7 @@ pub(crate) async fn authenticate(
             key_id: target_key.id,
             key: Arc::new(target_key),
         };
-        enforce_key_quota(state, token.key_id).await?;
-        enforce_key_balance(state, token.key_id).await?;
+        enforce_key_quota_and_balance(state, token.key_id).await?;
         return Ok(Some(token));
     }
 
@@ -216,8 +217,7 @@ pub(crate) async fn authenticate(
         key_id: key.id,
         key,
     };
-    enforce_key_quota(state, token.key_id).await?;
-    enforce_key_balance(state, token.key_id).await?;
+    enforce_key_quota_and_balance(state, token.key_id).await?;
     Ok(Some(token))
 }
 
@@ -348,11 +348,18 @@ async fn verify_combo_authorization(
 ) -> Result<Option<openproxy_core::routing::RoutingPlan>, ApiError> {
     let requested = model_name.to_owned();
     let model_name = model_name.to_owned();
-    let plan = state
-        .db_pool()
-        .spawn_read(move |r| openproxy_core::routing::resolve(r, &model_name))
-        .await
-        .ok();
+    let pool = Arc::clone(state.db_pool());
+    let plan = tokio::task::spawn_blocking(move || {
+        openproxy_core::routing::snapshot::resolve_with_options_snap(&pool, &model_name, None, None)
+            .or_else(|_| {
+                let r = pool.reader();
+                openproxy_core::routing::resolve(&r, &model_name)
+            })
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten();
 
     if let Some(openproxy_core::routing::RoutingPlan::Combo { combo_id, .. }) = &plan
         && combo_id.0 != openproxy_core::routing::SYNTHETIC_COMBO_ID
@@ -377,11 +384,20 @@ async fn verify_combo_authorization(
         );
         if !resolved_as_real_combo && !auth.is_model_allowed(&requested, None) {
             let combo_key = format!("combo:{requested}");
-            let combo_plan = state
-                .db_pool()
-                .spawn_read(move |r| openproxy_core::routing::resolve(r, &combo_key))
-                .await
-                .ok();
+            let pool = Arc::clone(state.db_pool());
+            let combo_plan = tokio::task::spawn_blocking(move || {
+                openproxy_core::routing::snapshot::resolve_with_options_snap(
+                    &pool, &combo_key, None, None,
+                )
+                .or_else(|_| {
+                    let r = pool.reader();
+                    openproxy_core::routing::resolve(&r, &combo_key)
+                })
+                .ok()
+            })
+            .await
+            .ok()
+            .flatten();
             if let Some(openproxy_core::routing::RoutingPlan::Combo { combo_id, .. }) = &combo_plan
                 && combo_id.0 != openproxy_core::routing::SYNTHETIC_COMBO_ID
                 && auth.is_combo_allowed(combo_id.0)
@@ -441,6 +457,7 @@ pub async fn auth_middleware(
         || path.starts_with("/v1/responses?")
         || path.starts_with("/responses?")
         || path.ends_with("/responses");
+    let is_messages = path == "/v1/messages" || path == "/messages" || path.ends_with("/messages");
 
     let auth_result = authenticate(&state, &parts.headers).await?;
 
@@ -459,6 +476,14 @@ pub async fn auth_middleware(
             return Err(ApiError(CoreError::Validation("model is required".into())));
         }
         translate_responses_to_openai(&responses_req)
+    } else if is_messages {
+        let anthropic_req: openproxy_pipeline::translation::AnthropicRequest =
+            serde_json::from_slice(&bytes).map_err(|e| {
+                ApiError(CoreError::Validation(format!(
+                    "Invalid Anthropic Request: {e}"
+                )))
+            })?;
+        openproxy_pipeline::translation::anthropic_request_to_openai(anthropic_req)
     } else {
         let mut req: openproxy_types::OpenAIRequest = serde_json::from_slice(&bytes)
             .map_err(|e| crate::error::client_body_parse_error("Invalid request body", &e))?;
@@ -575,13 +600,13 @@ pub async fn auth_middleware(
 
     parts.extensions.insert(ParsedChatRequest {
         parsed: Arc::new(parsed),
-        bytes: bytes::Bytes::clone(&bytes),
+        bytes,
     });
     if let Some(res) = auth_result {
         parts.extensions.insert(res);
     }
 
-    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::empty());
     Ok(next.run(req).await)
 }
 

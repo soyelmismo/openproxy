@@ -119,8 +119,7 @@ fn test_claude_code_wrap_request_body() {
         .as_str()
         .expect("system[0].text must be string");
     assert!(sys_0.starts_with("x-anthropic-billing-header:"));
-    assert!(sys_0.contains("cch="));
-    assert!(!sys_0.contains("cch=00000;"));
+    assert!(sys_0.contains("cch=00000;"));
     assert!(sys_0.contains("cc_turn_origin=human;"));
 
     let sys_1 = val["system"][1]["text"]

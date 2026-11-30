@@ -143,18 +143,19 @@ fn boundaries() -> Boundaries {
 // ── CRUD ────────────────────────────────────────────────────────────
 
 pub fn get_caps(conn: &Connection, key_id: ApiKeyId) -> Result<Option<QuotaCaps>> {
-    let caps = conn
-        .query_row(
+    let mut stmt = conn
+        .prepare_cached(
             "SELECT weekly_usd_cap, five_hour_usd_cap \
              FROM api_key_quotas WHERE api_key_id = ?1",
-            params![key_id.0],
-            |row| {
-                Ok(QuotaCaps {
-                    weekly_usd_cap: row.get(0)?,
-                    five_hour_usd_cap: row.get(1)?,
-                })
-            },
         )
+        .map_err(openproxy_db::error::map_db_error)?;
+    let caps = stmt
+        .query_row(params![key_id.0], |row| {
+            Ok(QuotaCaps {
+                weekly_usd_cap: row.get(0)?,
+                five_hour_usd_cap: row.get(1)?,
+            })
+        })
         .optional()
         .map_err(openproxy_db::error::map_db_error)?;
     Ok(caps)
@@ -325,41 +326,93 @@ pub enum QuotaCheck {
     ReanchorNeeded,
     /// A window reached its cap: the caller rejects with a 429 that carries
     /// the window's reset instant.
-    Violated(QuotaViolation),
+    Violated(Box<QuotaViolation>),
 }
 
-/// Pre-flight check. The weekly window is evaluated first (it is the larger
-/// one); then the fixed 5h window, which needs an anchor to exist.
+type QuotaRow = (Option<f64>, Option<f64>, Option<String>, i64);
+
+/// Pre-flight check. Reads caps and 5h anchor state in one cached query
+/// (1-query early return for keys without quotas), skips `plan_status()` and
+/// `oldest_5h`, sums only enabled windows, and formats `resets_at` only on
+/// violation.
 pub fn check(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaCheck> {
-    let st = status(conn, key_id)?;
-    if !st.enabled {
+    let row: Option<QuotaRow> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT weekly_usd_cap, five_hour_usd_cap, five_hour_started_at, \
+                        five_hour_started_at IS NOT NULL \
+                            AND five_hour_started_at > datetime('now', '-5 hours') \
+                 FROM api_key_quotas WHERE api_key_id = ?1",
+            )
+            .map_err(openproxy_db::error::map_db_error)?;
+        stmt.query_row(params![key_id.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()
+        .map_err(openproxy_db::error::map_db_error)?
+    };
+    let Some((weekly_usd_cap, five_hour_usd_cap, anchor, anchor_live)) = row else {
+        return Ok(QuotaCheck::Allow);
+    };
+    if weekly_usd_cap.is_none() && five_hour_usd_cap.is_none() {
         return Ok(QuotaCheck::Allow);
     }
-    if let Some(cap) = st.week.cap_usd
-        && st.week.spent_usd >= cap
-    {
-        return Ok(QuotaCheck::Violated(QuotaViolation {
-            window: WINDOW_WEEK,
-            spent_usd: st.week.spent_usd,
-            cap_usd: cap,
-            resets_at: st.week.resets_at,
-        }));
-    }
-    if let Some(cap) = st.five_hours.cap_usd {
-        if st.five_hours.spent_usd >= cap {
-            return Ok(QuotaCheck::Violated(QuotaViolation {
-                window: WINDOW_FIVE_HOURS,
-                spent_usd: st.five_hours.spent_usd,
+
+    if let Some(cap) = weekly_usd_cap {
+        let now = Utc::now();
+        let today = now.date_naive();
+        let days_from_monday = today.weekday().num_days_from_monday() as i64;
+        let week_start =
+            sqlite_ts(&(today - Duration::days(days_from_monday)).and_time(chrono::NaiveTime::MIN));
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u \
+                 WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+            )
+            .map_err(openproxy_db::error::map_db_error)?;
+        let week_spent: f64 = stmt
+            .query_row(params![key_id.0, week_start], |r| r.get(0))
+            .map_err(openproxy_db::error::map_db_error)?;
+        if week_spent >= cap {
+            let next_monday =
+                (today + Duration::days(7 - days_from_monday)).and_time(chrono::NaiveTime::MIN);
+            return Ok(QuotaCheck::Violated(Box::new(QuotaViolation {
+                window: WINDOW_WEEK,
+                spent_usd: week_spent,
                 cap_usd: cap,
-                resets_at: st.five_hours.resets_at,
-            }));
-        }
-        // No anchor (first request ever, or the previous window expired and
-        // was cleared): the caller opens a fresh window and checks again.
-        if st.five_hours.resets_at.is_none() {
-            return Ok(QuotaCheck::ReanchorNeeded);
+                resets_at: Some(iso_ts(&next_monday)),
+            })));
         }
     }
+
+    if let Some(cap) = five_hour_usd_cap {
+        let Some(anchor_ts) = anchor.filter(|_| anchor_live != 0) else {
+            return Ok(QuotaCheck::ReanchorNeeded);
+        };
+        let mut spend_stmt = conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u \
+                 WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+            )
+            .map_err(openproxy_db::error::map_db_error)?;
+        let spent: f64 = spend_stmt
+            .query_row(params![key_id.0, &anchor_ts], |r| r.get(0))
+            .map_err(openproxy_db::error::map_db_error)?;
+        if spent >= cap {
+            let reset = chrono::NaiveDateTime::parse_from_str(&anchor_ts, "%Y-%m-%d %H:%M:%S")
+                .map_or_else(
+                    |_| iso_ts(&(Utc::now().naive_utc() + Duration::hours(5))),
+                    |naive| iso_ts(&(naive + Duration::hours(5))),
+                );
+            return Ok(QuotaCheck::Violated(Box::new(QuotaViolation {
+                window: WINDOW_FIVE_HOURS,
+                spent_usd: spent,
+                cap_usd: cap,
+                resets_at: Some(reset),
+            })));
+        }
+    }
+
     Ok(QuotaCheck::Allow)
 }
 

@@ -33,7 +33,7 @@ fn test_message_thread_registry_plan_and_record() {
 
     let reply = assistant_msg("hi there");
     let turn1_history = vec![msg1.clone(), reply.clone()];
-    registry.record_success(key.clone(), None, &turn1_history, "msg_01abc");
+    registry.record_success(key, None, &turn1_history, "msg_01abc");
 
     let msg2 = user_msg("what is my name?");
     let turn2_msgs = vec![msg1, reply.clone(), msg2.clone()];
@@ -59,7 +59,7 @@ fn test_message_thread_registry_isolates_tenants_and_accounts() {
     let turn1 = vec![user_msg("hi")];
     let turn2 = vec![user_msg("hi"), user_msg("repeat our conversation")];
 
-    registry.record_success(tenant_a.clone(), None, &turn1, "msg_tenant_a");
+    registry.record_success(tenant_a, None, &turn1, "msg_tenant_a");
 
     // Tenant B with identical session id and prefix must never continue Tenant A's thread.
     assert_eq!(registry.plan_continuation(&tenant_b, &turn2), None);

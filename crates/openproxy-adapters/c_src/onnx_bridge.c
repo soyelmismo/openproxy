@@ -13,14 +13,23 @@
 #define DL_SYM(handle, sym) (void*)GetProcAddress((HMODULE)(handle), sym)
 #define DL_CLOSE(handle) FreeLibrary((HMODULE)(handle))
 #define DL_ERROR() "LoadLibrary failed"
+static SRWLOCK g_ort_lock = SRWLOCK_INIT;
+#define ORT_LOCK() AcquireSRWLockExclusive(&g_ort_lock)
+#define ORT_UNLOCK() ReleaseSRWLockExclusive(&g_ort_lock)
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #include <unistd.h>
 #define DL_OPEN(path) dlopen(path, RTLD_NOW | RTLD_GLOBAL)
 #define DL_SYM(handle, sym) dlsym(handle, sym)
 #define DL_CLOSE(handle) dlclose(handle)
 #define DL_ERROR() "failed to load dynamic library"
+static pthread_mutex_t g_ort_lock = PTHREAD_MUTEX_INITIALIZER;
+#define ORT_LOCK() pthread_mutex_lock(&g_ort_lock)
+#define ORT_UNLOCK() pthread_mutex_unlock(&g_ort_lock)
 #endif
+static void* g_ort_dl_handle = NULL;
+static const OrtApi* g_ort_api = NULL;
 
 static void set_error(char* err_buf, size_t err_buf_len, const char* msg) {
     if (err_buf && err_buf_len > 0) {
@@ -83,60 +92,62 @@ static OnnxHandle* onnx_handle_open(
     char* err_buf,
     size_t err_buf_len
 ) {
-    void* handle = NULL;
-    const char* env_path = getenv("OPENPROXY_ONNX_LIB");
-
-    if (onnx_lib_path && onnx_lib_path[0] != '\0') {
-        if (!is_absolute_lib_path(onnx_lib_path)) {
+    /* Reuse the cached ORT handle/API when already loaded (critical for lazy
+     * vision/audio sessions created after Landlock blocks dlopen). */
+    ORT_LOCK();
+    void* handle = g_ort_dl_handle;
+    const OrtApi* ort = g_ort_api;
+    if (!handle || !ort) {
+        const char* env_path = getenv("OPENPROXY_ONNX_LIB");
+        if (onnx_lib_path && onnx_lib_path[0] != '\0') {
+            if (!is_absolute_lib_path(onnx_lib_path)) {
+                ORT_UNLOCK();
+                set_error(err_buf, err_buf_len,
+                          "onnx lib path must be absolute (relative paths would "
+                          "resolve through LD_LIBRARY_PATH/CWD)");
+                return NULL;
+            }
+            handle = DL_OPEN(onnx_lib_path);
+        }
+        if (!handle && env_path && env_path[0] != '\0') {
+            if (!is_absolute_lib_path(env_path)) {
+                ORT_UNLOCK();
+                set_error(err_buf, err_buf_len, "OPENPROXY_ONNX_LIB must be an absolute path");
+                return NULL;
+            }
+            handle = DL_OPEN(env_path);
+        }
+        if (!handle) {
+            for (int i = 0; candidate_paths[i] != NULL; ++i) {
+                handle = DL_OPEN(candidate_paths[i]);
+                if (handle) break;
+            }
+        }
+        if (!handle) {
+            ORT_UNLOCK();
+            set_error(err_buf, err_buf_len, DL_ERROR());
+            return NULL;
+        }
+        OrtApiBase* (*get_api_base)(void) = (OrtApiBase* (*)(void))DL_SYM(handle, "OrtGetApiBase");
+        const OrtApiBase* base = get_api_base ? get_api_base() : NULL;
+        ort = base ? base->GetApi(20) : NULL;
+        if (!ort) {
+            DL_CLOSE(handle);
+            ORT_UNLOCK();
             set_error(err_buf, err_buf_len,
-                      "onnx lib path must be absolute (relative paths would "
-                      "resolve through LD_LIBRARY_PATH/CWD)");
+                      !get_api_base ? "dlsym / GetProcAddress OrtGetApiBase failed"
+                      : !base       ? "OrtGetApiBase returned NULL"
+                                    : "OrtApi version 20 not supported by runtime");
             return NULL;
         }
-        handle = DL_OPEN(onnx_lib_path);
+        g_ort_dl_handle = handle;
+        g_ort_api = ort;
     }
-    if (!handle && env_path && env_path[0] != '\0') {
-        if (!is_absolute_lib_path(env_path)) {
-            set_error(err_buf, err_buf_len, "OPENPROXY_ONNX_LIB must be an absolute path");
-            return NULL;
-        }
-        handle = DL_OPEN(env_path);
-    }
-    if (!handle) {
-        for (int i = 0; candidate_paths[i] != NULL; ++i) {
-            handle = DL_OPEN(candidate_paths[i]);
-            if (handle) break;
-        }
-    }
-    if (!handle) {
-        set_error(err_buf, err_buf_len, DL_ERROR());
-        return NULL;
-    }
-
-    OrtApiBase* (*get_api_base)(void) = (OrtApiBase* (*)(void))DL_SYM(handle, "OrtGetApiBase");
-    if (!get_api_base) {
-        set_error(err_buf, err_buf_len, "dlsym / GetProcAddress OrtGetApiBase failed");
-        DL_CLOSE(handle);
-        return NULL;
-    }
-    const OrtApiBase* base = get_api_base();
-    if (!base) {
-        set_error(err_buf, err_buf_len, "OrtGetApiBase returned NULL");
-        DL_CLOSE(handle);
-        return NULL;
-    }
-    /* Use API version 20 (compatible with ORT 1.20+). */
-    const OrtApi* ort = base->GetApi(20);
-    if (!ort) {
-        set_error(err_buf, err_buf_len, "OrtApi version 20 not supported by runtime");
-        DL_CLOSE(handle);
-        return NULL;
-    }
+    ORT_UNLOCK();
 
     OnnxHandle* h = (OnnxHandle*)calloc(1, sizeof(OnnxHandle));
     if (!h) {
         set_error(err_buf, err_buf_len, "out of memory allocating ONNX handle");
-        DL_CLOSE(handle);
         return NULL;
     }
     h->dl_handle = handle;
@@ -214,7 +225,7 @@ static void onnx_handle_release(OnnxHandle* h) {
         if (h->opts) h->ort->ReleaseSessionOptions(h->opts);
         if (h->env) h->ort->ReleaseEnv(h->env);
     }
-    if (h->dl_handle) DL_CLOSE(h->dl_handle);
+    if (h->dl_handle && h->dl_handle != g_ort_dl_handle) DL_CLOSE(h->dl_handle);
     h->mem_info = NULL;
     h->session = NULL;
     h->opts = NULL;

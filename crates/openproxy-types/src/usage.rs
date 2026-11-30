@@ -392,7 +392,7 @@ impl RecentUsageRow {
 struct RecentUsageRowSerde<'a> {
     pub request_id: std::borrow::Cow<'a, str>,
     pub trace_id: std::borrow::Cow<'a, str>,
-    pub provider_id: ProviderId,
+    pub provider_id: std::borrow::Cow<'a, str>,
     pub upstream_model_id: std::borrow::Cow<'a, str>,
     pub created_at: std::borrow::Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -479,7 +479,7 @@ impl Serialize for RecentUsageRow {
         RecentUsageRowSerde {
             request_id: Cow::Borrowed(&self.request_id),
             trace_id: Cow::Borrowed(&self.trace_id),
-            provider_id: self.provider_id.clone(),
+            provider_id: Cow::Borrowed(self.provider_id.as_str()),
             upstream_model_id: Cow::Borrowed(&self.upstream_model_id),
             created_at: Cow::Borrowed(&self.created_at),
             error_message: self.error_message.as_deref().map(Cow::Borrowed),
@@ -539,7 +539,7 @@ impl<'de> Deserialize<'de> for RecentUsageRow {
         Ok(RecentUsageRow {
             request_id: s.request_id.into_owned(),
             trace_id: s.trace_id.into_owned(),
-            provider_id: s.provider_id,
+            provider_id: ProviderId::from(s.provider_id.into_owned()),
             upstream_model_id: s.upstream_model_id.into_owned(),
             created_at: s.created_at.into_owned(),
             error_message: s.error_message.map(std::borrow::Cow::into_owned),

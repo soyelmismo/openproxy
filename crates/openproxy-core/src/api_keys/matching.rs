@@ -84,13 +84,25 @@ impl ApiKey {
             .split_once('/')
             .map_or((None, model), |(p, m)| (Some(p), m));
         let effective_prov = provider_id.or(prov_from_model);
-        let full_id = effective_prov.and_then(|p| {
-            if model.starts_with(&format!("{p}/")) {
-                None
-            } else {
-                Some(format!("{p}/{model}"))
-            }
-        });
+        let has_model_lists = self
+            .blacklisted_models
+            .as_deref()
+            .is_some_and(|l| !l.is_empty())
+            || self
+                .allowed_models
+                .as_deref()
+                .is_some_and(|l| !l.is_empty());
+        let full_id = if has_model_lists {
+            effective_prov.and_then(|p| {
+                if model.strip_prefix(p).is_some_and(|r| r.starts_with('/')) {
+                    None
+                } else {
+                    Some(format!("{p}/{model}"))
+                }
+            })
+        } else {
+            None
+        };
 
         let is_model_blacklisted = is_model_blocked_by_blacklist(
             self.blacklisted_models.as_deref(),

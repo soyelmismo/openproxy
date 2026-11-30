@@ -115,10 +115,10 @@ fn part_to_gemini(part: &EmbeddingPart) -> std::result::Result<GeminiPart, CoreE
         | EmbeddingPart::Document { url } => {
             let (mime, data) = split_data_url(url)?;
             Ok(GeminiPart {
-                inline_data: Some(super::types::GeminiInlineData {
+                inline_data: Some(Box::new(super::types::GeminiInlineData {
                     mime_type: mime.to_string(),
                     data: data.to_string(),
-                }),
+                })),
                 ..Default::default()
             })
         }

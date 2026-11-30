@@ -5,7 +5,7 @@ use super::background::{
     spawn_rate_limiter_cleanup, start_discovery_scheduler,
 };
 use super::init::{BootOverrides, init_database, run_database_maintenance};
-use super::{AppState, BackfillStatus, VacuumStatus};
+use super::{AppState, AppStateInner, BackfillStatus, VacuumStatus};
 use openproxy_adapters::adapters;
 use openproxy_adapters::upstream::UpstreamClient;
 use openproxy_core::{AppConfig, discovery_scheduler, oauth, usage};
@@ -136,13 +136,29 @@ impl AppState {
         let session_affinity = Arc::new(openproxy_pipeline::SessionAffinityRegistry::new());
         let message_threads = Arc::new(openproxy_pipeline::MessageThreadRegistry::new());
         let api_key_cache = Arc::new(dashmap::DashMap::new());
+        let read_flights = Arc::new(super::read_flights::ReadFlights::default());
+        let ws_tickets = Arc::new(super::WsTicketStore::new());
+        let admin_limiter = Arc::new(crate::handlers::admin::auth::AdminAuthLimiter::new());
+        let public_auth_limiter = Arc::new(crate::middleware::auth_throttle::public_auth_limiter());
+        let oauth_states = Arc::new(crate::handlers::admin::oauth::OAuthStateStore::new());
         spawn_memory_cleanup(
             &supervisor,
-            Arc::clone(&args.db_pool),
-            Arc::clone(&selection_registry),
-            circuit_breaker.clone(),
-            Arc::clone(&predictive_limiter),
-            Arc::clone(&api_key_cache),
+            crate::background::MemoryCleanupService {
+                db_pool: Arc::clone(&args.db_pool),
+                selection_registry: Arc::clone(&selection_registry),
+                circuit_breaker: circuit_breaker.clone(),
+                predictive_limiter: Arc::clone(&predictive_limiter),
+                api_key_cache: Arc::clone(&api_key_cache),
+                session_affinity: Arc::clone(&session_affinity),
+                message_threads: Arc::clone(&message_threads),
+                read_flights: Arc::clone(&read_flights),
+                public_auth_limiter: Arc::clone(&public_auth_limiter),
+                admin_limiter: Arc::clone(&admin_limiter),
+                ws_tickets: Arc::clone(&ws_tickets),
+                oauth_states: Arc::clone(&oauth_states),
+                #[cfg(feature = "payments")]
+                checkout_admission: Arc::clone(&checkout_admission),
+            },
         );
 
         let (background_tx, background_rx) = tokio::sync::mpsc::channel(1024);
@@ -152,7 +168,7 @@ impl AppState {
         ));
         let services = Arc::new(crate::services::Services::new(Arc::clone(&args.db_pool)));
 
-        Self {
+        Self(Arc::new(AppStateInner {
             config: args.config,
             last_used: Arc::new(super::last_used::LastUsedBatcher::default()),
             #[cfg(feature = "payments")]
@@ -167,7 +183,7 @@ impl AppState {
             db_pool: args.db_pool,
             master_key: args.master_key,
             services,
-            read_flights: Arc::new(super::read_flights::ReadFlights::default()),
+            read_flights,
             adapters: args.adapters,
             rate_limiter,
             inflight_limiter,
@@ -201,11 +217,11 @@ impl AppState {
             usage_worker,
             supervisor,
             api_key_cache,
-            ws_tickets: Arc::new(super::WsTicketStore::new()),
-            admin_limiter: Arc::new(crate::handlers::admin::auth::AdminAuthLimiter::new()),
-            public_auth_limiter: Arc::new(crate::middleware::auth_throttle::public_auth_limiter()),
-            oauth_states: Arc::new(crate::handlers::admin::oauth::OAuthStateStore::new()),
-        }
+            ws_tickets,
+            admin_limiter,
+            public_auth_limiter,
+            oauth_states,
+        }))
     }
 
     /// Build state from a fully-loaded config.

@@ -120,13 +120,18 @@ pub async fn refresh_models<A: openproxy_adapters::adapters::ProviderAdapter>(
     let pool_writer = pool.clone();
     let provider_clone = provider.clone();
     tokio::task::spawn_blocking(move || {
-        let conn = pool_writer.writer();
-        if crate::providers::get(&conn, &provider_clone)?.is_none() {
-            return Err(crate::error::CoreError::ProviderNotFound(
-                provider_clone.to_string(),
-            ));
-        }
-        upsert_many(&conn, &provider_clone, &discovered, ttl)
+        let res = (|| {
+            let conn = pool_writer.writer();
+            if crate::providers::get(&conn, &provider_clone)?.is_none() {
+                return Err(crate::error::CoreError::ProviderNotFound(
+                    provider_clone.to_string(),
+                ));
+            }
+            upsert_many(&conn, &provider_clone, &discovered, ttl)
+        })();
+        drop(discovered);
+        crate::discovery_scheduler::runner::trim_allocator();
+        res
     })
     .await
     .map_err(|e| crate::error::CoreError::Internal(format!("join error: {e}")))?

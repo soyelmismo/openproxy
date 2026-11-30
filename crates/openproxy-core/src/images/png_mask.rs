@@ -90,7 +90,7 @@ fn parse_png_chunks(image_bytes: &[u8]) -> Option<PngHeader> {
     let mut width = 0u32;
     let mut height = 0u32;
     let mut color_type = 0u8;
-    let mut idat_data = Vec::new();
+    let mut idat_data = Vec::with_capacity(image_bytes.len());
 
     while offset + 8 <= image_bytes.len() {
         let chunk_len = u32::from_be_bytes([
@@ -195,7 +195,7 @@ fn extract_mask_scanlines(
                 mask_scanlines.push(0);
             }
         }
-        prev_row.copy_from_slice(&curr_row);
+        std::mem::swap(&mut prev_row, &mut curr_row);
     }
 
     if has_transparency {

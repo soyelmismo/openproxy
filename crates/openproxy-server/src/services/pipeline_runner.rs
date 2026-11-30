@@ -148,7 +148,7 @@ impl PipelineRunner {
     /// Prepare a [`PipelineRequest`] and wire watchdog + cancellation + streaming sinks.
     pub fn prepare_request(params: PrepareRequestParams<'_>) -> PreparedPipelineRequest {
         let PrepareRequestParams {
-            state: _,
+            state,
             headers,
             cancel,
             openai_req,
@@ -190,8 +190,8 @@ impl PipelineRunner {
             api_key_id,
             combo_override,
             targets_override,
-            request_headers: redact_sensitive_headers(headers),
-            request_body_json: Some(raw_request_body),
+            request_headers: Arc::new(redact_sensitive_headers(headers)),
+            request_body_json: state.is_recording().then_some(raw_request_body),
             race_cancelled: false,
             race_cancel: None,
             endpoint_kind,
@@ -378,6 +378,9 @@ impl futures::stream::Stream for PrefixedReceiverStream {
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if let Some(chunk) = this.prefix.pop_front() {
+            if this.prefix.is_empty() {
+                this.prefix = std::collections::VecDeque::new();
+            }
             return std::task::Poll::Ready(Some(chunk));
         }
         match std::pin::Pin::new(&mut this.rest).poll_next(cx) {

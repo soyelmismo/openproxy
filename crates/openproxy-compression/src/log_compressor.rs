@@ -44,7 +44,7 @@ enum LogFormat {
 
 /// Line classification used internally for scoring/selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(usize)]
+#[repr(u8)]
 enum LineKind {
     Other = 0,
     Error = 1,
@@ -57,7 +57,7 @@ enum LineKind {
 impl LineKind {
     fn score(self) -> f32 {
         const SCORES: [f32; 6] = [0.0, 1.0, 0.7, 0.8, 0.5, 0.9];
-        SCORES[self as usize]
+        SCORES[usize::from(self as u8)]
     }
 }
 
@@ -92,11 +92,7 @@ pub fn compress_log_string(text: &str) -> Option<(String, &'static str)> {
         .map(|c| (c, TECHNIQUE))
 }
 
-fn validate_and_score(lines: &[&str]) -> Option<Vec<LineKind>> {
-    if lines.len() < MIN_LOG_LINES {
-        return None;
-    }
-    let _format = detect_format(lines)?;
+fn score_lines(lines: &[&str]) -> Option<Vec<LineKind>> {
     let mut kinds = Vec::with_capacity(lines.len());
     let mut has_scoreable = false;
     for &l in lines {
@@ -138,9 +134,23 @@ fn format_selected_lines(lines: &[&str], selected: &[usize]) -> String {
 /// Compress a single content string. Returns `None` if not compressible
 /// (too short, no log format, no scoreable lines, or no lines selected).
 fn compress_log_content(text: &str) -> Option<String> {
-    let mut lines = Vec::with_capacity(text.len() / 60 + 1);
-    lines.extend(text.lines());
-    let kinds = validate_and_score(&lines)?;
+    let mut iter = text.lines();
+    let mut head = [""; 50];
+    let mut head_len = 0usize;
+    for line in iter.by_ref().take(50) {
+        head[head_len] = line;
+        head_len += 1;
+    }
+    if head_len < MIN_LOG_LINES {
+        return None;
+    }
+    let _format = detect_format(&head[..head_len])?;
+
+    let mut lines = Vec::with_capacity((text.len() / 60 + 1).max(head_len));
+    lines.extend_from_slice(&head[..head_len]);
+    lines.extend(iter);
+
+    let kinds = score_lines(&lines)?;
     let selected = select_lines(&lines, &kinds);
     if selected.is_empty() {
         return None;

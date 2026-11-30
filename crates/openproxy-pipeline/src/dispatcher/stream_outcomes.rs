@@ -264,31 +264,49 @@ impl UpstreamDispatcher {
         dctx: &DispatchContext<'_>,
         args: StreamingSuccessArgs<'_>,
     ) -> PipelineResult {
+        let done_sent = args.state.done_sent();
         let usage = args.state.usage;
         let usage_presence = args.state.usage_presence;
+        let light_counter = args.state.light_counter;
         let acc = args.state.acc;
         let ttft_ms = args.state.ttft_ms;
         let stop_reason = args.state.stop_reason;
-        let done_sent = args.state.done_sent;
         let chunk_gap_telemetry = (args.state.max_chunk_gap_ms, args.state.avg_chunk_gap_ms);
         let total_ms = params.started.elapsed().as_millis() as u64;
 
-        let raw_response_body_json: Option<serde_json::Value> = acc
-            .as_ref()
-            .map(|a| a.finish(args.chunk_id, args.created, args.model_name))
-            .map(|val| {
-                // Normalize the recorded body exactly like the unary path does:
-                // `<think>` blocks move to `reasoning_content`, and inline tool
-                // markup becomes structured `tool_calls`. Without this the
-                // recording shows the raw upstream text (DSML blocks, think
-                // tags) while the client received clean tool_calls, which makes
-                // the two views disagree.
-                let think_extracted =
-                    crate::think_extractor::extract_think_from_response_value(val);
-                crate::inline_tools::extract_inline_tools_from_response_value(think_extracted)
-            });
+        let is_discard = matches!(
+            params.req.stream_sink.as_ref(),
+            Some(crate::race_sink::StreamSink::Discard)
+        );
+        let materialize_body = self.tracker.is_recording() || is_discard;
 
-        let mut response_body_json = raw_response_body_json.clone();
+        let built_body: Option<serde_json::Value> = if materialize_body {
+            acc.as_ref()
+                .map(|a| a.finish(args.chunk_id, args.created, args.model_name))
+                .map(|val| {
+                    // Normalize the recorded body exactly like the unary path does:
+                    // `<think>` blocks move to `reasoning_content`, and inline tool
+                    // markup becomes structured `tool_calls`. Without this the
+                    // recording shows the raw upstream text (DSML blocks, think
+                    // tags) while the client received clean tool_calls, which makes
+                    // the two views disagree.
+                    let think_extracted =
+                        crate::think_extractor::extract_think_from_response_value(val);
+                    crate::inline_tools::extract_inline_tools_from_response_value(think_extracted)
+                })
+        } else {
+            None
+        };
+
+        let need_both_bodies = self.config.pii_config.pii_enabled
+            && self.config.pii_config.pii_reversible
+            && self.config.pii_config.pii_redact_logs;
+        let (raw_response_body_json, mut response_body_json) = if need_both_bodies {
+            let cloned = built_body.clone();
+            (built_body, cloned)
+        } else {
+            (None, built_body)
+        };
 
         if self.config.pii_config.pii_enabled
             && self.config.pii_config.pii_reversible
@@ -328,7 +346,10 @@ impl UpstreamDispatcher {
                 prompt_rail,
             );
             recording_usage = resp.usage.clone();
-        } else if usage.is_some() || usage_presence.any() {
+        } else if usage.is_some()
+            || usage_presence.any()
+            || (response_body_json.is_none() && light_counter.has_content)
+        {
             // Non-discard streams have no materialized `final_response`. When
             // every billed field arrived upstream there is nothing to
             // estimate, so no throwaway `OpenAIResponse` is materialized: the
@@ -369,19 +390,30 @@ impl UpstreamDispatcher {
                     usage_fill.estimated = fill.estimated;
                     recording_usage = resp.usage.clone();
                 } else {
-                    let prompt =
+                    let prompt = if usage_presence.prompt {
+                        usage.as_ref().map_or(1, |u| u.prompt_tokens)
+                    } else {
                         openproxy_compression::token_estimate::estimate_request_prompt_tokens_for_rail(
                             &params.req.openai_request,
                             Some(params.model.model_id.as_str()),
                             prompt_rail,
                         )
-                        .max(1);
-                    let completion = 1;
+                        .max(1)
+                    };
+                    let completion = if usage_presence.completion {
+                        usage.as_ref().map_or(1, |u| u.completion_tokens)
+                    } else {
+                        u32::try_from(light_counter.completion_chars.div_ceil(4))
+                            .unwrap_or(u32::MAX)
+                            .max(1)
+                    };
                     recording_usage = Some(openproxy_types::OpenAIUsage {
                         prompt_tokens: prompt,
                         completion_tokens: completion,
                         total_tokens: prompt.saturating_add(completion),
-                        prompt_tokens_details: None,
+                        prompt_tokens_details: usage
+                            .as_ref()
+                            .and_then(|u| u.prompt_tokens_details.clone()),
                     });
                 }
             } else {
@@ -427,12 +459,11 @@ impl UpstreamDispatcher {
             _ => derived_stop_reason,
         };
 
-        let recorded_response_body =
-            if self.config.pii_config.pii_enabled && self.config.pii_config.pii_redact_logs {
-                raw_response_body_json
-            } else {
-                response_body_json
-            };
+        let recorded_response_body = if need_both_bodies {
+            raw_response_body_json
+        } else {
+            response_body_json
+        };
 
         let message_id_to_record = args
             .state

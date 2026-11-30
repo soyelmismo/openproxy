@@ -1,3 +1,5 @@
+use crate::text_search::contains_case_insensitive_ascii as contains_ci;
+
 /// Public tokenizer pinned for one model family/version.
 ///
 /// The registry only assigns an artifact to the exact version that was
@@ -22,6 +24,15 @@ pub enum ModelFamily {
     Fallback,
 }
 
+#[inline]
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let (head, rest) = s.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
 /// Pick the segment that names the model when an id carries a routing prefix
 /// (`openai:gpt-5`) or a provider suffix (`qwen3-coder-next:free`). The last
 /// segment carrying a known family marker wins; otherwise keep the last
@@ -31,20 +42,20 @@ pub(crate) fn model_segment(segment: &str) -> &str {
         .split(':')
         .rev()
         .find(|part| {
-            part.contains("claude")
-                || part.contains("kimi")
-                || part.contains("moonshot")
-                || part.contains("qwen")
-                || part.contains("deepseek")
-                || part.contains("glm")
-                || part.contains("minimax")
-                || part.contains("gpt")
-                || part.contains("openai")
-                || part.contains("chatgpt")
-                || part.starts_with("o1")
-                || part.starts_with("o3")
-                || part.starts_with("o4")
-                || part.starts_with("o5")
+            contains_ci(part, "claude")
+                || contains_ci(part, "kimi")
+                || contains_ci(part, "moonshot")
+                || contains_ci(part, "qwen")
+                || contains_ci(part, "deepseek")
+                || contains_ci(part, "glm")
+                || contains_ci(part, "minimax")
+                || contains_ci(part, "gpt")
+                || contains_ci(part, "openai")
+                || contains_ci(part, "chatgpt")
+                || strip_ascii_prefix_ignore_case(part, "o1").is_some()
+                || strip_ascii_prefix_ignore_case(part, "o3").is_some()
+                || strip_ascii_prefix_ignore_case(part, "o4").is_some()
+                || strip_ascii_prefix_ignore_case(part, "o5").is_some()
         })
         .unwrap_or_else(|| segment.rsplit(':').next().unwrap_or(segment))
 }
@@ -77,7 +88,7 @@ const VARIANT_SUFFIXES: [&str; 14] = [
 /// borrow a versioned vocabulary.
 pub(crate) fn starts_with_canonical(segment: &str, canon: &[&str]) -> bool {
     canon.iter().any(|token| {
-        segment.strip_prefix(token).is_some_and(|rest| {
+        strip_ascii_prefix_ignore_case(segment, token).is_some_and(|rest| {
             if rest.is_empty() {
                 return true;
             }
@@ -88,12 +99,10 @@ pub(crate) fn starts_with_canonical(segment: &str, canon: &[&str]) -> bool {
             else {
                 return false;
             };
-            let head = suffix
-                .split(['-', '_', '.'])
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            VARIANT_SUFFIXES.contains(&head.as_str())
+            let head = suffix.split(['-', '_', '.']).next().unwrap_or_default();
+            VARIANT_SUFFIXES
+                .iter()
+                .any(|variant| variant.eq_ignore_ascii_case(head))
         })
     })
 }
@@ -104,9 +113,19 @@ pub(crate) fn starts_with_canonical(segment: &str, canon: &[&str]) -> bool {
 /// non-alphanumeric attribute suffix), never by bare substring: unknown ids
 /// must not inherit a versioned vocabulary by family name alone.
 pub fn family_for_model(model: &str) -> ModelFamily {
-    let lower = model.to_ascii_lowercase();
-    let path_segment = lower.rsplit('/').next().unwrap_or(&lower);
-    let last = model_segment(path_segment);
+    let path_segment = model.rsplit('/').next().unwrap_or(model);
+    let raw_last = model_segment(path_segment);
+    let mut stack_buf = [0u8; 128];
+    let owned;
+    let last: &str = if raw_last.is_ascii() && raw_last.len() <= stack_buf.len() {
+        for (dst, &src) in stack_buf.iter_mut().zip(raw_last.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack_buf[..raw_last.len()]).unwrap_or(raw_last)
+    } else {
+        owned = raw_last.to_ascii_lowercase();
+        &owned
+    };
 
     if starts_with_family(last, "claude") {
         ModelFamily::Claude

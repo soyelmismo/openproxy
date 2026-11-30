@@ -22,23 +22,25 @@ pub const THREAD_IDLE_TIMEOUT: Duration = Duration::from_secs(270);
 pub const MAX_MESSAGE_THREAD_ENTRIES: usize = 10_000;
 
 /// Tenant- and upstream-account-scoped key for synthetic message threads.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MessageThreadKey {
     pub api_key_id: ApiKeyId,
     pub account_id: Option<AccountId>,
-    pub canonical_session: String,
+    pub session_hash: u64,
 }
 
 impl MessageThreadKey {
     pub fn new(
         api_key_id: ApiKeyId,
         account_id: Option<AccountId>,
-        canonical_session: impl Into<String>,
+        canonical_session: impl AsRef<str>,
     ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        canonical_session.as_ref().hash(&mut hasher);
         Self {
             api_key_id,
             account_id,
-            canonical_session: canonical_session.into(),
+            session_hash: hasher.finish(),
         }
     }
 }
@@ -78,7 +80,7 @@ impl MessageThreadRegistry {
 
     pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
-            entries: Arc::new(DashMap::new()),
+            entries: Arc::new(DashMap::with_shard_amount(32)),
             max_entries,
         }
     }
@@ -91,6 +93,48 @@ impl MessageThreadRegistry {
         self.entries.is_empty()
     }
 
+    fn hash_json_value<H: Hasher>(val: &serde_json::Value, hasher: &mut H) {
+        match val {
+            serde_json::Value::Null => 0u8.hash(hasher),
+            serde_json::Value::Bool(b) => {
+                1u8.hash(hasher);
+                b.hash(hasher);
+            }
+            serde_json::Value::Number(n) => {
+                2u8.hash(hasher);
+                if let Some(i) = n.as_i64() {
+                    0u8.hash(hasher);
+                    i.hash(hasher);
+                } else if let Some(u) = n.as_u64() {
+                    1u8.hash(hasher);
+                    u.hash(hasher);
+                } else if let Some(f) = n.as_f64() {
+                    2u8.hash(hasher);
+                    f.to_bits().hash(hasher);
+                }
+            }
+            serde_json::Value::String(s) => {
+                3u8.hash(hasher);
+                s.hash(hasher);
+            }
+            serde_json::Value::Array(items) => {
+                4u8.hash(hasher);
+                items.len().hash(hasher);
+                for item in items {
+                    Self::hash_json_value(item, hasher);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                5u8.hash(hasher);
+                map.len().hash(hasher);
+                for (k, v) in map {
+                    k.hash(hasher);
+                    Self::hash_json_value(v, hasher);
+                }
+            }
+        }
+    }
+
     /// Computes a 64-bit content hash of an OpenAI-shaped message for prefix comparison.
     pub fn hash_message(msg: &OpenAIMessage) -> u64 {
         let mut hasher = DefaultHasher::new();
@@ -98,13 +142,7 @@ impl MessageThreadRegistry {
         openproxy_types::extract_content_text(&msg.content).hash(&mut hasher);
         if let Some(tool_calls) = &msg.tool_calls {
             for tc in tool_calls {
-                if let Some(s) = tc.as_str() {
-                    s.hash(&mut hasher);
-                } else {
-                    serde_json::to_string(tc)
-                        .unwrap_or_default()
-                        .hash(&mut hasher);
-                }
+                Self::hash_json_value(tc, &mut hasher);
             }
         }
         if let Some(id) = &msg.tool_call_id {
@@ -193,6 +231,9 @@ impl MessageThreadRegistry {
                 false
             }
         });
+        if self.entries.len().saturating_mul(4) < self.entries.capacity() {
+            self.entries.shrink_to_fit();
+        }
         pruned
     }
 

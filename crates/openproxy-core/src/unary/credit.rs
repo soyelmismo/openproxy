@@ -35,7 +35,7 @@ use openproxy_types::ids::ApiKeyId;
 
 use super::UnaryTarget;
 use super::budget::{self, BudgetQuote, HostLocal, UnaryCharge};
-use super::usage::{UnaryUsageArgs, unary_usage_input};
+use super::usage::{UnaryUsageArgs, unary_usage_input, unary_usage_input_owned};
 
 /// One unary request's exclusive turn on its prepaid key.
 ///
@@ -153,14 +153,15 @@ impl UnaryCreditLease {
         settle_unary_credit(db_pool, lane, unary_usage_input(args)).await
     }
 
+    /// Like [`Self::settle`], consuming `args` so recorded JSON bodies are moved
+    /// without deep-cloning `serde_json::Value`.
+    pub async fn settle_owned(&mut self, db_pool: &DbPool, args: UnaryUsageArgs<'_>) -> Result<()> {
+        let lane = self.lane.take();
+        settle_unary_credit(db_pool, lane, unary_usage_input_owned(args)).await
+    }
+
     /// Settle a request that was priced by [`Self::authorize_dispatch`], filling
     /// the quantities the upstream omitted from what admission authorized.
-    ///
-    /// Without a quote (free key) this is exactly [`Self::settle`]; with one, a
-    /// missing (or zero) upstream count is replaced by the bound, so an
-    /// upstream that reports nothing can never bill zero. A count *above* the
-    /// bound is kept as reported — that is a real overrun and the row is the
-    /// evidence for it — see [`BudgetQuote::apply_quote`].
     pub async fn settle_quoted(
         &mut self,
         db_pool: &DbPool,
@@ -172,9 +173,23 @@ impl UnaryCreditLease {
             Some(quote) => {
                 let mut quoted = args.clone();
                 quote.apply_quote(&mut quoted);
-                self.settle(db_pool, &quoted).await
+                self.settle_owned(db_pool, quoted).await
             }
         }
+    }
+
+    /// Like [`Self::settle_quoted`], consuming `args` in place with zero
+    /// deep-clones of `request_body_json` / `response_body_json`.
+    pub async fn settle_quoted_owned(
+        &mut self,
+        db_pool: &DbPool,
+        mut args: UnaryUsageArgs<'_>,
+        quote: Option<&BudgetQuote>,
+    ) -> Result<()> {
+        if let Some(quote) = quote {
+            quote.apply_quote(&mut args);
+        }
+        self.settle_owned(db_pool, args).await
     }
 }
 

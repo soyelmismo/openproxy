@@ -1,7 +1,11 @@
 //! Upstream scrapers and parsers for free proxy providers.
 
-use super::models::{SHARED_PROXY_CLIENT, ScrapedProxy};
-use openproxy_adapters::upstream::{TimeoutProfile, UpstreamRequest};
+use std::sync::Arc;
+
+use super::models::ScrapedProxy;
+use openproxy_adapters::upstream::{TimeoutProfile, UpstreamClient, UpstreamRequest};
+use std::borrow::Cow;
+use std::marker::PhantomData;
 
 #[derive(serde::Deserialize)]
 struct ProxiflyGeo {
@@ -19,12 +23,68 @@ struct ProxiflyItem {
 pub(super) const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_PROXIES_PER_SOURCE: usize = 20_000;
 
+/// Deserializes at most `MAX_PROXIES_PER_SOURCE` items from a JSON array and
+/// skips any remaining items via `serde::de::IgnoredAny` without allocating.
+struct BoundedVec<T>(Vec<T>);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for BoundedVec<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct BoundedSeqVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for BoundedSeqVisitor<T> {
+            type Value = Vec<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let cap = seq.size_hint().unwrap_or(0).min(MAX_PROXIES_PER_SOURCE);
+                let mut items = Vec::with_capacity(cap);
+                while items.len() < MAX_PROXIES_PER_SOURCE {
+                    match seq.next_element::<T>()? {
+                        Some(item) => items.push(item),
+                        None => return Ok(items),
+                    }
+                }
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(items)
+            }
+        }
+
+        deserializer
+            .deserialize_seq(BoundedSeqVisitor(PhantomData))
+            .map(Self)
+    }
+}
+
+pub(super) fn bytes_to_cow_str(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(bytes),
+    }
+}
+
 async fn read_bounded_body(
     mut res: openproxy_adapters::upstream::UpstreamResponse,
     max_bytes: usize,
     label: &str,
 ) -> crate::error::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+    const DEFAULT_INITIAL_CAP: usize = 16 * 1024;
+    let initial_cap = res
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .map_or(DEFAULT_INITIAL_CAP, |n| n.min(max_bytes))
+        .min(max_bytes);
+    let mut bytes = Vec::with_capacity(initial_cap);
     while let Some(chunk) = res
         .body
         .next_chunk()
@@ -42,6 +102,7 @@ async fn read_bounded_body(
 }
 
 pub(super) async fn fetch_bounded_bytes(
+    client: &Arc<UpstreamClient>,
     url: &str,
     label: &str,
     extra_headers: &[(http::header::HeaderName, http::HeaderValue)],
@@ -50,7 +111,7 @@ pub(super) async fn fetch_bounded_bytes(
     for (name, value) in extra_headers {
         req.headers.insert(name.clone(), value.clone());
     }
-    let res = SHARED_PROXY_CLIENT
+    let res = client
         .call(
             req,
             TimeoutProfile::ModelDiscovery,
@@ -69,21 +130,25 @@ pub(super) async fn fetch_bounded_bytes(
     read_bounded_body(res, MAX_FEED_BYTES, label).await
 }
 
-pub(crate) async fn fetch_upstream_json<T: serde::de::DeserializeOwned>(
+async fn fetch_upstream_json<T: serde::de::DeserializeOwned>(
+    client: &Arc<UpstreamClient>,
     url: &str,
     name: &str,
 ) -> crate::error::Result<T> {
-    let body_bytes = fetch_bounded_bytes(url, name, &[]).await?;
+    let body_bytes = fetch_bounded_bytes(client, url, name, &[]).await?;
     serde_json::from_slice(&body_bytes)
         .map_err(|e| crate::error::CoreError::Internal(format!("{name} JSON error: {e}")))
 }
 
-pub async fn sync_proxifly(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
-    let items: Vec<ProxiflyItem> = fetch_upstream_json(url, "Proxifly").await?;
+pub(super) async fn sync_proxifly_with_client(
+    client: &Arc<UpstreamClient>,
+    url: &str,
+) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let BoundedVec(items): BoundedVec<ProxiflyItem> =
+        fetch_upstream_json(client, url, "Proxifly").await?;
 
     let list = items
         .into_iter()
-        .take(MAX_PROXIES_PER_SOURCE)
         .map(|item| {
             ScrapedProxy::public(
                 "proxifly",
@@ -98,28 +163,50 @@ pub async fn sync_proxifly(url: &str) -> crate::error::Result<Vec<ScrapedProxy>>
     Ok(list)
 }
 
+pub async fn sync_proxifly(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let client = UpstreamClient::new();
+    sync_proxifly_with_client(&client, url).await
+}
+
 pub fn parse_proxy_host_port(proxy: &str) -> Option<(String, u16)> {
     let (host, port, tail) = split_host_port(proxy)?;
     tail.is_none().then_some((host, port))
 }
 
-pub fn parse_plain_proxy_lines(text: &str, src_name: &str, proto: &str) -> Vec<ScrapedProxy> {
+pub fn parse_plain_proxy_lines_with_limit(
+    text: &str,
+    src_name: &str,
+    proto: &str,
+    limit: usize,
+) -> Vec<ScrapedProxy> {
     text.lines()
         .filter_map(|line| parse_proxy_line(line, src_name, 0, proto))
+        .take(limit)
         .collect()
 }
 
-async fn fetch_github_proxy_file(src_name: &str, proto: &str, url: &str) -> Vec<ScrapedProxy> {
-    let Ok(body_bytes) = fetch_bounded_bytes(url, src_name, &[]).await else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&body_bytes);
-    let mut parsed = parse_plain_proxy_lines(&text, src_name, proto);
-    parsed.truncate(MAX_PROXIES_PER_SOURCE);
-    parsed
+pub fn parse_plain_proxy_lines(text: &str, src_name: &str, proto: &str) -> Vec<ScrapedProxy> {
+    parse_plain_proxy_lines_with_limit(text, src_name, proto, MAX_PROXIES_PER_SOURCE)
 }
 
-pub async fn sync_github_lists(base_url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
+async fn fetch_github_proxy_file(
+    client: &Arc<UpstreamClient>,
+    src_name: &str,
+    proto: &str,
+    url: &str,
+    limit: usize,
+) -> Vec<ScrapedProxy> {
+    let Ok(body_bytes) = fetch_bounded_bytes(client, url, src_name, &[]).await else {
+        return Vec::new();
+    };
+    let text = bytes_to_cow_str(&body_bytes);
+    parse_plain_proxy_lines_with_limit(&text, src_name, proto, limit)
+}
+
+pub(super) async fn sync_github_lists_with_client(
+    client: &Arc<UpstreamClient>,
+    base_url: &str,
+) -> crate::error::Result<Vec<ScrapedProxy>> {
     let mut list = Vec::new();
     let sources: &[(&str, &str, &[&str])] = &[
         (
@@ -159,21 +246,26 @@ pub async fn sync_github_lists(base_url: &str) -> crate::error::Result<Vec<Scrap
         ),
     ];
 
-    for &(src_name, url_template, protocols) in sources {
+    'outer: for &(src_name, url_template, protocols) in sources {
         for &proto in protocols {
+            let remaining = MAX_PROXIES_PER_SOURCE.saturating_sub(list.len());
+            if remaining == 0 {
+                break 'outer;
+            }
             let url = url_template
                 .replace("{base}", base_url)
                 .replace("{}", proto);
-            let remaining = MAX_PROXIES_PER_SOURCE.saturating_sub(list.len());
-            if remaining == 0 {
-                break;
-            }
-            let mut proxies = fetch_github_proxy_file(src_name, proto, &url).await;
-            proxies.truncate(remaining);
+            let mut proxies =
+                fetch_github_proxy_file(client, src_name, proto, &url, remaining).await;
             list.append(&mut proxies);
         }
     }
     Ok(list)
+}
+
+pub async fn sync_github_lists(base_url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let client = UpstreamClient::new();
+    sync_github_lists_with_client(&client, base_url).await
 }
 
 #[derive(serde::Deserialize)]
@@ -186,16 +278,19 @@ struct ProxmintItem {
 
 #[derive(serde::Deserialize)]
 struct ProxmintResponse {
-    proxies: Vec<ProxmintItem>,
+    proxies: BoundedVec<ProxmintItem>,
 }
 
-pub async fn sync_proxmint(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
-    let body: ProxmintResponse = fetch_upstream_json(url, "Proxmint").await?;
+pub(super) async fn sync_proxmint_with_client(
+    client: &Arc<UpstreamClient>,
+    url: &str,
+) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let body: ProxmintResponse = fetch_upstream_json(client, url, "Proxmint").await?;
 
     let list = body
         .proxies
+        .0
         .into_iter()
-        .take(MAX_PROXIES_PER_SOURCE)
         .map(|p| {
             ScrapedProxy::public(
                 "proxmint",
@@ -210,6 +305,11 @@ pub async fn sync_proxmint(url: &str) -> crate::error::Result<Vec<ScrapedProxy>>
     Ok(list)
 }
 
+pub async fn sync_proxmint(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let client = UpstreamClient::new();
+    sync_proxmint_with_client(&client, url).await
+}
+
 #[derive(serde::Deserialize)]
 struct ProtocolProxyItem {
     ip: String,
@@ -218,16 +318,17 @@ struct ProtocolProxyItem {
     country_code: Option<String>,
 }
 
-pub async fn fetch_protocol_proxies(
+pub(super) async fn fetch_protocol_proxies_with_client(
+    client: &Arc<UpstreamClient>,
     url: &str,
     source: &str,
     label: &str,
 ) -> crate::error::Result<Vec<ScrapedProxy>> {
-    let items: Vec<ProtocolProxyItem> = fetch_upstream_json(url, label).await?;
+    let BoundedVec(items): BoundedVec<ProtocolProxyItem> =
+        fetch_upstream_json(client, url, label).await?;
 
     let list = items
         .into_iter()
-        .take(MAX_PROXIES_PER_SOURCE)
         .map(|item| {
             ScrapedProxy::public(
                 source,
@@ -242,7 +343,17 @@ pub async fn fetch_protocol_proxies(
     Ok(list)
 }
 
-pub(super) async fn sync_public_proxy_text(
+pub async fn fetch_protocol_proxies(
+    url: &str,
+    source: &str,
+    label: &str,
+) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let client = UpstreamClient::new();
+    fetch_protocol_proxies_with_client(&client, url, source, label).await
+}
+
+pub(super) async fn sync_public_proxy_text_with_client(
+    client: &Arc<UpstreamClient>,
     url: &str,
     source: &str,
     default_protocol: Option<&str>,
@@ -252,7 +363,7 @@ pub(super) async fn sync_public_proxy_text(
     use openproxy_types::proxy_endpoint::canonical_scheme;
     use std::net::IpAddr;
 
-    let bytes = fetch_bounded_bytes(url, source, &[]).await?;
+    let bytes = fetch_bounded_bytes(client, url, source, &[]).await?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|e| CoreError::Internal(format!("{source} UTF-8 error: {e}")))?;
     let proxies: Vec<_> = text
@@ -292,6 +403,15 @@ pub(super) async fn sync_public_proxy_text(
     Ok(proxies)
 }
 
+pub(super) async fn sync_public_proxy_text(
+    url: &str,
+    source: &str,
+    default_protocol: Option<&str>,
+) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let client = UpstreamClient::new();
+    sync_public_proxy_text_with_client(&client, url, source, default_protocol).await
+}
+
 #[derive(serde::Deserialize)]
 struct GeonodeItem {
     ip: String,
@@ -302,10 +422,13 @@ struct GeonodeItem {
 
 #[derive(serde::Deserialize)]
 struct GeonodeResponse {
-    data: Vec<GeonodeItem>,
+    data: BoundedVec<GeonodeItem>,
 }
 
-pub async fn sync_geonode(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
+pub(super) async fn sync_geonode_with_client(
+    client: &Arc<UpstreamClient>,
+    url: &str,
+) -> crate::error::Result<Vec<ScrapedProxy>> {
     let headers = [
         (
             http::header::ACCEPT,
@@ -316,12 +439,13 @@ pub async fn sync_geonode(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> 
             http::HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64)"),
         ),
     ];
-    let body_bytes = fetch_bounded_bytes(url, "Geonode", &headers).await?;
+    let body_bytes = fetch_bounded_bytes(client, url, "Geonode", &headers).await?;
     let body: GeonodeResponse = serde_json::from_slice(&body_bytes)
         .map_err(|e| crate::error::CoreError::Internal(format!("Geonode JSON error: {e}")))?;
 
     let list = body
         .data
+        .0
         .into_iter()
         .filter_map(|item| {
             let port = item.port.parse::<u16>().ok()?;
@@ -339,15 +463,38 @@ pub async fn sync_geonode(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> 
                 0,
             ))
         })
-        .take(MAX_PROXIES_PER_SOURCE)
         .collect();
     Ok(list)
+}
+
+pub async fn sync_geonode(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let client = UpstreamClient::new();
+    sync_geonode_with_client(&client, url).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum VakhovPort {
+    Num(u64),
+    Str(String),
+    Other(serde::de::IgnoredAny),
+}
+
+impl VakhovPort {
+    fn parse(&self) -> Option<u16> {
+        let port = match self {
+            Self::Num(n) => u16::try_from(*n).ok(),
+            Self::Str(s) => s.parse::<u16>().ok(),
+            Self::Other(_) => None,
+        }?;
+        (port != 0).then_some(port)
+    }
 }
 
 #[derive(serde::Deserialize)]
 struct VakhovItem {
     ip: String,
-    port: serde_json::Value,
+    port: VakhovPort,
     country_code: Option<String>,
 }
 
@@ -360,13 +507,17 @@ pub fn parse_vakhov_port(port: &serde_json::Value) -> Option<u16> {
     (port != 0).then_some(port)
 }
 
-pub async fn sync_vakhov(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
-    let items: Vec<VakhovItem> = fetch_upstream_json(url, "Vakhov").await?;
+pub(super) async fn sync_vakhov_with_client(
+    client: &Arc<UpstreamClient>,
+    url: &str,
+) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let BoundedVec(items): BoundedVec<VakhovItem> =
+        fetch_upstream_json(client, url, "Vakhov").await?;
 
     let list = items
         .into_iter()
         .filter_map(|item| {
-            let port = parse_vakhov_port(&item.port)?;
+            let port = item.port.parse()?;
             Some(ScrapedProxy::public(
                 "vakhov",
                 item.ip,
@@ -376,9 +527,13 @@ pub async fn sync_vakhov(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
                 0,
             ))
         })
-        .take(MAX_PROXIES_PER_SOURCE)
         .collect();
     Ok(list)
+}
+
+pub async fn sync_vakhov(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let client = UpstreamClient::new();
+    sync_vakhov_with_client(&client, url).await
 }
 
 #[derive(serde::Deserialize)]
@@ -388,8 +543,12 @@ struct GProxyNetItem {
     country: Option<String>,
 }
 
-pub async fn sync_gproxynet(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
-    let items: Vec<GProxyNetItem> = fetch_upstream_json(url, "GProxyNet").await?;
+pub(super) async fn sync_gproxynet_with_client(
+    client: &Arc<UpstreamClient>,
+    url: &str,
+) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let BoundedVec(items): BoundedVec<GProxyNetItem> =
+        fetch_upstream_json(client, url, "GProxyNet").await?;
 
     let list = items
         .into_iter()
@@ -405,9 +564,13 @@ pub async fn sync_gproxynet(url: &str) -> crate::error::Result<Vec<ScrapedProxy>
                 0,
             ))
         })
-        .take(MAX_PROXIES_PER_SOURCE)
         .collect();
     Ok(list)
+}
+
+pub async fn sync_gproxynet(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let client = UpstreamClient::new();
+    sync_gproxynet_with_client(&client, url).await
 }
 
 pub fn parse_custom_proxy_auth(auth_part: Option<&str>) -> (Option<String>, Option<String>) {

@@ -37,7 +37,7 @@ impl SessionAffinityRegistry {
 
     pub fn with_capacity_limit(max_entries: usize) -> Self {
         Self {
-            entries: DashMap::new(),
+            entries: DashMap::with_shard_amount(32),
             max_entries,
         }
     }
@@ -158,6 +158,9 @@ impl SessionAffinityRegistry {
                 false
             }
         });
+        if self.entries.len().saturating_mul(4) < self.entries.capacity() {
+            self.entries.shrink_to_fit();
+        }
         pruned
     }
 }

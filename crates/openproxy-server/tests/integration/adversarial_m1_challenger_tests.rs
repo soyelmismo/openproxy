@@ -121,6 +121,19 @@ async fn test_memory_cleanup_service_inflight_synthetic_concurrency() {
         ),
         predictive_limiter: Arc::new(openproxy_pipeline::PredictiveRateLimiter::new()),
         api_key_cache: Arc::new(dashmap::DashMap::new()),
+        session_affinity: Arc::new(openproxy_pipeline::SessionAffinityRegistry::new()),
+        message_threads: Arc::new(openproxy_pipeline::MessageThreadRegistry::new()),
+        read_flights: Arc::new(openproxy_server::state::ReadFlights::default()),
+        public_auth_limiter: Arc::new(
+            openproxy_server::middleware::auth_throttle::public_auth_limiter(),
+        ),
+        admin_limiter: Arc::new(openproxy_server::handlers::admin::auth::AdminAuthLimiter::new()),
+        ws_tickets: Arc::new(openproxy_server::state::WsTicketStore::new()),
+        oauth_states: Arc::new(openproxy_server::handlers::admin::oauth::OAuthStateStore::new()),
+        #[cfg(feature = "payments")]
+        checkout_admission: Arc::new(
+            openproxy_server::handlers::credits_gateway::CheckoutAdmission::from_config(None),
+        ),
     });
 
     let prefix = format!("ch_stress_{}_", now_epoch_ms());

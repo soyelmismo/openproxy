@@ -33,8 +33,10 @@ pub async fn request_id(mut req: Request, next: Next) -> Response {
     // `RequestId`'s `Display` is the bare UUID; HeaderValue::from_str can
     // only fail on non-visible-ASCII / control chars, which a UUID never
     // contains, so the `from_static` fallback is unreachable in practice.
-    let header_value = HeaderValue::from_str(&id.to_string())
-        .unwrap_or_else(|_| HeaderValue::from_static("invalid"));
+    let mut buf = Uuid::encode_buffer();
+    let id_str = id.0.hyphenated().encode_lower(&mut buf);
+    let header_value =
+        HeaderValue::from_str(id_str).unwrap_or_else(|_| HeaderValue::from_static("invalid"));
     response.headers_mut().insert(X_REQUEST_ID, header_value);
 
     response

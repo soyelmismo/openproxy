@@ -52,7 +52,7 @@ macro_rules! define_provider_adapter { ( pub enum ProviderAdapterEnum { builtins
             pub fn format_embedding_request(&self, target_format: TargetFormat, req: &openproxy_types::embeddings::EmbeddingRequest, upstream_model: &str) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError> {
                 __dispatch_adapter!(self, inner => inner.format_embedding_request(target_format, req, upstream_model)) }
             pub fn translate_embedding_response(&self, response_body: serde_json::Value) -> std::result::Result<openproxy_types::embeddings::EmbeddingResponse, openproxy_types::error::CoreError> {
-                __dispatch_adapter!(self, inner => inner.translate_embedding_response(response_body.clone())) }
+                __dispatch_adapter!(self, inner => inner.translate_embedding_response(response_body)) }
             pub fn build_image_url(&self) -> String { __dispatch_adapter!(self, inner => inner.build_image_url()) }
             pub fn build_image_edits_url(&self) -> String { __dispatch_adapter!(self, inner => inner.build_image_edits_url()) }
             pub fn build_image_variations_url(&self) -> String { __dispatch_adapter!(self, inner => inner.build_image_variations_url()) }

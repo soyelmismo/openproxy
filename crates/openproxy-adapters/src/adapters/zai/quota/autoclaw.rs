@@ -171,20 +171,34 @@ pub fn today_utc() -> String {
 fn checkin_dedupe_allows(token: &str, now_secs: u64) -> bool {
     use std::collections::HashMap;
     use std::hash::{Hash, Hasher};
-    static LAST: std::sync::OnceLock<std::sync::Mutex<HashMap<u64, u64>>> =
+    const MAX_CHECKIN_DEDUPE_ENTRIES: usize = 1024;
+    static LAST: std::sync::OnceLock<parking_lot::Mutex<HashMap<u64, u64>>> =
         std::sync::OnceLock::new();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     token.hash(&mut hasher);
     let key = hasher.finish();
-    let map = LAST.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.get(&key) {
-        Some(last) if now_secs.saturating_sub(*last) < CHECKIN_DEDUPE_WINDOW_SECS => false,
-        _ => {
-            guard.insert(key, now_secs);
-            true
-        }
+    let map = LAST.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    if let Some(last) = guard.get(&key)
+        && now_secs.saturating_sub(*last) < CHECKIN_DEDUPE_WINDOW_SECS
+    {
+        return false;
     }
+    let before = guard.len();
+    guard.retain(|_, last| now_secs.saturating_sub(*last) < CHECKIN_DEDUPE_WINDOW_SECS);
+    while guard.len() >= MAX_CHECKIN_DEDUPE_ENTRIES {
+        let Some(oldest_key) = guard.iter().min_by_key(|(_, last)| **last).map(|(k, _)| *k) else {
+            break;
+        };
+        guard.remove(&oldest_key);
+    }
+    if (guard.len() < before || guard.capacity() > guard.len().saturating_mul(4))
+        && guard.capacity() > 32
+    {
+        guard.shrink_to_fit();
+    }
+    guard.insert(key, now_secs);
+    true
 }
 
 /// Applies the product signing headers every AutoClaw proxy call needs.

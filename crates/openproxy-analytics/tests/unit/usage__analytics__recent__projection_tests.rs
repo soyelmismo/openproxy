@@ -54,7 +54,9 @@ fn test_projection_column_contract() {
     let queries = [
         recent_usage_select!("WHERE id > ?1 ORDER BY id ASC LIMIT ?2"),
         recent_usage_select!("ORDER BY id DESC LIMIT ?1"),
-        recent_usage_select!("WHERE id = ?1"),
+        recent_usage_select_light!("WHERE id > ?1 ORDER BY id ASC LIMIT ?2"),
+        recent_usage_select_light!("ORDER BY id DESC LIMIT ?1"),
+        recent_usage_select_light!("WHERE id = ?1"),
     ];
     for sql in queries {
         let stmt = conn.prepare(sql).unwrap();
@@ -155,22 +157,33 @@ fn test_recent_queries_ordering_and_equivalence() {
     let desc_ids: Vec<i64> = desc_lim2.iter().map(|r| r.id.0).collect();
     assert_eq!(desc_ids, vec![3, 2]);
 
-    let row_by_id2 = row_for_broadcast_by_id(&conn, 2)
-        .unwrap()
-        .expect("id 2 exists");
-    let json_by_id = serde_json::to_value(&row_by_id2).unwrap();
     let json_recent = serde_json::to_value(&all_asc[1]).unwrap();
     let json_desc = serde_json::to_value(&desc_lim2[1]).unwrap();
-    assert_eq!(json_by_id, json_recent);
-    assert_eq!(json_by_id, json_desc);
-    assert_eq!(row_by_id2.cached_tokens, Some(20));
+    assert_eq!(json_recent, json_desc);
     assert_eq!(
-        row_by_id2.request_headers,
+        all_asc[1].request_headers,
         Some(std::collections::BTreeMap::from([(
             "h".to_string(),
             "2".to_string()
         )]))
     );
+
+    // Lightweight projections and broadcast lookup omit the 4 heavy JSON columns.
+    let row_by_id2 = row_for_broadcast_by_id(&conn, 2)
+        .unwrap()
+        .expect("id 2 exists");
+    let light_asc = recent_light(&conn, 0, 10).unwrap();
+    let light_desc = recent_desc_light(&conn, 2).unwrap();
+    let json_by_id = serde_json::to_value(&row_by_id2).unwrap();
+    let json_light_asc = serde_json::to_value(&light_asc[1]).unwrap();
+    let json_light_desc = serde_json::to_value(&light_desc[1]).unwrap();
+    assert_eq!(json_by_id, json_light_asc);
+    assert_eq!(json_by_id, json_light_desc);
+    assert!(row_by_id2.request_body_json.is_none());
+    assert!(row_by_id2.response_body_json.is_none());
+    assert!(row_by_id2.request_headers.is_none());
+    assert!(row_by_id2.response_headers.is_none());
+    assert_eq!(row_by_id2.cached_tokens, Some(20));
     assert_eq!(row_by_id2.flags, 14);
     assert_eq!(row_by_id2.compression_savings_pct, Some(20.0));
     assert_eq!(row_by_id2.pii_redacted.as_deref(), Some("pii-ok"));
@@ -193,6 +206,8 @@ fn test_recent_queries_ordering_and_equivalence() {
     assert!(row_for_broadcast_by_id(&conn, 999).unwrap().is_none());
     assert!(recent(&conn, 0, 0).unwrap().is_empty());
     assert!(recent_desc(&conn, 0).unwrap().is_empty());
+    assert!(recent_light(&conn, 0, 0).unwrap().is_empty());
+    assert!(recent_desc_light(&conn, 0).unwrap().is_empty());
 }
 
 #[test]
@@ -202,6 +217,8 @@ fn test_missing_table_error_contract() {
     for error in [
         recent(&empty_conn, 0, 10).unwrap_err(),
         recent_desc(&empty_conn, 10).unwrap_err(),
+        recent_light(&empty_conn, 0, 10).unwrap_err(),
+        recent_desc_light(&empty_conn, 10).unwrap_err(),
         row_for_broadcast_by_id(&empty_conn, 1).unwrap_err(),
     ] {
         let CoreError::Database { message, source } = error else {

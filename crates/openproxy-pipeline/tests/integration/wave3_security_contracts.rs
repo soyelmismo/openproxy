@@ -40,7 +40,7 @@ fn message_thread_registry_isolates_tenants_and_accounts() {
     let turn1 = vec![user_msg("hi")];
     let turn2 = vec![user_msg("hi"), user_msg("leak prior context")];
 
-    registry.record_success(tenant_1_acc_1.clone(), None, &turn1, "msg_tenant_1_secret");
+    registry.record_success(tenant_1_acc_1, None, &turn1, "msg_tenant_1_secret");
 
     // Cross-tenant isolation: identical session id and prefix must never resolve Tenant 1's thread.
     assert_eq!(registry.plan_continuation(&tenant_2_acc_1, &turn2), None);
@@ -87,7 +87,7 @@ async fn message_thread_registry_bounded_capacity_under_concurrent_tasks() {
 
     // Trigger one final serialized insert to enforce the exact cap if concurrent inserts raced.
     let final_key = MessageThreadKey::new(ApiKeyId(99), Some(AccountId(1)), "sess-final");
-    registry.record_success(final_key.clone(), None, &[user_msg("hello")], "msg-final");
+    registry.record_success(final_key, None, &[user_msg("hello")], "msg-final");
     assert!(
         registry.len() <= MAX_ENTRIES,
         "registry length {} exceeded max_entries {MAX_ENTRIES}",

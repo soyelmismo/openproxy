@@ -6,18 +6,18 @@ use std::sync::Arc;
 /// A thread-safe generic Service-Locator / TypeMap for Dependency Injection.
 #[derive(Clone, Default)]
 pub struct ServiceContainer {
-    services: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    services: Arc<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
 impl ServiceContainer {
     pub fn new() -> Self {
         Self {
-            services: HashMap::new(),
+            services: Arc::new(HashMap::new()),
         }
     }
 
     pub fn register<T: Send + Sync + 'static>(&mut self, service: Arc<T>) {
-        self.services.insert(TypeId::of::<T>(), service);
+        Arc::make_mut(&mut self.services).insert(TypeId::of::<T>(), service);
     }
 
     pub fn register_val<T: Send + Sync + 'static>(&mut self, service: T) {

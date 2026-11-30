@@ -181,7 +181,7 @@ fn test_reader_concurrency_fastpath() {
     let (tx, rx) = std::sync::mpsc::channel();
     let reg_clone = std::sync::Arc::clone(&registry);
 
-    let read_guard = registry.inner.read().unwrap_or_else(|e| e.into_inner());
+    let read_guard = registry.inner.read();
 
     let handle = std::thread::spawn(move || {
         reg_clone.record_success(target);
@@ -234,12 +234,10 @@ fn test_poison_recovery_write_panic() {
     let reg_clone = std::sync::Arc::clone(&registry);
 
     let _ = std::thread::spawn(move || {
-        let _guard = reg_clone.inner.write().unwrap();
+        let _guard = reg_clone.inner.write();
         panic!("intentional panic while holding write lock");
     })
     .join();
-
-    assert!(registry.inner.is_poisoned());
 
     let target = ComboTargetId(404);
     registry.record_request(target);
@@ -259,21 +257,21 @@ fn test_saturated_request_count_vs_success_wrap() {
 
     registry.record_request(target);
     {
-        let g = registry.inner.write().unwrap_or_else(|e| e.into_inner());
+        let g = registry.inner.write();
         let entry = g.get(&target.0).expect("entry must exist");
         entry.request_count.store(u64::MAX, Ordering::Relaxed);
     }
 
     registry.record_request(target);
     {
-        let g = registry.inner.read().unwrap_or_else(|e| e.into_inner());
+        let g = registry.inner.read();
         let entry = g.get(&target.0).expect("entry must exist");
         assert_eq!(entry.request_count.load(Ordering::Relaxed), u64::MAX);
     }
 
     registry.record_success(target);
     {
-        let g = registry.inner.read().unwrap_or_else(|e| e.into_inner());
+        let g = registry.inner.read();
         let entry = g.get(&target.0).expect("entry must exist");
         assert_eq!(entry.request_count.load(Ordering::Relaxed), 0);
     }

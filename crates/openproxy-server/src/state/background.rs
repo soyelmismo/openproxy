@@ -160,12 +160,15 @@ pub(crate) fn spawn_background_tasks(
         oauth_provider_registry: Arc::clone(&oauth_provider_registry),
     });
 
+    let proxy_validation_lock = Arc::new(tokio::sync::Mutex::new(()));
     supervisor.spawn(crate::background::FreeProxiesSyncService {
         db_pool: Arc::clone(&db_pool),
+        validation_lock: Arc::clone(&proxy_validation_lock),
     });
 
     supervisor.spawn(crate::background::FreeProxiesValidatorService {
         db_pool: Arc::clone(&db_pool),
+        validation_lock: proxy_validation_lock,
     });
 
     supervisor.spawn(crate::background::MaintenanceVacuumService {
@@ -203,21 +206,9 @@ pub(crate) fn spawn_rate_limiter_cleanup(
 
 pub(crate) fn spawn_memory_cleanup(
     supervisor: &crate::background::BackgroundSupervisor,
-    db_pool: Arc<openproxy_db::DbPool>,
-    selection_registry: Arc<openproxy_types::SelectionRegistry>,
-    circuit_breaker: openproxy_pipeline::circuit_breaker::CircuitBreakerRegistry,
-    predictive_limiter: Arc<openproxy_pipeline::PredictiveRateLimiter>,
-    api_key_cache: Arc<
-        dashmap::DashMap<String, (Arc<openproxy_core::api_keys::ApiKey>, std::time::Instant)>,
-    >,
+    service: crate::background::MemoryCleanupService,
 ) {
-    supervisor.spawn(crate::background::MemoryCleanupService {
-        db_pool,
-        selection_registry,
-        circuit_breaker,
-        predictive_limiter,
-        api_key_cache,
-    });
+    supervisor.spawn(service);
 }
 
 #[cfg(test)]

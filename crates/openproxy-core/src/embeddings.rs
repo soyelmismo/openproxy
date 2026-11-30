@@ -89,40 +89,25 @@ fn finalize_embedding_response(
     }
     match req.encoding_format.as_deref() {
         Some("base64") => {
-            let converted: Vec<openproxy_types::embeddings::EmbeddingObject> = response
-                .data
-                .into_vec()
-                .into_iter()
-                .map(|mut obj| {
-                    if let openproxy_types::embeddings::EmbeddingVector::Floats(ref floats) =
-                        obj.embedding
-                    {
-                        obj.embedding = openproxy_types::embeddings::EmbeddingVector::Base64(
-                            encode_floats_base64(floats),
-                        );
-                    }
-                    obj
-                })
-                .collect();
-            response.data = converted.into_boxed_slice();
+            for obj in &mut response.data {
+                if let openproxy_types::embeddings::EmbeddingVector::Floats(ref floats) =
+                    obj.embedding
+                {
+                    obj.embedding = openproxy_types::embeddings::EmbeddingVector::Base64(
+                        encode_floats_base64(floats),
+                    );
+                }
+            }
         }
         None | Some("float") => {
-            let converted: Vec<openproxy_types::embeddings::EmbeddingObject> = response
-                .data
-                .into_vec()
-                .into_iter()
-                .map(|mut obj| {
-                    if let openproxy_types::embeddings::EmbeddingVector::Base64(ref encoded) =
-                        obj.embedding
-                        && let Some(floats) = decode_base64_floats(encoded)
-                    {
-                        obj.embedding =
-                            openproxy_types::embeddings::EmbeddingVector::Floats(floats);
-                    }
-                    obj
-                })
-                .collect();
-            response.data = converted.into_boxed_slice();
+            for obj in &mut response.data {
+                if let openproxy_types::embeddings::EmbeddingVector::Base64(ref encoded) =
+                    obj.embedding
+                    && let Some(floats) = decode_base64_floats(encoded)
+                {
+                    obj.embedding = openproxy_types::embeddings::EmbeddingVector::Floats(floats);
+                }
+            }
         }
         Some(_) => {}
     }
@@ -262,14 +247,20 @@ async fn dispatch_single_embedding(
             .await?;
 
     // Embeddings have no streaming variant, so this is the single response
-    // hook. The default is the identity, which is correct for every
-    // OpenAI-shaped provider; the others override it on the adapter.
-    let parsed_response: EmbeddingResponse = adapter
-        .translate_embedding_response(
-            serde_json::from_slice(&body_bytes)
-                .ctx_parse("failed to parse embedding response body")?,
-        )
-        .ctx_parse("failed to translate embedding response")?;
+    // hook. OpenAI-shaped providers deserialize directly without an intermediate
+    // `serde_json::Value` tree; other formats go through the adapter translator.
+    let parsed_response: EmbeddingResponse = if target_format
+        == openproxy_types::TargetFormat::Openai
+    {
+        serde_json::from_slice(&body_bytes).ctx_parse("failed to parse embedding response body")?
+    } else {
+        adapter
+            .translate_embedding_response(
+                serde_json::from_slice(&body_bytes)
+                    .ctx_parse("failed to parse embedding response body")?,
+            )
+            .ctx_parse("failed to translate embedding response")?
+    };
 
     let parsed_response = finalize_embedding_response(parsed_response, req);
 
@@ -307,7 +298,7 @@ pub async fn execute_embeddings(
             deps.upstream_client,
             deps.circuit_breaker,
             deps.master_key,
-            &next.adapter,
+            next.adapter,
             &next.target,
             &req,
         )
@@ -330,7 +321,7 @@ pub async fn execute_embeddings(
                 }
                 runner
                     .credit
-                    .settle_quoted(deps.db_pool, &args, next.bound.as_ref())
+                    .settle_quoted_owned(deps.db_pool, args, next.bound.as_ref())
                     .await?;
                 tracing::info!(
                     "Embedding request succeeded after {} attempts",

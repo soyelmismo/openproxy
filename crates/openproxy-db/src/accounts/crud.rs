@@ -152,22 +152,32 @@ pub fn list_api_keys_for_provider(
 }
 
 pub fn decrypt_api_key(conn: &Connection, id: AccountId, master_key: &MasterKey) -> Result<String> {
-    let blob: Option<Vec<u8>> = conn
-        .query_row(
-            account_api_key_select!("WHERE id = ?1"),
-            params![id.0],
-            |r| r.get(0),
-        )
+    let mut stmt =
+        conn.prepare_cached(account_api_key_select!("WHERE id = ?1"))
+            .map_err(|e| {
+                crate::error::map_db_error_ctx(format!(
+                    "select api_key_encrypted for account {}",
+                    id.0
+                ))(e)
+            })?;
+    let result: Option<Result<String>> = stmt
+        .query_row(params![id.0], |r| {
+            let blob = r.get_ref(0)?.as_blob_or_null()?;
+            Ok(match blob {
+                Some(b) => master_key.decrypt(b),
+                None => Err(CoreError::Validation(
+                    "account has no API key (OAuth account?)".into(),
+                )),
+            })
+        })
         .optional()
-        .map_err(|e| crate::error::map_db_error_ctx(format!(
-            "select api_key_encrypted for account {}",
-            id.0
-        ))(e))?
-        .ok_or(CoreError::AccountNotFound(id.0))?;
-
-    let blob = blob
-        .ok_or_else(|| CoreError::Validation("account has no API key (OAuth account?)".into()))?;
-    master_key.decrypt(&blob)
+        .map_err(|e| {
+            crate::error::map_db_error_ctx(format!(
+                "select api_key_encrypted for account {}",
+                id.0
+            ))(e)
+        })?;
+    result.ok_or(CoreError::AccountNotFound(id.0))?
 }
 
 pub fn decrypt_api_key_and_label(
@@ -175,23 +185,27 @@ pub fn decrypt_api_key_and_label(
     id: AccountId,
     master_key: &MasterKey,
 ) -> Result<(String, Option<String>)> {
-    let row: Option<(Option<Vec<u8>>, Option<String>)> = conn
-        .query_row(
-            account_api_key_label_select!("WHERE id = ?1"),
-            params![id.0],
-            |r| crate::map_row_tuple!(r => (0, 1)),
-        )
+    let mut stmt = conn
+        .prepare_cached(account_api_key_label_select!("WHERE id = ?1"))
+        .map_err(|e| {
+            crate::error::map_db_error_ctx(format!("select api_key+label for account {}", id.0))(e)
+        })?;
+    let result: Option<Result<(String, Option<String>)>> = stmt
+        .query_row(params![id.0], |r| {
+            let blob = r.get_ref(0)?.as_blob_or_null()?;
+            let label: Option<String> = r.get(1)?;
+            Ok(match blob {
+                Some(b) => master_key.decrypt(b).map(|key| (key, label)),
+                None => Err(CoreError::Validation(
+                    "account has no API key (OAuth account?)".into(),
+                )),
+            })
+        })
         .optional()
         .map_err(|e| {
             crate::error::map_db_error_ctx(format!("select api_key+label for account {}", id.0))(e)
         })?;
-    let Some((blob, label)) = row else {
-        return Err(CoreError::AccountNotFound(id.0));
-    };
-    let blob = blob
-        .ok_or_else(|| CoreError::Validation("account has no API key (OAuth account?)".into()))?;
-    let key = master_key.decrypt(&blob)?;
-    Ok((key, label))
+    result.ok_or(CoreError::AccountNotFound(id.0))?
 }
 
 pub fn set_health(conn: &Connection, id: AccountId, health: HealthStatus) -> Result<()> {
@@ -244,7 +258,6 @@ pub fn set_rate_limited_until(
 /// Clears an active rate limit. A no-op (no write at all) when none is set,
 /// which keeps the per-request success path off the serialized writer's disk.
 pub fn clear_rate_limited_until(conn: &Connection, id: AccountId) -> Result<bool> {
-    super::bump_epoch();
     let affected = conn
         .execute(
             "UPDATE accounts SET rate_limited_until = NULL \
@@ -255,6 +268,9 @@ pub fn clear_rate_limited_until(conn: &Connection, id: AccountId) -> Result<bool
             "clear rate_limited_until for account {}",
             id.0
         )))?;
+    if affected > 0 {
+        super::bump_epoch();
+    }
     Ok(affected > 0)
 }
 

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use super::smart_truncate::{CompiledTruncateConfig, smart_truncate};
 use crate::text_search::strip_ansi_csi as strip_ansi;
@@ -10,10 +10,9 @@ use crate::text_search::strip_ansi_csi as strip_ansi;
 /// A filter with all patterns pre-compiled and rule names pre-computed.
 ///
 /// Built once at startup in a `std::sync::LazyLock` and shared through
-/// `Arc<CompiledFilter>`, so no per-message struct reconstruction or
-/// `regex::Regex::new` call happens. The `rule_*` fields are pre-computed
-/// `&'static str` via `Box::leak`: ~100 calls and ~3 KB leaked for the life
-/// of the process, paid by a one-shot filter cache.
+/// `&'static CompiledFilter`, so no per-message struct reconstruction or
+/// `regex::Regex::new` call happens. The `rule_*` fields are compile-time
+/// `&'static str` literals built with `concat!`.
 pub struct CompiledFilter {
     pub id: &'static str,
     pub strip_ansi: bool,
@@ -22,9 +21,9 @@ pub struct CompiledFilter {
     /// literal for every builtin/generic filter.
     pub replace: Box<[(regex::Regex, &'static str)]>,
     pub match_output: Box<[CompiledMatchOutputRule]>,
-    pub strip_patterns: Box<[regex::Regex]>,
-    pub keep_patterns: Box<[regex::Regex]>,
-    pub collapse_patterns: Box<[regex::Regex]>,
+    pub strip_patterns: regex::RegexSet,
+    pub keep_patterns: regex::RegexSet,
+    pub collapse_patterns: regex::RegexSet,
     pub truncate_line_at: usize,
     pub on_empty: &'static str,
     pub truncate: Option<CompiledTruncateConfig>,
@@ -51,13 +50,6 @@ pub struct CompiledMatchOutputRule {
 
 // Construction helpers
 
-/// Filtra `String` a `&'static str`. Solo se invoca al construir filtros
-/// (~10 reglas por filtro, ~3 KB fugados en total), aceptable para una cache
-/// con vida de proceso.
-fn leak_string(s: String) -> &'static str {
-    Box::leak(s.into_boxed_str())
-}
-
 /// Compila un patrón regex y entra en pánico ante un error. Solo se invoca al
 /// construir filtros y todos los patrones son literales estáticos, así que un
 /// error de compilación es un bug de programación que debe tumbar el arranque.
@@ -65,13 +57,14 @@ fn compile_re(pattern: &str) -> regex::Regex {
     regex::Regex::new(pattern).unwrap_or_else(|e| panic!("invalid filter pattern {pattern:?}: {e}"))
 }
 
-/// Pre-computa un nombre de regla como `"git-status::strip_ansi"`.
-fn rule_name(id: &'static str, suffix: &'static str) -> &'static str {
-    leak_string(format!("{id}::{suffix}"))
+/// Compila un conjunto de patrones regex en un único `RegexSet` para evaluar
+/// toda una etapa en una sola pasada.
+fn compile_re_set(patterns: &[&str]) -> regex::RegexSet {
+    regex::RegexSet::new(patterns)
+        .unwrap_or_else(|e| panic!("invalid filter pattern set {patterns:?}: {e}"))
 }
 
 macro_rules! compiled_filter {
-    (@set $b:ident, id, $v:literal) => { $b.id = $v; };
     (@set $b:ident, strip_ansi, $v:expr) => { $b.strip_ansi = $v; };
     (@set $b:ident, filter_stderr, $v:expr) => { $b.filter_stderr = $v; };
     (@set $b:ident, replace, [$(($re:literal, $rep:literal)),* $(,)?]) => {
@@ -92,13 +85,13 @@ macro_rules! compiled_filter {
         }),*].into_boxed_slice();
     };
     (@set $b:ident, strip, [$($p:literal),* $(,)?]) => {
-        $b.strip_patterns = vec![$(compile_re($p)),*].into_boxed_slice();
+        $b.strip_patterns = compile_re_set(&[$($p),*]);
     };
     (@set $b:ident, keep, [$($p:literal),* $(,)?]) => {
-        $b.keep_patterns = vec![$(compile_re($p)),*].into_boxed_slice();
+        $b.keep_patterns = compile_re_set(&[$($p),*]);
     };
     (@set $b:ident, collapse, [$($p:literal),* $(,)?]) => {
-        $b.collapse_patterns = vec![$(compile_re($p)),*].into_boxed_slice();
+        $b.collapse_patterns = compile_re_set(&[$($p),*]);
     };
     (@set $b:ident, truncate_line_at, $v:literal) => { $b.truncate_line_at = $v; };
     (@set $b:ident, on_empty, $v:literal) => { $b.on_empty = $v; };
@@ -119,29 +112,27 @@ macro_rules! compiled_filter {
         });
     };
 
-    ($($field:ident : $val:tt),* $(,)?) => {{
+    (id: $id:literal, $($field:ident : $val:tt),* $(,)?) => {{
         struct Builder {
-            id: &'static str,
             strip_ansi: bool,
             filter_stderr: bool,
             replace: Box<[(regex::Regex, &'static str)]>,
             match_output: Box<[CompiledMatchOutputRule]>,
-            strip_patterns: Box<[regex::Regex]>,
-            keep_patterns: Box<[regex::Regex]>,
-            collapse_patterns: Box<[regex::Regex]>,
+            strip_patterns: regex::RegexSet,
+            keep_patterns: regex::RegexSet,
+            collapse_patterns: regex::RegexSet,
             truncate_line_at: usize,
             on_empty: &'static str,
             truncate: Option<CompiledTruncateConfig>,
         }
         let mut b = Builder {
-            id: "",
             strip_ansi: true,
             filter_stderr: false,
             replace: Box::new([]),
             match_output: Box::new([]),
-            strip_patterns: Box::new([]),
-            keep_patterns: Box::new([]),
-            collapse_patterns: Box::new([]),
+            strip_patterns: regex::RegexSet::empty(),
+            keep_patterns: regex::RegexSet::empty(),
+            collapse_patterns: regex::RegexSet::empty(),
             truncate_line_at: 0,
             on_empty: "",
             truncate: None,
@@ -149,9 +140,8 @@ macro_rules! compiled_filter {
         $(
             compiled_filter!(@set b, $field, $val);
         )*
-        let id = b.id;
         CompiledFilter {
-            id,
+            id: $id,
             strip_ansi: b.strip_ansi,
             filter_stderr: b.filter_stderr,
             replace: b.replace,
@@ -162,16 +152,16 @@ macro_rules! compiled_filter {
             truncate_line_at: b.truncate_line_at,
             on_empty: b.on_empty,
             truncate: b.truncate,
-            rule_strip_ansi: rule_name(id, "strip_ansi"),
-            rule_filter_stderr: rule_name(id, "filter_stderr"),
-            rule_replace: rule_name(id, "replace"),
-            rule_match_output: rule_name(id, "match_output"),
-            rule_strip: rule_name(id, "strip"),
-            rule_keep: rule_name(id, "keep"),
-            rule_collapse: rule_name(id, "collapse"),
-            rule_truncate_line: rule_name(id, "truncate_line"),
-            rule_truncate: rule_name(id, "truncate"),
-            rule_on_empty: rule_name(id, "on_empty"),
+            rule_strip_ansi: concat!($id, "::strip_ansi"),
+            rule_filter_stderr: concat!($id, "::filter_stderr"),
+            rule_replace: concat!($id, "::replace"),
+            rule_match_output: concat!($id, "::match_output"),
+            rule_strip: concat!($id, "::strip"),
+            rule_keep: concat!($id, "::keep"),
+            rule_collapse: concat!($id, "::collapse"),
+            rule_truncate_line: concat!($id, "::truncate_line"),
+            rule_truncate: concat!($id, "::truncate"),
+            rule_on_empty: concat!($id, "::on_empty"),
         }
     }};
 }
@@ -179,8 +169,8 @@ macro_rules! compiled_filter {
 static STDERR_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| openproxy_types::static_regex!(r"(?m)^\s*(?:stderr|err)\s*(?:\||:)\s*"));
 
-fn filter_stderr_prefixes(text: &str) -> String {
-    STDERR_RE.replace_all(text, "").into_owned()
+fn filter_stderr_prefixes(text: &str) -> Cow<'_, str> {
+    STDERR_RE.replace_all(text, "")
 }
 
 // Unified RTK Rules & Filter Registry
@@ -231,37 +221,35 @@ pub static RTK_RULES: &[RtkCommandRule] = &[
 ];
 
 // Static filter registry, built once on first access and shared through
-// `Arc<CompiledFilter>`. Insertion order is irrelevant: `get_builtin_filter`
+// `&'static CompiledFilter`. Insertion order is irrelevant: `get_builtin_filter`
 // does one `HashMap::get`.
 
-pub static BUILTIN_FILTERS: LazyLock<HashMap<&'static str, Arc<CompiledFilter>>> =
-    LazyLock::new(|| {
-        let mut m = HashMap::with_capacity(RTK_RULES.len());
-        for rule in RTK_RULES {
-            if let Some(builder) = rule.filter_builder {
-                m.insert(rule.id, Arc::new(builder()));
-            }
+pub static BUILTIN_FILTERS: LazyLock<HashMap<&'static str, CompiledFilter>> = LazyLock::new(|| {
+    let mut m = HashMap::with_capacity(RTK_RULES.len());
+    for rule in RTK_RULES {
+        if let Some(builder) = rule.filter_builder {
+            m.insert(rule.id, builder());
         }
-        m
-    });
+    }
+    m
+});
 
-pub static GENERIC_FILTER: LazyLock<Arc<CompiledFilter>> =
-    LazyLock::new(|| Arc::new(make_generic_filter()));
+pub static GENERIC_FILTER: LazyLock<CompiledFilter> = LazyLock::new(make_generic_filter);
 
-/// Obtiene el filtro built-in para un tipo de comando detectado: un
-/// `Arc<CompiledFilter>` clonado, sin reconstruir structs ni compilar regex.
-pub fn get_builtin_filter(detected_id: &str) -> Option<Arc<CompiledFilter>> {
-    BUILTIN_FILTERS.get(detected_id).cloned()
+/// Obtiene el filtro built-in para un tipo de comando detectado: una referencia
+/// estática `&'static CompiledFilter`, sin reconstruir structs ni clonar `Arc`.
+pub fn get_builtin_filter(detected_id: &str) -> Option<&'static CompiledFilter> {
+    BUILTIN_FILTERS.get(detected_id)
 }
 
-/// Obtiene el filtro genérico de propósito general: un `Arc<CompiledFilter>`
-/// clonado que apunta a la única instancia `GENERIC_FILTER` del proceso.
-pub fn get_generic_filter() -> Arc<CompiledFilter> {
-    Arc::clone(&GENERIC_FILTER)
+/// Obtiene el filtro genérico de propósito general: una referencia estática
+/// `&'static CompiledFilter` que apunta a la única instancia `GENERIC_FILTER` del proceso.
+pub fn get_generic_filter() -> &'static CompiledFilter {
+    &GENERIC_FILTER
 }
 
 // Builtin filter constructors. Each `make_*_filter` runs once per process
-// lifetime, from inside the `Lazy::new` closure of `BUILTIN_FILTERS` /
+// lifetime, from inside the `LazyLock::new` closure of `BUILTIN_FILTERS` /
 // `GENERIC_FILTER`. Any divergence from these patterns is a bug.
 
 fn make_git_status_filter() -> CompiledFilter {
@@ -442,7 +430,7 @@ fn make_generic_filter() -> CompiledFilter {
 // Filter pipeline
 
 fn apply_cleanups_and_replaces(
-    result: &mut String,
+    result: &mut Cow<'_, str>,
     filter: &CompiledFilter,
     applied: &mut Vec<&'static str>,
 ) {
@@ -450,20 +438,21 @@ fn apply_cleanups_and_replaces(
         && let Cow::Owned(s) = strip_ansi(result)
     {
         applied.push(filter.rule_strip_ansi);
-        *result = s;
+        *result = Cow::Owned(s);
     }
-    if filter.filter_stderr {
-        let filtered = filter_stderr_prefixes(result);
-        if filtered != *result {
-            applied.push(filter.rule_filter_stderr);
-            *result = filtered;
-        }
+    if filter.filter_stderr
+        && let Cow::Owned(filtered) = filter_stderr_prefixes(result)
+        && filtered != result.as_ref()
+    {
+        applied.push(filter.rule_filter_stderr);
+        *result = Cow::Owned(filtered);
     }
     for (re, replacement) in &filter.replace {
-        let replaced = re.replace_all(result, *replacement).into_owned();
-        if replaced != *result {
+        if let Cow::Owned(replaced) = re.replace_all(result, *replacement)
+            && replaced != result.as_ref()
+        {
             applied.push(filter.rule_replace);
-            *result = replaced;
+            *result = Cow::Owned(replaced);
         }
     }
 }
@@ -472,18 +461,20 @@ fn check_match_output_stage(
     result: &str,
     filter: &CompiledFilter,
     applied: &mut Vec<&'static str>,
-) -> Option<String> {
+) -> Option<&'static str> {
     for rule in &filter.match_output {
         if rule.re.is_match(result) {
             let should_skip = rule.unless.as_ref().is_some_and(|u| u.is_match(result));
             if !should_skip {
                 applied.push(filter.rule_match_output);
-                return Some(rule.message.to_string());
+                return Some(rule.message);
             }
         }
     }
     None
 }
+
+const MAX_SCRATCH_CAP: usize = 64 * 1024;
 
 thread_local! {
     static LINE_SPANS_BUF: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -492,7 +483,7 @@ thread_local! {
 }
 
 fn apply_line_filtering_pipeline(
-    result: &mut String,
+    result: &mut Cow<'_, str>,
     filter: &CompiledFilter,
     applied: &mut Vec<&'static str>,
 ) {
@@ -505,10 +496,11 @@ fn apply_line_filtering_pipeline(
         return;
     }
 
-    LINE_SPANS_BUF.with_borrow_mut(|line_spans| {
+    let replacement = LINE_SPANS_BUF.with_borrow_mut(|line_spans| -> Option<String> {
         line_spans.clear();
-        let base = result.as_ptr() as usize;
-        for line in result.lines() {
+        let src = result.as_ref();
+        let base = src.as_ptr() as usize;
+        for line in src.lines() {
             let start = line.as_ptr() as usize - base;
             let end = start + line.len();
             line_spans.push((start, end));
@@ -518,10 +510,7 @@ fn apply_line_filtering_pipeline(
 
         if has_strip {
             let before_len = line_spans.len();
-            line_spans.retain(|&(start, end)| {
-                let l = &result[start..end];
-                !filter.strip_patterns.iter().any(|r| r.is_match(l))
-            });
+            line_spans.retain(|&(start, end)| !filter.strip_patterns.is_match(&src[start..end]));
             if line_spans.len() != before_len {
                 applied.push(filter.rule_strip);
                 modified = true;
@@ -530,9 +519,8 @@ fn apply_line_filtering_pipeline(
 
         if has_keep {
             let mut kept_spans = Vec::with_capacity(line_spans.len());
-            for &(start, end) in line_spans.iter() {
-                let l = &result[start..end];
-                if filter.keep_patterns.iter().any(|r| r.is_match(l)) {
+            for &(start, end) in &*line_spans {
+                if filter.keep_patterns.is_match(&src[start..end]) {
                     kept_spans.push((start, end));
                 }
             }
@@ -548,8 +536,8 @@ fn apply_line_filtering_pipeline(
             SEEN_COLLAPSE_SET.with_borrow_mut(|seen| {
                 seen.clear();
                 line_spans.retain(|&(start, end)| {
-                    let line = &result[start..end];
-                    if filter.collapse_patterns.iter().any(|r| r.is_match(line)) {
+                    let line = &src[start..end];
+                    if filter.collapse_patterns.is_match(line) {
                         use std::hash::{DefaultHasher, Hash, Hasher};
                         let mut hasher = DefaultHasher::new();
                         line.trim().hash(&mut hasher);
@@ -560,6 +548,10 @@ fn apply_line_filtering_pipeline(
                     }
                     true
                 });
+                seen.clear();
+                if seen.capacity() > MAX_SCRATCH_CAP {
+                    seen.shrink_to(MAX_SCRATCH_CAP);
+                }
             });
             if line_spans.len() != before_len {
                 applied.push(filter.rule_collapse);
@@ -569,8 +561,8 @@ fn apply_line_filtering_pipeline(
 
         let mut any_truncated = false;
         if has_line_trunc {
-            for &(start, end) in line_spans.iter() {
-                let line = &result[start..end];
+            for &(start, end) in &*line_spans {
+                let line = &src[start..end];
                 if let Some(cut) = find_cut_byte(line, filter.truncate_line_at)
                     && cut < line.len()
                 {
@@ -583,17 +575,17 @@ fn apply_line_filtering_pipeline(
             }
         }
 
-        if modified || any_truncated {
+        let out_text = if modified || any_truncated {
             OUTPUT_BUF.with_borrow_mut(|out| {
                 out.clear();
-                out.reserve(result.len());
+                out.reserve(src.len());
                 let mut first = true;
-                for &(start, end) in line_spans.iter() {
+                for &(start, end) in &*line_spans {
                     if !first {
                         out.push('\n');
                     }
                     first = false;
-                    let line = &result[start..end];
+                    let line = &src[start..end];
                     if any_truncated {
                         let t = truncate_unicode_safe(line, filter.truncate_line_at);
                         out.push_str(&t);
@@ -601,28 +593,43 @@ fn apply_line_filtering_pipeline(
                         out.push_str(line);
                     }
                 }
-                result.clear();
-                result.push_str(out);
-            });
+                let changed_text = (out.as_str() != src).then(|| out.clone());
+                out.clear();
+                if out.capacity() > MAX_SCRATCH_CAP {
+                    out.shrink_to(MAX_SCRATCH_CAP);
+                }
+                changed_text
+            })
+        } else {
+            None
+        };
+
+        line_spans.clear();
+        if line_spans.capacity() > MAX_SCRATCH_CAP {
+            line_spans.shrink_to(MAX_SCRATCH_CAP);
         }
+        out_text
     });
+
+    if let Some(new_text) = replacement {
+        *result = Cow::Owned(new_text);
+    }
 }
 
 fn apply_truncation_stages(
-    result: &mut String,
+    result: &mut Cow<'_, str>,
     filter: &CompiledFilter,
     applied: &mut Vec<&'static str>,
 ) {
-    if let Some(ref tc) = filter.truncate {
-        let (truncated, did_truncate, _dropped) = smart_truncate(result, tc);
-        if did_truncate {
-            applied.push(filter.rule_truncate);
-            *result = truncated;
-        }
+    if let Some(ref tc) = filter.truncate
+        && let Some((truncated, _dropped)) = smart_truncate(result, tc)
+    {
+        applied.push(filter.rule_truncate);
+        *result = Cow::Owned(truncated);
     }
     if result.trim().is_empty() && !filter.on_empty.is_empty() {
         applied.push(filter.rule_on_empty);
-        *result = filter.on_empty.to_string();
+        *result = Cow::Owned(filter.on_empty.to_string());
     }
 }
 
@@ -630,14 +637,23 @@ fn apply_truncation_stages(
 ///
 /// Returns `(filtered_text, applied_rule_names)`, each rule name a
 /// pre-computed `&'static str` (e.g. `"git-status::strip_ansi"`) with no
-/// `format!` allocation per call.
-pub fn apply_line_filter(text: &str, filter: &CompiledFilter) -> (String, Vec<&'static str>) {
+/// `format!` allocation per call. Returns `Cow::Borrowed(text)` with zero
+/// allocations when no stage modifies the input.
+pub fn apply_line_filter<'a>(
+    text: &'a str,
+    filter: &CompiledFilter,
+) -> (Cow<'a, str>, Vec<&'static str>) {
     let mut applied_rules: Vec<&'static str> = Vec::new();
-    let mut result = text.to_string();
+    let mut result = Cow::Borrowed(text);
 
     apply_cleanups_and_replaces(&mut result, filter, &mut applied_rules);
     if let Some(short_circuit) = check_match_output_stage(&result, filter, &mut applied_rules) {
-        return (short_circuit, applied_rules);
+        let out = if short_circuit == text {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(short_circuit.to_string())
+        };
+        return (out, applied_rules);
     }
     apply_line_filtering_pipeline(&mut result, filter, &mut applied_rules);
     apply_truncation_stages(&mut result, filter, &mut applied_rules);

@@ -143,42 +143,43 @@ fn price_of_rate(rate: &PricingRate) -> Price {
     }
 }
 
-type ComboPriceCols = (Option<f64>, Option<f64>, Option<f64>, Option<String>);
+const COMBO_PRICING_ROW_SQL: &str = "SELECT pricing_input_per_1m, pricing_output_per_1m, \
+    pricing_cached_per_1m, pricing_schedule FROM combos WHERE id = ?1";
 
 fn combo_pricing_row(conn: &Connection, combo_id: i64) -> Option<ComboPricingRow> {
     use rusqlite::OptionalExtension;
-    let result: Result<Option<ComboPriceCols>, _> = conn
-        .query_row(
-            "SELECT pricing_input_per_1m, pricing_output_per_1m, pricing_cached_per_1m, \
-             pricing_schedule FROM combos WHERE id = ?1",
-            rusqlite::params![combo_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional();
-    let (input_per_1m, output_per_1m, cached_per_1m, schedule_json) = result.ok().flatten()?;
-    let schedule = match schedule_json {
-        None => ComboSchedule::Absent,
-        Some(raw) => match serde_json::from_str::<PricingSchedule>(&raw) {
-            // A calendar that parses but does not validate (wrong timezone,
-            // negative rate, empty or overlapping windows) is just as unbillable
-            // as truncated JSON: it must not silently degrade to a flat price.
-            Ok(schedule) if schedule.validate().is_ok() => ComboSchedule::Valid(schedule),
-            Ok(_) | Err(_) => {
-                tracing::error!(
-                    combo_id,
-                    "combo pricing_schedule is not a valid calendar; refusing to price its \
-                     requests instead of billing a fallback tariff"
-                );
-                ComboSchedule::Unreadable
-            }
-        },
-    };
-    Some(ComboPricingRow {
-        input_per_1m,
-        output_per_1m,
-        cached_per_1m,
-        schedule,
+    let mut stmt = conn.prepare_cached(COMBO_PRICING_ROW_SQL).ok()?;
+    stmt.query_row(rusqlite::params![combo_id], |row| {
+        let input_per_1m: Option<f64> = row.get(0)?;
+        let output_per_1m: Option<f64> = row.get(1)?;
+        let cached_per_1m: Option<f64> = row.get(2)?;
+        let schedule = match row.get_ref(3)?.as_str_or_null()? {
+            None => ComboSchedule::Absent,
+            Some(raw) => match serde_json::from_str::<PricingSchedule>(raw) {
+                // A calendar that parses but does not validate (wrong timezone,
+                // negative rate, empty or overlapping windows) is just as unbillable
+                // as truncated JSON: it must not silently degrade to a flat price.
+                Ok(schedule) if schedule.validate().is_ok() => ComboSchedule::Valid(schedule),
+                Ok(_) | Err(_) => {
+                    tracing::error!(
+                        combo_id,
+                        "combo pricing_schedule is not a valid calendar; refusing to price its \
+                         requests instead of billing a fallback tariff"
+                    );
+                    ComboSchedule::Unreadable
+                }
+            },
+        };
+        Ok(ComboPricingRow {
+            input_per_1m,
+            output_per_1m,
+            cached_per_1m,
+            schedule,
+        })
     })
+    .optional()
+    .ok()
+    .flatten()
 }
 
 /// Resolve a request price, falling back to the target model only when the

@@ -22,6 +22,7 @@ use openproxy_db::secrets::MasterKey;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 /// AAD context binding every sealed `device_code` blob to this column
 /// (mirrors the `oauth_provider_specific` scheme).
@@ -74,12 +75,18 @@ pub struct DeviceTicket {
     pub consumed_at: Option<String>,
 }
 
+impl Drop for DeviceTicket {
+    fn drop(&mut self) {
+        self.device_code.zeroize();
+    }
+}
+
 /// Return shape of [`lookup_active`]. Encodes the four possible states
 /// the dashboard can observe on the poll path.
 #[derive(Debug)]
 pub enum TicketStatus {
     /// Pending; the user has not yet authorized (or denied).
-    Active(DeviceTicket),
+    Active(Box<DeviceTicket>),
     /// `device_code` was never persisted, or has been swept.
     Unknown,
     /// `expires_at < now()`.
@@ -166,7 +173,7 @@ fn classify_ticket_status(ticket: DeviceTicket) -> TicketStatus {
         return TicketStatus::Consumed;
     }
     match openproxy_types::timestamp::parse_timestamp(&ticket.expires_at) {
-        Ok(dt) if dt > chrono::Utc::now() => TicketStatus::Active(ticket),
+        Ok(dt) if dt > chrono::Utc::now() => TicketStatus::Active(Box::new(ticket)),
         _ => TicketStatus::Expired,
     }
 }

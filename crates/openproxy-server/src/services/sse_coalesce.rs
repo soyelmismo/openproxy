@@ -29,7 +29,7 @@ use std::time::Duration;
 use tokio::time::{Instant, Sleep};
 
 /// Flush once this many bytes are pending, regardless of the window.
-pub const MAX_BUFFER_BYTES: usize = 64 * 1024;
+pub const MAX_BUFFER_BYTES: usize = 16 * 1024;
 
 /// Default coalescing window applied when the environment does not override it.
 /// A 0-20 ms sweep at 800 streams put the best throughput and proxy CPU at 1 ms;
@@ -58,8 +58,8 @@ pub struct CoalescedSse<S> {
     /// window whether the upstream goes idle or stays ready forever.
     deadline: Option<Instant>,
     /// Wakes the task when the deadline passes while the upstream is idle.
-    /// Only armed right before returning `Pending`.
-    timer: Pin<Box<Sleep>>,
+    /// Allocated lazily only on `Poll::Pending` when buffered bytes exist.
+    timer: Option<Pin<Box<Sleep>>>,
     first_sent: bool,
     finished: bool,
 }
@@ -71,7 +71,7 @@ impl<S> CoalescedSse<S> {
             window,
             buffer: BytesMut::new(),
             deadline: None,
-            timer: Box::pin(tokio::time::sleep_until(Instant::now())),
+            timer: None,
             first_sent: false,
             finished: false,
         }
@@ -141,12 +141,15 @@ where
                     let Some(deadline) = this.deadline else {
                         return Poll::Pending;
                     };
-                    // Upstream idle with frames pending: arm the timer so the
-                    // task is woken at the deadline even if nothing else arrives.
-                    if this.timer.deadline() != deadline {
-                        this.timer.as_mut().reset(deadline);
+                    // Upstream idle with frames pending: allocate/arm the timer
+                    // lazily so streams that flush immediately never box a Sleep.
+                    let timer = this
+                        .timer
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+                    if timer.deadline() != deadline {
+                        timer.as_mut().reset(deadline);
                     }
-                    return match this.timer.as_mut().poll(cx) {
+                    return match timer.as_mut().poll(cx) {
                         Poll::Ready(()) => Poll::Ready(Some(Ok(this.take()))),
                         Poll::Pending => Poll::Pending,
                     };

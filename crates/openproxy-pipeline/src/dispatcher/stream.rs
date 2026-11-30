@@ -128,7 +128,9 @@ impl UpstreamDispatcher {
         );
 
         let mut stream = response.body;
-        let mut state = StreamingState::new(true);
+        let needs_accumulator =
+            self.tracker.is_recording() || matches!(sink, crate::race_sink::StreamSink::Discard);
+        let mut state = StreamingState::new(needs_accumulator);
         if self.config.pii_config.pii_enabled
             && self.config.pii_config.pii_reversible
             && let Some(ref session) = *req.pii_session.lock()
@@ -139,26 +141,6 @@ impl UpstreamDispatcher {
         if target.provider_id.as_str() == "claude-code" {
             state.tool_name_restore = crate::claude_tool_names::build_restore_map(&req);
         }
-
-        let ctx = crate::streaming_state::StreamContext {
-            req: &req,
-            combo,
-            target,
-            model,
-            target_format,
-            sink,
-            trace_id: &trace_id,
-            chunk_id: &chunk_id,
-            model_name,
-            started,
-            attempt,
-            race_size,
-            created,
-            connect_and_send_ms,
-            resolved_timeouts,
-            proxy_url: dctx.proxy_url.clone(),
-            proxy_status: dctx.proxy_status.clone(),
-        };
 
         // Prepaid streaming: commit the conservative quote and the delivery
         // flag with the first client-visible chunk (see `StreamSink`). The
@@ -178,7 +160,7 @@ impl UpstreamDispatcher {
             Err(error) => {
                 return self
                     .record_and_fail_with_trace_id(
-                        req.clone(),
+                        req,
                         combo,
                         target,
                         dctx.fail_ctx_code(
@@ -187,7 +169,7 @@ impl UpstreamDispatcher {
                             None,
                             error.http_status(),
                         ),
-                        trace_id.clone(),
+                        trace_id,
                     )
                     .await;
             }
@@ -196,14 +178,36 @@ impl UpstreamDispatcher {
             sink.attach_delivery_guard(guard);
         }
 
-        match state.run_stream_loop(&ctx, self, &mut stream).await {
+        let loop_res = {
+            let ctx = crate::streaming_state::StreamContext {
+                req: &req,
+                combo,
+                target,
+                model,
+                target_format,
+                sink,
+                trace_id: &trace_id,
+                chunk_id: &chunk_id,
+                model_name,
+                started,
+                attempt,
+                race_size,
+                created,
+                connect_and_send_ms,
+                resolved_timeouts,
+                proxy_url: dctx.proxy_url.clone(),
+                proxy_status: dctx.proxy_status.clone(),
+            };
+            state.run_stream_loop(&ctx, self, &mut stream).await
+        };
+        match loop_res {
             Ok(crate::streaming_state::ChunkResult::Return(r)) => return *r,
             Ok(crate::streaming_state::ChunkResult::Break) => {}
             Err(e) => {
                 let status_code = e.http_status();
                 return self
                     .record_and_fail_with_trace_id(
-                        req.clone(),
+                        req,
                         combo,
                         target,
                         dctx.fail_ctx_code(
@@ -212,13 +216,13 @@ impl UpstreamDispatcher {
                             state.ttft_ms,
                             status_code,
                         ),
-                        trace_id.clone(),
+                        trace_id,
                     )
                     .await;
             }
         }
 
-        let client_disconnected = if state.done_sent {
+        let client_disconnected = if state.done_sent() {
             None
         } else {
             let mut rx = tokio::sync::watch::Receiver::clone(&req.client_disconnected);
@@ -234,9 +238,9 @@ impl UpstreamDispatcher {
             );
             return self
                 .fail_stream_client_disconnected(StreamFailureContext {
-                    proxy_url: req_proxy_url.clone(),
-                    proxy_status: req_proxy_status.clone(),
-                    req: req.clone(),
+                    proxy_url: req_proxy_url,
+                    proxy_status: req_proxy_status,
+                    req,
                     combo,
                     target,
                     attempt,
@@ -245,7 +249,7 @@ impl UpstreamDispatcher {
                     model,
                     connect_ms: connect_and_send_ms,
                     ttft_ms: state.ttft_ms,
-                    trace_id: trace_id.clone(),
+                    trace_id,
                     acc: state.acc.as_mut(),
                     chunk_id: &chunk_id,
                     created,
@@ -256,7 +260,7 @@ impl UpstreamDispatcher {
 
         // Flush any buffered normalizer/PII residuals through the same meaningful-token
         // gate before deciding whether the attempt emitted any real client tokens.
-        if !state.done_sent {
+        if !state.done_sent() {
             if let Some(residual_json) = state.normalizer.finalize() {
                 let sse_bytes = crate::sse::build_sse_frame(&residual_json);
                 let _ = state.send_gated(sink, sse_bytes).await;
@@ -267,14 +271,13 @@ impl UpstreamDispatcher {
             }
         }
 
-        let no_client_tokens =
-            !matches!(sink, crate::race_sink::StreamSink::Discard) && !state.meaningful_token_sent;
-        let is_empty_stream = no_client_tokens
-            || (state
-                .acc
-                .as_ref()
-                .is_some_and(crate::sse_accumulator::ResponseAccumulator::is_empty)
-                && state.stop_reason.is_none());
+        let no_client_tokens = !matches!(sink, crate::race_sink::StreamSink::Discard)
+            && !state.meaningful_token_sent();
+        let acc_empty = match state.acc.as_ref() {
+            Some(a) => a.is_empty(),
+            None => !state.light_counter.has_content,
+        };
+        let is_empty_stream = no_client_tokens || (acc_empty && state.stop_reason.is_none());
         if is_empty_stream {
             state.pre_token_buf.clear();
             let err = CoreError::UpstreamConnection(
@@ -301,11 +304,11 @@ impl UpstreamDispatcher {
 
         // A stream that ended without [DONE] still completes successfully:
         // emit the terminal frame only when meaningful tokens were delivered.
-        if !state.done_sent {
+        if !state.done_sent() {
             let _ = sink
                 .send(bytes::Bytes::clone(&crate::pipeline::SSE_DONE_BYTES))
                 .await;
-            state.done_sent = true;
+            state.set_done_sent();
         }
 
         // Persist the tail of the delivered text. A failure here cannot

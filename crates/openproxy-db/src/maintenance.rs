@@ -26,7 +26,6 @@ pub fn incremental_vacuum(conn: &Connection, pages: i64) -> Result<()> {
 pub fn vacuum(conn: &Connection) -> Result<()> {
     let _ = conn.pragma_update(None, "temp_store", "FILE");
     let res = conn.execute_batch("VACUUM;");
-    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
     res.map_err(crate::error::map_db_error)
 }
 

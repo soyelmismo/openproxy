@@ -254,7 +254,7 @@ fn audio_catalog_holds_only_official_model_prices() {
         lookup_audio_price_per_hour("whisper"),
     );
     // Every key in the table is a bare model id.
-    for key in AUDIO_PRICING_TABLE.keys() {
+    for &(key, _) in AUDIO_PRICING_TABLE {
         assert!(
             !key.contains('/') && !key.contains('@'),
             "audio catalog key `{key}` is provider-scoped"

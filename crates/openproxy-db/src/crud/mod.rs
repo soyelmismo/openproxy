@@ -193,15 +193,15 @@ macro_rules! db_query_all {
 #[macro_export]
 macro_rules! map_row_fields {
     (@get $row:expr, @box_str($idx:expr)) => {
-        $row.get::<_, String>($idx)?.into_boxed_str()
+        Box::<str>::from($row.get_ref($idx)?.as_str()?)
     };
     (@get $row:expr, @box_str_default($idx:expr, $default:expr)) => {
-        $row.get::<_, Option<String>>($idx)?
-            .map(String::into_boxed_str)
-            .unwrap_or_else(|| $default.into())
+        $row.get_ref($idx)?
+            .as_str_or_null()?
+            .map_or_else(|| $default.into(), Box::<str>::from)
     };
     (@get $row:expr, @opt_box_str($idx:expr)) => {
-        $row.get::<_, Option<String>>($idx)?.map(String::into_boxed_str)
+        $row.get_ref($idx)?.as_str_or_null()?.map(Box::<str>::from)
     };
     (@get $row:expr, @bool($idx:expr)) => {
         $row.get::<_, bool>($idx)?
@@ -277,21 +277,25 @@ macro_rules! map_row_fields {
         })
     };
     (@get $row:expr, @json($idx:expr)) => {
-        $row.get::<_, Option<String>>($idx)?
-            .and_then(|s| ::serde_json::from_str(&s).ok())
+        $row.get_ref($idx)?
+            .as_str_or_null()?
+            .and_then(|s| ::serde_json::from_str(s).ok())
     };
     (@get $row:expr, @opt_json($idx:expr, $ty:path)) => {
-        $row.get::<_, Option<String>>($idx)?
-            .and_then(|s| ::serde_json::from_str::<$ty>(&s).ok())
+        $row.get_ref($idx)?
+            .as_str_or_null()?
+            .and_then(|s| ::serde_json::from_str::<$ty>(s).ok())
     };
     (@get $row:expr, @json_or_default($idx:expr, $ty:path)) => {
-        $row.get::<_, Option<String>>($idx)?
-            .and_then(|s| ::serde_json::from_str::<$ty>(&s).ok())
+        $row.get_ref($idx)?
+            .as_str_or_null()?
+            .and_then(|s| ::serde_json::from_str::<$ty>(s).ok())
             .unwrap_or_default()
     };
     (@get $row:expr, @json_or_default($idx:expr)) => {
-        $row.get::<_, Option<String>>($idx)?
-            .and_then(|s| ::serde_json::from_str(&s).ok())
+        $row.get_ref($idx)?
+            .as_str_or_null()?
+            .and_then(|s| ::serde_json::from_str(s).ok())
             .unwrap_or_default()
     };
     (@get $row:expr, @expr($val:expr)) => {

@@ -21,6 +21,7 @@ use openproxy_types::OpenAIMessage;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 type Messages = Vec<OpenAIMessage>;
 
@@ -284,21 +285,29 @@ fn collect_lossy_indices(arr: &[Value]) -> BTreeSet<usize> {
     indices
 }
 
-fn deduplicate_lossy_items(arr: &[Value], indices: &BTreeSet<usize>) -> Box<[Value]> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut kept_items: Vec<Value> = Vec::with_capacity(indices.len().min(LOSSY_MAX_ITEMS));
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn deduplicate_lossy_items(arr: &[Value], indices: &BTreeSet<usize>) -> Vec<String> {
+    let cap = indices.len().min(LOSSY_MAX_ITEMS);
+    let mut seen: HashSet<u64> = HashSet::with_capacity(cap);
+    let mut kept_items: Vec<String> = Vec::with_capacity(cap);
     for &i in indices {
+        if kept_items.len() == LOSSY_MAX_ITEMS {
+            break;
+        }
         if let Some(item) = arr.get(i) {
             let serialized = item.to_string();
-            if seen.insert(serialized) {
-                kept_items.push(item.to_owned());
+            let hash = hash_str(&serialized);
+            if seen.insert(hash) || !kept_items.iter().any(|existing| existing == &serialized) {
+                kept_items.push(serialized);
             }
         }
     }
-    if kept_items.len() > LOSSY_MAX_ITEMS {
-        kept_items.truncate(LOSSY_MAX_ITEMS);
-    }
-    kept_items.into_boxed_slice()
+    kept_items
 }
 
 /// Try the lossy crush path. Returns `None` if nothing would be dropped
@@ -314,9 +323,17 @@ fn try_lossy(arr: &[Value]) -> Option<String> {
         return None;
     }
 
-    let mut out = String::with_capacity(64 + kept * 64);
+    let items_bytes: usize = kept_items.iter().map(String::len).sum();
+    let mut out = String::with_capacity(64 + items_bytes + kept + 2);
     let _ = writeln!(out, "[#crushed: kept {kept} of {n} items]");
-    out.push_str(&Value::Array(kept_items.into_vec()).to_string());
+    out.push('[');
+    for (idx, item_json) in kept_items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(item_json);
+    }
+    out.push(']');
     let _ = write!(out, "\n{{\"_dropped\":{dropped}}}");
     Some(out)
 }

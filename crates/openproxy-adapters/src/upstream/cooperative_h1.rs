@@ -42,6 +42,7 @@ type H1Connection = hyper::client::conn::http1::Connection<
 /// Same limits as the legacy client pool.
 const MAX_IDLE_PER_HOST: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 /// Frames read without a waker when a body is dropped before EOF. Recovers the
 /// connection when the terminator already arrived (`[DONE]` then `0\r\n\r\n`),
 /// and closes it when the upstream is still generating.
@@ -56,9 +57,11 @@ pub(crate) struct CooperativeH1Transport {
 
 impl CooperativeH1Transport {
     pub(crate) fn new() -> Self {
+        let idle = Arc::new(IdlePool::default());
+        idle.spawn_reaper();
         Self {
             connector: PhasedConnector::with_defaults(),
-            idle: Arc::new(IdlePool::default()),
+            idle,
             fallback: ProductionTransport::new(),
         }
     }
@@ -284,27 +287,85 @@ impl Idle {
     }
 }
 
+struct IdlePoolState {
+    hosts: HashMap<(Authority, bool), Vec<Idle>>,
+    last_sweep: Instant,
+}
+
+impl Default for IdlePoolState {
+    fn default() -> Self {
+        Self {
+            hosts: HashMap::new(),
+            last_sweep: Instant::now(),
+        }
+    }
+}
+
+impl IdlePoolState {
+    fn sweep_expired(&mut self) {
+        self.hosts.retain(|_, entries| {
+            entries.retain(|entry| entry.since.elapsed() < IDLE_TIMEOUT);
+            !entries.is_empty()
+        });
+        if self.hosts.is_empty()
+            || (self.hosts.capacity() > self.hosts.len().saturating_mul(4)
+                && self.hosts.capacity() > 16)
+        {
+            self.hosts.shrink_to_fit();
+        }
+        self.last_sweep = Instant::now();
+    }
+}
+
 #[derive(Default)]
-struct IdlePool(Mutex<HashMap<(Authority, bool), Vec<Idle>>>);
+struct IdlePool(Mutex<IdlePoolState>);
 
 impl std::fmt::Debug for IdlePool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let idle = self.0.lock().values().map(Vec::len).sum::<usize>();
+        let idle = self.0.lock().hosts.values().map(Vec::len).sum::<usize>();
         f.debug_struct("IdlePool").field("idle", &idle).finish()
     }
 }
 
 impl IdlePool {
+    /// Evict expired idle HTTP/1 connections and shrink sparse host buckets.
+    fn sweep_expired(&self) {
+        let mut state = self.0.lock();
+        if !state.hosts.is_empty() || state.hosts.capacity() > 16 {
+            state.sweep_expired();
+        }
+    }
+
+    /// Spawn a weak-referenced periodic reaper so expired connections are
+    /// dropped during idle periods without preventing pool teardown.
+    fn spawn_reaper(self: &Arc<Self>) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(IDLE_TIMEOUT);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let Some(pool) = weak.upgrade() else {
+                    break;
+                };
+                pool.sweep_expired();
+            }
+        });
+    }
+
     /// Most recently used first. Validation runs outside the lock.
     fn checkout(&self, authority: &Authority, allow_loopback: bool) -> Option<Idle> {
         let key = (authority.clone(), allow_loopback);
         loop {
             let mut idle = {
-                let mut hosts = self.0.lock();
-                let entries = hosts.get_mut(&key)?;
+                let mut state = self.0.lock();
+                let entries = state.hosts.get_mut(&key)?;
                 let idle = entries.pop();
                 if entries.is_empty() {
-                    hosts.remove(&key);
+                    state.hosts.remove(&key);
                 }
                 idle?
             };
@@ -318,13 +379,12 @@ impl IdlePool {
         if !idle.reusable() {
             return;
         }
-        let mut hosts = self.0.lock();
-        // No reaper task: expired entries are swept on every return.
-        hosts.retain(|_, entries| {
-            entries.retain(|entry| entry.since.elapsed() < IDLE_TIMEOUT);
-            !entries.is_empty()
-        });
-        let entries = hosts.entry((authority, allow_loopback)).or_default();
+        let mut state = self.0.lock();
+        if state.last_sweep.elapsed() >= IDLE_SWEEP_INTERVAL {
+            state.sweep_expired();
+        }
+        let entries = state.hosts.entry((authority, allow_loopback)).or_default();
+        entries.retain(|entry| entry.since.elapsed() < IDLE_TIMEOUT);
         if entries.len() < MAX_IDLE_PER_HOST {
             entries.push(idle);
         }

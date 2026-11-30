@@ -163,7 +163,7 @@ pub enum CoreError {
     #[error("{message}")]
     MaskedUpstream {
         status: u16,
-        message: String,
+        message: std::borrow::Cow<'static, str>,
         /// Upstream retry hint, preserved so the client keeps receiving
         /// `Retry-After` without learning which provider asked for it.
         retry_after_ms: Option<u64>,
@@ -365,7 +365,7 @@ impl CoreError {
         };
         CoreError::MaskedUpstream {
             status,
-            message: message.to_string(),
+            message: std::borrow::Cow::Borrowed(message),
             retry_after_ms,
         }
     }
@@ -458,29 +458,28 @@ impl CoreError {
 
     /// Reconstructs a [`CoreError`] from a canonical error code and message.
     pub fn from_code_and_message(code: &str, message: &str) -> Option<Self> {
-        let msg = message.to_string();
         match code {
             "journal_capacity_exhausted" => Some(CoreError::JournalCapacityExhausted),
-            "auth" => Some(CoreError::Auth(msg)),
-            "validation" => Some(CoreError::Validation(msg)),
-            "provider_not_found" => Some(CoreError::ProviderNotFound(msg)),
+            "auth" => Some(CoreError::Auth(message.to_string())),
+            "validation" => Some(CoreError::Validation(message.to_string())),
+            "provider_not_found" => Some(CoreError::ProviderNotFound(message.to_string())),
             "account_not_found" => message.trim().parse().ok().map(CoreError::AccountNotFound),
             "combo_not_found" => message.trim().parse().ok().map(CoreError::ComboNotFound),
             "model_not_found" => Some(CoreError::ModelNotFound {
                 provider: "<see message>".into(),
-                model: msg,
+                model: message.to_string(),
             }),
             "no_healthy_targets" => message.trim().parse().ok().map(CoreError::NoHealthyTargets),
             "upstream_timeout" => Some(CoreError::UpstreamTimeout {
                 phase: "<unknown>".into(),
                 ms: 0,
             }),
-            "upstream_connection" => Some(CoreError::UpstreamConnection(msg)),
+            "upstream_connection" => Some(CoreError::UpstreamConnection(message.to_string())),
             "upstream_error" => Some(CoreError::upstream_error(
                 0,
                 "<see message>",
                 "<see message>",
-                msg,
+                message.to_string(),
                 false,
             )),
             "rate_limited" => Some(CoreError::RateLimited {
@@ -488,21 +487,21 @@ impl CoreError {
                 retry_after_ms: 0,
                 is_proxy_rotated: false,
             }),
-            "parse_error" => Some(CoreError::Parse(msg)),
+            "parse_error" => Some(CoreError::Parse(message.to_string())),
             "client_disconnected" => Some(CoreError::Cancelled(CancelReason::ClientDisconnected)),
             "watchdog_timeout" => Some(CoreError::Cancelled(CancelReason::WatchdogTimeout)),
             "race_lost" => Some(CoreError::RaceLost),
             "database" => Some(CoreError::Database {
-                message: msg,
+                message: message.to_string(),
                 source: None,
             }),
             "migration" => Some(CoreError::Migration {
                 version: 0,
-                message: msg,
+                message: message.to_string(),
             }),
-            "config" => Some(CoreError::Config(msg)),
-            "internal" => Some(CoreError::Internal(msg)),
-            "service_unavailable" => Some(CoreError::ServiceUnavailable(msg)),
+            "config" => Some(CoreError::Config(message.to_string())),
+            "internal" => Some(CoreError::Internal(message.to_string())),
+            "service_unavailable" => Some(CoreError::ServiceUnavailable(message.to_string())),
             "not_found" => {
                 let (what, id) = message
                     .split_once(" not found: ")

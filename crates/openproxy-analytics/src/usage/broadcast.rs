@@ -5,16 +5,39 @@ static USAGE_SENDER: OnceLock<tokio::sync::broadcast::Sender<openproxy_types::Re
 static STAGE_SENDER: OnceLock<tokio::sync::broadcast::Sender<openproxy_types::usage::StageEvent>> =
     OnceLock::new();
 
+/// Default capacity of the global usage broadcast channel.
+const USAGE_BROADCAST_CAPACITY: usize = 256;
+
 /// Maximum number of concurrent entries allowed in [`INFLIGHT_REGISTRY`]
 /// to prevent unbounded memory growth under non-terminal stage floods.
 pub const MAX_INFLIGHT_ENTRIES: usize = 10_000;
+
+/// Maximum number of active inflight attempts returned in a single snapshot.
+const MAX_INFLIGHT_SNAPSHOT: usize = 512;
 
 /// TTL for inflight entries before sweep (5m, aligned with `MemoryCleanupService`).
 const INFLIGHT_TTL_MS: u64 = 300_000;
 
 pub static INFLIGHT_REGISTRY: LazyLock<
     dashmap::DashMap<String, openproxy_types::usage::InflightAttempt>,
-> = LazyLock::new(dashmap::DashMap::new);
+> = LazyLock::new(|| dashmap::DashMap::with_shard_amount(32));
+
+/// Prune expired entries from [`INFLIGHT_REGISTRY`] and shrink its backing
+/// allocation when occupancy drops below 25% of capacity.
+pub fn prune_and_shrink_inflight() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    INFLIGHT_REGISTRY.retain(|_, v| now_ms.saturating_sub(v.updated_at_ms) < INFLIGHT_TTL_MS);
+
+    let len = INFLIGHT_REGISTRY.len();
+    let cap = INFLIGHT_REGISTRY.capacity();
+    if len.saturating_mul(4) < cap {
+        INFLIGHT_REGISTRY.shrink_to_fit();
+    }
+}
 
 fn insert_inflight_bounded(
     registry: &dashmap::DashMap<String, openproxy_types::usage::InflightAttempt>,
@@ -42,10 +65,14 @@ pub fn get_active_inflight_attempts() -> Vec<openproxy_types::usage::InflightAtt
     // Descarta intentos de más de 5m (300s, alineado con MemoryCleanupService)
     INFLIGHT_REGISTRY.retain(|_, v| now.saturating_sub(v.updated_at_ms) < INFLIGHT_TTL_MS);
 
-    let mut list: Vec<_> = INFLIGHT_REGISTRY
-        .iter()
-        .map(|r| r.value().to_owned())
-        .collect();
+    let cap = INFLIGHT_REGISTRY.len().min(MAX_INFLIGHT_SNAPSHOT);
+    let mut list = Vec::with_capacity(cap);
+    list.extend(
+        INFLIGHT_REGISTRY
+            .iter()
+            .take(MAX_INFLIGHT_SNAPSHOT)
+            .map(|r| r.value().to_owned()),
+    );
     list.sort_by_key(|b| std::cmp::Reverse(b.started_at_ms));
     list
 }
@@ -62,7 +89,7 @@ fn stage_rank(stage: &str) -> u8 {
 }
 
 pub fn init_usage_broadcast() -> tokio::sync::broadcast::Sender<openproxy_types::RecentUsageRow> {
-    let (tx, _rx) = tokio::sync::broadcast::channel(1024);
+    let (tx, _rx) = tokio::sync::broadcast::channel(USAGE_BROADCAST_CAPACITY);
     let _ = USAGE_SENDER.set(tokio::sync::broadcast::Sender::clone(&tx));
     let _ = openproxy_types::usage::USAGE_ROW_PUBLISHER.set(publish_usage_global);
     tx
@@ -101,7 +128,9 @@ fn publish_usage_global(row: openproxy_types::RecentUsageRow) {
         INFLIGHT_REGISTRY.remove(key);
     });
 
-    if let Some(tx) = USAGE_SENDER.get() {
+    if let Some(tx) = USAGE_SENDER.get()
+        && tx.receiver_count() > 0
+    {
         let _ = tx.send(openproxy_types::usage::redact_for_broadcast(row));
     }
 }
@@ -120,7 +149,9 @@ fn update_inflight_attempt(
     rank: u8,
     now_ms: u64,
 ) {
-    item.stage = event.stage.clone();
+    if item.stage != event.stage {
+        item.stage.clone_from(&event.stage);
+    }
     item.stage_rank = rank;
     item.updated_at_ms = now_ms;
     item.elapsed_ms_at_event = event.elapsed_ms;
@@ -134,17 +165,19 @@ fn update_inflight_attempt(
         item.status_code = event.status_code;
     }
     if event.error.is_some() {
-        item.error = event.error.clone();
+        item.error.clone_from(&event.error);
     }
     if let Some(p) = &event.provider_id
         && !p.is_empty()
+        && item.provider_id != *p
     {
-        item.provider_id = p.to_owned();
+        item.provider_id.clone_from(p);
     }
     if let Some(m) = &event.upstream_model_id
         && !m.is_empty()
+        && item.upstream_model_id != *m
     {
-        item.upstream_model_id = m.to_owned();
+        item.upstream_model_id.clone_from(m);
     }
     if event.endpoint_kind.is_some() {
         item.endpoint_kind = event.endpoint_kind;
@@ -230,7 +263,9 @@ fn publish_stage_global(mut event: openproxy_types::usage::StageEvent) {
         }
     }
 
-    if let Some(tx) = STAGE_SENDER.get() {
+    if let Some(tx) = STAGE_SENDER.get()
+        && tx.receiver_count() > 0
+    {
         let _ = tx.send(event);
     }
 }

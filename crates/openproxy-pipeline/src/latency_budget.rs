@@ -191,10 +191,26 @@ impl BudgetKey {
 /// Adaptive TTFT budget predictor, one snapshot per (provider, model_row).
 /// Cheap per request: after the first load the answer is a cache read;
 /// refreshes run in the background from the DB pool (correction 4).
-pub struct LatencyBudget {
+/// Shared in-memory cache for [`LatencyBudget`] with zero strong references
+/// to `DbPool` or `Connection`, safe to hold in process-wide caches without
+/// pinning database lifetimes.
+pub(crate) struct LatencyBudgetCache {
     cache: Mutex<HashMap<BudgetKey, Arc<TargetStats>>>,
     /// Keys with a background refresh in flight (prevents stampedes).
     inflight: Mutex<HashSet<BudgetKey>>,
+}
+
+impl LatencyBudgetCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            cache: Mutex::new(HashMap::new()),
+            inflight: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+pub struct LatencyBudget {
+    shared: Arc<LatencyBudgetCache>,
     /// Present in production: background refreshes use the pool instead of
     /// the shared pipeline connection.
     pool: Option<openproxy_db::DbPool>,
@@ -219,8 +235,7 @@ impl LatencyBudget {
     /// connection the caller provides. Used by tests and bare setups.
     pub fn new() -> Self {
         Self {
-            cache: Mutex::new(HashMap::new()),
-            inflight: Mutex::new(HashSet::new()),
+            shared: Arc::new(LatencyBudgetCache::new()),
             pool: None,
             cache_cap: 10_000,
             cache_evict: 1_000,
@@ -232,8 +247,7 @@ impl LatencyBudget {
     /// Production predictor: background refreshes run against the pool.
     pub fn with_pool(pool: openproxy_db::DbPool) -> Self {
         Self {
-            cache: Mutex::new(HashMap::new()),
-            inflight: Mutex::new(HashSet::new()),
+            shared: Arc::new(LatencyBudgetCache::new()),
             pool: Some(pool),
             cache_cap: 10_000,
             cache_evict: 1_000,
@@ -242,12 +256,19 @@ impl LatencyBudget {
         }
     }
 
-    /// Pool-mode when a pool exists, sync-mode otherwise (tests / bare
-    /// setups). The pool owns the background refresh path (correction 4).
-    pub(crate) fn with_pool_if_present(db_pool: Option<&openproxy_db::DbPool>) -> Arc<Self> {
-        Arc::new(match db_pool {
-            Some(pool) => Self::with_pool(pool.clone()),
-            None => Self::new(),
+    /// Attaches a per-pipeline `DbPool` handle to a shared in-memory cache so
+    /// the cache can live process-wide without holding a strong `DbPool` ref.
+    pub(crate) fn with_shared_cache(
+        shared: Arc<LatencyBudgetCache>,
+        db_pool: Option<&openproxy_db::DbPool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            shared,
+            pool: db_pool.cloned(),
+            cache_cap: 10_000,
+            cache_evict: 1_000,
+            global_ttl: GLOBAL_TTL,
+            session_ttl: SESSION_TTL,
         })
     }
 
@@ -303,7 +324,7 @@ impl LatencyBudget {
         session_hash: Option<u64>,
         waited_ms: u64,
     ) {
-        let cache = self.cache.lock();
+        let cache = self.shared.cache.lock();
         if let Some(hash) = session_hash
             && let Some(stats) = cache.get(&BudgetKey::session(provider, model_row_id.0, hash))
         {
@@ -333,7 +354,7 @@ impl LatencyBudget {
         sync_conn: Option<&parking_lot::Mutex<Connection>>,
     ) -> Option<Arc<TargetStats>> {
         let ttl = self.ttl_for(key);
-        let existing = self.cache.lock().get(key).cloned();
+        let existing = self.shared.cache.lock().get(key).cloned();
         if let Some(stats) = &existing
             && stats.loaded_at.elapsed() < ttl
         {
@@ -356,14 +377,14 @@ impl LatencyBudget {
     fn kick_background_refresh(self: &Arc<Self>, key: BudgetKey) {
         const MAX_INFLIGHT_REFRESHES: usize = 64;
         {
-            let mut inflight = self.inflight.lock();
+            let mut inflight = self.shared.inflight.lock();
             if inflight.len() >= MAX_INFLIGHT_REFRESHES || !inflight.insert(key.clone()) {
                 return;
             }
         }
         // Outside a runtime (rare embeds), degrade to sync on next call.
         if tokio::runtime::Handle::try_current().is_err() {
-            self.inflight.lock().remove(&key);
+            self.shared.inflight.lock().remove(&key);
             return;
         }
         let this = Arc::clone(self);
@@ -378,7 +399,7 @@ impl LatencyBudget {
                 })
                 .await;
             }
-            this.inflight.lock().remove(&key);
+            this.shared.inflight.lock().remove(&key);
         });
     }
 
@@ -429,7 +450,7 @@ impl LatencyBudget {
     }
 
     fn insert_and_purge(&self, key: BudgetKey, stats: Arc<TargetStats>) {
-        let mut cache = self.cache.lock();
+        let mut cache = self.shared.cache.lock();
         // Session snapshots are ephemeral by design: drop the ones past
         // their stale horizon so conversations never accumulate until the
         // LRU cap and evict a live target norm.

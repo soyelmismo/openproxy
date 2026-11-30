@@ -10,7 +10,7 @@ fn responses_output_text_delta_translates_to_chat_delta() {
         .expect("chunk");
 
     assert_eq!(
-        chunk.payload["choices"][0]["delta"]["content"].as_str(),
+        chunk.payload_value()["choices"][0]["delta"]["content"].as_str(),
         Some("pong")
     );
     assert!(chunk.has_content);
@@ -265,7 +265,7 @@ fn responses_reasoning_delta_emits_reasoning_content() {
         .expect("chunk");
 
     assert_eq!(
-        chunk.payload["choices"][0]["delta"]["reasoning_content"].as_str(),
+        chunk.payload_value()["choices"][0]["delta"]["reasoning_content"].as_str(),
         Some("thinking step")
     );
     assert_eq!(chunk.delta_reasoning.as_deref(), Some("thinking step"));

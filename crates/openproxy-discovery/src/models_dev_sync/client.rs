@@ -116,30 +116,30 @@ async fn fetch_models_dev_once(
     Ok(body)
 }
 
-fn process_models_dev_sync_payload(db_pool: &openproxy_db::DbPool, body: &[u8]) -> usize {
+fn process_models_dev_sync_payload(db_pool: &openproxy_db::DbPool, body: bytes::Bytes) -> usize {
     let count = {
         let conn = db_pool.writer();
-        match upsert_models_dev(body, &conn) {
+        match upsert_models_dev(&body, &conn) {
             Ok(n) => {
                 tracing::info!("models.dev sync: {} rows upserted", n);
                 n
             }
             Err(e) => {
                 tracing::warn!(error = %e, "models.dev sync upsert failed");
-                return 0;
+                0
             }
         }
     };
+    drop(body);
 
     if count > 0 {
-        {
-            let conn = db_pool.writer();
-            match enrich_models_from_sync(&conn) {
-                Ok(n) => tracing::info!("models.dev sync: enriched {} model rows", n),
-                Err(e) => tracing::warn!(error = %e, "models.dev sync enrich failed"),
-            }
+        let conn = db_pool.writer();
+        match enrich_models_from_sync(&conn) {
+            Ok(n) => tracing::info!("models.dev sync: enriched {} model rows", n),
+            Err(e) => tracing::warn!(error = %e, "models.dev sync enrich failed"),
         }
     }
+    crate::discovery_scheduler::runner::trim_allocator();
     count
 }
 
@@ -160,7 +160,7 @@ async fn run_single_sync_iteration(
 
     let db_pool_clone = Arc::clone(db_pool);
     let count =
-        tokio::task::spawn_blocking(move || process_models_dev_sync_payload(&db_pool_clone, &body))
+        tokio::task::spawn_blocking(move || process_models_dev_sync_payload(&db_pool_clone, body))
             .await
             .unwrap_or(0);
 
@@ -218,25 +218,30 @@ pub async fn run_one_shot(
     let body = fetch_models_dev(&upstream_client).await?;
 
     let res = tokio::task::spawn_blocking(move || -> Result<(usize, usize, usize, usize)> {
-        let count = {
-            let conn = db_pool.writer();
-            upsert_models_dev(&body, &conn)?
-        };
-        if count == 0 {
-            return Ok((0, 0, 0, 0));
-        }
+        let out = (|| -> Result<(usize, usize, usize, usize)> {
+            let count = {
+                let conn = db_pool.writer();
+                upsert_models_dev(&body, &conn)?
+            };
+            drop(body);
+            if count == 0 {
+                return Ok((0, 0, 0, 0));
+            }
 
-        let enriched = {
-            let conn = db_pool.writer();
-            enrich_models_from_sync(&conn)?
-        };
+            let enriched = {
+                let conn = db_pool.writer();
+                enrich_models_from_sync(&conn)?
+            };
 
-        let repriced = {
-            let conn = db_pool.writer();
-            openproxy_db::cost::backfill_usage_pricing(&conn)?
-        };
+            let repriced = {
+                let conn = db_pool.writer();
+                openproxy_db::cost::backfill_usage_pricing(&conn)?
+            };
 
-        Ok((count, enriched, 0, repriced))
+            Ok((count, enriched, 0, repriced))
+        })();
+        crate::discovery_scheduler::runner::trim_allocator();
+        out
     })
     .await
     .map_err(|e| openproxy_types::error::CoreError::Internal(e.to_string()))??;

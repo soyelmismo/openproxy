@@ -87,14 +87,12 @@ impl ProviderAdapterConfig {
 pub type AdapterAuthType = openproxy_types::AuthType;
 pub type AdapterFormat = openproxy_types::ProviderFormat;
 
-thread_local! {
-    static SERIALIZE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 pub fn inject_model_and_serialize<T: Serialize>(
     req: &T,
     upstream_model: &str,
 ) -> std::result::Result<Bytes, CoreError> {
+    use bytes::BufMut as _;
+
     let mut val = serde_json::to_value(req).map_err(|e| CoreError::Validation(e.to_string()))?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert(
@@ -102,15 +100,9 @@ pub fn inject_model_and_serialize<T: Serialize>(
             serde_json::Value::String(upstream_model.to_string()),
         );
     }
-    SERIALIZE_BUF.with_borrow_mut(|buf| {
-        buf.clear();
-        serde_json::to_writer(&mut *buf, &val).map_err(|e| CoreError::Validation(e.to_string()))?;
-        let bytes = Bytes::copy_from_slice(buf);
-        if buf.capacity() > 64 * 1024 {
-            buf.shrink_to(16 * 1024);
-        }
-        Ok(bytes)
-    })
+    let mut writer = bytes::BytesMut::with_capacity(512).writer();
+    serde_json::to_writer(&mut writer, &val).map_err(|e| CoreError::Validation(e.to_string()))?;
+    Ok(writer.into_inner().freeze())
 }
 
 pub fn patch_json_request_body<F>(

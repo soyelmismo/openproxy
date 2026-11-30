@@ -34,8 +34,21 @@ static int allow_read(int ruleset, const char* path, int directory, int optional
     return rc;
 }
 
+static int allow_parent_dir(int ruleset, const char* file_path, int optional) {
+    char parent[4096];
+    strncpy(parent, file_path, sizeof(parent) - 1);
+    parent[sizeof(parent) - 1] = '\0';
+    char* slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        return allow_read(ruleset, parent, 1, optional);
+    }
+    return allow_read(ruleset, ".", 1, optional);
+}
+
 static int restrict_files_extended(const char* model, const char* tokenizer,
-                                   const char* config, int allow_model_dir) {
+                                   const char* config, int allow_model_dir,
+                                   const char* const* extra_paths, size_t extra_count) {
     /* ABI 3 handles truncate as well as creation/removal/writes. Fail closed on
      * older kernels: a process boundary alone is not a security sandbox. */
     int abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
@@ -55,15 +68,24 @@ static int restrict_files_extended(const char* model, const char* tokenizer,
         allow_read(fd, "/sys/devices/system/cpu", 1, 1) ||
         allow_read(fd, "/proc/cpuinfo", 0, 1) || allow_read(fd, "/proc/meminfo", 0, 1);
     if (!rc && allow_model_dir) {
-        char parent[4096];
-        strncpy(parent, model, sizeof(parent) - 1);
-        parent[sizeof(parent) - 1] = '\0';
-        char* slash = strrchr(parent, '/');
-        if (slash && slash != parent) {
-            *slash = '\0';
-            rc = allow_read(fd, parent, 1, 0);
-        } else {
-            rc = allow_read(fd, ".", 1, 0);
+        rc = allow_parent_dir(fd, model, 0);
+    }
+    for (size_t i = 0; !rc && extra_paths && i < extra_count; ++i) {
+        const char* extra = extra_paths[i];
+        if (!extra || extra[0] == '\0') continue;
+        rc = allow_read(fd, extra, 0, 1);
+        if (!rc && allow_model_dir) {
+            rc = allow_parent_dir(fd, extra, 1);
+        }
+    }
+    if (!rc && allow_model_dir) {
+        const char* env_extras[2] = {
+            getenv("OPENPROXY_EMBED_VISION_MODEL"),
+            getenv("OPENPROXY_EMBED_AUDIO_MODEL"),
+        };
+        for (size_t i = 0; !rc && i < 2; ++i) {
+            if (!env_extras[i] || env_extras[i][0] == '\0') continue;
+            rc = allow_read(fd, env_extras[i], 0, 1) || allow_parent_dir(fd, env_extras[i], 1);
         }
     }
     const char* lib = getenv("OPENPROXY_ONNX_LIB");
@@ -147,8 +169,9 @@ static int restrict_syscalls(void) {
  * engines with external weights (HF `model.onnx` + `model.onnx_data` pairs)
  * can resolve them. Single-file models pass 0.
  */
-int worker_sandbox(const char* model, const char* tokenizer, const char* config,
-                   int allow_model_dir) {
+int worker_sandbox_with_extra(const char* model, const char* tokenizer, const char* config,
+                              int allow_model_dir, const char* const* extra_paths,
+                              size_t extra_count) {
     /* Defense in depth: discard non-CLOEXEC descriptors from any gateway library. */
     if (syscall(SYS_close_range, 3U, UINT_MAX, 0U)) return -9;
     struct rlimit no_core = {0, 0};
@@ -165,12 +188,26 @@ int worker_sandbox(const char* model, const char* tokenizer, const char* config,
     struct __user_cap_header_struct header = { .version = _LINUX_CAPABILITY_VERSION_3, .pid = 0 };
     struct __user_cap_data_struct capabilities[2] = {{0}, {0}};
     if (syscall(SYS_capset, &header, capabilities)) return -8;
-    if (restrict_files_extended(model, tokenizer, config, allow_model_dir)) return -4;
+    if (restrict_files_extended(model, tokenizer, config, allow_model_dir,
+                                extra_paths, extra_count)) return -4;
     if (restrict_syscalls()) return -5;
     return 0;
 }
+
+int worker_sandbox(const char* model, const char* tokenizer, const char* config,
+                   int allow_model_dir) {
+    return worker_sandbox_with_extra(model, tokenizer, config, allow_model_dir, NULL, 0);
+}
 #else
 /* No silent fallback to unconfined native execution on unsupported platforms. */
+int worker_sandbox_with_extra(const char* model, const char* tokenizer, const char* config,
+                              int allow_model_dir, const char* const* extra_paths,
+                              size_t extra_count) {
+    (void)model; (void)tokenizer; (void)config; (void)allow_model_dir;
+    (void)extra_paths; (void)extra_count;
+    return -6;
+}
+
 int worker_sandbox(const char* model, const char* tokenizer, const char* config,
                    int allow_model_dir) {
     (void)model; (void)tokenizer; (void)config; (void)allow_model_dir;

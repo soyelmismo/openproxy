@@ -5,9 +5,9 @@
 //! phases (e.g. the body read). Hand-rolled rather than
 //! `tokio_util::sync::CancellationToken` so this module adds no dependency.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::sync::watch;
+use std::sync::{Arc, Weak};
+use tokio::sync::{oneshot, watch};
 
 /// A cloneable, thread-safe cancel signal.
 ///
@@ -25,6 +25,17 @@ struct Inner {
     observe_count: AtomicUsize,
     // Async notification channel. Value transitions false -> true once.
     cancel_tx: watch::Sender<bool>,
+    // Dropped when the last strong `CancellationToken` clone drops, waking any
+    // watch forwarder task immediately so it never leaks.
+    _forwarder_guard: Option<oneshot::Sender<()>>,
+}
+
+impl Inner {
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.cancel_count.fetch_add(1, Ordering::SeqCst);
+        let _ = self.cancel_tx.send(true);
+    }
 }
 
 impl Default for CancellationToken {
@@ -36,6 +47,10 @@ impl Default for CancellationToken {
 impl CancellationToken {
     /// Create a fresh, un-cancelled token.
     pub fn new() -> Self {
+        Self::new_with_guard(None)
+    }
+
+    fn new_with_guard(forwarder_guard: Option<oneshot::Sender<()>>) -> Self {
         let (cancel_tx, _rx) = watch::channel(false);
         Self {
             inner: Arc::new(Inner {
@@ -43,15 +58,14 @@ impl CancellationToken {
                 cancel_count: AtomicUsize::new(0),
                 observe_count: AtomicUsize::new(0),
                 cancel_tx,
+                _forwarder_guard: forwarder_guard,
             }),
         }
     }
 
     /// Signal cancellation. Idempotent, never blocks.
     pub fn cancel(&self) {
-        self.inner.flag.store(true, Ordering::SeqCst);
-        self.inner.cancel_count.fetch_add(1, Ordering::SeqCst);
-        let _ = self.inner.cancel_tx.send(true);
+        self.inner.cancel();
     }
 
     /// Async wait for cancellation: returns at once if already cancelled,
@@ -115,19 +129,33 @@ impl CancellationToken {
     /// cancelled the first time the watch value becomes `Some`, and stays
     /// cancelled. A background task drives the flip.
     pub fn from_watch(mut rx: watch::Receiver<Option<openproxy_types::CancelReason>>) -> Self {
-        let token = Self::new();
         if rx.borrow_and_update().is_some() {
+            let token = Self::new();
             token.cancel();
             return token;
         }
-        let inner = CancellationToken::clone(&token);
+        let (guard_tx, mut guard_rx) = oneshot::channel();
+        let token = Self::new_with_guard(Some(guard_tx));
+        let weak: Weak<Inner> = Arc::downgrade(&token.inner);
         tokio::spawn(async move {
-            // `changed()` errors once the sender is dropped: treat that as a
-            // no-op, the upstream call finishes or hits its own deadline.
-            while rx.changed().await.is_ok() {
-                if rx.borrow().is_some() {
-                    inner.cancel();
-                    return;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut guard_rx => return,
+                    res = rx.changed() => {
+                        // `changed()` errors once the sender is dropped: treat that as a
+                        // no-op, the upstream call finishes or hits its own deadline.
+                        if res.is_err() {
+                            return;
+                        }
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        if rx.borrow().is_some() {
+                            inner.cancel();
+                            return;
+                        }
+                    }
                 }
             }
         });
@@ -144,20 +172,27 @@ impl CancellationToken {
     fn spawn_cancel_forwarder(
         mut rx: watch::Receiver<Option<openproxy_types::CancelReason>>,
         mut cancel_rx: watch::Receiver<bool>,
-        inner: CancellationToken,
+        weak: Weak<Inner>,
+        mut guard_rx: oneshot::Receiver<()>,
     ) {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
+                    _ = &mut guard_rx => return,
                     res = rx.changed() => {
                         if res.is_err() || rx.borrow().is_some() {
-                            inner.cancel();
+                            if let Some(inner) = weak.upgrade() {
+                                inner.cancel();
+                            }
                             return;
                         }
                     }
                     res = cancel_rx.changed() => {
                         if res.is_err() || *cancel_rx.borrow() {
-                            inner.cancel();
+                            if let Some(inner) = weak.upgrade() {
+                                inner.cancel();
+                            }
                             return;
                         }
                     }
@@ -176,21 +211,24 @@ impl CancellationToken {
         mut rx: watch::Receiver<Option<openproxy_types::CancelReason>>,
         race_token: &CancellationToken,
     ) -> Self {
-        let token = Self::new();
         if Self::is_initially_cancelled(&mut rx, race_token) {
+            let token = Self::new();
             token.cancel();
             return token;
         }
-        let inner = CancellationToken::clone(&token);
         let cancel_rx = race_token.inner.cancel_tx.subscribe();
         // TOCTOU: a cancel landing between `is_initially_cancelled` and
         // `subscribe()` leaves `borrow()` already true, and `changed()` never
         // fires for the current value. Re-check explicitly.
         if *cancel_rx.borrow() {
-            inner.cancel();
+            let token = Self::new();
+            token.cancel();
             return token;
         }
-        Self::spawn_cancel_forwarder(rx, cancel_rx, inner);
+        let (guard_tx, guard_rx) = oneshot::channel();
+        let token = Self::new_with_guard(Some(guard_tx));
+        let weak = Arc::downgrade(&token.inner);
+        Self::spawn_cancel_forwarder(rx, cancel_rx, weak, guard_rx);
         token
     }
 }

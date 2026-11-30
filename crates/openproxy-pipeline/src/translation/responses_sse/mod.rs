@@ -22,10 +22,36 @@ use crate::sse::{MAX_SSE_LINE_BYTES, SseParser, append_sse_event, parse_sse_data
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::Stream;
 use openproxy_types::OpenAIUsage;
+use serde::Serialize;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+
+const MAX_SCRATCH_CAP: usize = 16_384;
+
+#[derive(Serialize)]
+struct ReasoningDeltaEvent<'a> {
+    r#type: &'static str,
+    output_index: usize,
+    delta: &'a str,
+}
+
+#[derive(Serialize)]
+struct TextDeltaEvent<'a> {
+    r#type: &'static str,
+    output_index: usize,
+    content_index: u32,
+    delta: &'a str,
+}
+
+#[derive(Serialize)]
+struct ToolArgsDeltaEvent<'a> {
+    r#type: &'static str,
+    output_index: usize,
+    call_id: &'a str,
+    delta: &'a str,
+}
 
 pub struct OpenAIToResponsesSseStream<S> {
     inner: S,
@@ -45,6 +71,7 @@ pub struct OpenAIToResponsesSseStream<S> {
     next_output_index: usize,
     usage: Option<OpenAIUsage>,
     parser: SseParser,
+    scratch: BytesMut,
     out_queue: VecDeque<Bytes>,
 }
 
@@ -70,7 +97,17 @@ impl<S> OpenAIToResponsesSseStream<S> {
             next_output_index: 0,
             usage: None,
             parser: SseParser::new(MAX_SSE_LINE_BYTES),
+            scratch: BytesMut::new(),
             out_queue: VecDeque::new(),
+        }
+    }
+
+    fn emit_event<T: Serialize + ?Sized>(&mut self, event_name: &str, payload: &T) {
+        self.scratch.clear();
+        append_sse_event(&mut self.scratch, event_name, payload);
+        self.out_queue.push_back(self.scratch.split().freeze());
+        if self.scratch.capacity() > MAX_SCRATCH_CAP {
+            self.scratch = BytesMut::new();
         }
     }
 
@@ -89,9 +126,7 @@ impl<S> OpenAIToResponsesSseStream<S> {
                 "output": []
             }
         });
-        let mut b = BytesMut::with_capacity(256);
-        append_sse_event(&mut b, "response.created", &start_event);
-        self.out_queue.push_back(b.freeze());
+        self.emit_event("response.created", &start_event);
     }
 
     fn close_reasoning(&mut self) {
@@ -111,9 +146,7 @@ impl<S> OpenAIToResponsesSseStream<S> {
                     }]
                 }
             });
-            let mut b = BytesMut::with_capacity(256);
-            append_sse_event(&mut b, "response.output_item.done", &done_event);
-            self.out_queue.push_back(b.freeze());
+            self.emit_event("response.output_item.done", &done_event);
             self.reasoning_done = true;
         }
     }
@@ -136,9 +169,7 @@ impl<S> OpenAIToResponsesSseStream<S> {
                     }]
                 }
             });
-            let mut b = BytesMut::with_capacity(256);
-            append_sse_event(&mut b, "response.output_item.done", &done_event);
-            self.out_queue.push_back(b.freeze());
+            self.emit_event("response.output_item.done", &done_event);
             self.text_done = true;
         }
     }
@@ -223,17 +254,19 @@ impl<S> OpenAIToResponsesSseStream<S> {
 
         let mut output_items = Vec::new();
         if self.reasoning_output_index.is_some() {
+            let reasoning_text = std::mem::take(&mut self.accumulated_reasoning);
             output_items.push(json!({
                 "id": self.reasoning_id,
                 "type": "reasoning",
                 "summary": [],
                 "content": [{
                     "type": "reasoning_text",
-                    "text": self.accumulated_reasoning,
+                    "text": reasoning_text,
                 }]
             }));
         }
         if self.text_output_index.is_some() {
+            let final_text = std::mem::take(&mut self.accumulated_text);
             output_items.push(json!({
                 "id": self.message_id,
                 "type": "message",
@@ -241,11 +274,11 @@ impl<S> OpenAIToResponsesSseStream<S> {
                 "role": "assistant",
                 "content": [{
                     "type": "output_text",
-                    "text": self.accumulated_text,
+                    "text": final_text,
                 }]
             }));
         }
-        for tc in &self.tool_calls {
+        for tc in std::mem::take(&mut self.tool_calls) {
             output_items.push(json!({
                 "id": tc.call_id,
                 "type": "function_call",
@@ -301,8 +334,8 @@ impl<S> OpenAIToResponsesSseStream<S> {
         self.has_completed = true;
     }
 
-    fn process_incoming_chunk(&mut self, chunk: &[u8]) {
-        if self.parser.push(chunk).is_err() {
+    fn process_incoming_chunk(&mut self, chunk: Bytes) {
+        if self.parser.push_bytes(chunk).is_err() {
             return;
         }
 
@@ -341,72 +374,75 @@ impl<S> OpenAIToResponsesSseStream<S> {
         }
     }
 
-    fn process_payload(&mut self, payload: &str) {
-        if let Ok(err_probe) = serde_json::from_str::<ErrorProbe<'_>>(payload)
-            && (err_probe.error.is_some()
-                || err_probe.r#type.as_deref() == Some("error")
-                || err_probe.r#type.as_deref() == Some("response.failed"))
-        {
-            if err_probe.r#type.as_deref() == Some("response.failed") {
-                let mut b = BytesMut::with_capacity(payload.len() + 32);
-                b.extend_from_slice(b"event: response.failed\ndata: ");
-                b.extend_from_slice(payload.as_bytes());
-                b.extend_from_slice(b"\n\n");
-                self.out_queue.push_back(b.freeze());
-                self.has_completed = true;
-                return;
-            }
-            let (code, msg) = match err_probe.error {
-                Some(serde_json::Value::Object(map)) => {
-                    let c = map
-                        .get("code")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("internal_error")
-                        .to_string();
-                    let m = map
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("upstream error")
-                        .to_string();
-                    (c, m)
-                }
-                Some(serde_json::Value::String(s)) => ("internal_error".to_string(), s),
-                _ => {
-                    let c = err_probe
-                        .code
-                        .as_ref()
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("internal_error")
-                        .to_string();
-                    let m = err_probe
-                        .message
-                        .as_deref()
-                        .unwrap_or("upstream error")
-                        .to_string();
-                    (c, m)
-                }
-            };
-            let fail_event = json!({
-                "type": "response.failed",
-                "response": {
-                    "id": self.response_id,
-                    "status": "failed",
-                    "error": {
-                        "code": code,
-                        "message": msg,
-                    }
-                }
-            });
-            let mut b = BytesMut::with_capacity(256);
-            append_sse_event(&mut b, "response.failed", &fail_event);
+    fn handle_error_probe(&mut self, payload: &str, probe: ResponsesSseProbe<'_>) {
+        if probe.r#type.as_deref() == Some("response.failed") {
+            let mut b = BytesMut::with_capacity(payload.len() + 32);
+            b.extend_from_slice(b"event: response.failed\ndata: ");
+            b.extend_from_slice(payload.as_bytes());
+            b.extend_from_slice(b"\n\n");
             self.out_queue.push_back(b.freeze());
             self.has_completed = true;
             return;
         }
+        let (code, msg) = match probe.error {
+            Some(serde_json::Value::Object(map)) => {
+                let c = map
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("internal_error")
+                    .to_string();
+                let m = map
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("upstream error")
+                    .to_string();
+                (c, m)
+            }
+            Some(serde_json::Value::String(s)) => ("internal_error".to_string(), s),
+            _ => {
+                let c = probe
+                    .code
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("internal_error")
+                    .to_string();
+                let m = probe
+                    .message
+                    .as_deref()
+                    .unwrap_or("upstream error")
+                    .to_string();
+                (c, m)
+            }
+        };
+        let fail_event = json!({
+            "type": "response.failed",
+            "response": {
+                "id": self.response_id,
+                "status": "failed",
+                "error": {
+                    "code": code,
+                    "message": msg,
+                }
+            }
+        });
+        self.emit_event("response.failed", &fail_event);
+        self.has_completed = true;
+    }
 
+    fn process_payload(&mut self, payload: &str) {
         let Ok(probe) = serde_json::from_str::<ResponsesSseProbe<'_>>(payload) else {
             return;
         };
+
+        let may_be_error = payload.contains("\"error\"") || payload.contains("\"response.failed\"");
+        if may_be_error
+            && (probe.error.is_some()
+                || probe.r#type.as_deref() == Some("error")
+                || probe.r#type.as_deref() == Some("response.failed"))
+        {
+            self.handle_error_probe(payload, probe);
+            return;
+        }
 
         if let Some(id) = probe.id
             && self.response_id.starts_with("resp_req_")
@@ -447,20 +483,18 @@ impl<S> OpenAIToResponsesSseStream<S> {
                                     "type": "reasoning",
                                 }
                             });
-                            let mut b = BytesMut::with_capacity(256);
-                            append_sse_event(&mut b, "response.output_item.added", &add_event);
-                            self.out_queue.push_back(b.freeze());
+                            self.emit_event("response.output_item.added", &add_event);
                             idx
                         }
                     };
-                    let delta_event = json!({
-                        "type": "response.reasoning_text.delta",
-                        "output_index": r_idx,
-                        "delta": reasoning,
-                    });
-                    let mut b = BytesMut::with_capacity(256);
-                    append_sse_event(&mut b, "response.reasoning_text.delta", &delta_event);
-                    self.out_queue.push_back(b.freeze());
+                    self.emit_event(
+                        "response.reasoning_text.delta",
+                        &ReasoningDeltaEvent {
+                            r#type: "response.reasoning_text.delta",
+                            output_index: r_idx,
+                            delta: reasoning,
+                        },
+                    );
                     if self
                         .accumulated_reasoning
                         .len()
@@ -490,21 +524,19 @@ impl<S> OpenAIToResponsesSseStream<S> {
                                     "content": []
                                 }
                             });
-                            let mut b = BytesMut::with_capacity(256);
-                            append_sse_event(&mut b, "response.output_item.added", &add_event);
-                            self.out_queue.push_back(b.freeze());
+                            self.emit_event("response.output_item.added", &add_event);
                             idx
                         }
                     };
-                    let delta_event = json!({
-                        "type": "response.output_text.delta",
-                        "output_index": t_idx,
-                        "content_index": 0,
-                        "delta": text,
-                    });
-                    let mut b = BytesMut::with_capacity(256);
-                    append_sse_event(&mut b, "response.output_text.delta", &delta_event);
-                    self.out_queue.push_back(b.freeze());
+                    self.emit_event(
+                        "response.output_text.delta",
+                        &TextDeltaEvent {
+                            r#type: "response.output_text.delta",
+                            output_index: t_idx,
+                            content_index: 0,
+                            delta: text,
+                        },
+                    );
                     if self.accumulated_text.len().saturating_add(text.len()) <= 4 * 1024 * 1024 {
                         self.accumulated_text.push_str(text);
                     }
@@ -550,9 +582,7 @@ impl<S> OpenAIToResponsesSseStream<S> {
                                         "arguments": ""
                                     }
                                 });
-                                let mut b = BytesMut::with_capacity(256);
-                                append_sse_event(&mut b, "response.output_item.added", &add_event);
-                                self.out_queue.push_back(b.freeze());
+                                self.emit_event("response.output_item.added", &add_event);
 
                                 if self.tool_calls.len() < 128 {
                                     self.tool_calls.push(StreamToolCall {
@@ -577,19 +607,15 @@ impl<S> OpenAIToResponsesSseStream<S> {
                             {
                                 t.arguments.push_str(args);
                             }
-                            let delta_event = json!({
-                                "type": "response.function_call_arguments.delta",
-                                "output_index": out_idx,
-                                "call_id": call_id,
-                                "delta": args,
-                            });
-                            let mut b = BytesMut::with_capacity(256);
-                            append_sse_event(
-                                &mut b,
+                            self.emit_event(
                                 "response.function_call_arguments.delta",
-                                &delta_event,
+                                &ToolArgsDeltaEvent {
+                                    r#type: "response.function_call_arguments.delta",
+                                    output_index: out_idx,
+                                    call_id: &call_id,
+                                    delta: args,
+                                },
                             );
-                            self.out_queue.push_back(b.freeze());
                         }
                     }
                 }
@@ -617,12 +643,12 @@ impl<S: Stream<Item = Bytes> + Unpin> Stream for OpenAIToResponsesSseStream<S> {
 
             match Pin::new(&mut this.inner).poll_next(cx) {
                 Poll::Ready(Some(chunk)) => {
-                    this.process_incoming_chunk(&chunk);
+                    this.process_incoming_chunk(chunk);
                 }
                 Poll::Ready(None) => {
                     if !this.has_completed {
                         if !this.parser.remaining_bytes().is_empty() {
-                            this.process_incoming_chunk(b"\n");
+                            this.process_incoming_chunk(Bytes::from_static(b"\n"));
                         }
                         if !this.has_completed {
                             this.finish();

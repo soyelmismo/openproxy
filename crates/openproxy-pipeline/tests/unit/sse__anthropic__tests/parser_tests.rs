@@ -78,7 +78,7 @@ fn anthropic_translate_content_block_delta() {
         .unwrap();
     assert!(!chunk.done);
     assert_eq!(
-        chunk.payload["choices"][0]["delta"]["content"]
+        chunk.payload_value()["choices"][0]["delta"]["content"]
             .as_str()
             .unwrap(),
         "Hello"

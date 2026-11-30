@@ -16,7 +16,7 @@ use tokio::sync::OnceCell;
 
 type Cell = OnceCell<Result<Bytes, CoreError>>;
 #[derive(Default)]
-pub(crate) struct ReadFlights {
+pub struct ReadFlights {
     entries: parking_lot::Mutex<HashMap<String, Weak<Cell>>>,
 }
 impl ReadFlights {
@@ -55,6 +55,15 @@ impl ReadFlights {
             .map_err(|e| ApiError(e.clone()))?
             .clone();
         Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+    }
+
+    /// Prune completed weak entries and shrink the map when occupancy drops below 25%.
+    pub fn prune_and_shrink(&self) {
+        let mut entries = self.entries.lock();
+        entries.retain(|_, value| value.strong_count() > 0);
+        if entries.len().saturating_mul(4) < entries.capacity() {
+            entries.shrink_to_fit();
+        }
     }
 }
 

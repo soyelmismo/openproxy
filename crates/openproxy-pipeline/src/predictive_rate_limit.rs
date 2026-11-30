@@ -612,6 +612,9 @@ impl PredictiveRateLimiter {
                     true
                 }
             });
+            if map.capacity() > map.len().saturating_mul(4) {
+                map.shrink_to_fit();
+            }
         }
         pruned
     }

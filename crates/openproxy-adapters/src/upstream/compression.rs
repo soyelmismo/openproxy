@@ -98,8 +98,13 @@ const MAX_DECODED_BODY_BYTES: u64 = 32 * 1024 * 1024;
 /// unaffected.
 const MAX_COMPRESSED_BUFFER_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Per-call inflate output buffer.
-const INFLATE_CHUNK_BYTES: usize = 64 * 1024;
+/// Per-call inflate scratch buffer size (reused via `thread_local!`).
+const INFLATE_CHUNK_BYTES: usize = 16 * 1024;
+
+thread_local! {
+    static INFLATE_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// `Read::take` limit for one-shot decompression: the decoded cap plus one
 /// byte, so a body expanding past the cap is detected without ever
@@ -241,7 +246,6 @@ pub(crate) struct BodyDecoding {
     pending: Vec<u8>,
     /// Cursor into `pending`: bytes before it have been consumed.
     pos: usize,
-    scratch: Vec<u8>,
     compressed_in: u64,
     decoded_out: u64,
     /// `true` once [`finish`](Self::finish) ran: only then is an empty buffer
@@ -283,7 +287,6 @@ impl BodyDecoding {
                 }
                 Ok(Self {
                     stage: Some(Stage::new(codec)),
-                    scratch: vec![0u8; INFLATE_CHUNK_BYTES],
                     ..Self::default()
                 })
             }
@@ -353,7 +356,6 @@ impl BodyDecoding {
             out,
             pending,
             pos,
-            scratch,
             decoded_out,
             ..
         } = self;
@@ -375,12 +377,17 @@ impl BodyDecoding {
                     if out.len() >= MAX_DECODED_FRAME_BYTES {
                         return Ok(());
                     }
-                    let used = stage.inflate(
-                        pending.get(*pos..).unwrap_or_default(),
-                        out,
-                        scratch,
-                        decoded_out,
-                    )?;
+                    let used = INFLATE_SCRATCH.with_borrow_mut(|scratch| {
+                        if scratch.len() < INFLATE_CHUNK_BYTES {
+                            scratch.resize(INFLATE_CHUNK_BYTES, 0);
+                        }
+                        stage.inflate(
+                            pending.get(*pos..).unwrap_or_default(),
+                            out,
+                            scratch,
+                            decoded_out,
+                        )
+                    })?;
                     *pos += used;
                     if stage.done {
                         stage.phase = stage.phase_after_body();
@@ -443,6 +450,9 @@ impl BodyDecoding {
         } else if self.pos >= 4096 || self.pos.saturating_mul(2) >= self.pending.len() {
             self.pending.drain(..self.pos);
             self.pos = 0;
+        }
+        if self.pending.capacity() > 32 * 1024 {
+            self.pending.shrink_to(16 * 1024);
         }
     }
 

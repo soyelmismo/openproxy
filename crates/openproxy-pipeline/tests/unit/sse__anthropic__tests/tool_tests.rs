@@ -176,7 +176,7 @@ fn anthropic_text_block_passthrough_does_not_open_accumulator() {
             .unwrap()
             .unwrap();
     assert_eq!(
-        delta_chunk.payload["choices"][0]["delta"]["content"]
+        delta_chunk.payload_value()["choices"][0]["delta"]["content"]
             .as_str()
             .unwrap(),
         "hello"

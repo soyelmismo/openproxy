@@ -6,8 +6,8 @@ use rusqlite::{Connection, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use super::filter::{
-    BuiltWhere, UsageFilter, as_u64, get_status_code_u16, get_u64_col, query_filtered_rows,
-    to_params,
+    BuiltWhere, SqlParam, UsageFilter, as_u64, get_status_code_u16, get_u64_col,
+    query_filtered_rows,
 };
 
 /// Aggregate roll-up of a filtered set of usage rows.
@@ -177,12 +177,8 @@ pub fn summary(conn: &Connection, f: &UsageFilter) -> Result<UsageSummary> {
         .prepare(&sql)
         .map_err(openproxy_db::error::map_db_error)?;
 
-    let params_slice = to_params(&w.params);
     let mut summary = stmt
-        .query_row(
-            params_from_iter(params_slice.iter().copied()),
-            row_to_usage_summary,
-        )
+        .query_row(params_from_iter(&w.params), row_to_usage_summary)
         .map_err(openproxy_db::error::map_db_error)?;
 
     // A reference is supplemental information, even for a zero estimate. Do
@@ -220,7 +216,7 @@ pub fn summary(conn: &Connection, f: &UsageFilter) -> Result<UsageSummary> {
         (summary.reference_cost_rows, summary.reference_cost_usd) = conn
             .prepare_cached(&sql)
             .and_then(|mut stmt| {
-                stmt.query_row(params_from_iter(params_slice.iter().copied()), |row| {
+                stmt.query_row(params_from_iter(&w.params), |row| {
                     Ok((as_u64(row.get(0)?, "reference_cost_rows")?, row.get(1)?))
                 })
             })
@@ -573,7 +569,7 @@ pub fn errors(conn: &Connection, f: &UsageFilter, limit: u32) -> Result<Vec<Erro
         )
     };
 
-    w.params.push(Box::new(limit_param));
+    w.params.push(SqlParam::I64(limit_param));
     query_filtered_rows(conn, &sql, &w.params, "errors", |row| {
         let pid: String = row.get(2)?;
         Ok(ErrorRow {

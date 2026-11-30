@@ -93,7 +93,9 @@ async fn fetch_bounded_bytes_enforces_exact_boundary_headers_and_status() {
     ];
 
     // Exact boundary (MAX_FEED_BYTES) succeeds and forwards extra_headers.
+    let client = openproxy_adapters::upstream::UpstreamClient::new();
     let bytes = crate::free_proxies::scrapers::fetch_bounded_bytes(
+        &client,
         &format!("{}/exact", server.base_url()),
         "BoundaryTest",
         &headers,
@@ -105,6 +107,7 @@ async fn fetch_bounded_bytes_enforces_exact_boundary_headers_and_status() {
 
     // MAX_FEED_BYTES + 1 is rejected with "feed exceeds".
     let err_over = crate::free_proxies::scrapers::fetch_bounded_bytes(
+        &client,
         &format!("{}/overflow", server.base_url()),
         "BoundaryTest",
         &[],
@@ -118,6 +121,7 @@ async fn fetch_bounded_bytes_enforces_exact_boundary_headers_and_status() {
 
     // Non-200 status is rejected with "{label} HTTP status: 502 ...".
     let err_status = crate::free_proxies::scrapers::fetch_bounded_bytes(
+        &client,
         &format!("{}/err502", server.base_url()),
         "BoundaryTest",
         &[],

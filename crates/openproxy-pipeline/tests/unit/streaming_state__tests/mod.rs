@@ -155,13 +155,13 @@ fn test_anthropic_multi_event_stream_with_comments_and_empty_lines() {
         "assistant"
     );
     assert_eq!(
-        collected_chunks[1].payload["choices"][0]["delta"]["content"]
+        collected_chunks[1].payload_value()["choices"][0]["delta"]["content"]
             .as_str()
             .unwrap(),
         "Hello"
     );
     assert_eq!(
-        collected_chunks[2].payload["choices"][0]["delta"]["content"]
+        collected_chunks[2].payload_value()["choices"][0]["delta"]["content"]
             .as_str()
             .unwrap(),
         " world"
@@ -301,8 +301,8 @@ async fn test_finish_chat_stream_terminal_done_received() {
     let harness = TestStreamHarness::new(&sink);
     let ctx = harness.context(&sink);
     let mut state = super::StreamingState::new(false);
-    state.meaningful_token_sent = true;
-    assert!(!state.done_sent);
+    state.set_meaningful_token_sent();
+    assert!(!state.done_sent());
 
     let mut processor = super::processor::ChunkProcessor {
         state: &mut state,
@@ -311,7 +311,7 @@ async fn test_finish_chat_stream_terminal_done_received() {
 
     let res = processor.finish_chat_stream(&ctx).await;
     assert!(matches!(res, Ok(crate::streaming::ChunkEvent::Done)));
-    assert!(processor.state.done_sent);
+    assert!(processor.state.done_sent());
 
     let frame = rx.recv().await.expect("must receive terminal frame");
     assert_eq!(frame, crate::SSE_DONE_BYTES);
@@ -343,7 +343,7 @@ async fn test_finish_chat_stream_flushes_pii_prior_to_terminal_done() {
 
     let res = processor.finish_chat_stream(&ctx).await;
     assert!(matches!(res, Ok(crate::streaming::ChunkEvent::Done)));
-    assert!(processor.state.done_sent);
+    assert!(processor.state.done_sent());
 
     let frame1 = rx.recv().await.expect("must receive flushed PII frame");
     let frame1_str = std::str::from_utf8(&frame1).expect("valid utf8");
@@ -372,8 +372,8 @@ async fn test_finish_chat_stream_sink_lost_preserves_done_sent_false() {
     let harness = TestStreamHarness::new(&sink);
     let ctx = harness.context(&sink);
     let mut state = super::StreamingState::new(false);
-    state.meaningful_token_sent = true;
-    assert!(!state.done_sent);
+    state.set_meaningful_token_sent();
+    assert!(!state.done_sent());
 
     let mut processor = super::processor::ChunkProcessor {
         state: &mut state,
@@ -389,7 +389,7 @@ async fn test_finish_chat_stream_sink_lost_preserves_done_sent_false() {
         Some(openproxy_types::error::CoreError::RaceLost)
     ));
     assert!(
-        !processor.state.done_sent,
+        !processor.state.done_sent(),
         "done_sent must remain false when sink returned Lost"
     );
 }

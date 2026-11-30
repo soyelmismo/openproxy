@@ -148,7 +148,7 @@ pub struct UpstreamBodyStream {
     /// Inverts `content-encoding` before the caller sees any bytes. The
     /// default is a passthrough, so an uncompressed response behaves exactly
     /// as it did before this field existed.
-    decoding: BodyDecoding,
+    decoding: Option<Box<BodyDecoding>>,
     last_chunk_at: Option<Instant>,
     body_chunk_ms: u64,
     ttft_deadline: Instant,
@@ -191,6 +191,7 @@ impl UpstreamBodyStream {
         } else {
             total_deadline
         };
+        let decoding = decoding.is_decoding().then(|| Box::new(decoding));
         Self {
             inner: Some(http_body_util::BodyStream::new(limited)),
             cancel_rx,
@@ -349,15 +350,20 @@ impl UpstreamBodyStream {
                 }
                 // Drain bounded decoder output before waiting for another wire
                 // frame. A live SSE connection may not send more input yet.
-                if let Some(decoded) = self.decoding.take_frame() {
-                    return Ok(Some(decoded));
-                }
-                if self.decoding.can_drain_without_input() {
-                    self.decoding.push(&[])?;
-                    continue;
+                if let Some(decoding) = self.decoding.as_mut() {
+                    if let Some(decoded) = decoding.take_frame() {
+                        return Ok(Some(decoded));
+                    }
+                    if decoding.can_drain_without_input() {
+                        decoding.push(&[])?;
+                        continue;
+                    }
                 }
                 let Some(stream) = self.inner.as_mut() else {
-                    return self.decoding.finish();
+                    return match self.decoding.as_mut() {
+                        Some(decoding) => decoding.finish(),
+                        None => Ok(None),
+                    };
                 };
 
                 // Reset the reusable Sleep in place instead of building a fresh
@@ -379,21 +385,24 @@ impl UpstreamBodyStream {
                 // declaring the stream over, and surface that plaintext.
                 let Some(raw) = frame? else {
                     self.inner = None;
-                    return self.decoding.finish();
+                    return match self.decoding.as_mut() {
+                        Some(decoding) => decoding.finish(),
+                        None => Ok(None),
+                    };
                 };
 
                 // Identity responses already own the transport buffer. Do not
                 // copy it into the decoder only to split it straight back out.
                 // Compressed bodies still go through every validation below.
-                if !self.decoding.is_decoding() {
+                let Some(decoding) = self.decoding.as_mut() else {
                     return Ok(Some(raw));
-                }
+                };
 
                 // A frame that carried no input cannot produce plaintext
                 // either (trailers-only frames); hand it back untouched.
                 let carried_input = !raw.is_empty();
-                self.decoding.push(&raw)?;
-                if let Some(decoded) = self.decoding.take_frame() {
+                decoding.push(&raw)?;
+                if let Some(decoded) = decoding.take_frame() {
                     return Ok(Some(decoded));
                 }
                 if !carried_input {

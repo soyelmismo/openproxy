@@ -29,7 +29,7 @@ pub(crate) const ANTIGRAVITY_BACKOFF_MS: [u64; 3] = [500, 1_000, 2_000];
 /// Keyed by `account_id.0` so the hot path never builds a transient `String`,
 /// and valued `AtomicU32` so concurrent refreshes of one account do not race.
 pub(crate) static INVALID_GRANT_COUNTERS: LazyLock<DashMap<i64, AtomicU32>> =
-    LazyLock::new(DashMap::new);
+    LazyLock::new(|| DashMap::with_shard_amount(4));
 
 /// Maximum number of in-memory account failure counters permitted.
 pub(crate) const MAX_INVALID_GRANT_ENTRIES: usize = 500;
@@ -54,6 +54,9 @@ pub(crate) fn prune_invalid_grant_counters(map: &DashMap<i64, AtomicU32>) -> usi
         } else {
             break;
         }
+    }
+    if pruned > 0 {
+        map.shrink_to_fit();
     }
     pruned
 }

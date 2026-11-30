@@ -20,7 +20,7 @@ fn test_parse_commandcode_text_delta() {
         .unwrap();
 
     assert_eq!(
-        chunk.payload["choices"][0]["delta"]["content"].as_str(),
+        chunk.payload_value()["choices"][0]["delta"]["content"].as_str(),
         Some("Hello world")
     );
     assert!(chunk.has_content);
@@ -35,7 +35,7 @@ fn test_parse_commandcode_reasoning_delta() {
         .unwrap();
 
     assert_eq!(
-        chunk.payload["choices"][0]["delta"]["reasoning_content"].as_str(),
+        chunk.payload_value()["choices"][0]["delta"]["reasoning_content"].as_str(),
         Some("Thinking...")
     );
     assert_eq!(chunk.delta_reasoning.as_deref(), Some("Thinking..."));

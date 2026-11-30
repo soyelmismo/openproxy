@@ -12,11 +12,13 @@
 //! back to the clearly-estimated per-message heuristic. Base64/media payloads
 //! are never converted to text.
 
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::sync::{LazyLock, OnceLock};
 
 use minijinja::{Environment, Value as JinjaValue};
 use openproxy_types::message::OpenAIMessage;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 /// Pinned official Qwen3-Coder-Next chat template (HF revision a7fbcb5c).
 pub(crate) const QWEN3_CODER_NEXT_TEMPLATE: &str =
@@ -42,6 +44,40 @@ const MAX_RENDER_JSON_NODES: usize = 32_768;
 const MAX_TEMPLATE_FUEL: u64 = 500_000;
 /// Conservative per-message / per-tool-call / per-tool framing overhead in bytes.
 const MESSAGE_FRAMING_OVERHEAD_BYTES: usize = 32;
+
+static EMPTY_ARGS_OBJ: LazyLock<Value> = LazyLock::new(|| Value::Object(serde_json::Map::new()));
+
+#[derive(Serialize)]
+struct TemplateFunction<'a> {
+    name: &'a str,
+    arguments: Cow<'a, Value>,
+}
+
+#[derive(Serialize)]
+struct TemplateToolCall<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a Value>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: TemplateFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct TemplateMessage<'a> {
+    role: &'a str,
+    content: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<TemplateToolCall<'a>>>,
+}
+
+#[derive(Serialize)]
+struct TemplateContext<'a> {
+    messages: Vec<TemplateMessage<'a>>,
+    tools: &'a [Value],
+    add_generation_prompt: bool,
+}
 
 fn add_input_bytes(input_bytes: &mut usize, delta: usize) -> Result<(), PromptRenderError> {
     *input_bytes = input_bytes.saturating_add(delta);
@@ -102,8 +138,7 @@ pub(crate) enum PromptRenderError {
 /// A provider prefix is ignored (`kiro/qwen3-coder-next`), but the id must be
 /// the canonical one: `not-qwen3-coder-next-unknown` must not match.
 pub(crate) fn is_qwen3_coder_next(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    let path_segment = lower.rsplit('/').next().unwrap_or(&lower);
+    let path_segment = model.rsplit('/').next().unwrap_or(model);
     let last = crate::token_estimate::model_segment(path_segment);
     crate::token_estimate::starts_with_canonical(last, &["qwen3-coder-next", "qwen3-coder_next"])
 }
@@ -124,15 +159,15 @@ fn template_environment() -> Result<&'static Environment<'static>, PromptRenderE
 
 /// Text-only content for the template. Arrays are joined with `\n`; media
 /// parts make the render fail so the caller keeps the estimated fallback.
-fn content_for_template(
-    msg: &OpenAIMessage,
+fn content_for_template<'a>(
+    msg: &'a OpenAIMessage,
     input_bytes: &mut usize,
-) -> Result<Value, PromptRenderError> {
-    let text = match &msg.content {
-        None | Some(Value::Null) => String::new(),
+) -> Result<Cow<'a, str>, PromptRenderError> {
+    match &msg.content {
+        None | Some(Value::Null) => Ok(Cow::Borrowed("")),
         Some(Value::String(s)) => {
             add_input_bytes(input_bytes, s.len())?;
-            s.clone()
+            Ok(Cow::Borrowed(s.as_str()))
         }
         Some(Value::Array(parts)) => {
             let mut texts = Vec::with_capacity(parts.len());
@@ -150,32 +185,31 @@ fn content_for_template(
                     return Err(PromptRenderError::UnsupportedContent);
                 }
             }
-            texts.join("\n")
+            Ok(Cow::Owned(texts.join("\n")))
         }
-        Some(_) => return Err(PromptRenderError::UnsupportedContent),
-    };
-    Ok(Value::String(text))
+        Some(_) => Err(PromptRenderError::UnsupportedContent),
+    }
 }
 
 /// The Qwen template iterates `tool_call.arguments|items`, i.e. it expects a
 /// mapping. OpenAI clients send a JSON *string*; parse it once here. Anything
 /// that is not a JSON object is rejected instead of being guessed.
-fn arguments_for_template(
-    args: Option<&Value>,
+fn arguments_for_template<'a>(
+    args: Option<&'a Value>,
     input_bytes: &mut usize,
-) -> Result<Value, PromptRenderError> {
+) -> Result<Cow<'a, Value>, PromptRenderError> {
     match args {
-        None | Some(Value::Null) => Ok(json!({})),
+        None | Some(Value::Null) => Ok(Cow::Borrowed(&EMPTY_ARGS_OBJ)),
         Some(val @ Value::Object(_)) => {
             account_json_bytes(val, input_bytes)?;
-            Ok(val.clone())
+            Ok(Cow::Borrowed(val))
         }
         Some(Value::String(raw)) => {
             add_input_bytes(input_bytes, raw.len())?;
             let parsed: Value =
                 serde_json::from_str(raw).map_err(|_| PromptRenderError::MalformedToolCall)?;
             if parsed.is_object() {
-                Ok(parsed)
+                Ok(Cow::Owned(parsed))
             } else {
                 Err(PromptRenderError::MalformedToolCall)
             }
@@ -184,28 +218,22 @@ fn arguments_for_template(
     }
 }
 
-fn message_for_template(
-    msg: &OpenAIMessage,
+fn message_for_template<'a>(
+    msg: &'a OpenAIMessage,
     input_bytes: &mut usize,
     total_tool_calls: &mut usize,
-) -> Result<Value, PromptRenderError> {
+) -> Result<TemplateMessage<'a>, PromptRenderError> {
     add_input_bytes(
         input_bytes,
         msg.role
             .len()
             .saturating_add(MESSAGE_FRAMING_OVERHEAD_BYTES),
     )?;
-    let mut object = serde_json::Map::with_capacity(4);
-    object.insert("role".to_string(), Value::String(msg.role.clone()));
-    object.insert(
-        "content".to_string(),
-        content_for_template(msg, input_bytes)?,
-    );
+    let content = content_for_template(msg, input_bytes)?;
     if let Some(name) = &msg.name {
         add_input_bytes(input_bytes, name.len())?;
-        object.insert("name".to_string(), Value::String(name.clone()));
     }
-    if let Some(calls) = &msg.tool_calls {
+    let tool_calls = if let Some(calls) = &msg.tool_calls {
         *total_tool_calls = total_tool_calls.saturating_add(calls.len());
         if *total_tool_calls > MAX_RENDER_TOOL_CALLS {
             return Err(PromptRenderError::Oversized);
@@ -223,24 +251,28 @@ fn message_for_template(
                 input_bytes,
                 name.len().saturating_add(MESSAGE_FRAMING_OVERHEAD_BYTES),
             )?;
-            if let Some(id) = call.get("id") {
-                account_json_bytes(id, input_bytes)?;
+            let id = call.get("id");
+            if let Some(id_val) = id {
+                account_json_bytes(id_val, input_bytes)?;
             }
             let arguments = arguments_for_template(function.get("arguments"), input_bytes)?;
-            let mut function_obj = serde_json::Map::with_capacity(2);
-            function_obj.insert("name".to_string(), Value::String(name.to_string()));
-            function_obj.insert("arguments".to_string(), arguments);
-            let mut call_obj = serde_json::Map::with_capacity(3);
-            if let Some(id) = call.get("id") {
-                call_obj.insert("id".to_string(), id.clone());
-            }
-            call_obj.insert("type".to_string(), Value::String("function".to_string()));
-            call_obj.insert("function".to_string(), Value::Object(function_obj));
-            rendered_calls.push(Value::Object(call_obj));
+            rendered_calls.push(TemplateToolCall {
+                id,
+                kind: "function",
+                function: TemplateFunction { name, arguments },
+            });
         }
-        object.insert("tool_calls".to_string(), Value::Array(rendered_calls));
-    }
-    Ok(Value::Object(object))
+        Some(rendered_calls)
+    } else {
+        None
+    };
+
+    Ok(TemplateMessage {
+        role: msg.role.as_str(),
+        content,
+        name: msg.name.as_deref(),
+        tool_calls,
+    })
 }
 
 /// Render the pinned Qwen3-Coder-Next prompt, including the generation prompt.
@@ -274,13 +306,12 @@ pub(crate) fn render_qwen3_coder_next_prompt(
             account_json_bytes(tool, &mut input_bytes)?;
         }
     }
-    let tools_value = tools.map_or_else(|| json!([]), |tools| Value::Array(tools.to_vec()));
 
-    let context = json!({
-        "messages": rendered_messages,
-        "tools": tools_value,
-        "add_generation_prompt": true,
-    });
+    let context = TemplateContext {
+        messages: rendered_messages,
+        tools: tools.unwrap_or(&[]),
+        add_generation_prompt: true,
+    };
     let env = template_environment()?;
     let template = env
         .get_template("qwen3-coder-next")

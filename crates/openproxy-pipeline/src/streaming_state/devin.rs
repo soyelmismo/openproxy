@@ -46,7 +46,7 @@ impl ChunkProcessor<'_> {
         };
 
         match devin_sse::devin_frame_to_chunk(
-            &mut self.state.devin,
+            self.state.devin_mut(),
             &frame,
             ctx.chunk_id,
             ctx.created,
@@ -77,7 +77,7 @@ impl ChunkProcessor<'_> {
         }
 
         let chunk = devin_sse::devin_done_chunk(
-            &self.state.devin,
+            self.state.devin_mut(),
             ctx.chunk_id,
             ctx.created,
             ctx.model_name,

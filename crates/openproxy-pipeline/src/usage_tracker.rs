@@ -229,7 +229,7 @@ impl UsageTracker {
         let total_ms = started.elapsed().as_millis() as u64;
         let request_headers = if self.is_recording() {
             Some(crate::redact::redact_btreemap_sensitive(
-                req.request_headers.clone(),
+                req.request_headers.as_ref().clone(),
             ))
         } else {
             None

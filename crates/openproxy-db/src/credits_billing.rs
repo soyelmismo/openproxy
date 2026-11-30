@@ -40,16 +40,18 @@ pub(crate) fn usd_to_micro_units_ceil(cost_usd: f64) -> i64 {
 /// never claim a debit without its amount.
 #[cfg(feature = "payments")]
 pub(crate) fn debit_usage(conn: &Connection, usage_id: i64) -> Result<Option<i64>> {
-    let row: Option<(i64, f64)> = conn
-        .query_row(
-            "SELECT api_key_id, cost_usd FROM usage \
-         WHERE id = ?1 AND client_response = 1 AND credits_debited = 0 \
-           AND api_key_id IS NOT NULL AND cost_usd > 0",
-            [usage_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(map_db_error)?;
+    let row: Option<(i64, f64)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT api_key_id, cost_usd FROM usage \
+                 WHERE id = ?1 AND client_response = 1 AND credits_debited = 0 \
+                   AND api_key_id IS NOT NULL AND cost_usd > 0",
+            )
+            .map_err(map_db_error)?;
+        stmt.query_row([usage_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(map_db_error)?
+    };
     let Some((key, cost_usd)) = row else {
         return Ok(None);
     };
@@ -58,28 +60,23 @@ pub(crate) fn debit_usage(conn: &Connection, usage_id: i64) -> Result<Option<i64
     // that is not credit-based and an exhausted balance both land here.
     let mut charged = 0i64;
     if crate::credits_ledger::is_credit_based(conn, key)? {
-        let balance = crate::credits_ledger::balance_units(conn, key)?;
-        let debit = cost.min(balance).max(0);
-        if debit > 0 {
-            // The ledger clamps again and returns what it consumed; that is
-            // the amount that actually left the balance.
-            charged = crate::credits_ledger::record_spend(conn, key, debit)?;
-        }
-        if cost > balance {
+        // `record_spend` computes the live balance and clamps the debit in one pass.
+        charged = crate::credits_ledger::record_spend(conn, key, cost)?;
+        if charged < cost {
             tracing::warn!(
                 api_key_id = key,
                 cost_units = cost,
-                balance_units = balance,
                 charged_units = charged,
                 "credit overrun: remaining balance exhausted; further prepaid requests denied"
             );
         }
     }
-    conn.execute(
-        "UPDATE usage SET credits_debited = 1, charged_units = ?2 WHERE id = ?1",
-        rusqlite::params![usage_id, charged],
-    )
-    .map_err(map_db_error)?;
+    let mut update_stmt = conn
+        .prepare_cached("UPDATE usage SET credits_debited = 1, charged_units = ?2 WHERE id = ?1")
+        .map_err(map_db_error)?;
+    update_stmt
+        .execute(rusqlite::params![usage_id, charged])
+        .map_err(map_db_error)?;
     Ok(Some(charged))
 }
 

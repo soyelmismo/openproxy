@@ -45,24 +45,11 @@ struct DiffFile<'a> {
     /// `diff --git a/foo b/foo` (empty for synthetic files w/o a header).
     header: &'a str,
     /// `index`, `old mode`, `new mode`, `---`, `+++`, etc.
-    metadata: Box<[&'a str]>,
-    hunks: Box<[Hunk<'a>]>,
-}
-
-/// A single hunk within a diff file.
-struct Hunk<'a> {
-    /// `@@ -10,5 +10,7 @@`
-    header: &'a str,
-    lines: Box<[DiffLine<'a>]>,
-}
-
-struct DiffFileBuilder<'a> {
-    header: &'a str,
     metadata: Vec<&'a str>,
     hunks: Vec<Hunk<'a>>,
 }
 
-impl<'a> DiffFileBuilder<'a> {
+impl<'a> DiffFile<'a> {
     fn new(header: &'a str) -> Self {
         Self {
             header,
@@ -70,22 +57,16 @@ impl<'a> DiffFileBuilder<'a> {
             hunks: Vec::with_capacity(4),
         }
     }
-
-    fn freeze(self) -> DiffFile<'a> {
-        DiffFile {
-            header: self.header,
-            metadata: self.metadata.into_boxed_slice(),
-            hunks: self.hunks.into_boxed_slice(),
-        }
-    }
 }
 
-struct HunkBuilder<'a> {
+/// A single hunk within a diff file.
+struct Hunk<'a> {
+    /// `@@ -10,5 +10,7 @@`
     header: &'a str,
     lines: Vec<DiffLine<'a>>,
 }
 
-impl<'a> HunkBuilder<'a> {
+impl<'a> Hunk<'a> {
     fn new(header: &'a str) -> Self {
         Self {
             header,
@@ -93,15 +74,6 @@ impl<'a> HunkBuilder<'a> {
         }
     }
 
-    fn freeze(self) -> Hunk<'a> {
-        Hunk {
-            header: self.header,
-            lines: self.lines.into_boxed_slice(),
-        }
-    }
-}
-
-impl Hunk<'_> {
     /// Returns true if the hunk contains any addition or deletion lines.
     fn has_changes(&self) -> bool {
         self.lines
@@ -165,12 +137,23 @@ pub fn compress_diff_string(text: &str) -> Option<(String, &'static str)> {
     compress_diff_content(text).map(|c| (c, TECHNIQUE))
 }
 
+/// Detect git diff format directly on `text` without collecting lines:
+/// first 10 lines contain `diff --git ` OR a `@@ -a,b +c,d @@` hunk header.
+fn is_git_diff_text(text: &str) -> bool {
+    text.lines()
+        .take(10)
+        .any(|l| l.starts_with("diff --git ") || HUNK_HEADER_RE.is_match(l))
+}
+
 /// Compress a single content string. Returns `None` if not compressible
 /// (too short, not a diff, nothing to compress, or compressed output is not
 /// strictly smaller than the original).
 fn compress_diff_content(text: &str) -> Option<String> {
-    let lines: Box<[&str]> = text.lines().collect();
-    if lines.len() < MIN_DIFF_LINES || !is_git_diff(&lines) {
+    if !is_git_diff_text(text) {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < MIN_DIFF_LINES {
         return None;
     }
     let files = parse_diff(&lines);
@@ -184,48 +167,40 @@ fn compress_diff_content(text: &str) -> Option<String> {
     if out.len() == header_len || out.len() >= text.len() {
         None
     } else {
+        out.shrink_to_fit();
         Some(out)
     }
 }
 
-/// Detect git diff format: first 10 lines contain `diff --git` OR a
-/// `@@ -a,b +c,d @@` hunk header.
-fn is_git_diff(lines: &[&str]) -> bool {
-    lines
-        .iter()
-        .take(10)
-        .any(|l| l.starts_with("diff --git ") || HUNK_HEADER_RE.is_match(l))
-}
-
 fn handle_diff_git_header<'a>(
     line: &'a str,
-    current_hunk: &mut Option<HunkBuilder<'a>>,
-    current_file: &mut Option<DiffFileBuilder<'a>>,
+    current_hunk: &mut Option<Hunk<'a>>,
+    current_file: &mut Option<DiffFile<'a>>,
     files: &mut Vec<DiffFile<'a>>,
 ) {
     attach_hunk(current_hunk, current_file);
     if let Some(f) = current_file.take() {
-        files.push(f.freeze());
+        files.push(f);
     }
-    *current_file = Some(DiffFileBuilder::new(line));
+    *current_file = Some(DiffFile::new(line));
 }
 
 fn handle_hunk_header<'a>(
     line: &'a str,
-    current_hunk: &mut Option<HunkBuilder<'a>>,
-    current_file: &mut Option<DiffFileBuilder<'a>>,
+    current_hunk: &mut Option<Hunk<'a>>,
+    current_file: &mut Option<DiffFile<'a>>,
 ) {
     attach_hunk(current_hunk, current_file);
     if current_file.is_none() {
-        *current_file = Some(DiffFileBuilder::new(""));
+        *current_file = Some(DiffFile::new(""));
     }
-    *current_hunk = Some(HunkBuilder::new(line));
+    *current_hunk = Some(Hunk::new(line));
 }
 
 fn handle_diff_body_line<'a>(
     line: &'a str,
-    current_hunk: &mut Option<HunkBuilder<'a>>,
-    current_file: &mut Option<DiffFileBuilder<'a>>,
+    current_hunk: &mut Option<Hunk<'a>>,
+    current_file: &mut Option<DiffFile<'a>>,
 ) {
     if let Some(h) = current_hunk.as_mut() {
         h.lines.push(classify_diff_line(line));
@@ -240,10 +215,10 @@ fn handle_diff_body_line<'a>(
 /// `@@` hunk header appears without a current file (e.g. a diff fragment
 /// with no `diff --git` prefix), a synthetic file with an empty header is
 /// created to hold it.
-fn parse_diff<'a>(lines: &[&'a str]) -> Box<[DiffFile<'a>]> {
+fn parse_diff<'a>(lines: &[&'a str]) -> Vec<DiffFile<'a>> {
     let mut files: Vec<DiffFile<'a>> = Vec::with_capacity((lines.len() / 10).clamp(1, MAX_FILES));
-    let mut current_file: Option<DiffFileBuilder<'a>> = None;
-    let mut current_hunk: Option<HunkBuilder<'a>> = None;
+    let mut current_file: Option<DiffFile<'a>> = None;
+    let mut current_hunk: Option<Hunk<'a>> = None;
 
     for &line in lines {
         if line.starts_with("diff --git ") {
@@ -258,17 +233,17 @@ fn parse_diff<'a>(lines: &[&'a str]) -> Box<[DiffFile<'a>]> {
     // Finalize trailing hunk and file.
     attach_hunk(&mut current_hunk, &mut current_file);
     if let Some(f) = current_file.take() {
-        files.push(f.freeze());
+        files.push(f);
     }
 
-    files.into_boxed_slice()
+    files
 }
 
 /// Attach the current hunk to the current file (if both exist), clearing
 /// the hunk slot.
-fn attach_hunk<'a>(hunk: &mut Option<HunkBuilder<'a>>, file: &mut Option<DiffFileBuilder<'a>>) {
+fn attach_hunk<'a>(hunk: &mut Option<Hunk<'a>>, file: &mut Option<DiffFile<'a>>) {
     if let (Some(h), Some(f)) = (hunk.take(), file.as_mut()) {
-        f.hunks.push(h.freeze());
+        f.hunks.push(h);
     }
 }
 
@@ -285,16 +260,29 @@ fn classify_diff_line(line: &str) -> DiffLine<'_> {
     }
 }
 
+fn render_single_hunk(hunk: &Hunk<'_>, out: &mut String) {
+    let before_hunk = out.len();
+    out.push_str(hunk.header);
+    out.push('\n');
+    let header_end = out.len();
+    render_reduced_context(&hunk.lines, out);
+    if out.len() == header_end {
+        out.truncate(before_hunk);
+    }
+}
+
 fn render_file_hunks(hunks: &[Hunk<'_>], out: &mut String) {
-    let (kept_hunks, truncated_hunks) = cap_hunks(hunks);
-    for hunk in &kept_hunks {
-        let before_hunk = out.len();
-        out.push_str(hunk.header);
-        out.push('\n');
-        let header_end = out.len();
-        render_reduced_context(&hunk.lines, out);
-        if out.len() == header_end {
-            out.truncate(before_hunk);
+    if hunks.len() <= MAX_HUNKS_PER_FILE {
+        for hunk in hunks {
+            render_single_hunk(hunk, out);
+        }
+        return;
+    }
+    let kept_indices = collect_hunk_indices(hunks);
+    let truncated_hunks = hunks.len() - kept_indices.len();
+    for &idx in &kept_indices {
+        if let Some(hunk) = hunks.get(idx) {
+            render_single_hunk(hunk, out);
         }
     }
     if truncated_hunks > 0 {
@@ -334,7 +322,7 @@ fn cap_files<'a>(files: &'a [DiffFile<'a>]) -> (&'a [DiffFile<'a>], usize) {
     }
 }
 
-fn collect_hunk_indices(hunks: &[Hunk<'_>]) -> Box<[usize]> {
+fn collect_hunk_indices(hunks: &[Hunk<'_>]) -> Vec<usize> {
     let mut kept_indices: Vec<usize> = Vec::with_capacity(MAX_HUNKS_PER_FILE.min(hunks.len()));
     for (i, hunk) in hunks.iter().enumerate() {
         if hunk.has_changes() && kept_indices.len() < MAX_HUNKS_PER_FILE {
@@ -349,19 +337,7 @@ fn collect_hunk_indices(hunks: &[Hunk<'_>]) -> Box<[usize]> {
         }
     }
     kept_indices.sort_unstable();
-    kept_indices.into_boxed_slice()
-}
-
-/// Cap hunks at MAX_HUNKS_PER_FILE. Prefer hunks with additions/deletions;
-/// fill remaining slots with no-change hunks. Preserves original order.
-fn cap_hunks<'b, 'a>(hunks: &'b [Hunk<'a>]) -> (Box<[&'b Hunk<'a>]>, usize) {
-    if hunks.len() <= MAX_HUNKS_PER_FILE {
-        return (hunks.iter().collect(), 0);
-    }
-    let kept_indices = collect_hunk_indices(hunks);
-    let truncated = hunks.len() - kept_indices.len();
-    let kept: Box<[&'b Hunk<'a>]> = kept_indices.iter().filter_map(|&i| hunks.get(i)).collect();
-    (kept, truncated)
+    kept_indices
 }
 
 /// Mark contiguous change block (non-context lines) as kept.
@@ -433,7 +409,7 @@ fn render_reduced_context(lines: &[DiffLine<'_>], out: &mut String) {
             }
         }
     } else {
-        let mut keep = vec![false; lines.len()].into_boxed_slice();
+        let mut keep = vec![false; lines.len()];
         mark_context_lines(lines, &mut keep);
         for (line, &should_keep) in lines.iter().zip(keep.iter()) {
             if should_keep {

@@ -492,30 +492,27 @@ impl AccountQuota {
     /// successful read it never was. Re-labelling stale data as `Active` would
     /// make a dead credential look live at the next routing decision.
     pub fn merge_over_previous(self, previous: Option<&AccountQuota>) -> Self {
-        let fetched_at = self.last_fetched_at.clone();
-        match (self.pools, previous.and_then(|p| p.pools.clone())) {
+        match (self.pools, previous.and_then(|p| p.pools.as_deref())) {
             (Some(new), Some(previous)) if !new.is_empty() => {
-                let mut merged = Vec::new();
+                let mut merged = Vec::with_capacity(new.len());
                 for pool in new.into_vec() {
                     if pool.status == QuotaPoolStatus::Unavailable || pool.fetch_error.is_some() {
-                        let prior: Vec<_> = previous
+                        let has_exact = previous
                             .iter()
-                            .filter(|p| {
-                                p.source == pool.source
-                                    && (p.id == pool.id
-                                        || !previous
-                                            .iter()
-                                            .any(|p| p.source == pool.source && p.id == pool.id))
-                            })
-                            .collect();
-                        if !prior.is_empty() {
-                            for old in prior {
-                                let mut kept = old.clone();
-                                kept.status = QuotaPoolStatus::Unavailable;
-                                kept.fetch_error = pool.fetch_error.clone();
-                                kept.last_fetched_at = fetched_at.clone();
-                                merged.push(kept);
-                            }
+                            .any(|p| p.source == pool.source && p.id == pool.id);
+                        let mut preserved = false;
+                        for old in previous
+                            .iter()
+                            .filter(|p| p.source == pool.source && (p.id == pool.id || !has_exact))
+                        {
+                            let mut kept = old.clone();
+                            kept.status = QuotaPoolStatus::Unavailable;
+                            kept.fetch_error = pool.fetch_error.clone();
+                            kept.last_fetched_at = self.last_fetched_at.clone();
+                            merged.push(kept);
+                            preserved = true;
+                        }
+                        if preserved {
                             continue;
                         }
                     }
@@ -530,19 +527,20 @@ impl AccountQuota {
                 pools: Some(new),
                 ..self
             },
-            (None, Some(mut kept)) if self.fetch_error.is_some() => {
+            (None, Some(previous)) if self.fetch_error.is_some() => {
+                let mut kept = previous.to_vec().into_boxed_slice();
                 for pool in &mut kept {
                     pool.status = QuotaPoolStatus::Unavailable;
                     pool.fetch_error = self.fetch_error.clone();
-                    pool.last_fetched_at = fetched_at.clone();
+                    pool.last_fetched_at = self.last_fetched_at.clone();
                 }
                 Self {
                     pools: Some(kept),
                     ..self
                 }
             }
-            (None, kept) => Self {
-                pools: kept,
+            (None, previous) => Self {
+                pools: previous.map(|p| p.to_vec().into_boxed_slice()),
                 ..self
             },
         }

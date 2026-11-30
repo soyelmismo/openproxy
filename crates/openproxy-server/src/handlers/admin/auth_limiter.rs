@@ -61,6 +61,15 @@ impl AdminAuthLimiter {
         self.failures.record_success(ip);
     }
 
+    /// Prune expired auth failure counters and idle WS stream slots, shrinking when sparse.
+    pub fn prune_and_shrink(&self) {
+        self.failures.prune_and_shrink();
+        self.ws_streams.retain(|_, count| *count > 0);
+        if self.ws_streams.len().saturating_mul(4) < self.ws_streams.capacity() {
+            self.ws_streams.shrink_to_fit();
+        }
+    }
+
     /// Acquire one WebSocket stream slot for `key`, or `None` when the key
     /// already holds `ADMIN_AUTH_MAX_WS_PER_KEY` live streams.
     pub fn try_acquire_ws(

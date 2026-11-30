@@ -218,9 +218,11 @@ impl<'a> UnaryUsageArgsBuilder<'a> {
     }
 }
 
-/// Build the [`UsageInput`] a unary executor records. Crate-visible so the
-/// credit settlement path uses the exact same row the plain recorder writes.
-pub(crate) fn unary_usage_input(args: &UnaryUsageArgs<'_>) -> UsageInput {
+/// Build the [`UsageInput`] by consuming [`UnaryUsageArgs`] so large
+/// `request_body_json` / `response_body_json` payloads are moved instead of deep-cloned.
+pub(crate) fn unary_usage_input_owned(mut args: UnaryUsageArgs<'_>) -> UsageInput {
+    let error_msg = args.error_msg.take();
+    let error_message = error_msg.clone();
     UsageInput {
         proxy_url: None,
         proxy_status: None,
@@ -245,14 +247,14 @@ pub(crate) fn unary_usage_input(args: &UnaryUsageArgs<'_>) -> UsageInput {
         avg_chunk_gap_ms: None,
         total_ms: args.total_ms,
         status_code: args.status_code,
-        error_msg: args.error_msg.clone(),
+        error_msg,
         race_total: 1,
         api_key_id: args.api_key_id,
-        request_body_json: args.request_body_json.clone(),
-        response_body_json: args.response_body_json.clone(),
+        request_body_json: args.request_body_json.take(),
+        response_body_json: args.response_body_json.take(),
         request_headers: None,
         response_headers: None,
-        error_message: args.error_msg.clone(),
+        error_message,
         race_attempts: 1,
         stop_reason: None,
         compression_savings_pct: None,
@@ -267,6 +269,12 @@ pub(crate) fn unary_usage_input(args: &UnaryUsageArgs<'_>) -> UsageInput {
         audio_ms: args.audio_ms,
         session_hash: None,
     }
+}
+
+/// Build the [`UsageInput`] a unary executor records. Crate-visible so the
+/// credit settlement path uses the exact same row the plain recorder writes.
+pub(crate) fn unary_usage_input(args: &UnaryUsageArgs<'_>) -> UsageInput {
+    unary_usage_input_owned(args.clone())
 }
 
 /// Blocking counterpart for synchronous routing code and non-Tokio consumers.

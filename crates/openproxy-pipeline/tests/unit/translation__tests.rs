@@ -673,7 +673,7 @@ fn anthropic_sse_thinking_delta_emits_reasoning_content() {
     .unwrap();
 
     assert_eq!(chunk.delta_reasoning.as_deref(), Some("Cogitando..."));
-    let payload = chunk.payload;
+    let payload = chunk.payload_value();
     assert_eq!(
         payload["choices"][0]["delta"]["reasoning_content"].as_str(),
         Some("Cogitando...")

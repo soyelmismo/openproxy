@@ -45,6 +45,38 @@ impl EmbeddingPart {
         }
     }
 
+    /// Consuming counterpart of [`Self::from_value`] that moves `Value::String`
+    /// payloads directly without cloning during deserialization.
+    ///
+    /// # Errors
+    /// Returns a message when the value is neither a string nor an object, or
+    /// when the modality or the media reference cannot be recovered from it.
+    pub fn from_value_owned(value: Value) -> std::result::Result<Self, String> {
+        match value {
+            Value::String(text) => Ok(Self::Text { text }),
+            Value::Object(map) => Self::from_object_owned(map),
+            other => Err(format!(
+                "embedding part must be a string or an object, got {other}"
+            )),
+        }
+    }
+
+    fn from_object_owned(
+        mut map: serde_json::Map<String, Value>,
+    ) -> std::result::Result<Self, String> {
+        for key in ["text", "content"] {
+            if map.get(key).is_some_and(Value::is_string)
+                && let Some(Value::String(text)) = map.remove(key)
+            {
+                return Ok(Self::Text { text });
+            }
+        }
+
+        let modality = part_modality(&map)?;
+        let url = part_media_url_owned(&mut map, modality)?;
+        Ok(modality.part_with_url(url))
+    }
+
     fn from_object(map: &serde_json::Map<String, Value>) -> std::result::Result<Self, String> {
         // Text first: `text` and `content` are unambiguous across dialects, and
         // this is the common case.
@@ -149,14 +181,16 @@ impl<'de> Deserialize<'de> for EmbeddingBatchItem {
         D: serde::Deserializer<'de>,
     {
         let value = Value::deserialize(deserializer)?;
-        match &value {
+        match value {
             // A bare string is one text part, never a one-element array of
             // characters: the string is the payload.
-            Value::String(text) => Ok(Self(Box::new([EmbeddingPart::Text { text: text.clone() }]))),
+            Value::String(text) => Ok(Self(Box::new([EmbeddingPart::Text { text }]))),
             Value::Array(items) => {
                 let mut parts = Vec::with_capacity(items.len());
                 for item in items {
-                    parts.push(EmbeddingPart::from_value(item).map_err(serde::de::Error::custom)?);
+                    parts.push(
+                        EmbeddingPart::from_value_owned(item).map_err(serde::de::Error::custom)?,
+                    );
                 }
                 Ok(Self(parts.into_boxed_slice()))
             }
@@ -182,7 +216,7 @@ impl<'de> Deserialize<'de> for EmbeddingPart {
         D: serde::Deserializer<'de>,
     {
         let value = Value::deserialize(deserializer)?;
-        Self::from_value(&value).map_err(serde::de::Error::custom)
+        Self::from_value_owned(value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -258,6 +292,80 @@ fn modality_from_mime(mime: &str) -> Option<EmbeddingModality> {
     }
 }
 
+const MEDIA_NESTED_KEYS: &[&str] = &[
+    "image_url",
+    "audio_url",
+    "video_url",
+    "input_audio",
+    "input_video",
+    "input_file",
+    "input_document",
+    "file",
+    "source",
+    "inline_data",
+    "inlinedata",
+    "inlineData",
+];
+
+/// Consuming counterpart of [`part_media_url`] that moves `Value::String` URLs
+/// out of `map` via `.remove(...)` instead of cloning multi-MB `data:` payloads.
+fn part_media_url_owned(
+    map: &mut serde_json::Map<String, Value>,
+    modality: EmbeddingModality,
+) -> std::result::Result<String, String> {
+    if map.get("url").is_some_and(Value::is_string)
+        && let Some(Value::String(url)) = map.remove("url")
+    {
+        return non_empty_url_owned(url);
+    }
+
+    for key in MEDIA_NESTED_KEYS {
+        if map.get(*key).is_some_and(Value::is_string)
+            && let Some(Value::String(url)) = map.remove(*key)
+        {
+            return non_empty_url_owned(url);
+        }
+        if let Some(Value::Object(inner)) = map.get_mut(*key) {
+            if inner.get("url").is_some_and(Value::is_string)
+                && let Some(Value::String(url)) = inner.remove("url")
+            {
+                return non_empty_url_owned(url);
+            }
+            if let Some(data) = inner.get("data").and_then(Value::as_str) {
+                let mime = inner
+                    .get("media_type")
+                    .or_else(|| inner.get("mime_type"))
+                    .or_else(|| inner.get("format"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "embedding part carries base64 data but no MIME type".to_string()
+                    })?;
+                if data.trim().is_empty() {
+                    return Err("embedding part media reference is empty".to_string());
+                }
+                return Ok(synthesize_data_url(modality, mime, data));
+            }
+        }
+    }
+
+    if let Some(data) = map.get("data").and_then(Value::as_str) {
+        let mime = map
+            .get("media_type")
+            .or_else(|| map.get("mime_type"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "embedding part carries base64 data but no MIME type".to_string())?;
+        if data.trim().is_empty() {
+            return Err("embedding part media reference is empty".to_string());
+        }
+        return Ok(synthesize_data_url(modality, mime, data));
+    }
+
+    Err(format!(
+        "embedding part of modality {} carries no media reference",
+        modality.as_str()
+    ))
+}
+
 /// Extracts the media reference of a part, synthesizing a `data:` URL when the
 /// dialect sends raw base64 plus a MIME type instead of a URL.
 fn part_media_url(
@@ -271,21 +379,8 @@ fn part_media_url(
 
     // The nested dialects: OpenAI's `image_url` object, Anthropic's `source`,
     // Gemini's `inline_data`. Each is checked in turn.
-    for key in [
-        "image_url",
-        "audio_url",
-        "video_url",
-        "input_audio",
-        "input_video",
-        "input_file",
-        "input_document",
-        "file",
-        "source",
-        "inline_data",
-        "inlinedata",
-        "inlineData",
-    ] {
-        if let Some(inner) = map.get(key) {
+    for key in MEDIA_NESTED_KEYS {
+        if let Some(inner) = map.get(*key) {
             // Flattened dialect: the key holds the URL itself, not an object.
             if let Some(url) = inner.as_str() {
                 return non_empty_url(url);
@@ -302,7 +397,10 @@ fn part_media_url(
                     .ok_or_else(|| {
                         "embedding part carries base64 data but no MIME type".to_string()
                     })?;
-                return non_empty_url(&synthesize_data_url(modality, mime, data));
+                if data.trim().is_empty() {
+                    return Err("embedding part media reference is empty".to_string());
+                }
+                return Ok(synthesize_data_url(modality, mime, data));
             }
         }
     }
@@ -314,7 +412,10 @@ fn part_media_url(
             .or_else(|| map.get("mime_type"))
             .and_then(Value::as_str)
             .ok_or_else(|| "embedding part carries base64 data but no MIME type".to_string())?;
-        return non_empty_url(&synthesize_data_url(modality, mime, data));
+        if data.trim().is_empty() {
+            return Err("embedding part media reference is empty".to_string());
+        }
+        return Ok(synthesize_data_url(modality, mime, data));
     }
 
     Err(format!(
@@ -332,6 +433,13 @@ fn non_empty_url(url: &str) -> std::result::Result<String, String> {
     Ok(url.to_string())
 }
 
+fn non_empty_url_owned(url: String) -> std::result::Result<String, String> {
+    if url.trim().is_empty() {
+        return Err("embedding part media reference is empty".to_string());
+    }
+    Ok(url)
+}
+
 /// Builds a `data:` URL from raw base64 and a MIME type, so every dialect
 /// converges on the same canonical reference.
 ///
@@ -339,10 +447,21 @@ fn non_empty_url(url: &str) -> std::result::Result<String, String> {
 /// `input_audio` sends only a format name (`wav`). A value without a `/` is
 /// completed with the modality's own type, so both land on `audio/wav`.
 fn synthesize_data_url(modality: EmbeddingModality, mime: &str, data: &str) -> String {
-    let mime = if mime.contains('/') {
-        mime.to_string()
+    let has_slash = mime.contains('/');
+    let prefix = if has_slash {
+        ""
     } else {
-        format!("{}/{}", modality.mime_prefix(), mime)
+        modality.mime_prefix()
     };
-    format!("data:{mime};base64,{data}")
+    let extra = if has_slash { 0 } else { prefix.len() + 1 };
+    let mut url = String::with_capacity(5 + extra + mime.len() + 8 + data.len());
+    url.push_str("data:");
+    if !has_slash {
+        url.push_str(prefix);
+        url.push('/');
+    }
+    url.push_str(mime);
+    url.push_str(";base64,");
+    url.push_str(data);
+    url
 }

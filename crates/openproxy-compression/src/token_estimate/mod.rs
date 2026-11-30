@@ -10,9 +10,28 @@
 
 use openproxy_types::message::OpenAIMessage;
 
-/// Estimate tokens for a single `OpenAIMessage` without cloning `content` when
-/// `tool_calls` is absent.
-pub(crate) fn estimate_single_message_tokens(msg: &OpenAIMessage, model: Option<&str>) -> u32 {
+fn count_json_value_tokens<T: serde::Serialize + ?Sized>(
+    value: &T,
+    family: ModelFamily,
+    buf: &mut Vec<u8>,
+) -> u32 {
+    buf.clear();
+    if serde_json::to_writer(&mut *buf, value).is_ok()
+        && let Ok(s) = std::str::from_utf8(buf)
+    {
+        tokenizer::count_tokens_for_family(family, s)
+    } else {
+        0
+    }
+}
+
+/// Estimate tokens for a single `OpenAIMessage` reusing an already-extracted
+/// `extract_text_cow()` slice and a pre-resolved [`ModelFamily`].
+pub(crate) fn estimate_single_message_tokens_with_text(
+    msg: &OpenAIMessage,
+    extracted_text: &str,
+    family: ModelFamily,
+) -> u32 {
     let mut total: u32 = 0;
     let has_tool_args = msg.tool_calls.as_ref().is_some_and(|calls| {
         calls.iter().any(|tc| {
@@ -25,16 +44,13 @@ pub(crate) fn estimate_single_message_tokens(msg: &OpenAIMessage, model: Option<
     if has_tool_args {
         let text = message_content_to_text(msg);
         if !text.is_empty() {
-            total = total.saturating_add(count_tokens_for_model(model, &text));
+            total = total.saturating_add(tokenizer::count_tokens_for_family(family, &text));
         }
-    } else {
-        let cow = msg.extract_text_cow();
-        if !cow.is_empty() {
-            total = total.saturating_add(count_tokens_for_model(model, &cow));
-        }
+    } else if !extracted_text.is_empty() {
+        total = total.saturating_add(tokenizer::count_tokens_for_family(family, extracted_text));
     }
     if let Some(name) = &msg.name {
-        total = total.saturating_add(count_tokens_for_model(model, name));
+        total = total.saturating_add(tokenizer::count_tokens_for_family(family, name));
     }
     // Reasoning in historical assistant turns is part of the submitted
     // context, not just visible content. Aliases must not count twice.
@@ -44,7 +60,7 @@ pub(crate) fn estimate_single_message_tokens(msg: &OpenAIMessage, model: Option<
         .or_else(|| msg.extra.get("reasoning"))
         .and_then(serde_json::Value::as_str)
     {
-        total = total.saturating_add(count_tokens_for_model(model, reasoning));
+        total = total.saturating_add(tokenizer::count_tokens_for_family(family, reasoning));
     }
     if let Some(calls) = &msg.tool_calls {
         for call in calls {
@@ -53,7 +69,7 @@ pub(crate) fn estimate_single_message_tokens(msg: &OpenAIMessage, model: Option<
                 .pointer("/function/name")
                 .and_then(serde_json::Value::as_str)
             {
-                total = total.saturating_add(count_tokens_for_model(model, name));
+                total = total.saturating_add(tokenizer::count_tokens_for_family(family, name));
             }
         }
     }
@@ -76,17 +92,32 @@ pub(crate) fn estimate_single_message_tokens(msg: &OpenAIMessage, model: Option<
     total.saturating_add(4)
 }
 
+/// Estimate tokens for a single `OpenAIMessage` using a pre-resolved
+/// [`ModelFamily`] without cloning `content` when `tool_calls` is absent.
+pub(crate) fn estimate_single_message_tokens_for_family(
+    msg: &OpenAIMessage,
+    family: ModelFamily,
+) -> u32 {
+    let cow = msg.extract_text_cow();
+    estimate_single_message_tokens_with_text(msg, &cow, family)
+}
+
+fn estimate_prompt_tokens_for_family(messages: &[OpenAIMessage], family: ModelFamily) -> u32 {
+    let mut total: u32 = 0;
+    for msg in messages {
+        total = total.saturating_add(estimate_single_message_tokens_for_family(msg, family));
+    }
+    total
+}
+
 /// Estimate prompt tokens from string and array-of-parts (Anthropic-style
 /// `[{type:"text",text:"..."}]`) content across every message role, plus 4
 /// tokens of framing overhead per message (`<|im_start|>role\n...<|im_end|>`).
 /// Image parts (base64 or URLs) are billed standard vision tiles (~800 tokens)
 /// instead of counting raw base64 characters.
 pub fn estimate_prompt_tokens(messages: &[OpenAIMessage], model: Option<&str>) -> u32 {
-    let mut total: u32 = 0;
-    for msg in messages {
-        total = total.saturating_add(estimate_single_message_tokens(msg, model));
-    }
-    total
+    let family = model.map_or(ModelFamily::Fallback, family_for_model);
+    estimate_prompt_tokens_for_family(messages, family)
 }
 
 /// Request-level fallback includes tool definitions and structured-output
@@ -134,6 +165,7 @@ fn estimate_request_prompt_tokens_inner(
     rail: PromptRail,
 ) -> u32 {
     let model = model_override.or(Some(request.model.as_str()));
+    let family = model.map_or(ModelFamily::Fallback, family_for_model);
 
     // Qwen3-Coder-Next has a pinned, reproducible chat template. Counting the
     // rendered prompt once (roles, tool definitions, tool calls and the
@@ -162,22 +194,20 @@ fn estimate_request_prompt_tokens_inner(
             request.tools.as_deref(),
         )
     {
-        let tokens = count_tokens_for_model(Some(model), &rendered);
+        let tokens = tokenizer::count_tokens_for_family(family, &rendered);
         if tokens > 0 {
             return tokens;
         }
     }
 
-    let mut total = estimate_prompt_tokens(&request.messages, model);
+    let mut total = estimate_prompt_tokens_for_family(&request.messages, family);
+    let mut json_buf: Vec<u8> = Vec::new();
     if let Some(tools) = request.tools.as_ref().filter(|tools| !tools.is_empty()) {
-        total = total.saturating_add(count_tokens_for_model(
-            model,
-            &serde_json::to_string(tools).unwrap_or_default(),
-        ));
+        total = total.saturating_add(count_json_value_tokens(tools, family, &mut json_buf));
     }
     for key in ["functions", "response_format"] {
         if let Some(schema) = request.extra.get(key).filter(|value| !value.is_null()) {
-            total = total.saturating_add(count_tokens_for_model(model, &schema.to_string()));
+            total = total.saturating_add(count_json_value_tokens(schema, family, &mut json_buf));
         }
     }
     total
@@ -286,8 +316,10 @@ pub fn estimate_completion_tokens(text: &str, model: Option<&str>) -> u32 {
 /// `tool_use`), Gemini `candidates[].content.parts` (`text`, `functionCall`),
 /// or a bare string.
 pub fn estimate_completion_tokens_from_body(body: &serde_json::Value, model: Option<&str>) -> u32 {
+    let family = model.map_or(ModelFamily::Fallback, family_for_model);
     let mut total_tokens = 0u32;
     let mut found_structured = false;
+    let mut json_buf: Vec<u8> = Vec::new();
 
     // 1. OpenAI shape: choices[].message or choices[].delta
     if let Some(choices) = body.get("choices").and_then(|c| c.as_array()) {
@@ -299,13 +331,13 @@ pub fn estimate_completion_tokens_from_body(body: &serde_json::Value, model: Opt
                     if let Some(s) = content.as_str()
                         && !s.is_empty()
                     {
-                        total_tokens += count_tokens_for_model(model, s);
+                        total_tokens += tokenizer::count_tokens_for_family(family, s);
                     } else if let Some(parts) = content.as_array() {
                         for part in parts {
                             if let Some(s) = part.get("text").and_then(|t| t.as_str())
                                 && !s.is_empty()
                             {
-                                total_tokens += count_tokens_for_model(model, s);
+                                total_tokens += tokenizer::count_tokens_for_family(family, s);
                             }
                         }
                     }
@@ -318,7 +350,7 @@ pub fn estimate_completion_tokens_from_body(body: &serde_json::Value, model: Opt
                 if let Some(r) = reasoning
                     && !r.is_empty()
                 {
-                    total_tokens += count_tokens_for_model(model, r);
+                    total_tokens += tokenizer::count_tokens_for_family(family, r);
                 }
 
                 if let Some(tool_calls) = msg.get("tool_calls").and_then(|tc| tc.as_array()) {
@@ -327,14 +359,14 @@ pub fn estimate_completion_tokens_from_body(body: &serde_json::Value, model: Opt
                         total_tokens += 4;
                         if let Some(func) = tc.get("function") {
                             if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
-                                total_tokens += count_tokens_for_model(model, name);
+                                total_tokens += tokenizer::count_tokens_for_family(family, name);
                             }
                             if let Some(args) = func.get("arguments") {
                                 if let Some(s) = args.as_str() {
-                                    total_tokens += count_tokens_for_model(model, s);
+                                    total_tokens += tokenizer::count_tokens_for_family(family, s);
                                 } else if !args.is_null() {
                                     total_tokens +=
-                                        count_tokens_for_model(model, &args.to_string());
+                                        count_json_value_tokens(args, family, &mut json_buf);
                                 }
                             }
                         }
@@ -354,26 +386,26 @@ pub fn estimate_completion_tokens_from_body(body: &serde_json::Value, model: Opt
                     if let Some(s) = block.get("text").and_then(|t| t.as_str())
                         && !s.is_empty()
                     {
-                        total_tokens += count_tokens_for_model(model, s);
+                        total_tokens += tokenizer::count_tokens_for_family(family, s);
                     }
                 }
                 "thinking" => {
                     if let Some(s) = block.get("thinking").and_then(|t| t.as_str())
                         && !s.is_empty()
                     {
-                        total_tokens += count_tokens_for_model(model, s);
+                        total_tokens += tokenizer::count_tokens_for_family(family, s);
                     }
                 }
                 "tool_use" => {
                     total_tokens += 4;
                     if let Some(name) = block.get("name").and_then(|n| n.as_str()) {
-                        total_tokens += count_tokens_for_model(model, name);
+                        total_tokens += tokenizer::count_tokens_for_family(family, name);
                     }
                     if let Some(input) = block.get("input") {
                         if let Some(s) = input.as_str() {
-                            total_tokens += count_tokens_for_model(model, s);
+                            total_tokens += tokenizer::count_tokens_for_family(family, s);
                         } else if !input.is_null() {
-                            total_tokens += count_tokens_for_model(model, &input.to_string());
+                            total_tokens += count_json_value_tokens(input, family, &mut json_buf);
                         }
                     }
                 }
@@ -391,15 +423,15 @@ pub fn estimate_completion_tokens_from_body(body: &serde_json::Value, model: Opt
                     if let Some(text) = part.get("text").and_then(|t| t.as_str())
                         && !text.is_empty()
                     {
-                        total_tokens += count_tokens_for_model(model, text);
+                        total_tokens += tokenizer::count_tokens_for_family(family, text);
                     }
                     if let Some(call) = part.get("functionCall") {
                         total_tokens += 4;
                         if let Some(name) = call.get("name").and_then(|n| n.as_str()) {
-                            total_tokens += count_tokens_for_model(model, name);
+                            total_tokens += tokenizer::count_tokens_for_family(family, name);
                         }
                         if let Some(args) = call.get("args") {
-                            total_tokens += count_tokens_for_model(model, &args.to_string());
+                            total_tokens += count_json_value_tokens(args, family, &mut json_buf);
                         }
                     }
                 }
@@ -408,7 +440,7 @@ pub fn estimate_completion_tokens_from_body(body: &serde_json::Value, model: Opt
     }
 
     if !found_structured && let Some(text) = body.as_str() {
-        total_tokens = count_tokens_for_model(model, text);
+        total_tokens = tokenizer::count_tokens_for_family(family, text);
     }
 
     total_tokens

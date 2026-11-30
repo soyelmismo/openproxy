@@ -191,6 +191,9 @@ impl CircuitBreakerRegistry {
             }
             keep
         });
+        if g.capacity() > g.len().saturating_mul(4) {
+            g.shrink_to_fit();
+        }
         pruned
     }
 

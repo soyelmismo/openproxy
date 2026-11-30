@@ -68,6 +68,20 @@ pub(super) fn open_and_configure_reader(
     Ok(reader)
 }
 
+pub(super) fn open_and_configure_probe(
+    path: &Path,
+    flags: OpenFlags,
+    synchronous: SqliteSynchronous,
+    verb: &str,
+) -> Result<Connection> {
+    let probe = open_and_configure_reader(path, flags, usize::MAX, synchronous, verb)?;
+    probe
+        .execute_batch("PRAGMA cache_size = -16;")
+        .map_err(crate::error::map_db_error)?;
+    probe.set_prepared_statement_cache_capacity(1);
+    Ok(probe)
+}
+
 /// Apply the standard pragmas required by spec §8/§9.
 ///
 /// # Durability Note
@@ -94,11 +108,13 @@ pub(super) fn configure_connection(
          PRAGMA busy_timeout = 5000; \
          PRAGMA synchronous = {sync_val}; \
          PRAGMA wal_autocheckpoint = 1000; \
+         PRAGMA journal_size_limit = 4194304; \
          PRAGMA mmap_size = 0; \
          PRAGMA cache_size = {cache_kb}; \
          PRAGMA temp_store = FILE;",
     ))
     .map_err(crate::error::map_db_error)?;
+    conn.set_prepared_statement_cache_capacity(if is_writer { 32 } else { 16 });
     #[cfg(feature = "sql-profile")]
     crate::sql_profile::install(conn);
     Ok(())
@@ -141,3 +157,37 @@ pub(super) fn restrict_db_file_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 pub(super) fn restrict_db_file_permissions(_path: &Path) {}
+
+pub(super) struct StackSql {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackSql {
+    pub(super) fn format_savepoint_cmd(prefix: &str, id: u64) -> Self {
+        use std::fmt::Write as _;
+        let mut s = Self {
+            buf: [0u8; 64],
+            len: 0,
+        };
+        let _ = write!(s, "{prefix} openproxy_sp_{id};");
+        s
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for StackSql {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len.checked_add(bytes.len()).ok_or(std::fmt::Error)?;
+        if end > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}

@@ -100,7 +100,18 @@ pub async fn execute_image_edit(
         circuit_breaker,
         master_key,
     };
-    execute_image_multipart(ctx, body, ImageMultipartKind::Edit, api_key_id).await
+    execute_image_edit_with_recording(ctx, body, api_key_id, false).await
+}
+
+/// Like [`execute_image_edit`], allowing callers to skip serializing response
+/// JSON when payload recording is disabled.
+pub async fn execute_image_edit_with_recording(
+    ctx: ImageServiceContext<'_>,
+    body: ParsedImageMultipartBody,
+    api_key_id: Option<ApiKeyId>,
+    recording: bool,
+) -> Result<ImageGenerationResponse> {
+    execute_image_multipart(ctx, body, ImageMultipartKind::Edit, api_key_id, recording).await
 }
 
 pub async fn execute_image_variation(
@@ -119,5 +130,23 @@ pub async fn execute_image_variation(
         circuit_breaker,
         master_key,
     };
-    execute_image_multipart(ctx, body, ImageMultipartKind::Variation, api_key_id).await
+    execute_image_variation_with_recording(ctx, body, api_key_id, false).await
+}
+
+/// Like [`execute_image_variation`], allowing callers to skip serializing
+/// response JSON when payload recording is disabled.
+pub async fn execute_image_variation_with_recording(
+    ctx: ImageServiceContext<'_>,
+    body: ParsedImageMultipartBody,
+    api_key_id: Option<ApiKeyId>,
+    recording: bool,
+) -> Result<ImageGenerationResponse> {
+    execute_image_multipart(
+        ctx,
+        body,
+        ImageMultipartKind::Variation,
+        api_key_id,
+        recording,
+    )
+    .await
 }

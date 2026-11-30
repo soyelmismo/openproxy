@@ -2,11 +2,10 @@ use super::{
     AppState, Deserialize, HeaderMap, IntoResponse, Message, StatusCode, StreamExt, WebSocket,
     WebSocketUpgrade, authenticate_admin_ws, json,
 };
-use crate::handlers::admin::debug::json_text;
 use axum::extract::{Query, State};
 use openproxy_core::usage as core_usage;
 
-pub const WS_OUTBOX_CAPACITY: usize = 2048;
+pub const WS_OUTBOX_CAPACITY: usize = 256;
 pub const USAGE_RECENT_MAX_SINCE_ID: i64 = i64::MAX / 2;
 
 #[derive(Debug, Deserialize)]
@@ -204,18 +203,79 @@ pub async fn issue_ws_ticket(
     })))
 }
 
-async fn outbox_send(tx: &tokio::sync::mpsc::Sender<Box<str>>, val: serde_json::Value) {
-    if let Ok(text) = json_text(&val) {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(250),
-            tx.send(text.into_boxed_str()),
-        )
-        .await;
+#[derive(serde::Serialize)]
+struct WsDataEnvelope<'a, T: serde::Serialize + ?Sized> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    data: &'a T,
+}
+
+#[derive(serde::Serialize)]
+struct InflightSyncEnvelope<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    server_now: u64,
+    attempts: &'a [openproxy_types::usage::InflightAttempt],
+}
+
+#[derive(serde::Serialize)]
+struct SnapshotEnvelope<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    cursor: i64,
+    server_now: u64,
+    rows: &'a [openproxy_types::usage::RecentUsageRow],
+    attempts: &'a [openproxy_types::usage::InflightAttempt],
+}
+
+#[derive(serde::Serialize)]
+struct HistoryEnvelope<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    rows: &'a [openproxy_types::usage::RecentUsageRow],
+}
+
+#[derive(serde::Serialize)]
+struct LagWarningEnvelope<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    skipped: u64,
+    channel: &'static str,
+    message: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct ErrorEnvelope<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    message: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct PongEnvelope<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    server_time: &'a str,
+}
+
+async fn outbox_send_text(tx: &tokio::sync::mpsc::Sender<Box<str>>, text: Box<str>) {
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), tx.send(text)).await;
+}
+
+async fn outbox_send<T: serde::Serialize + ?Sized>(
+    tx: &tokio::sync::mpsc::Sender<Box<str>>,
+    val: &T,
+) {
+    if let Ok(text) = serde_json::to_string(val) {
+        outbox_send_text(tx, text.into_boxed_str()).await;
     }
 }
 
-fn outbox_try_send(tx: &tokio::sync::mpsc::Sender<Box<str>>, val: &serde_json::Value) {
-    if let Ok(text) = json_text(val) {
+fn outbox_try_send<T: serde::Serialize + ?Sized>(
+    tx: &tokio::sync::mpsc::Sender<Box<str>>,
+    val: &T,
+) {
+    if let Ok(text) = serde_json::to_string(val) {
         let _ = tx.try_send(text.into_boxed_str());
     }
 }
@@ -228,11 +288,11 @@ async fn send_inflight_sync(outbox_tx: &tokio::sync::mpsc::Sender<Box<str>>) {
         .as_millis() as u64;
     outbox_send(
         outbox_tx,
-        json!({
-            "type": "inflight_sync",
-            "server_now": snap_now,
-            "attempts": active,
-        }),
+        &InflightSyncEnvelope {
+            msg_type: "inflight_sync",
+            server_now: snap_now,
+            attempts: &active,
+        },
     )
     .await;
 }
@@ -243,7 +303,14 @@ async fn handle_stage_event(
 ) -> bool {
     match stage {
         Ok(event) => {
-            outbox_send(outbox_tx, json!({ "type": "stage", "data": event })).await;
+            outbox_send(
+                outbox_tx,
+                &WsDataEnvelope {
+                    msg_type: "stage",
+                    data: &event,
+                },
+            )
+            .await;
             true
         }
         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -268,7 +335,14 @@ async fn handle_usage_event(
             if row.id.0 > *last_known_id {
                 *last_known_id = row.id.0;
             }
-            outbox_send(outbox_tx, json!({ "type": "row", "data": row })).await;
+            outbox_send(
+                outbox_tx,
+                &WsDataEnvelope {
+                    msg_type: "row",
+                    data: &row,
+                },
+            )
+            .await;
             true
         }
         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -307,20 +381,27 @@ async fn handle_notification_event(
 ) {
     match evt {
         NotifRxEvent::Event(n) => {
-            outbox_send(outbox_tx, json!({ "type": "notification", "data": n })).await;
+            outbox_send(
+                outbox_tx,
+                &WsDataEnvelope {
+                    msg_type: "notification",
+                    data: n.as_ref(),
+                },
+            )
+            .await;
         }
         NotifRxEvent::Lagged(skipped) => {
+            let message = format!(
+                "notifications broadcast channel lagged; {skipped} event(s) skipped — refetch via GET /admin/api/notifications"
+            );
             outbox_try_send(
                 outbox_tx,
-                &json!({
-                    "type": "lag_warning",
-                    "skipped": skipped,
-                    "channel": "notifications",
-                    "message": format!(
-                        "notifications broadcast channel lagged; {} event(s) skipped — refetch via GET /admin/api/notifications",
-                        skipped
-                    ),
-                }),
+                &LagWarningEnvelope {
+                    msg_type: "lag_warning",
+                    skipped,
+                    channel: "notifications",
+                    message: &message,
+                },
             );
         }
         NotifRxEvent::Closed => {
@@ -344,7 +425,7 @@ async fn handle_client_subscribe(
                 tracing::error!("stream_usage_rows: subscribe reader lock timeout");
                 return Vec::new();
             };
-            let rows = match core_usage::recent(&r, since_id, 100) {
+            let rows = match core_usage::recent_light(&r, since_id, 100) {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::error!(error = %e, "stream_usage_rows: subscribe recent query failed");
@@ -364,7 +445,14 @@ async fn handle_client_subscribe(
     if let Some(mx) = rows.iter().map(|r| r.id.0).max() {
         *last_known_id = (*last_known_id).max(mx);
     }
-    outbox_send(outbox_tx, json!({ "type": "history", "rows": rows })).await;
+    outbox_send(
+        outbox_tx,
+        &HistoryEnvelope {
+            msg_type: "history",
+            rows: &rows,
+        },
+    )
+    .await;
 }
 
 async fn handle_client_text_message(
@@ -376,12 +464,13 @@ async fn handle_client_text_message(
     let msg: ClientWsMessage = match serde_json::from_str(text) {
         Ok(msg) => msg,
         Err(e) => {
+            let message = format!("invalid client message: {e}");
             outbox_try_send(
                 outbox_tx,
-                &json!({
-                    "type": "error",
-                    "message": format!("invalid client message: {e}"),
-                }),
+                &ErrorEnvelope {
+                    msg_type: "error",
+                    message: &message,
+                },
             );
             return;
         }
@@ -395,16 +484,20 @@ async fn handle_client_text_message(
             let now_str = chrono::Utc::now().to_rfc3339();
             outbox_try_send(
                 outbox_tx,
-                &json!({ "type": "pong", "server_time": now_str }),
+                &PongEnvelope {
+                    msg_type: "pong",
+                    server_time: &now_str,
+                },
             );
         }
         _ => {
+            let message = format!("unknown message type: {}", msg.msg_type);
             outbox_try_send(
                 outbox_tx,
-                &json!({
-                    "type": "error",
-                    "message": format!("unknown message type: {}", msg.msg_type),
-                }),
+                &ErrorEnvelope {
+                    msg_type: "error",
+                    message: &message,
+                },
             );
         }
     }
@@ -430,7 +523,7 @@ async fn handle_incoming_ws_message(
     }
 }
 
-async fn fetch_initial_history_snapshot(state: &AppState) -> (i64, serde_json::Value) {
+async fn fetch_initial_history_snapshot(state: &AppState) -> (i64, Option<Box<str>>) {
     let pool = std::sync::Arc::clone(state.db_pool());
     let rows = tokio::task::spawn_blocking(move || {
         let r = pool.try_reader_for(std::time::Duration::from_secs(5));
@@ -438,7 +531,7 @@ async fn fetch_initial_history_snapshot(state: &AppState) -> (i64, serde_json::V
             tracing::error!("stream_usage_rows: initial history reader lock timeout");
             return Vec::new();
         };
-        match core_usage::recent_desc(&r, 100) {
+        match core_usage::recent_desc_light(&r, 100) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(
@@ -456,18 +549,24 @@ async fn fetch_initial_history_snapshot(state: &AppState) -> (i64, serde_json::V
         Vec::new()
     });
     let last_known_id = rows.iter().map(|r| r.id.0).max().unwrap_or(0);
+    let redacted_rows: Vec<_> = rows
+        .into_iter()
+        .map(openproxy_types::usage::redact_for_broadcast)
+        .collect();
     let active_attempts = openproxy_core::usage::get_active_inflight_attempts();
     let server_now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let snapshot = json!({
-        "type": "snapshot",
-        "cursor": 0,
-        "server_now": server_now,
-        "rows": rows.into_iter().map(openproxy_types::usage::redact_for_broadcast).collect::<Vec<_>>(),
-        "attempts": active_attempts,
-    });
+    let snapshot = serde_json::to_string(&SnapshotEnvelope {
+        msg_type: "snapshot",
+        cursor: 0,
+        server_now,
+        rows: &redacted_rows,
+        attempts: &active_attempts,
+    })
+    .ok()
+    .map(String::into_boxed_str);
     (last_known_id, snapshot)
 }
 
@@ -514,7 +613,7 @@ async fn run_ws_usage_event_loop(
             models = models_rx.recv() => {
                 match models {
                     Ok(m) => {
-                        outbox_send(&outbox_tx, json!({ "type": "models_refreshed", "data": m })).await;
+                        outbox_send(&outbox_tx, &WsDataEnvelope { msg_type: "models_refreshed", data: &m }).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -543,7 +642,9 @@ pub async fn stream_usage_rows(socket: WebSocket, state: AppState) {
     let sender_task = spawn_ws_sender_task(ws_sender, outbox_rx);
 
     let (last_known_id, snapshot) = fetch_initial_history_snapshot(&state).await;
-    outbox_send(&outbox_tx, snapshot).await;
+    if let Some(snapshot) = snapshot {
+        outbox_send_text(&outbox_tx, snapshot).await;
+    }
 
     run_ws_usage_event_loop(&state, ws_receiver, outbox_tx, last_known_id).await;
     let _ = sender_task.await;

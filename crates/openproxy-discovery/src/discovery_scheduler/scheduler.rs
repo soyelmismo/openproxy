@@ -24,7 +24,7 @@ const DISCOVERY_QUEUE_CAPACITY: usize = 64;
 /// Internal descriptor of a scheduled provider discovery task.
 struct ScheduledProvider {
     id: ProviderId,
-    adapter: ProviderAdapterEnum,
+    adapter: Arc<ProviderAdapterEnum>,
     interval: Duration,
     next_run: tokio::time::Instant,
 }
@@ -122,8 +122,9 @@ pub fn start(
         };
     }
 
-    let (tx, rx) =
-        tokio::sync::mpsc::channel::<(ProviderId, ProviderAdapterEnum)>(DISCOVERY_QUEUE_CAPACITY);
+    let (tx, rx) = tokio::sync::mpsc::channel::<(ProviderId, Arc<ProviderAdapterEnum>)>(
+        DISCOVERY_QUEUE_CAPACITY,
+    );
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let in_flight = Arc::new(parking_lot::Mutex::new(HashSet::new()));
 
@@ -169,14 +170,7 @@ pub fn start(
                     return;
                 }
 
-                run_one_tick(
-                    ProviderId::new(provider.as_str()),
-                    adapter,
-                    &pool,
-                    &key,
-                    &upstream,
-                )
-                .await;
+                run_one_tick(provider, adapter, &pool, &key, &upstream).await;
             }
         });
         handles.push(handle);
@@ -203,7 +197,7 @@ pub fn start(
 
         items.push(ScheduledProvider {
             id: provider,
-            adapter,
+            adapter: Arc::new(adapter),
             interval: Duration::from_secs(interval),
             next_run: now + first_delay,
         });
@@ -217,6 +211,10 @@ pub fn start(
     let coordinator_handle = tokio::spawn(async move {
         let db_check_interval = Duration::from_secs(default_interval_secs.min(60));
         let mut last_db_check = tokio::time::Instant::now();
+        let mut last_db_state = (
+            openproxy_db::routing_config_epoch(),
+            coordinator_pool.file_version(),
+        );
 
         loop {
             if coordinator_cancel.is_cancelled() {
@@ -246,9 +244,7 @@ pub fn start(
                             return;
                         }
                         item.next_run = current_now + item.interval;
-                        if let Err(e) = tx
-                            .try_send((item.id.clone(), ProviderAdapterEnum::clone(&item.adapter)))
-                        {
+                        if let Err(e) = tx.try_send((item.id.clone(), Arc::clone(&item.adapter))) {
                             in_flight.lock().remove(&item.id);
                             tracing::warn!(provider = %item.id, "discovery worker queue full: {e}");
                         }
@@ -262,19 +258,27 @@ pub fn start(
             }
             if last_db_check.elapsed() >= db_check_interval {
                 last_db_check = tokio::time::Instant::now();
-                if let Ok(db_list) = coordinator_pool.spawn_read(providers::list).await {
+                let current_db_state = (
+                    openproxy_db::routing_config_epoch(),
+                    coordinator_pool.file_version(),
+                );
+                if current_db_state != last_db_state
+                    && let Ok(db_list) = coordinator_pool.spawn_read(providers::list).await
+                {
+                    last_db_state = current_db_state;
+                    let mut inactive_ids: HashSet<ProviderId> = HashSet::new();
+                    let mut existing_ids: HashSet<ProviderId> =
+                        items.iter().map(|i| i.id.clone()).collect();
+                    let mut to_add = Vec::new();
                     for p in db_list {
                         if coordinator_cancel.is_cancelled() {
                             return;
                         }
                         if !p.active {
-                            items.retain(|i| i.id != p.id);
+                            inactive_ids.insert(p.id);
                             continue;
                         }
-                        if !items.iter().any(|i| i.id == p.id) {
-                            if seed::is_builtin(p.id.as_str()) {
-                                continue;
-                            }
+                        if !existing_ids.contains(&p.id) && !seed::is_builtin(p.id.as_str()) {
                             let adapter = if let Some(a) =
                                 coordinator_adapters.iter().find(|a| a.id() == &p.id)
                             {
@@ -286,14 +290,19 @@ pub fn start(
                                     ),
                                 ))
                             };
-                            items.push(ScheduledProvider {
+                            existing_ids.insert(p.id.clone());
+                            to_add.push(ScheduledProvider {
                                 id: p.id,
-                                adapter,
+                                adapter: Arc::new(adapter),
                                 interval: Duration::from_secs(default_interval_secs),
                                 next_run: tokio::time::Instant::now(),
                             });
                         }
                     }
+                    if !inactive_ids.is_empty() {
+                        items.retain(|i| !inactive_ids.contains(&i.id));
+                    }
+                    items.extend(to_add);
                 }
             }
 

@@ -54,10 +54,9 @@ fn antigravity_full_chain_cleans_claude_metadata_and_keeps_user_content() {
         {"role":"system","content":"You are Claude Code, Anthropic's official CLI for Claude.\nPreserve this application instruction."},
         {"role":"user","content":"Explain cc_workload literally. Do not modify my source code."}
     ])).unwrap();
-    req.request_headers
-        .insert("x-stainless-lang".into(), "js".into());
-    req.request_headers
-        .insert("x-anthropic-billing-header".into(), "billing".into());
+    let headers = Arc::make_mut(&mut req.request_headers);
+    headers.insert("x-stainless-lang".into(), "js".into());
+    headers.insert("x-anthropic-billing-header".into(), "billing".into());
     let out = run_chain(&adapter, &resolved, &req);
     let parsed: Value = serde_json::from_slice(&out.body).unwrap();
     assert_eq!(parsed["project"], "project-contract-test");
@@ -338,7 +337,7 @@ pub(crate) fn claude_code_request(explicit_session_header: Option<&str>) -> Pipe
     openai.user = None;
 
     if let Some(sid) = explicit_session_header {
-        req.request_headers
+        Arc::make_mut(&mut req.request_headers)
             .insert("x-claude-code-session-id".to_string(), sid.to_string());
     }
     req

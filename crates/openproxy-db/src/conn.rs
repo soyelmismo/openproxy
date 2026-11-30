@@ -20,8 +20,8 @@ mod setup;
 
 use crate::error::with_busy_retry;
 use setup::{
-    configure_connection, configure_temp_dir, install_cache_hooks, open_and_configure_reader,
-    restrict_db_file_permissions,
+    StackSql, configure_connection, configure_temp_dir, install_cache_hooks,
+    open_and_configure_probe, open_and_configure_reader, restrict_db_file_permissions,
 };
 
 /// Alias for the writer guard returned by [`DbPool::writer`].
@@ -218,7 +218,7 @@ impl DbPool {
 
         // External-commit probe. If it cannot be opened the pool still
         // works; the caches just fall back to the mtime heuristic.
-        let probe = open_and_configure_reader(path, flags, usize::MAX, synchronous, "open")
+        let probe = open_and_configure_probe(path, flags, synchronous, "open")
             .ok()
             .map(|c| Arc::new(Mutex::new(c)));
 
@@ -470,9 +470,19 @@ impl DbPool {
         T: Send + 'static,
         F: FnOnce(&Connection) -> openproxy_types::Result<T> + Send + 'static,
     {
+        let deadline = std::time::Instant::now() + timeout;
+        let permit =
+            tokio::time::timeout(timeout, Arc::clone(&self.read_admission).acquire_owned())
+                .await
+                .map_err(|_| {
+                    CoreError::Internal(format!("{op}: timed out waiting for db reader lock"))
+                })?
+                .map_err(|e| CoreError::Internal(format!("{op} read admission: {e}")))?;
         let pool = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let guard = pool.try_reader_for(timeout).ok_or_else(|| {
+            let _permit = permit;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let guard = pool.try_reader_for(remaining).ok_or_else(|| {
                 CoreError::Internal(format!("{op}: timed out waiting for db reader lock"))
             })?;
             f(&guard)
@@ -493,9 +503,19 @@ impl DbPool {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> openproxy_types::Result<T> + Send + 'static,
     {
+        let deadline = std::time::Instant::now() + timeout;
+        let permit =
+            tokio::time::timeout(timeout, Arc::clone(&self.write_admission).acquire_owned())
+                .await
+                .map_err(|_| {
+                    CoreError::Internal(format!("{op}: timed out waiting for db writer lock"))
+                })?
+                .map_err(|e| CoreError::Internal(format!("{op} write admission: {e}")))?;
         let pool = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let mut guard = pool.try_writer_for(timeout).ok_or_else(|| {
+            let _permit = permit;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let mut guard = pool.try_writer_for(remaining).ok_or_else(|| {
                 CoreError::Internal(format!("{op}: timed out waiting for db writer lock"))
             })?;
             f(&mut guard)
@@ -614,7 +634,7 @@ impl DbPool {
         // it too so post-VACUUM probes keep working.
         if let Some(probe) = &self.probe
             && let Ok(new_probe) =
-                open_and_configure_reader(&self.path, flags, usize::MAX, self.synchronous, "reopen")
+                open_and_configure_probe(&self.path, flags, self.synchronous, "reopen")
         {
             *probe.lock() = new_probe;
         }
@@ -636,15 +656,29 @@ impl DbPool {
         Ok(conn)
     }
 
-    /// Run PRAGMA shrink_memory on writer and all readers to release unneeded heap pages.
+    /// Flush prepared statement caches and run PRAGMA shrink_memory on writer,
+    /// all readers, and the probe connection, then release global SQLite memory.
     pub fn shrink_memory(&self) {
         if let Some(w) = self.try_writer_for(std::time::Duration::from_millis(100)) {
+            w.flush_prepared_statement_cache();
             let _ = w.execute_batch("PRAGMA shrink_memory;");
         }
         for r_mutex in self.readers.as_ref() {
             if let Some(r) = r_mutex.try_lock_for(std::time::Duration::from_millis(50)) {
+                r.flush_prepared_statement_cache();
                 let _ = r.execute_batch("PRAGMA shrink_memory;");
             }
+        }
+        if let Some(probe) = &self.probe
+            && let Some(p) = probe.try_lock_for(std::time::Duration::from_millis(50))
+        {
+            p.flush_prepared_statement_cache();
+            let _ = p.execute_batch("PRAGMA shrink_memory;");
+        }
+        // SAFETY: `sqlite3_release_memory` is thread-safe in SQLite's default
+        // serialized mode and only attempts to reclaim unused heap memory.
+        unsafe {
+            rusqlite::ffi::sqlite3_release_memory(i32::MAX);
         }
     }
 
@@ -662,7 +696,7 @@ impl DbPool {
 /// back only the nested mutations while leaving the outer transaction intact.
 struct NestedSavepoint<'a> {
     conn: &'a Connection,
-    name: String,
+    id: u64,
     committed: bool,
 }
 
@@ -670,20 +704,20 @@ impl<'a> NestedSavepoint<'a> {
     fn new(conn: &'a Connection) -> openproxy_types::Result<Self> {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("openproxy_sp_{id}");
-        conn.execute_batch(&format!("SAVEPOINT {name};"))
+        let sql = StackSql::format_savepoint_cmd("SAVEPOINT", id);
+        conn.execute_batch(sql.as_str())
             .map_err(crate::error::map_db_error)?;
         Ok(Self {
             conn,
-            name,
+            id,
             committed: false,
         })
     }
 
     fn commit(mut self) -> openproxy_types::Result<()> {
-        let name = &self.name;
+        let sql = StackSql::format_savepoint_cmd("RELEASE SAVEPOINT", self.id);
         self.conn
-            .execute_batch(&format!("RELEASE SAVEPOINT {name};"))
+            .execute_batch(sql.as_str())
             .map_err(crate::error::map_db_error)?;
         self.committed = true;
         Ok(())
@@ -693,10 +727,10 @@ impl<'a> NestedSavepoint<'a> {
 impl Drop for NestedSavepoint<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            let name = &self.name;
-            let _ = self.conn.execute_batch(&format!(
-                "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name};"
-            ));
+            let rb = StackSql::format_savepoint_cmd("ROLLBACK TO SAVEPOINT", self.id);
+            let _ = self.conn.execute_batch(rb.as_str());
+            let rel = StackSql::format_savepoint_cmd("RELEASE SAVEPOINT", self.id);
+            let _ = self.conn.execute_batch(rel.as_str());
         }
     }
 }

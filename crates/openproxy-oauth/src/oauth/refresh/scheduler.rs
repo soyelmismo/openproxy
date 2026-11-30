@@ -23,6 +23,9 @@ const STAGGER_DELAY_SECS: u64 = 3;
 /// Settle gap after each refresh to protect Auth0 from rapid-fire calls.
 const SETTLE_GAP_SECS: u64 = 2;
 
+/// Upper bound on in-flight refresh tasks materialized simultaneously in `JoinSet`.
+const MAX_CONCURRENT_REFRESHES: usize = 16;
+
 /// Consecutive failures before marking an account `unhealthy`.
 pub(crate) const UNHEALTHY_THRESHOLD: u32 = 3;
 
@@ -197,6 +200,11 @@ async fn tick_refresh_cycle(
     let accounts = fetch_expiring_oauth_accounts(db_pool, master_key).await;
     let accounts = filter_accounts_due(accounts);
     if accounts.is_empty() {
+        if !failure_counts.is_empty() || !last_refresh_attempts.is_empty() {
+            prune_stale_tracking_entries(db_pool, failure_counts, last_refresh_attempts).await;
+        } else {
+            shrink_tracking_maps_if_needed(failure_counts, last_refresh_attempts);
+        }
         return;
     }
 
@@ -226,7 +234,7 @@ async fn tick_refresh_cycle(
         Some(q) => q.allow_burst(NonZero::<u32>::MIN),
         None => Quota::per_second(NonZero::<u32>::MIN),
     };
-    let limiter = std::sync::Arc::new(RateLimiter::direct(quota));
+    let limiter = RateLimiter::direct(quota);
     let mut join_set = tokio::task::JoinSet::new();
 
     for account in accounts {
@@ -283,28 +291,31 @@ async fn tick_refresh_cycle(
             }
         };
 
+        // Bound in-flight tasks before materializing another refresh future.
+        while join_set.len() >= MAX_CONCURRENT_REFRESHES {
+            if let Some(res) = join_set.join_next().await {
+                handle_join_result(res, db_pool, failure_counts, last_refresh_attempts).await;
+            }
+        }
+
+        // Pace spawns before allocating the task future so thousands of
+        // accounts never sit queued in RAM awaiting the rate limiter.
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                break;
+            }
+            () = limiter.until_ready() => {}
+        }
+
         last_refresh_attempts.insert(account_id, chrono::Utc::now());
 
-        let lim = Arc::clone(&limiter);
         let upstream_client = Arc::clone(upstream_client);
         let db_pool = Arc::clone(db_pool);
         let master_key = Arc::clone(master_key);
         let task_cancel = cancel.child_token();
 
         join_set.spawn(async move {
-            tokio::select! {
-                biased;
-                () = task_cancel.cancelled() => {
-                    return (
-                        account,
-                        Err(openproxy_types::CoreError::Cancelled(
-                            openproxy_types::CancelReason::ClientDisconnected,
-                        )),
-                    );
-                }
-                () = lim.until_ready() => {}
-            }
-
             let res = TokenRefreshCoordinator::global()
                 .refresh_and_store(OAuthRefreshParams {
                     provider_id: account.provider_id.as_str(),
@@ -328,32 +339,47 @@ async fn tick_refresh_cycle(
     }
 
     while let Some(res) = join_set.join_next().await {
-        let (account, result) = match res {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(error = %e, "oauth refresh task panicked");
-                continue;
-            }
-        };
-
-        match result {
-            Ok(token) => {
-                handle_refresh_success(
-                    db_pool,
-                    &account,
-                    &token,
-                    failure_counts,
-                    last_refresh_attempts,
-                )
-                .await;
-            }
-            Err(e) => {
-                handle_refresh_failure(db_pool, &account, &e, failure_counts).await;
-            }
-        }
+        handle_join_result(res, db_pool, failure_counts, last_refresh_attempts).await;
     }
 
     prune_stale_tracking_entries(db_pool, failure_counts, last_refresh_attempts).await;
+}
+
+async fn handle_join_result(
+    res: std::result::Result<
+        (
+            crate::accounts::Account,
+            openproxy_types::error::Result<TokenResponse>,
+        ),
+        tokio::task::JoinError,
+    >,
+    db_pool: &Arc<openproxy_db::DbPool>,
+    failure_counts: &mut HashMap<i64, u32>,
+    last_refresh_attempts: &mut HashMap<i64, chrono::DateTime<chrono::Utc>>,
+) {
+    let (account, result) = match res {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, "oauth refresh task panicked");
+            return;
+        }
+    };
+
+    match result {
+        Ok(token) => {
+            handle_refresh_success(
+                db_pool,
+                &account,
+                &token,
+                failure_counts,
+                last_refresh_attempts,
+            )
+            .await;
+        }
+        Err(e) => {
+            handle_refresh_failure(db_pool, &account, &e, failure_counts).await;
+        }
+    }
 }
 
 async fn fetch_expiring_oauth_accounts(
@@ -566,6 +592,23 @@ async fn prune_stale_tracking_entries(
                 "oauth refresh: pruned stale account tracking entries"
             );
         }
+    }
+    shrink_tracking_maps_if_needed(failure_counts, last_refresh_attempts);
+}
+
+fn shrink_tracking_maps_if_needed(
+    failure_counts: &mut HashMap<i64, u32>,
+    last_refresh_attempts: &mut HashMap<i64, chrono::DateTime<chrono::Utc>>,
+) {
+    if failure_counts.capacity() > failure_counts.len().saturating_mul(4)
+        && failure_counts.capacity() > 32
+    {
+        failure_counts.shrink_to_fit();
+    }
+    if last_refresh_attempts.capacity() > last_refresh_attempts.len().saturating_mul(4)
+        && last_refresh_attempts.capacity() > 32
+    {
+        last_refresh_attempts.shrink_to_fit();
     }
 }
 

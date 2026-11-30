@@ -156,8 +156,42 @@ impl UpstreamConnectionPool {
         self.inner.contains_key(key)
     }
 
+    const MAX_ENTRIES: usize = 4096;
+
+    fn evict_if_full(&self) {
+        if self.inner.len() < Self::MAX_ENTRIES {
+            return;
+        }
+        self.evict_older_than(Duration::from_mins(1));
+        while self.inner.len() >= Self::MAX_ENTRIES {
+            let Some(oldest_key) = self
+                .inner
+                .iter()
+                .min_by_key(|e| e.value().last_used_ms.load(Ordering::Relaxed))
+                .map(|e| e.key().clone())
+            else {
+                break;
+            };
+            self.inner.remove(&oldest_key);
+        }
+    }
+
+    fn shrink_if_sparse(inner: &DashMap<HostKey, PoolEntry>) {
+        if inner.is_empty() || inner.len().saturating_mul(4) < inner.capacity() {
+            inner.shrink_to_fit();
+        }
+    }
+
     /// Record a request to `key` on a freshly-dialed connection.
     pub fn record_dial(&self, key: HostKey) {
+        if let Some(entry) = self.inner.get(&key) {
+            entry.total.fetch_add(1, Ordering::Relaxed);
+            entry
+                .last_used_ms
+                .store(openproxy_types::now_ms(), Ordering::Relaxed);
+            return;
+        }
+        self.evict_if_full();
         let entry = self.inner.entry(key).or_insert_with(PoolEntry::new);
         entry.total.fetch_add(1, Ordering::Relaxed);
         entry
@@ -167,6 +201,15 @@ impl UpstreamConnectionPool {
 
     /// Record a request to `key` that reused a pooled connection.
     pub fn record_reuse(&self, key: HostKey) {
+        if let Some(entry) = self.inner.get(&key) {
+            entry.total.fetch_add(1, Ordering::Relaxed);
+            entry.reuses.fetch_add(1, Ordering::Relaxed);
+            entry
+                .last_used_ms
+                .store(openproxy_types::now_ms(), Ordering::Relaxed);
+            return;
+        }
+        self.evict_if_full();
         let entry = self.inner.entry(key).or_insert_with(PoolEntry::new);
         entry.total.fetch_add(1, Ordering::Relaxed);
         entry.reuses.fetch_add(1, Ordering::Relaxed);
@@ -188,6 +231,9 @@ impl UpstreamConnectionPool {
                 false
             }
         });
+        if evicted > 0 {
+            Self::shrink_if_sparse(&self.inner);
+        }
         evicted
     }
 
@@ -217,6 +263,7 @@ impl UpstreamConnectionPool {
                     }
                 });
                 if evicted > 0 {
+                    Self::shrink_if_sparse(&inner);
                     tracing::debug!(evicted, "upstream pool eviction sweep");
                 }
             }

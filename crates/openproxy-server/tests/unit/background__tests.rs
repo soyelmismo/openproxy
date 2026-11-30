@@ -114,6 +114,17 @@ async fn memory_cleanup_service_prunes_abandoned_inflight_and_trims() {
         circuit_breaker,
         predictive_limiter,
         api_key_cache,
+        session_affinity: Arc::new(openproxy_pipeline::SessionAffinityRegistry::new()),
+        message_threads: Arc::new(openproxy_pipeline::MessageThreadRegistry::new()),
+        read_flights: Arc::new(crate::state::ReadFlights::default()),
+        public_auth_limiter: Arc::new(crate::middleware::auth_throttle::public_auth_limiter()),
+        admin_limiter: Arc::new(crate::handlers::admin::auth::AdminAuthLimiter::new()),
+        ws_tickets: Arc::new(crate::state::WsTicketStore::new()),
+        oauth_states: Arc::new(crate::handlers::admin::oauth::OAuthStateStore::new()),
+        #[cfg(feature = "payments")]
+        checkout_admission: Arc::new(
+            crate::handlers::credits_gateway::CheckoutAdmission::from_config(None),
+        ),
     };
 
     let now_ms = std::time::SystemTime::now()
@@ -557,7 +568,10 @@ async fn cancellable_one_shot_does_not_block_shutdown() {
 async fn proxy_validator_service_stops_promptly_on_cancel() {
     let pool = Arc::new(openproxy_db::DbPool::test_pool().unwrap());
     let supervisor = BackgroundSupervisor::new();
-    assert!(supervisor.spawn(super::FreeProxiesValidatorService { db_pool: pool }));
+    assert!(supervisor.spawn(super::FreeProxiesValidatorService {
+        db_pool: pool,
+        validation_lock: std::sync::Arc::new(tokio::sync::Mutex::new(()))
+    }));
     tokio::time::timeout(Duration::from_secs(2), supervisor.shutdown_and_wait())
         .await
         .expect("validator must stop on cancellation");

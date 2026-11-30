@@ -1,6 +1,6 @@
 use openproxy_adapters::upstream::CancellationToken;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -17,19 +17,26 @@ pub enum StreamSinkError {
     DeliveryNotRecorded,
 }
 
+#[derive(Debug)]
+struct DirectSinkInner {
+    output: AtomicU8,
+    /// Client-facing SSE protocol format (`0 = Openai`, `1 = Anthropic`, `2 = Responses`),
+    /// shared across all clones and race lanes so pre-token gating matches the HTTP bridge.
+    client_format: AtomicU8,
+    /// Lock-free fast-path gate: `false` when no prepaid delivery guard is attached.
+    has_delivery: AtomicBool,
+    /// Set by the prepaid dispatcher before the first chunk. The guard commits
+    /// the durable quote and delivery flag once, for the lane that actually
+    /// reaches the client.
+    delivery: parking_lot::Mutex<Option<Arc<crate::credit_budget::CreditStreamGuard>>>,
+}
+
 /// All clones share the delivery state, including sinks passed into race lanes.
 /// Enqueuing bytes is the commit point: a receiver may consume them immediately.
 #[derive(Debug, Clone)]
 pub struct DirectSink {
     tx: mpsc::Sender<bytes::Bytes>,
-    output: Arc<AtomicU8>,
-    /// Client-facing SSE protocol format (`0 = Openai`, `1 = Anthropic`, `2 = Responses`),
-    /// shared across all clones and race lanes so pre-token gating matches the HTTP bridge.
-    client_format: Arc<AtomicU8>,
-    /// Set by the prepaid dispatcher before the first chunk. The guard commits
-    /// the durable quote and delivery flag once, for the lane that actually
-    /// reaches the client.
-    delivery: Arc<parking_lot::Mutex<Option<Arc<crate::credit_budget::CreditStreamGuard>>>>,
+    inner: Arc<DirectSinkInner>,
 }
 
 const PENDING: u8 = 0;
@@ -60,28 +67,33 @@ impl From<mpsc::Sender<bytes::Bytes>> for DirectSink {
     fn from(tx: mpsc::Sender<bytes::Bytes>) -> Self {
         Self {
             tx,
-            output: Arc::new(AtomicU8::new(PENDING)),
-            client_format: Arc::new(AtomicU8::new(CLIENT_FMT_OPENAI)),
-            delivery: Arc::new(parking_lot::Mutex::new(None)),
+            inner: Arc::new(DirectSinkInner {
+                output: AtomicU8::new(PENDING),
+                client_format: AtomicU8::new(CLIENT_FMT_OPENAI),
+                has_delivery: AtomicBool::new(false),
+                delivery: parking_lot::Mutex::new(None),
+            }),
         }
     }
 }
 
 impl DirectSink {
     pub(crate) fn expire_before_output(&self) -> bool {
-        self.output
+        self.inner
+            .output
             .compare_exchange(PENDING, EXPIRED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
     fn has_output(&self) -> bool {
-        self.output.load(Ordering::Acquire) == COMMITTED
+        self.inner.output.load(Ordering::Acquire) == COMMITTED
     }
 
     fn attach_delivery_guard(&self, guard: Arc<crate::credit_budget::CreditStreamGuard>) {
         // One request per direct sink: replacing a guard is how a retry that
         // never delivered swaps in the quote of the target it is about to try.
-        *self.delivery.lock() = Some(guard);
+        *self.inner.delivery.lock() = Some(guard);
+        self.inner.has_delivery.store(true, Ordering::Release);
     }
 
     /// Enqueue without touching delivery evidence. Race lanes enqueue through
@@ -93,10 +105,12 @@ impl DirectSink {
             .await
             .map_err(|_| StreamSinkError::Closed)?;
         if !chunk.is_empty()
-            && self
-                .output
-                .compare_exchange(PENDING, COMMITTED, Ordering::AcqRel, Ordering::Acquire)
-                == Err(EXPIRED)
+            && self.inner.output.compare_exchange(
+                PENDING,
+                COMMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) == Err(EXPIRED)
         {
             return Err(StreamSinkError::RotationDeadline);
         }
@@ -105,16 +119,22 @@ impl DirectSink {
     }
 
     async fn send(&self, chunk: bytes::Bytes) -> Result<(), StreamSinkError> {
+        if !self.inner.has_delivery.load(Ordering::Acquire) {
+            return self.enqueue(chunk).await;
+        }
         // Fail closed: a frame is only counted once it was actually enqueued
         // for the client. Clone the guard out first: a `parking_lot` guard
         // held across an `await` makes this future !Send.
-        let delivery = { self.delivery.lock().clone() };
+        let delivery = { self.inner.delivery.lock().clone() };
         self.enqueue(chunk.clone()).await?;
         checkpoint_delivered_frame(delivery, &chunk, "prepaid stream").await
     }
 
     async fn flush_delivery(&self) -> Result<(), StreamSinkError> {
-        flush_delivery_guard(&self.delivery, "prepaid stream").await
+        if !self.inner.has_delivery.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        flush_delivery_guard(&self.inner.delivery, "prepaid stream").await
     }
 }
 
@@ -176,10 +196,10 @@ impl StreamSink {
     pub fn set_client_format(&self, format: openproxy_types::TargetFormat) {
         let encoded = encode_client_format(format);
         match self {
-            Self::Direct(sink) => sink.client_format.store(encoded, Ordering::Release),
+            Self::Direct(sink) => sink.inner.client_format.store(encoded, Ordering::Release),
             Self::Race(handle) => {
                 if let Some(inner) = handle.sink.inner.as_ref() {
-                    inner.client_format.store(encoded, Ordering::Release);
+                    inner.inner.client_format.store(encoded, Ordering::Release);
                 }
             }
             Self::Discard => {}
@@ -189,13 +209,15 @@ impl StreamSink {
     /// Returns the client-facing SSE format for meaningful-token gating.
     pub fn client_format(&self) -> openproxy_types::TargetFormat {
         match self {
-            Self::Direct(sink) => decode_client_format(sink.client_format.load(Ordering::Acquire)),
+            Self::Direct(sink) => {
+                decode_client_format(sink.inner.client_format.load(Ordering::Acquire))
+            }
             Self::Race(handle) => handle
                 .sink
                 .inner
                 .as_ref()
                 .map_or(openproxy_types::TargetFormat::Openai, |s| {
-                    decode_client_format(s.client_format.load(Ordering::Acquire))
+                    decode_client_format(s.inner.client_format.load(Ordering::Acquire))
                 }),
             Self::Discard => openproxy_types::TargetFormat::Openai,
         }

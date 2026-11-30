@@ -47,26 +47,71 @@ pub(crate) trait UpstreamTransport: Send + Sync + std::fmt::Debug {
 ///
 type PhasedHyperClient = HyperClient<ObservedConnector<PhasedConnector>, RequestBody>;
 
+const MAX_PROXY_CLIENTS: usize = 128;
+const PROXY_CLIENT_IDLE_MS: u64 = 10 * 60 * 1000;
+const H2_INITIAL_STREAM_WINDOW: u32 = 256 * 1024;
+const H2_INITIAL_CONNECTION_WINDOW: u32 = 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct ProxyClientEntry {
+    client: PhasedHyperClient,
+    last_used_ms: std::sync::atomic::AtomicU64,
+}
+
+fn build_hyper_client() -> PhasedHyperClient {
+    let connector = PhasedConnector::with_defaults();
+    HyperClient::builder(TaskLocalExecutor)
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(std::time::Duration::from_secs(20))
+        .pool_timer(hyper_util::rt::TokioTimer::new())
+        .timer(hyper_util::rt::TokioTimer::new())
+        .http2_initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
+        .http2_initial_connection_window_size(H2_INITIAL_CONNECTION_WINDOW)
+        .build(ObservedConnector(connector))
+}
+
 #[derive(Debug)]
 pub(crate) struct ProductionTransport {
     pub(crate) direct_client: PhasedHyperClient,
     pub(crate) direct_client_loopback: PhasedHyperClient,
-    pub(crate) proxy_clients: Arc<DashMap<(String, bool), PhasedHyperClient>>,
+    pub(crate) proxy_clients: Arc<DashMap<(String, bool), ProxyClientEntry>>,
 }
 
 impl ProductionTransport {
     pub(crate) fn new() -> Self {
-        let build_client = || {
-            let connector = PhasedConnector::with_defaults();
-            HyperClient::builder(TaskLocalExecutor)
-                .pool_max_idle_per_host(8)
-                .pool_idle_timeout(std::time::Duration::from_secs(20))
-                .build(ObservedConnector(connector))
-        };
         Self {
-            direct_client: build_client(),
-            direct_client_loopback: build_client(),
-            proxy_clients: Arc::new(DashMap::new()),
+            direct_client: build_hyper_client(),
+            direct_client_loopback: build_hyper_client(),
+            proxy_clients: Arc::new(DashMap::with_shard_amount(4)),
+        }
+    }
+
+    fn evict_proxy_clients_if_full(&self, now_ms: u64) {
+        if self.proxy_clients.len() < MAX_PROXY_CLIENTS {
+            return;
+        }
+        let cutoff = now_ms.saturating_sub(PROXY_CLIENT_IDLE_MS);
+        self.proxy_clients.retain(|_, entry| {
+            entry
+                .last_used_ms
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= cutoff
+        });
+        while self.proxy_clients.len() >= MAX_PROXY_CLIENTS {
+            let Some(oldest_key) = self
+                .proxy_clients
+                .iter()
+                .min_by_key(|entry| {
+                    entry
+                        .value()
+                        .last_used_ms
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                })
+                .map(|entry| entry.key().clone())
+            else {
+                break;
+            };
+            self.proxy_clients.remove(&oldest_key);
         }
     }
 
@@ -84,19 +129,23 @@ impl ProductionTransport {
                 }
             }
             Some(proxy) => {
+                let now_ms = openproxy_types::now_ms();
                 let key = (proxy.to_string(), allow_loopback);
-                if let Some(client) = self.proxy_clients.get(&key) {
-                    client.clone()
+                if let Some(entry) = self.proxy_clients.get(&key) {
+                    entry
+                        .last_used_ms
+                        .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                    entry.client.clone()
                 } else {
-                    let connector = PhasedConnector::with_defaults();
-                    let client = HyperClient::builder(TaskLocalExecutor)
-                        .pool_max_idle_per_host(8)
-                        .pool_idle_timeout(std::time::Duration::from_secs(20))
-                        .build(ObservedConnector(connector));
-                    if self.proxy_clients.len() >= 128 {
-                        self.proxy_clients.clear();
-                    }
-                    self.proxy_clients.insert(key, client.clone());
+                    let client = build_hyper_client();
+                    self.evict_proxy_clients_if_full(now_ms);
+                    self.proxy_clients.insert(
+                        key,
+                        ProxyClientEntry {
+                            client: client.clone(),
+                            last_used_ms: std::sync::atomic::AtomicU64::new(now_ms),
+                        },
+                    );
                     client
                 }
             }

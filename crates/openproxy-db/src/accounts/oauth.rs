@@ -187,15 +187,19 @@ fn decrypt_optional_account_blob(
     field: &str,
     master_key: &MasterKey,
 ) -> Result<Option<String>> {
-    let blob: Option<Vec<u8>> = conn
-        .query_row(sql, params![id.0], |r| r.get(0))
+    let mut stmt = conn.prepare_cached(sql).map_err(|e| {
+        crate::error::map_db_error_ctx(format!("select {field} for account {}", id.0))(e)
+    })?;
+    let result: Option<Result<Option<String>>> = stmt
+        .query_row(params![id.0], |r| {
+            let blob = r.get_ref(0)?.as_blob_or_null()?;
+            Ok(blob.map(|b| master_key.decrypt(b)).transpose())
+        })
         .optional()
         .map_err(|e| {
             crate::error::map_db_error_ctx(format!("select {field} for account {}", id.0))(e)
-        })?
-        .ok_or(CoreError::AccountNotFound(id.0))?;
-
-    blob.map(|b| master_key.decrypt(&b)).transpose()
+        })?;
+    result.ok_or(CoreError::AccountNotFound(id.0))?
 }
 
 pub fn decrypt_access_token(

@@ -12,8 +12,8 @@ use openproxy_types::error::CoreError;
 use openproxy_types::ids::{ApiKeyId, ComboId, ProviderId, RequestId, TraceId};
 use rusqlite::Connection;
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, LazyLock, Weak};
 
 /// Canonical Chat Completions terminator. AGENTS.md 4.5: every completed
 /// stream must end with this frame, so each emission site flushes the
@@ -68,7 +68,7 @@ pub struct PipelineRequest {
     pub race_cancel: Option<openproxy_adapters::upstream::CancellationToken>,
     pub combo_override: Option<Combo>,
     pub targets_override: Option<Vec<openproxy_types::combos::ComboTarget>>,
-    pub request_headers: std::collections::BTreeMap<String, String>,
+    pub request_headers: Arc<std::collections::BTreeMap<String, String>>,
     pub request_body_json: Option<bytes::Bytes>,
     pub race_cancelled: bool,
     pub endpoint_kind: openproxy_types::endpoint::EndpointKind,
@@ -174,6 +174,59 @@ pub struct PipelineServices {
     pub predictive_limiter: Arc<crate::predictive_rate_limit::PredictiveRateLimiter>,
     pub session_affinity: Arc<crate::session_affinity::SessionAffinityRegistry>,
     pub message_threads: Arc<crate::message_threads::MessageThreadRegistry>,
+}
+
+type SharedRrCounters = Arc<dashmap::DashMap<ComboId, AtomicU64>>;
+type SharedLatencyBudgetCache = Arc<crate::latency_budget::LatencyBudgetCache>;
+type SharedPipelineProcessState = (
+    Weak<parking_lot::Mutex<Connection>>,
+    SharedRrCounters,
+    SharedLatencyBudgetCache,
+);
+
+/// Process-wide cache of `rr_counters` and `LatencyBudgetCache` keyed by the
+/// shared DB writer `Arc` address. Holds no strong reference to `DbPool` or
+/// `Connection`, so dropped test databases release their `Weak` immediately.
+static PROCESS_PIPELINE_STATE: LazyLock<dashmap::DashMap<usize, SharedPipelineProcessState>> =
+    LazyLock::new(|| dashmap::DashMap::with_shard_amount(4));
+
+fn shared_rr_and_latency_budget(
+    conn: &Arc<parking_lot::Mutex<Connection>>,
+    db_pool: Option<&openproxy_db::DbPool>,
+) -> (SharedRrCounters, Arc<crate::latency_budget::LatencyBudget>) {
+    let key = Arc::as_ptr(conn) as usize;
+    let (rr, budget_cache) = match PROCESS_PIPELINE_STATE.entry(key) {
+        dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+            let (weak, rr, cache) = entry.get();
+            if weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, conn)) {
+                (Arc::clone(rr), Arc::clone(cache))
+            } else {
+                let new_rr = Arc::new(dashmap::DashMap::with_shard_amount(16));
+                let new_cache = Arc::new(crate::latency_budget::LatencyBudgetCache::new());
+                entry.insert((
+                    Arc::downgrade(conn),
+                    Arc::clone(&new_rr),
+                    Arc::clone(&new_cache),
+                ));
+                (new_rr, new_cache)
+            }
+        }
+        dashmap::mapref::entry::Entry::Vacant(entry) => {
+            let new_rr = Arc::new(dashmap::DashMap::with_shard_amount(16));
+            let new_cache = Arc::new(crate::latency_budget::LatencyBudgetCache::new());
+            entry.insert((
+                Arc::downgrade(conn),
+                Arc::clone(&new_rr),
+                Arc::clone(&new_cache),
+            ));
+            (new_rr, new_cache)
+        }
+    };
+    if PROCESS_PIPELINE_STATE.len() >= 16 {
+        PROCESS_PIPELINE_STATE.retain(|_, (weak, _, _)| weak.strong_count() > 0);
+    }
+    let budget = crate::latency_budget::LatencyBudget::with_shared_cache(budget_cache, db_pool);
+    (rr, budget)
 }
 
 impl Pipeline {
@@ -305,14 +358,13 @@ impl Pipeline {
             Arc::clone(&record_bodies_and_headers),
         );
         dispatcher.message_threads = Some(Arc::clone(&message_threads));
-        let latency_budget =
-            crate::latency_budget::LatencyBudget::with_pool_if_present(db_pool.as_ref());
+        let (rr_counters, latency_budget) = shared_rr_and_latency_budget(&conn, db_pool.as_ref());
         Self {
             conn,
             db_pool,
             config,
             circuit_breaker,
-            rr_counters: Arc::new(dashmap::DashMap::new()),
+            rr_counters,
             selection_registry,
             record_bodies_and_headers,
             predictive_limiter,

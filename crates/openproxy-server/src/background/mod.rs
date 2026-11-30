@@ -177,6 +177,15 @@ pub struct MemoryCleanupService {
     pub predictive_limiter: Arc<openproxy_pipeline::PredictiveRateLimiter>,
     pub api_key_cache:
         Arc<dashmap::DashMap<String, (Arc<openproxy_core::api_keys::ApiKey>, std::time::Instant)>>,
+    pub session_affinity: Arc<openproxy_pipeline::SessionAffinityRegistry>,
+    pub message_threads: Arc<openproxy_pipeline::MessageThreadRegistry>,
+    pub read_flights: Arc<crate::state::ReadFlights>,
+    pub public_auth_limiter: Arc<crate::middleware::auth_throttle::AuthFailureLimiter>,
+    pub admin_limiter: Arc<crate::handlers::admin::auth::AdminAuthLimiter>,
+    pub ws_tickets: Arc<crate::state::WsTicketStore>,
+    pub oauth_states: Arc<crate::handlers::admin::oauth::OAuthStateStore>,
+    #[cfg(feature = "payments")]
+    pub checkout_admission: Arc<crate::handlers::credits_gateway::CheckoutAdmission>,
 }
 
 impl MemoryCleanupService {
@@ -187,13 +196,8 @@ impl MemoryCleanupService {
 
     /// Perform allocator trimming with explicit collect intensity and SQLite pool shrinking.
     pub async fn run_cleanup_pass_with(&self, force_collect: bool) {
-        // Periodic sweep for abandoned requests (>5m TTL)
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        openproxy_core::usage::INFLIGHT_REGISTRY
-            .retain(|_, v| now_ms.saturating_sub(v.updated_at_ms) < 300_000);
+        // Periodic sweep + shrink for abandoned inflight requests (>5m TTL).
+        openproxy_core::usage::prune_and_shrink_inflight();
 
         // SQLite pool shrink on a blocking thread; mimalloc collects here.
         let pool = Arc::clone(&self.db_pool);
@@ -205,9 +209,25 @@ impl MemoryCleanupService {
         })
         .await;
 
-        // Collect freed allocator pages on the async worker thread
-        unsafe {
-            libmimalloc_sys::mi_collect(force_collect);
+        // Fan-out across Tokio worker threads with a bounded barrier so each
+        // worker's thread-local mimalloc heap collects and purges freed pages.
+        let worker_count = tokio::runtime::Handle::current()
+            .metrics()
+            .num_workers()
+            .clamp(1, 16);
+        let barrier = Arc::new(tokio::sync::Barrier::new(worker_count));
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(50), b.wait()).await;
+                unsafe {
+                    libmimalloc_sys::mi_collect(force_collect);
+                }
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
         }
     }
 }
@@ -252,10 +272,26 @@ impl BackgroundService for MemoryCleanupService {
                     if slow_counter.is_multiple_of(4) {
                         let now = std::time::Instant::now();
                         self.api_key_cache.retain(|_, (_, exp)| now < *exp);
+                        if self.api_key_cache.len().saturating_mul(4)
+                            < self.api_key_cache.capacity()
+                        {
+                            self.api_key_cache.shrink_to_fit();
+                        }
                         openproxy_adapters::adapters::antigravity::prune_plan_cache();
+                        openproxy_core::usage::prune_and_shrink_inflight();
+                        openproxy_core::oauth::TokenRefreshCoordinator::global().prune_idle();
                         let _ = self.selection_registry.prune_stale(Duration::from_hours(1));
                         let _ = self.circuit_breaker.prune_idle(Duration::from_hours(1));
                         let _ = self.predictive_limiter.prune_stale(Duration::from_hours(1));
+                        let _ = self.session_affinity.prune();
+                        let _ = self.message_threads.prune_expired();
+                        self.read_flights.prune_and_shrink();
+                        self.public_auth_limiter.prune_and_shrink();
+                        self.admin_limiter.prune_and_shrink();
+                        self.ws_tickets.prune_and_shrink();
+                        self.oauth_states.prune_and_shrink();
+                        #[cfg(feature = "payments")]
+                        self.checkout_admission.prune_and_shrink();
                         let pool_clone = Arc::clone(&self.db_pool);
                         let _ = tokio::task::spawn_blocking(move || {
                             pool_clone.shrink_memory();
@@ -435,9 +471,24 @@ impl BackfillService {
     }
 }
 
+async fn db_exists(db_pool: &Arc<openproxy_db::DbPool>, sql: &'static str) -> bool {
+    let pool = Arc::clone(db_pool);
+    tokio::task::spawn_blocking(move || {
+        pool.try_reader_for(Duration::from_secs(2))
+            .is_some_and(|r| {
+                r.query_row(sql, [], |row| row.get::<_, i64>(0))
+                    .unwrap_or(0)
+                    != 0
+            })
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Periodically synchronizes and health-tests free public proxy lists.
 pub struct FreeProxiesSyncService {
     pub db_pool: Arc<openproxy_db::DbPool>,
+    pub validation_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl BackgroundService for FreeProxiesSyncService {
@@ -463,7 +514,7 @@ impl BackgroundService for FreeProxiesSyncService {
             // can take minutes: never let it hold service shutdown hostage.
             let next_sleep = tokio::select! {
                 () = cancel.cancelled() => break,
-                next = sync_proxies_iteration(&self.db_pool, interval_hours) => next,
+                next = sync_proxies_iteration(&self.db_pool, &self.validation_lock, interval_hours) => next,
             };
 
             tokio::select! {
@@ -474,16 +525,30 @@ impl BackgroundService for FreeProxiesSyncService {
     }
 }
 
-async fn sync_proxies_iteration(db_pool: &Arc<openproxy_db::DbPool>, interval_hours: u64) -> u64 {
+async fn sync_proxies_iteration(
+    db_pool: &Arc<openproxy_db::DbPool>,
+    validation_lock: &Arc<tokio::sync::Mutex<()>>,
+    interval_hours: u64,
+) -> u64 {
+    if !db_exists(
+        db_pool,
+        "SELECT EXISTS(SELECT 1 FROM proxy_sources WHERE active = 1)",
+    )
+    .await
+    {
+        return interval_hours * 3600;
+    }
     tracing::info!("running scheduled background proxy sync");
-    match openproxy_core::free_proxies::sync_all_providers(Arc::clone(db_pool)).await {
+    let next = match openproxy_core::free_proxies::sync_all_providers(Arc::clone(db_pool)).await {
         Ok(summary) => {
             tracing::info!(added = summary.added, "background proxy sync completed");
             if summary.fetched == 0 {
                 tracing::warn!("0 proxies fetched, retrying in 5 minutes");
                 300
             } else {
-                openproxy_core::free_proxies::test_all_proxies(Arc::clone(db_pool)).await;
+                if let Ok(_guard) = validation_lock.try_lock() {
+                    openproxy_core::free_proxies::test_all_proxies(Arc::clone(db_pool)).await;
+                }
                 interval_hours * 3600
             }
         }
@@ -491,12 +556,17 @@ async fn sync_proxies_iteration(db_pool: &Arc<openproxy_db::DbPool>, interval_ho
             tracing::error!("background proxy sync failed: {e}");
             300
         }
+    };
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
     }
+    next
 }
 
 /// Periodically validates and health-checks existing and candidate free proxies.
 pub struct FreeProxiesValidatorService {
     pub db_pool: Arc<openproxy_db::DbPool>,
+    pub validation_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl BackgroundService for FreeProxiesValidatorService {
@@ -511,16 +581,25 @@ impl BackgroundService for FreeProxiesValidatorService {
             .unwrap_or(120)
             .max(30);
 
+        // Stagger after FreeProxiesSyncService's 20s startup tick so both do
+        // not launch concurrent `test_all_proxies` passes at boot.
         tokio::select! {
             biased;
             () = cancel.cancelled() => return,
-            () = tokio::time::sleep(Duration::from_secs(10)) => {}
+            () = tokio::time::sleep(Duration::from_secs(60)) => {}
         }
 
         loop {
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                () = openproxy_core::free_proxies::test_all_proxies(Arc::clone(&self.db_pool)) => {}
+            if db_exists(&self.db_pool, "SELECT EXISTS(SELECT 1 FROM free_proxies)").await
+                && let Ok(_guard) = self.validation_lock.try_lock()
+            {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = openproxy_core::free_proxies::test_all_proxies(Arc::clone(&self.db_pool)) => {}
+                }
+                unsafe {
+                    libmimalloc_sys::mi_collect(true);
+                }
             }
 
             tokio::select! {

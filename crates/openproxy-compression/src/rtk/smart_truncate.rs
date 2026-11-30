@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 /// Pre-compiled truncation configuration, built once at startup alongside its
-/// owning `CompiledFilter` and shared through `Arc<CompiledFilter>`.
+/// owning `CompiledFilter` and shared through `&'static CompiledFilter`.
 /// `priority_patterns` holds compiled regexes, so no per-call `Regex::new`
 /// loop runs.
 pub struct CompiledTruncateConfig {
@@ -65,20 +65,16 @@ fn assemble_truncated_output(
 
 /// Trunca texto manteniendo head + priority + tail, con marcador.
 ///
+/// Returns `None` on the fast path when `line_count <= config.max_lines` (zero
+/// allocations), or `Some((truncated_text, dropped_lines))` when truncation
+/// occurred.
+///
 /// Receives a `&CompiledTruncateConfig` whose `priority_patterns` are
 /// already-compiled regexes — no per-call `Regex::new` is performed.
-///
-/// The function:
-///  - Counts newlines via `memchr::memchr_iter` (SIMD-accelerated) to take
-///    the early-return fast path without materializing a `Vec<&str>`.
-///  - Writes the result directly into a single `String` (no
-///    `Vec<String>` + `join`).
-///  - Preserves the exact `split('\n')` semantics of the original
-///    implementation (a trailing newline yields a trailing empty element).
-pub fn smart_truncate(text: &str, config: &CompiledTruncateConfig) -> (String, bool, usize) {
+pub fn smart_truncate(text: &str, config: &CompiledTruncateConfig) -> Option<(String, usize)> {
     let line_count = memchr::memchr_iter(b'\n', text.as_bytes()).count() + 1;
     if line_count <= config.max_lines {
-        return (text.to_string(), false, 0);
+        return None;
     }
 
     let lines: Vec<&str> = text.split('\n').collect();
@@ -98,7 +94,7 @@ pub fn smart_truncate(text: &str, config: &CompiledTruncateConfig) -> (String, b
     let out =
         assemble_truncated_output(head, middle, tail, dropped, &config.priority_patterns, est);
 
-    (out, true, dropped)
+    Some((out, dropped))
 }
 
 #[cfg(test)]

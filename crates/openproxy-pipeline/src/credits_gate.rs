@@ -82,6 +82,7 @@ use openproxy_db::DbPool;
 use openproxy_types::UsageInput;
 use openproxy_types::error::CoreError;
 use openproxy_types::ids::{ApiKeyId, ComboTargetId, RequestId};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -111,14 +112,18 @@ type LaneMap = DashMap<LaneKey, Arc<Mutex<()>>>;
 type PendingMap = DashMap<LaneKey, PendingDebit>;
 type PendingUnaryMap = DashMap<LaneKey, PendingUnaryUsage>;
 
+/// Minimum interval between idle-lane prune sweeps when `LANES.len() >= LANE_PRUNE_THRESHOLD`.
+const LANE_PRUNE_COOLDOWN_SECS: u64 = 30;
+static LAST_LANE_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
+
 /// Lanes are process-wide on purpose: see the module note about per-request
 /// `Pipeline` construction.
-static LANES: LazyLock<LaneMap> = LazyLock::new(DashMap::new);
+static LANES: LazyLock<LaneMap> = LazyLock::new(|| DashMap::with_shard_amount(32));
 /// Charges this process owes but has not managed to post.
-static PENDING_DEBITS: LazyLock<PendingMap> = LazyLock::new(DashMap::new);
+static PENDING_DEBITS: LazyLock<PendingMap> = LazyLock::new(|| DashMap::with_shard_amount(4));
 /// Unary usage rows whose journal admission never committed, so the charge they
 /// carry has no durable copy anywhere.
-static PENDING_UNARY: LazyLock<PendingUnaryMap> = LazyLock::new(DashMap::new);
+static PENDING_UNARY: LazyLock<PendingUnaryMap> = LazyLock::new(|| DashMap::with_shard_amount(4));
 
 /// A billable usage row whose ledger debit did not commit.
 ///
@@ -258,7 +263,23 @@ impl CreditsAdmissionGate {
         if LANES.len() < LANE_PRUNE_THRESHOLD {
             return;
         }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let last = LAST_LANE_PRUNE_SECS.load(Ordering::Relaxed);
+        if now_secs.saturating_sub(last) < LANE_PRUNE_COOLDOWN_SECS {
+            return;
+        }
+        if LAST_LANE_PRUNE_SECS
+            .compare_exchange(last, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
         LANES.retain(|_, lane| Arc::strong_count(lane) > 1);
+        if LANES.capacity() > LANES.len().saturating_mul(4) {
+            LANES.shrink_to_fit();
+        }
     }
 }
 

@@ -25,6 +25,11 @@ use crate::{
 
 mod budget;
 mod credit;
+mod multipart;
+pub use multipart::{
+    MultipartFilePart, MultipartUpstreamPayload, call_unary_multipart_upstream,
+    sanitize_header_token,
+};
 mod usage;
 
 pub use budget::{BudgetQuote, HostLocal, UnaryCharge};
@@ -437,104 +442,6 @@ pub async fn call_unary_upstream(
         .map_err(|e| CoreError::UpstreamConnection(format!("{upstream_url}: {e:?}")))
 }
 
-/// Strip characters that could inject headers or break quoted-string syntax in
-/// `Content-Disposition` / `Content-Type` multipart part headers.
-pub fn sanitize_header_token(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '"' && c != '\\' && !c.is_control())
-        .collect();
-    if cleaned.is_empty() {
-        fallback.to_string()
-    } else {
-        cleaned
-    }
-}
-
-/// File part descriptor for [`call_unary_multipart_upstream`].
-pub struct MultipartFilePart<'a> {
-    pub field_name: &'a str,
-    pub file_name: &'a str,
-    pub content_type: &'a str,
-    pub bytes: &'a [u8],
-}
-
-/// Form fields and file parts for [`call_unary_multipart_upstream`].
-pub struct MultipartUpstreamPayload<'a> {
-    pub form_fields: &'a [(String, String)],
-    pub files: &'a [MultipartFilePart<'a>],
-    pub inject_model_field: bool,
-}
-
-/// Build and send a `multipart/form-data` upstream request shared by audio and
-/// image edit/variation endpoints.
-pub async fn call_unary_multipart_upstream(
-    upstream_client: &Arc<UpstreamClient>,
-    adapter: &ProviderAdapterEnum,
-    upstream_url: &str,
-    api_key: &str,
-    upstream_model_id: &str,
-    payload: MultipartUpstreamPayload<'_>,
-) -> Result<UpstreamResponse> {
-    let MultipartUpstreamPayload {
-        form_fields,
-        files,
-        inject_model_field,
-    } = payload;
-    let boundary = format!("----OpenProxyFormBoundary{}", uuid::Uuid::new_v4().simple());
-    let mut body = Vec::new();
-
-    if inject_model_field || !form_fields.iter().any(|(k, _)| k == "model") {
-        let safe_model = sanitize_header_token(upstream_model_id, "model");
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{safe_model}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
-
-    for (name, val) in form_fields {
-        if inject_model_field && name == "model" {
-            continue;
-        }
-        let safe_name = sanitize_header_token(name, "field");
-        body.extend_from_slice(
-            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{safe_name}\"\r\n\r\n{val}\r\n")
-                .as_bytes(),
-        );
-    }
-
-    for file in files {
-        let safe_field = sanitize_header_token(file.field_name, "file");
-        let safe_filename = sanitize_header_token(file.file_name, "upload.bin");
-        let safe_ct = sanitize_header_token(file.content_type, "application/octet-stream");
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{safe_field}\"; filename=\"{safe_filename}\"\r\nContent-Type: {safe_ct}\r\n\r\n"
-            )
-            .as_bytes(),
-        );
-        body.extend_from_slice(file.bytes);
-        body.extend_from_slice(b"\r\n");
-    }
-    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-
-    let mut upstream_req = UpstreamRequest::post_json(upstream_url, Bytes::from(body));
-    apply_adapter_headers(&mut upstream_req, adapter, api_key, upstream_model_id, true);
-    let content_type = format!("multipart/form-data; boundary={boundary}");
-    if let Ok(hv) = axum::http::HeaderValue::from_str(&content_type) {
-        upstream_req
-            .headers
-            .insert(axum::http::header::CONTENT_TYPE, hv);
-    }
-    let cancel = CancellationToken::new();
-    upstream_client
-        .call(upstream_req, TimeoutProfile::Quota, cancel)
-        .await
-        .map_err(|e| CoreError::UpstreamConnection(format!("{upstream_url}: {e:?}")))
-}
-
 /// Collect a unary upstream response body, recording circuit-breaker failure and
 /// mapping HTTP status errors (>= 400) uniformly across unary endpoints.
 pub async fn collect_unary_response(
@@ -623,9 +530,9 @@ pub(crate) struct UnaryRunConfig<'a> {
     pub api_key_id: Option<ApiKeyId>,
 }
 
-pub(crate) struct AuthorizedUnaryAttempt {
+pub(crate) struct AuthorizedUnaryAttempt<'a> {
     pub target: UnaryTarget,
-    pub adapter: ProviderAdapterEnum,
+    pub adapter: &'a ProviderAdapterEnum,
     pub bound: Option<BudgetQuote>,
     pub attempt: usize,
 }
@@ -667,7 +574,15 @@ impl<'a> UnaryTargetRunner<'a> {
     ) -> Result<Self> {
         let started = Instant::now();
         let credit = UnaryCreditLease::admit(deps.db_pool, cfg.api_key_id).await?;
-        let routing_plan = routing::resolve_routing(deps.db_pool, cfg.model_name).await?;
+        let routing_plan = match routing::snapshot::resolve_with_options_snap(
+            deps.db_pool,
+            cfg.model_name,
+            None,
+            None,
+        ) {
+            Ok(plan) => plan,
+            Err(_) => routing::resolve_routing(deps.db_pool, cfg.model_name).await?,
+        };
         let targets = resolve_unary_targets_async(
             deps.db_pool,
             routing_plan,
@@ -701,7 +616,7 @@ impl<'a> UnaryTargetRunner<'a> {
         &mut self,
         charge_for: C,
         host_local_for: H,
-    ) -> Option<AuthorizedUnaryAttempt>
+    ) -> Option<AuthorizedUnaryAttempt<'a>>
     where
         C: Fn(&UnaryTarget) -> UnaryCharge<'c>,
         H: Fn(&UnaryTarget) -> Option<HostLocal>,
@@ -722,7 +637,6 @@ impl<'a> UnaryTargetRunner<'a> {
                 .adapters
                 .iter()
                 .find(|a| a.id() == &target.provider)
-                .cloned()
             else {
                 self.last_error = Some(CoreError::Internal(format!(
                     "no adapter registered for provider '{}'",

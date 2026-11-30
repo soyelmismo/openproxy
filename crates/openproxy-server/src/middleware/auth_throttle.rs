@@ -87,9 +87,26 @@ impl AuthFailureLimiter {
         }
     }
 
+    /// `true` when `ip` has an active failure record in the table.
+    #[inline]
+    pub fn has_failures(&self, ip: std::net::IpAddr) -> bool {
+        !self.failures.is_empty() && self.failures.contains_key(&ip)
+    }
+
     /// A successful authentication clears the IP's failure budget.
     pub fn record_success(&self, ip: std::net::IpAddr) {
+        if self.failures.is_empty() {
+            return;
+        }
         self.failures.remove(&ip);
+    }
+
+    /// Prune expired failure counters and shrink backing storage when sparse.
+    pub fn prune_and_shrink(&self) {
+        self.evict_expired_failures();
+        if self.failures.len().saturating_mul(4) < self.failures.capacity() {
+            self.failures.shrink_to_fit();
+        }
     }
 
     /// Drop every failure-counter entry whose window has expired.
@@ -165,24 +182,24 @@ pub async fn public_auth_throttle_middleware(
     .or_else(|| peer.map(|p| p.ip()))
     .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
 
-    if state.public_auth_limiter().is_blocked(client_ip) {
+    let limiter = state.public_auth_limiter();
+    let has_prior_failures = limiter.has_failures(client_ip);
+    let presented_token_hash = if has_prior_failures {
+        crate::middleware::auth::extract_bearer_or_api_key_token(req.headers())
+            .map(openproxy_core::api_keys::hash_key)
+    } else {
+        None
+    };
+
+    if has_prior_failures && limiter.is_blocked(client_ip) {
         // Escape hatch: a VALID credential must not be locked out by the
         // failures of another client behind the same IP (shared NAT — the
         // failure counter is per-IP, not per-key). Verify against the
-        // in-memory key cache ONLY: no SQLite, no hash lookup cost beyond
-        // one SHA-256, so an attacker rotating candidate keys stays blocked
-        // without touching the database, while a key that authenticated
-        // successfully in the last 60 s is cached and passes. Downstream
-        // middleware still performs full validation on the passed request.
-        let known_good_key = crate::middleware::auth::extract_bearer_or_api_key_token(
-            req.headers(),
-        )
-        .is_some_and(|token| {
-            let key_hash = openproxy_core::api_keys::hash_key(token);
-            state
-                .get_cached_api_key(&key_hash)
-                .is_some_and(|key| key.is_active)
-        });
+        // in-memory key cache ONLY: no SQLite, no extra SHA-256 beyond the
+        // single hash computed above.
+        let known_good_key = presented_token_hash
+            .as_deref()
+            .is_some_and(|h| state.get_cached_api_key(h).is_some_and(|key| key.is_active));
         if !known_good_key {
             return Err(ApiError(CoreError::RateLimited {
                 provider: "public_auth_throttle".into(),
@@ -192,18 +209,16 @@ pub async fn public_auth_throttle_middleware(
         }
     }
 
-    let presented_token_hash =
-        crate::middleware::auth::extract_bearer_or_api_key_token(req.headers())
-            .map(openproxy_core::api_keys::hash_key);
     let response = next.run(req).await;
     if response.status() == axum::http::StatusCode::UNAUTHORIZED {
-        state.public_auth_limiter().record_failure(client_ip);
-    } else if response.status().is_success()
+        limiter.record_failure(client_ip);
+    } else if has_prior_failures
+        && response.status().is_success()
         && presented_token_hash
             .as_deref()
             .is_some_and(|h| state.get_cached_api_key(h).is_some_and(|key| key.is_active))
     {
-        state.public_auth_limiter().record_success(client_ip);
+        limiter.record_success(client_ip);
     }
     Ok(response)
 }

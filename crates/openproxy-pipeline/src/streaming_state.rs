@@ -23,6 +23,95 @@ use openproxy_types::error::CoreError;
 use openproxy_types::models::Model;
 use std::time::Instant;
 
+const FLAG_DONE_SENT: u8 = 1 << 0;
+const FLAG_MEANINGFUL_TOKEN_SENT: u8 = 1 << 1;
+const FLAG_REASONING_FIRST_LOGGED: u8 = 1 << 2;
+
+/// Lightweight stream accounting used on the hot non-recording, non-Discard
+/// path when no full `ResponseAccumulator` is allocated.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct StreamLightCounter {
+    pub has_content: bool,
+    pub output_bytes: usize,
+    pub completion_chars: usize,
+}
+
+impl StreamLightCounter {
+    #[inline]
+    pub fn record_chunk(&mut self, payload: &str, has_content: bool) {
+        if has_content {
+            self.has_content = true;
+        }
+        self.output_bytes = self.output_bytes.saturating_add(payload.len());
+        let text_len = estimate_delta_text_bytes(payload);
+        if text_len > 0 {
+            self.has_content = true;
+            self.completion_chars = self.completion_chars.saturating_add(text_len);
+        } else if has_content {
+            self.completion_chars = self.completion_chars.saturating_add(4);
+        }
+    }
+}
+
+/// Fast zero-allocation estimate of generated text bytes inside an OpenAI SSE
+/// JSON payload (`content`, `reasoning_content`, `arguments`) for fallback
+/// token estimation when `ResponseAccumulator` is disabled.
+fn estimate_delta_text_bytes(payload: &str) -> usize {
+    let bytes = payload.as_bytes();
+    let mut total = 0usize;
+    for needle in [
+        b"\"content\"".as_slice(),
+        b"\"reasoning_content\"".as_slice(),
+        b"\"arguments\"".as_slice(),
+    ] {
+        let mut pos = 0usize;
+        while let Some(rel) = memchr::memmem::find(&bytes[pos..], needle) {
+            let mut i = pos + rel + needle.len();
+            pos = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b':' {
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'"' {
+                continue;
+            }
+            i += 1;
+            let start = i;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    total = total.saturating_add(i - start);
+                    pos = i + 1;
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    total
+}
+
+/// Format-specific stream translator state, lazily allocated only when the
+/// upstream format actually uses it (zero heap allocation for OpenAI,
+/// Anthropic, and Gemini streams).
+pub(crate) enum FormatStreamState {
+    Devin(crate::sse::devin::DevinStreamState),
+    Kiro(crate::sse::kiro::KiroStreamState),
+    Responses(crate::sse::ResponsesSseState),
+    CommandCode(crate::sse::CommandCodeSseState),
+}
+
 pub(crate) struct StreamingState {
     pub sse_parser: SseParser,
     /// Raw upstream usage, exactly as observed (including explicit zeros).
@@ -43,12 +132,11 @@ pub(crate) struct StreamingState {
     pub tool_call_index_counter: u32,
     pub gemini_thought_signature: Option<String>,
     pub current_event_type: Option<String>,
-    pub done_sent: bool,
-    pub meaningful_token_sent: bool,
+    flags: u8,
+    pub light_counter: StreamLightCounter,
     pub pre_token_buf: std::collections::VecDeque<bytes::Bytes>,
     pub acc: Option<ResponseAccumulator>,
-    pub responses_sse_state: crate::sse::ResponsesSseState,
-    pub commandcode_sse_state: crate::sse::CommandCodeSseState,
+    pub format_state: Option<Box<FormatStreamState>>,
     pub pii_stage: Option<crate::pii::PiiRestorationStage>,
     pub tool_name_restore: Option<std::collections::HashMap<String, String>>,
     /// Contadores metadata-only de razonamiento (hidden thinking). No
@@ -60,15 +148,6 @@ pub(crate) struct StreamingState {
     /// real streams survived. `None` for failed attempts and unary requests.
     pub max_chunk_gap_ms: Option<u64>,
     pub avg_chunk_gap_ms: Option<u64>,
-    /// True una vez emitido el evento `info` de primera actividad de
-    /// razonamiento (evita ruido: como máximo uno por request).
-    reasoning_first_logged: bool,
-    /// Estado del traductor Devin (índices de tool-call por id, último stop
-    /// reason para el chunk terminal). Boxed para no inflar la future del
-    /// pipeline en formatos que nunca lo tocan.
-    /// `target_format == Devin`.
-    pub devin: Box<crate::sse::devin::DevinStreamState>,
-    pub kiro: Box<crate::sse::kiro::KiroStreamState>,
 }
 
 pub(crate) struct StreamContext<'a> {
@@ -111,24 +190,102 @@ impl StreamingState {
             tool_call_index_counter: 0,
             gemini_thought_signature: None,
             current_event_type: None,
-            done_sent: false,
-            meaningful_token_sent: false,
+            flags: 0,
+            light_counter: StreamLightCounter::default(),
             pre_token_buf: std::collections::VecDeque::new(),
             acc: if needs_accumulator {
                 Some(ResponseAccumulator::new())
             } else {
                 None
             },
-            responses_sse_state: crate::sse::ResponsesSseState::default(),
-            commandcode_sse_state: crate::sse::CommandCodeSseState::default(),
+            format_state: None,
             pii_stage: None,
             tool_name_restore: None,
             reasoning_progress: reasoning_progress::ReasoningProgress::default(),
             max_chunk_gap_ms: None,
             avg_chunk_gap_ms: None,
-            reasoning_first_logged: false,
-            devin: Box::new(crate::sse::devin::DevinStreamState::default()),
-            kiro: Box::new(crate::sse::kiro::KiroStreamState::default()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn done_sent(&self) -> bool {
+        self.flags & FLAG_DONE_SENT != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_done_sent(&mut self) {
+        self.flags |= FLAG_DONE_SENT;
+    }
+
+    #[inline]
+    pub(crate) fn meaningful_token_sent(&self) -> bool {
+        self.flags & FLAG_MEANINGFUL_TOKEN_SENT != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_meaningful_token_sent(&mut self) {
+        self.flags |= FLAG_MEANINGFUL_TOKEN_SENT;
+    }
+
+    #[inline]
+    pub(crate) fn reasoning_first_logged(&self) -> bool {
+        self.flags & FLAG_REASONING_FIRST_LOGGED != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_reasoning_first_logged(&mut self) {
+        self.flags |= FLAG_REASONING_FIRST_LOGGED;
+    }
+
+    pub(crate) fn devin_mut(&mut self) -> &mut crate::sse::devin::DevinStreamState {
+        let state = self
+            .format_state
+            .get_or_insert_with(|| Box::new(FormatStreamState::Devin(Default::default())));
+        if !matches!(state.as_ref(), FormatStreamState::Devin(_)) {
+            **state = FormatStreamState::Devin(Default::default());
+        }
+        match state.as_mut() {
+            FormatStreamState::Devin(s) => s,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn kiro_mut(&mut self) -> &mut crate::sse::kiro::KiroStreamState {
+        let state = self
+            .format_state
+            .get_or_insert_with(|| Box::new(FormatStreamState::Kiro(Default::default())));
+        if !matches!(state.as_ref(), FormatStreamState::Kiro(_)) {
+            **state = FormatStreamState::Kiro(Default::default());
+        }
+        match state.as_mut() {
+            FormatStreamState::Kiro(s) => s,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn responses_sse_mut(&mut self) -> &mut crate::sse::ResponsesSseState {
+        let state = self
+            .format_state
+            .get_or_insert_with(|| Box::new(FormatStreamState::Responses(Default::default())));
+        if !matches!(state.as_ref(), FormatStreamState::Responses(_)) {
+            **state = FormatStreamState::Responses(Default::default());
+        }
+        match state.as_mut() {
+            FormatStreamState::Responses(s) => s,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn commandcode_sse_mut(&mut self) -> &mut crate::sse::CommandCodeSseState {
+        let state = self
+            .format_state
+            .get_or_insert_with(|| Box::new(FormatStreamState::CommandCode(Default::default())));
+        if !matches!(state.as_ref(), FormatStreamState::CommandCode(_)) {
+            **state = FormatStreamState::CommandCode(Default::default());
+        }
+        match state.as_mut() {
+            FormatStreamState::CommandCode(s) => s,
+            _ => unreachable!(),
         }
     }
 
@@ -164,7 +321,7 @@ impl StreamingState {
             .race_cancel
             .as_ref()
             .is_some_and(openproxy_adapters::CancellationToken::is_cancelled)
-            && !processor.state.done_sent
+            && !processor.state.done_sent()
         {
             let fail_ctx = processor.state.make_failure_context(ctx);
             return Ok(ChunkResult::Return(Box::new(
@@ -185,7 +342,7 @@ impl StreamingState {
         if chunk.is_empty() {
             return Ok(());
         }
-        if !self.meaningful_token_sent {
+        if !self.meaningful_token_sent() {
             if crate::sse::sse_chunk_is_comment_only(&chunk) {
                 return Ok(());
             }
@@ -197,7 +354,7 @@ impl StreamingState {
                 self.pre_token_buf.push_back(chunk);
                 return Ok(());
             }
-            self.meaningful_token_sent = true;
+            self.set_meaningful_token_sent();
             while let Some(buffered) = self.pre_token_buf.pop_front() {
                 sink.send(buffered).await?;
             }

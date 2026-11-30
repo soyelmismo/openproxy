@@ -19,9 +19,7 @@ fn test_no_truncation_when_under_limit() {
         tail_lines: 20,
         priority_patterns: default_priority(),
     };
-    let (result, truncated, _) = smart_truncate(text, &config);
-    assert!(!truncated);
-    assert_eq!(result, text);
+    assert!(smart_truncate(text, &config).is_none());
 }
 
 #[test]
@@ -34,8 +32,7 @@ fn test_truncation_preserves_head_tail() {
         tail_lines: 5,
         priority_patterns: default_priority(),
     };
-    let (result, truncated, dropped) = smart_truncate(&text, &config);
-    assert!(truncated);
+    let (result, dropped) = smart_truncate(&text, &config).unwrap();
     assert!(dropped > 0);
     assert!(result.starts_with("line 0\nline 1\n"));
     assert!(result.ends_with("line 98\nline 99"));
@@ -59,8 +56,7 @@ fn test_truncation_preserves_priority_middle_lines() {
         tail_lines: 3,
         priority_patterns: default_priority(),
     };
-    let (result, truncated, dropped) = smart_truncate(&text, &config);
-    assert!(truncated);
+    let (result, dropped) = smart_truncate(&text, &config).unwrap();
     assert!(dropped > 0);
     assert!(result.contains("ERROR: unexpected failure in core loop"));
 }

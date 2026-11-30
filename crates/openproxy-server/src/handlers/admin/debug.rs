@@ -339,15 +339,6 @@ pub async fn set_recording(
     Ok(Json(serde_json::json!({ "recording": enabled })))
 }
 
-pub(crate) fn json_text(value: &serde_json::Value) -> Result<String, ApiError> {
-    serde_json::to_string(value).map_err(|e| {
-        tracing::error!(error = %e, "serialize websocket message failed");
-        ApiError(CoreError::Internal(
-            "failed to serialize websocket message".into(),
-        ))
-    })
-}
-
 #[cfg(test)]
 #[path = "../../../tests/unit/handlers__admin__debug.rs"]
 mod tests;

@@ -64,6 +64,12 @@ impl CheckoutAdmission {
             openproxy_core::rate_limit::RateLimitKey::Ip(ip),
         )
     }
+
+    /// Prune expired rate-limiter buckets for both checkout surfaces.
+    pub fn prune_and_shrink(&self) {
+        openproxy_core::rate_limit::RateLimiter::cleanup(&self.order);
+        openproxy_core::rate_limit::RateLimiter::cleanup(&self.poll);
+    }
 }
 
 /// Admission-control middleware for the whole `/v1/credits` surface. Keys on

@@ -107,7 +107,7 @@ where
 {
     let placeholders = in_placeholders(chunk.len());
     let sql = sql_template.replace("{}", &placeholders);
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare(&sql)?;
 
     let mut params: Vec<&dyn rusqlite::ToSql> =
         Vec::with_capacity(prefix_params.len() + chunk.len());
@@ -233,7 +233,7 @@ where
         chunk.len(),
         target.suffix,
     );
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     stmt.execute(rusqlite::params_from_iter(params.iter()))
 }
 

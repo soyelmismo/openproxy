@@ -17,7 +17,7 @@ pub(super) fn parse_translated_sse_line(
             chunk_id,
             created,
             model_name,
-            &mut state.responses_sse_state,
+            state.responses_sse_mut(),
         ),
         openproxy_types::TargetFormat::Openai => crate::sse::parse_openai_sse_line(line),
         openproxy_types::TargetFormat::CommandCodeGo => crate::sse::parse_commandcode_sse_line(
@@ -25,7 +25,7 @@ pub(super) fn parse_translated_sse_line(
             chunk_id,
             created,
             model_name,
-            &mut state.commandcode_sse_state,
+            state.commandcode_sse_mut(),
         ),
         openproxy_types::TargetFormat::Atomesus => {
             crate::sse::parse_atomesus_sse_line(line, chunk_id, created, model_name)
@@ -114,8 +114,8 @@ impl ChunkProcessor<'_> {
         // Un único evento `info` por request, en la primera actividad de
         // razonamiento: evita la invisibilidad trace-only sin generar ruido
         // por token.
-        if p.is_hidden_progress() && !self.state.reasoning_first_logged {
-            self.state.reasoning_first_logged = true;
+        if p.is_hidden_progress() && !self.state.reasoning_first_logged() {
+            self.state.set_reasoning_first_logged();
             tracing::info!(
                 request_id = %ctx.req.request_id,
                 trace_id = %ctx.trace_id,
@@ -179,7 +179,7 @@ impl ChunkProcessor<'_> {
             obj.insert("usage".to_string(), u_val);
         }
 
-        let payload_is_null = chunk.payload.is_null();
+        let payload_is_null = chunk.raw_payload.is_none() && chunk.payload.is_null();
         let json_str = chunk.into_json_string();
 
         let norm_action = self.state.normalizer.process_chunk(&json_str);
@@ -190,6 +190,10 @@ impl ChunkProcessor<'_> {
 
         if let Some(a) = self.state.acc.as_mut() {
             a.append_openai_raw(normalized_json);
+        } else {
+            self.state
+                .light_counter
+                .record_chunk(normalized_json, !payload_is_null);
         }
 
         if let Some(cancel) = self.check_race_cancelled(ctx).await {
@@ -274,6 +278,10 @@ impl ChunkProcessor<'_> {
                 a.append_reasoning(dr);
             }
             a.append_openai_raw(normalized_json);
+        } else {
+            self.state
+                .light_counter
+                .record_chunk(normalized_json, chunk_has_content);
         }
 
         if chunk_has_content {

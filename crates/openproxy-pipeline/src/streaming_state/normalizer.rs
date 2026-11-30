@@ -1,5 +1,6 @@
 use crate::streaming::{StreamAction, StreamingChunkStage};
 use crate::think_extractor::ThinkStreamExtractor;
+use serde_json::{Map, Value};
 
 /// Maximum allowed length for accumulated tool call arguments string.
 /// Prevents unbounded memory growth from malicious or buggy upstream.
@@ -46,10 +47,14 @@ impl ToolCallAccumulator {
 }
 
 fn normalize_choice_content(
-    delta: &mut FastDelta<'_>,
-    think_extractor: &mut crate::think_extractor::ThinkStreamExtractor,
+    delta: &mut Map<String, Value>,
+    think_extractor: &mut ThinkStreamExtractor,
 ) -> bool {
-    let Some(content_cow) = delta.content.take() else {
+    let Some(content_str) = delta
+        .get("content")
+        .and_then(Value::as_str)
+        .map(String::from)
+    else {
         return false;
     };
     let mut modified = false;
@@ -57,68 +62,70 @@ fn normalize_choice_content(
     // Check if the upstream nested an entire SSE frame into delta.content
     let (target_content, direct_reasoning) =
         if let Some((unwrapped_content, unwrapped_reasoning, is_done)) =
-            unwrap_nested_sse_content(&content_cow)
+            unwrap_nested_sse_content(&content_str)
         {
             modified = true;
             if is_done {
-                delta.content = Some(std::borrow::Cow::Borrowed(""));
+                delta.insert("content".to_string(), Value::String(String::new()));
                 return true;
             }
             (
-                unwrapped_content,
+                unwrapped_content.map(std::borrow::Cow::into_owned),
                 unwrapped_reasoning.map(std::borrow::Cow::into_owned),
             )
         } else {
-            (Some(std::borrow::Cow::Borrowed(content_cow.as_ref())), None)
+            (Some(content_str.clone()), None)
         };
 
     if let Some(r) = direct_reasoning {
-        let has_native_reasoning =
-            delta.reasoning_content.is_some() || delta.extra.contains_key("reasoning_content");
+        let has_native_reasoning = delta.get("reasoning_content").is_some_and(|v| !v.is_null());
         if !has_native_reasoning {
-            delta.reasoning_content = Some(std::borrow::Cow::Owned(r));
+            delta.insert("reasoning_content".to_string(), Value::String(r));
             modified = true;
         }
     }
 
     if let Some(c) = target_content {
-        let (clean_content, extracted_reasoning) = think_extractor.process(c.as_ref());
-        let has_native_reasoning =
-            delta.reasoning_content.is_some() || delta.extra.contains_key("reasoning_content");
+        let (clean_content, extracted_reasoning) = think_extractor.process(&c);
+        let has_native_reasoning = delta.get("reasoning_content").is_some_and(|v| !v.is_null());
         if !extracted_reasoning.is_empty() && !has_native_reasoning {
-            delta.reasoning_content = Some(std::borrow::Cow::Owned(extracted_reasoning));
+            delta.insert(
+                "reasoning_content".to_string(),
+                Value::String(extracted_reasoning),
+            );
             modified = true;
         }
-        if clean_content != *content_cow {
+        if clean_content != content_str {
             modified = true;
         }
-        delta.content = Some(std::borrow::Cow::Owned(clean_content));
+        delta.insert("content".to_string(), Value::String(clean_content));
     } else {
-        if !content_cow.is_empty() {
+        if !content_str.is_empty() {
             modified = true;
         }
-        delta.content = Some(std::borrow::Cow::Borrowed(""));
+        delta.insert("content".to_string(), Value::String(String::new()));
     }
 
     modified
 }
 
 fn normalize_choice_tool_calls(
-    delta: &mut FastDelta<'_>,
+    delta: &mut Map<String, Value>,
     tool_call_acc: &mut ToolCallAccumulator,
 ) -> bool {
-    let Some(tool_calls) = &mut delta.tool_calls else {
+    let Some(tool_calls) = delta.get_mut("tool_calls").and_then(Value::as_array_mut) else {
         return false;
     };
     let mut modified = false;
     for tc in tool_calls {
-        if let Some(func) = &mut tc.function
-            && let Some(arguments) = func.arguments.as_ref()
+        let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(func) = tc.get_mut("function").and_then(Value::as_object_mut)
+            && let Some(arguments) = func.get("arguments").and_then(Value::as_str)
         {
-            let index = tc.index.unwrap_or(0);
             let new_fragment = tool_call_acc.process(index, arguments);
-            if new_fragment != *arguments {
-                func.arguments = Some(std::borrow::Cow::Owned(new_fragment.to_string()));
+            if new_fragment != arguments {
+                let updated = new_fragment.to_string();
+                func.insert("arguments".to_string(), Value::String(updated));
                 modified = true;
             }
         }
@@ -126,38 +133,12 @@ fn normalize_choice_tool_calls(
     modified
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
-pub(crate) struct FastChunk<'a> {
-    #[serde(borrow, skip_serializing_if = "Option::is_none")]
-    choices: Option<Vec<FastChoice<'a>>>,
-    #[serde(flatten)]
-    extra: std::collections::HashMap<String, serde_json::Value>,
-}
-#[derive(serde::Deserialize, serde::Serialize)]
-pub(crate) struct FastChoice<'a> {
-    #[serde(borrow, skip_serializing_if = "Option::is_none")]
-    delta: Option<FastDelta<'a>>,
-    #[serde(flatten)]
-    extra: std::collections::HashMap<String, serde_json::Value>,
-}
-#[derive(serde::Deserialize, serde::Serialize)]
-struct FastDelta<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<std::borrow::Cow<'a, str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_content: Option<std::borrow::Cow<'a, str>>,
-    #[serde(borrow, skip_serializing_if = "Option::is_none")]
-    tool_calls: Option<Vec<FastToolCall<'a>>>,
-    #[serde(flatten)]
-    extra: std::collections::HashMap<String, serde_json::Value>,
-}
-
 #[derive(serde::Deserialize)]
 struct NestedOpenAiChunkProbe<'a> {
     #[serde(borrow)]
     choices: Option<Vec<NestedOpenAiChoiceProbe<'a>>>,
     #[serde(default)]
-    response: Option<serde_json::Value>,
+    response: Option<Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -214,11 +195,9 @@ fn unwrap_nested_sse_content<'a>(content: &'a str) -> Option<NestedSseUnwrapResu
 
     if let Some(resp) = probe.response {
         let text = match resp {
-            serde_json::Value::String(s) => std::borrow::Cow::Owned(s),
-            serde_json::Value::Number(n) => std::borrow::Cow::Owned(n.to_string()),
-            serde_json::Value::Bool(b) => {
-                std::borrow::Cow::Borrowed(if b { "true" } else { "false" })
-            }
+            Value::String(s) => std::borrow::Cow::Owned(s),
+            Value::Number(n) => std::borrow::Cow::Owned(n.to_string()),
+            Value::Bool(b) => std::borrow::Cow::Borrowed(if b { "true" } else { "false" }),
             _ => std::borrow::Cow::Borrowed(""),
         };
         return Some((Some(text), None, false));
@@ -231,26 +210,10 @@ fn unwrap_nested_sse_content<'a>(content: &'a str) -> Option<NestedSseUnwrapResu
 
     None
 }
-#[derive(serde::Deserialize, serde::Serialize)]
-struct FastToolCall<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    index: Option<u64>,
-    #[serde(borrow, skip_serializing_if = "Option::is_none")]
-    function: Option<FastFunction<'a>>,
-    #[serde(flatten)]
-    extra: std::collections::HashMap<String, serde_json::Value>,
-}
-#[derive(serde::Deserialize, serde::Serialize)]
-struct FastFunction<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    arguments: Option<std::borrow::Cow<'a, str>>,
-    #[serde(flatten)]
-    extra: std::collections::HashMap<String, serde_json::Value>,
-}
 
 pub(crate) fn apply_reasoning_normalizations(
     payload: &str,
-    think_extractor: &mut crate::think_extractor::ThinkStreamExtractor,
+    think_extractor: &mut ThinkStreamExtractor,
     tool_call_acc: &mut ToolCallAccumulator,
 ) -> Option<String> {
     let normalized = crate::sse_accumulator::normalize_nonstandard_reasoning_fields(payload);
@@ -278,12 +241,15 @@ pub(crate) fn apply_reasoning_normalizations(
         return normalized;
     }
 
-    if let Ok(mut fc) = serde_json::from_str::<FastChunk>(p) {
+    if let Ok(mut val) = serde_json::from_str::<Value>(p) {
         let mut modified = false;
 
-        if let Some(choices) = &mut fc.choices
-            && let Some(choice) = choices.first_mut()
-            && let Some(delta) = &mut choice.delta
+        if let Some(delta) = val
+            .get_mut("choices")
+            .and_then(Value::as_array_mut)
+            .and_then(|choices| choices.first_mut())
+            .and_then(|choice| choice.get_mut("delta"))
+            .and_then(Value::as_object_mut)
         {
             let c_mod = normalize_choice_content(delta, think_extractor);
             let t_mod = normalize_choice_tool_calls(delta, tool_call_acc);
@@ -291,7 +257,7 @@ pub(crate) fn apply_reasoning_normalizations(
         }
 
         if modified {
-            return serde_json::to_string(&fc).ok().or(normalized);
+            return serde_json::to_string(&val).ok().or(normalized);
         }
     }
 
@@ -348,24 +314,18 @@ impl StreamingChunkStage for ReasoningNormalizer {
         let tool_chunk = self.inline_tool_extractor.finalize();
         if let Some(mut chunk_str) = tool_chunk {
             if (!clean_content.is_empty() || !reasoning.is_empty())
-                && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&chunk_str)
+                && let Ok(mut val) = serde_json::from_str::<Value>(&chunk_str)
                 && let Some(delta) = val
                     .get_mut("choices")
                     .and_then(|c| c.get_mut(0))
                     .and_then(|c| c.get_mut("delta"))
-                    .and_then(|d| d.as_object_mut())
+                    .and_then(Value::as_object_mut)
             {
                 if !clean_content.is_empty() && !delta.contains_key("content") {
-                    delta.insert(
-                        "content".to_string(),
-                        serde_json::Value::String(clean_content),
-                    );
+                    delta.insert("content".to_string(), Value::String(clean_content));
                 }
                 if !reasoning.is_empty() && !delta.contains_key("reasoning_content") {
-                    delta.insert(
-                        "reasoning_content".to_string(),
-                        serde_json::Value::String(reasoning),
-                    );
+                    delta.insert("reasoning_content".to_string(), Value::String(reasoning));
                 }
                 if let Ok(updated) = serde_json::to_string(&val) {
                     chunk_str = updated;
@@ -376,18 +336,12 @@ impl StreamingChunkStage for ReasoningNormalizer {
         if clean_content.is_empty() && reasoning.is_empty() {
             return None;
         }
-        let mut delta = serde_json::Map::new();
+        let mut delta = Map::new();
         if !clean_content.is_empty() {
-            delta.insert(
-                "content".to_string(),
-                serde_json::Value::String(clean_content),
-            );
+            delta.insert("content".to_string(), Value::String(clean_content));
         }
         if !reasoning.is_empty() {
-            delta.insert(
-                "reasoning_content".to_string(),
-                serde_json::Value::String(reasoning),
-            );
+            delta.insert("reasoning_content".to_string(), Value::String(reasoning));
         }
         let chunk = serde_json::json!({
             "id": "chatcmpl-flush",
@@ -397,7 +351,7 @@ impl StreamingChunkStage for ReasoningNormalizer {
             "choices": [{
                 "index": 0,
                 "delta": delta,
-                "finish_reason": serde_json::Value::Null
+                "finish_reason": Value::Null
             }]
         });
         serde_json::to_string(&chunk).ok()

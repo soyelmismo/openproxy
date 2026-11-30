@@ -62,56 +62,86 @@ fn backfill_table_normalized(
     Ok(total)
 }
 
+const PRICING_KEY_BATCH_SIZE: usize = 1000;
+
 fn backfill_pricing_keys(conn: &Connection) -> Result<usize> {
-    let mut select = conn.prepare(
-        "SELECT provider_id, model_id FROM model_capabilities_sync WHERE pricing_model_key IS NULL",
-    ).map_err(openproxy_db::error::map_db_error)?;
-    let rows = select
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(openproxy_db::error::map_db_error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(openproxy_db::error::map_db_error)?;
-    if rows.is_empty() {
-        return Ok(0);
-    }
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(openproxy_db::error::map_db_error)?;
-    {
-        let mut update = tx.prepare_cached(
-            "UPDATE model_capabilities_sync SET pricing_model_key = ?1 WHERE provider_id = ?2 AND model_id = ?3",
-        ).map_err(openproxy_db::error::map_db_error)?;
-        for (provider, model) in &rows {
-            update
-                .execute(rusqlite::params![
-                    crate::pricing::catalog_model_key(model),
-                    provider,
-                    model
-                ])
+    let mut total = 0usize;
+    let mut batch: Vec<(String, String)> = Vec::with_capacity(PRICING_KEY_BATCH_SIZE);
+
+    loop {
+        batch.clear();
+        {
+            let mut select = conn
+                .prepare_cached(
+                    "SELECT provider_id, model_id FROM model_capabilities_sync \
+                     WHERE pricing_model_key IS NULL LIMIT 1000",
+                )
                 .map_err(openproxy_db::error::map_db_error)?;
+            let rows = select
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(openproxy_db::error::map_db_error)?;
+            for row in rows {
+                batch.push(row.map_err(openproxy_db::error::map_db_error)?);
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(openproxy_db::error::map_db_error)?;
+        {
+            let mut update = tx
+                .prepare_cached(
+                    "UPDATE model_capabilities_sync SET pricing_model_key = ?1 \
+                     WHERE provider_id = ?2 AND model_id = ?3",
+                )
+                .map_err(openproxy_db::error::map_db_error)?;
+            for (provider, model) in &batch {
+                update
+                    .execute(rusqlite::params![
+                        crate::pricing::catalog_model_key(model),
+                        provider,
+                        model
+                    ])
+                    .map_err(openproxy_db::error::map_db_error)?;
+            }
+        }
+        tx.commit().map_err(openproxy_db::error::map_db_error)?;
+        total += batch.len();
+        if batch.len() < PRICING_KEY_BATCH_SIZE {
+            break;
         }
     }
-    tx.commit().map_err(openproxy_db::error::map_db_error)?;
-    Ok(rows.len())
+    Ok(total)
 }
 
 /// Backfill capability IDs and pricing keys missing from the existing catalog.
 pub fn backfill_model_id_normalized(conn: &Connection) -> Result<usize> {
-    let model_rows = fetch_unnormalized_rows(conn, "models")?;
-    let sync_rows = fetch_unnormalized_rows(conn, "model_capabilities_sync")?;
-
+    let (models_backfilled, models_updated) = {
+        let model_rows = fetch_unnormalized_rows(conn, "models")?;
+        let count = model_rows.len();
+        let updated = backfill_table_normalized(conn, "models", &model_rows)?;
+        drop(model_rows);
+        (count, updated)
+    };
+    let (sync_backfilled, sync_updated) = {
+        let sync_rows = fetch_unnormalized_rows(conn, "model_capabilities_sync")?;
+        let count = sync_rows.len();
+        let updated = backfill_table_normalized(conn, "model_capabilities_sync", &sync_rows)?;
+        drop(sync_rows);
+        (count, updated)
+    };
     let pricing_keys = backfill_pricing_keys(conn)?;
-    let total = backfill_table_normalized(conn, "models", &model_rows)?
-        + backfill_table_normalized(conn, "model_capabilities_sync", &sync_rows)?
-        + pricing_keys;
+    let total = models_updated + sync_updated + pricing_keys;
 
     if total > 0 {
         tracing::info!(
             total,
-            models_backfilled = model_rows.len(),
-            sync_backfilled = sync_rows.len(),
+            models_backfilled,
+            sync_backfilled,
             pricing_keys,
             "backfilled model_id_normalized for existing rows"
         );

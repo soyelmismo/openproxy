@@ -18,7 +18,7 @@
 //! and the decrypt path falls back to the v0 interpretation, so no legacy
 //! blob is ever rejected.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, AeadInOut, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -27,6 +27,7 @@ use zeroize::Zeroize;
 use openproxy_types::{CoreError, Result};
 
 const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
 const KEY_LEN: usize = 32;
 const ENV_VAR: &str = "OPENPROXY_MASTER_KEY";
 const PREVIOUS_ENV_VAR: &str = "OPENPROXY_MASTER_KEY_PREVIOUS";
@@ -36,28 +37,40 @@ const BLOB_V1: u8 = 0x01;
 /// Smallest possible v1 blob: version + slot + nonce + 16-byte GCM tag.
 const V1_MIN_LEN: usize = 1 + 1 + NONCE_LEN + 16;
 
-/// AES-256 master key. Owns its 32 raw bytes; zeroized on drop via
-/// the [`Drop`] implementation below.
+/// AES-256 master key. Owns its 32 raw bytes and pre-expanded AES-GCM
+/// cipher schedules; raw key material is zeroized on drop via [`Drop`].
 #[derive(Clone)]
 pub struct MasterKey {
     current: [u8; KEY_LEN],
     /// Previous key for rotation: `decrypt` falls back to it when the current
     /// key fails.
     previous: Option<[u8; KEY_LEN]>,
+    current_cipher: Aes256Gcm,
+    previous_cipher: Option<Aes256Gcm>,
+}
+
+fn decode_key_bytes(mut raw: String, label: &str) -> Result<[u8; KEY_LEN]> {
+    let decode_res = BASE64.decode(raw.trim());
+    raw.zeroize();
+    let mut decoded =
+        decode_res.map_err(|e| CoreError::Config(format!("{label} is not valid base64: {e}")))?;
+    if decoded.len() != KEY_LEN {
+        let len = decoded.len();
+        decoded.zeroize();
+        return Err(CoreError::Config(format!(
+            "{label} must decode to {KEY_LEN} bytes, got {len}"
+        )));
+    }
+    let mut key = [0u8; KEY_LEN];
+    key.copy_from_slice(&decoded);
+    decoded.zeroize();
+    Ok(key)
 }
 
 fn decode_key_env_var(var_name: &str) -> Result<[u8; KEY_LEN]> {
     let raw = std::env::var(var_name)
         .map_err(|_| CoreError::Config(format!("env var {var_name} is not set")))?;
-    let decoded = BASE64
-        .decode(raw.trim())
-        .map_err(|e| CoreError::Config(format!("{var_name} is not valid base64: {e}")))?;
-    decoded.try_into().map_err(|v: Vec<u8>| {
-        CoreError::Config(format!(
-            "{var_name} must decode to {KEY_LEN} bytes, got {}",
-            v.len()
-        ))
-    })
+    decode_key_bytes(raw, var_name)
 }
 
 fn load_optional_previous_key() -> Result<Option<[u8; KEY_LEN]>> {
@@ -70,12 +83,30 @@ fn load_optional_previous_key() -> Result<Option<[u8; KEY_LEN]>> {
 }
 
 impl MasterKey {
+    fn from_keys(current: [u8; KEY_LEN], previous: Option<[u8; KEY_LEN]>) -> Result<Self> {
+        let current_cipher = Aes256Gcm::new_from_slice(&current)
+            .map_err(|e| CoreError::Internal(format!("key init failed: {e}")))?;
+        let previous_cipher = previous
+            .as_ref()
+            .map(|prev| {
+                Aes256Gcm::new_from_slice(prev)
+                    .map_err(|e| CoreError::Internal(format!("previous key init failed: {e}")))
+            })
+            .transpose()?;
+        Ok(Self {
+            current,
+            previous,
+            current_cipher,
+            previous_cipher,
+        })
+    }
+
     /// Load from `OPENPROXY_MASTER_KEY` env var, expected base64 of 32 bytes.
     /// Also loads `OPENPROXY_MASTER_KEY_PREVIOUS` if set (for key rotation).
     pub fn from_env() -> Result<Self> {
         let current = decode_key_env_var(ENV_VAR)?;
         let previous = load_optional_previous_key()?;
-        Ok(Self { current, previous })
+        Self::from_keys(current, previous)
     }
 
     /// Load from a file containing base64 of 32 bytes (OP-29).
@@ -101,19 +132,11 @@ impl MasterKey {
         }
         let raw = std::fs::read_to_string(path)
             .map_err(|e| CoreError::Config(format!("master key file {path:?}: {e}")))?;
-        let decoded = BASE64.decode(raw.trim()).map_err(|e| {
-            CoreError::Config(format!("master key file {path:?} is not valid base64: {e}"))
-        })?;
-        let current: [u8; KEY_LEN] = decoded.try_into().map_err(|v: Vec<u8>| {
-            CoreError::Config(format!(
-                "master key file {path:?} must decode to {KEY_LEN} bytes, got {}",
-                v.len()
-            ))
-        })?;
+        let current = decode_key_bytes(raw, &format!("master key file {path:?}"))?;
         // Rotation fallback stays env-based: OPENPROXY_MASTER_KEY_PREVIOUS.
         let previous = load_optional_previous_key()?;
         tracing::info!(path = %path, "loaded master key from file");
-        Ok(Self { current, previous })
+        Self::from_keys(current, previous)
     }
 
     /// Generate a fresh random key. For tests and bootstrapping.
@@ -121,34 +144,29 @@ impl MasterKey {
         let mut bytes = [0u8; KEY_LEN];
         getrandom::fill(&mut bytes)
             .map_err(|e| CoreError::Internal(format!("getrandom failed: {e}")))?;
-        Ok(Self {
-            current: bytes,
-            previous: None,
-        })
+        Self::from_keys(bytes, None)
     }
 
-    /// Encrypt a UTF-8 plaintext (API key) into a self-contained blob.
-    ///
-    /// Output layout: `nonce (12 bytes) || ciphertext_with_tag` (legacy v0;
-    /// no AAD). Prefer [`MasterKey::encrypt_ctx`] for new call sites.
-    fn seal_with_aad(&self, plaintext: &str, aad: &[u8]) -> Result<([u8; NONCE_LEN], Vec<u8>)> {
-        let cipher = Aes256Gcm::new_from_slice(&self.current)
-            .map_err(|e| CoreError::Internal(format!("key init failed: {e}")))?;
+    /// Seal `plaintext` into a single pre-sized buffer with `prefix || nonce || ciphertext || tag`.
+    fn seal_into_blob(&self, prefix: &[u8], plaintext: &str, aad: &[u8]) -> Result<Vec<u8>> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::fill(&mut nonce_bytes)
             .map_err(|e| CoreError::Internal(format!("nonce random failed: {e}")))?;
         let nonce = Nonce::try_from(nonce_bytes.as_slice())
             .map_err(|e| CoreError::Internal(format!("nonce len: {e}")))?;
-        let ct = cipher
-            .encrypt(
-                &nonce,
-                aes_gcm::aead::Payload {
-                    msg: plaintext.as_bytes(),
-                    aad,
-                },
-            )
+
+        let pt = plaintext.as_bytes();
+        let mut blob = Vec::with_capacity(prefix.len() + NONCE_LEN + pt.len() + TAG_LEN);
+        blob.extend_from_slice(prefix);
+        blob.extend_from_slice(&nonce_bytes);
+        let ct_start = blob.len();
+        blob.extend_from_slice(pt);
+        let tag = self
+            .current_cipher
+            .encrypt_inout_detached(&nonce, aad, (&mut blob[ct_start..]).into())
             .map_err(|e| CoreError::Internal(format!("aes-gcm encrypt failed: {e}")))?;
-        Ok((nonce_bytes, ct))
+        blob.extend_from_slice(tag.as_slice());
+        Ok(blob)
     }
 
     fn decrypt_v0(&self, blob: &[u8], misread_as_v1: bool) -> Option<Result<String>> {
@@ -156,13 +174,13 @@ impl MasterKey {
         let Ok(nonce) = Nonce::try_from(nonce_bytes) else {
             return Some(Err(CoreError::Internal("failed to parse nonce".into())));
         };
-        if let Some(res) = try_decrypt_aad(&self.current, &nonce, ct, &[]) {
+        if let Some(res) = try_decrypt_aad(&self.current_cipher, &nonce, ct, &[]) {
             if misread_as_v1 {
                 tracing::debug!("decrypted legacy v0 blob misread as v1");
             }
             return Some(res);
         }
-        if let Some(prev) = &self.previous
+        if let Some(prev) = &self.previous_cipher
             && let Some(res) = try_decrypt_aad(prev, &nonce, ct, &[])
         {
             if misread_as_v1 {
@@ -175,12 +193,12 @@ impl MasterKey {
         None
     }
 
+    /// Encrypt a UTF-8 plaintext (API key) into a self-contained blob.
+    ///
+    /// Output layout: `nonce (12 bytes) || ciphertext_with_tag` (legacy v0;
+    /// no AAD). Prefer [`MasterKey::encrypt_ctx`] for new call sites.
     pub fn encrypt(&self, plaintext: &str) -> Result<Vec<u8>> {
-        let (nonce_bytes, ct) = self.seal_with_aad(plaintext, &[])?;
-        let mut blob = Vec::with_capacity(NONCE_LEN + ct.len());
-        blob.extend_from_slice(&nonce_bytes);
-        blob.extend_from_slice(&ct);
-        Ok(blob)
+        self.seal_into_blob(&[], plaintext, &[])
     }
 
     /// Encrypt into the versioned, context-bound v1 blob layout:
@@ -193,13 +211,7 @@ impl MasterKey {
     /// being quietly adopted. The key slot makes rotation deterministic: the
     /// blob records which key of the pair sealed it.
     pub fn encrypt_ctx(&self, plaintext: &str, ctx: &str) -> Result<Vec<u8>> {
-        let (nonce_bytes, ct) = self.seal_with_aad(plaintext, ctx.as_bytes())?;
-        let mut blob = Vec::with_capacity(2 + NONCE_LEN + ct.len());
-        blob.push(BLOB_V1);
-        blob.push(0u8); // sealed with the current key
-        blob.extend_from_slice(&nonce_bytes);
-        blob.extend_from_slice(&ct);
-        Ok(blob)
+        self.seal_into_blob(&[BLOB_V1, 0u8], plaintext, ctx.as_bytes())
     }
 
     /// Decrypt a blob produced by `encrypt`. The first 12 bytes are the nonce.
@@ -229,13 +241,13 @@ impl MasterKey {
 
             // Try the recorded slot first, then the other key of the pair:
             // the operator may have rotated since the blob was sealed.
-            let keys: [Option<&[u8; KEY_LEN]>; 2] = if slot == 1 {
-                [self.previous.as_ref(), Some(&self.current)]
+            let ciphers: [Option<&Aes256Gcm>; 2] = if slot == 1 {
+                [self.previous_cipher.as_ref(), Some(&self.current_cipher)]
             } else {
-                [Some(&self.current), self.previous.as_ref()]
+                [Some(&self.current_cipher), self.previous_cipher.as_ref()]
             };
-            for key in keys.into_iter().flatten() {
-                if let Some(res) = try_decrypt_aad(key, &nonce, ct, ctx.as_bytes()) {
+            for cipher in ciphers.into_iter().flatten() {
+                if let Some(res) = try_decrypt_aad(cipher, &nonce, ct, ctx.as_bytes()) {
                     return res;
                 }
             }
@@ -266,15 +278,11 @@ impl MasterKey {
 }
 
 fn try_decrypt_aad(
-    raw_key: &[u8; KEY_LEN],
+    cipher: &Aes256Gcm,
     nonce: &Nonce<aes_gcm::aead::consts::U12>,
     ct: &[u8],
     aad: &[u8],
 ) -> Option<Result<String>> {
-    let cipher = match Aes256Gcm::new_from_slice(raw_key) {
-        Ok(c) => c,
-        Err(e) => return Some(Err(CoreError::Internal(format!("key init failed: {e}")))),
-    };
     let pt = cipher
         .decrypt(nonce, aes_gcm::aead::Payload { msg: ct, aad })
         .ok()?;

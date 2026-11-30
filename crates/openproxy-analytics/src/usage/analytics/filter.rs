@@ -1,5 +1,7 @@
 //! Filter and WHERE-clause builder for usage queries.
 
+use std::borrow::Cow;
+
 use openproxy_types::ids::{AccountId, ApiKeyId, ComboId, ProviderId};
 use rusqlite::{Row, ToSql};
 use serde::{Deserialize, Serialize};
@@ -100,16 +102,41 @@ impl UsageFilter {
     }
 }
 
+/// Unboxed SQL bind parameter used by [`BuiltWhere`].
+#[derive(Debug, Clone)]
+pub(crate) enum SqlParam {
+    I64(i64),
+    Text(Cow<'static, str>),
+}
+
+impl ToSql for SqlParam {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        match self {
+            Self::I64(v) => v.to_sql(),
+            Self::Text(s) => s.as_ref().to_sql(),
+        }
+    }
+}
+
 pub(crate) struct BuiltWhere {
     pub(crate) sql: String,
-    pub(crate) params: Vec<Box<dyn ToSql>>,
+    pub(crate) params: Vec<SqlParam>,
+}
+
+fn write_placeholders(sql: &mut String, count: usize) {
+    for i in 0..count {
+        if i > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('?');
+    }
 }
 
 fn push_date_filters(
     from: Option<&str>,
     to: Option<&str>,
     clauses: &mut Vec<String>,
-    params: &mut Vec<Box<dyn ToSql>>,
+    params: &mut Vec<SqlParam>,
 ) {
     if let Some(from) = from {
         // Qualified with the table name: public-scope queries LEFT JOIN
@@ -118,48 +145,44 @@ fn push_date_filters(
         // The bound is normalized on the parameter side because callers pass
         // RFC-3339 strings while rows store SQLite's `YYYY-MM-DD HH:MM:SS`.
         clauses.push("usage.created_at >= datetime(?)".into());
-        params.push(Box::new(from.to_owned()));
+        params.push(SqlParam::Text(Cow::Owned(from.to_owned())));
     }
     if let Some(to) = to {
         clauses.push("usage.created_at < datetime(?)".into());
-        params.push(Box::new(to.to_owned()));
+        params.push(SqlParam::Text(Cow::Owned(to.to_owned())));
     }
 }
 
-fn push_entity_filters(
-    f: &UsageFilter,
-    clauses: &mut Vec<String>,
-    params: &mut Vec<Box<dyn ToSql>>,
-) {
+fn push_entity_filters(f: &UsageFilter, clauses: &mut Vec<String>, params: &mut Vec<SqlParam>) {
     if let Some(scope) = &f.scope_public {
         push_public_entity_filters(f, scope, clauses, params);
         return;
     }
     if let Some(pid) = &f.provider_id {
         clauses.push("provider_id = ?".into());
-        params.push(Box::new(pid.0.clone()));
+        params.push(SqlParam::Text(Cow::Owned(pid.0.clone())));
     }
     if let Some(mid) = &f.model_id {
         clauses.push("upstream_model_id = ?".into());
-        params.push(Box::new(mid.to_owned()));
+        params.push(SqlParam::Text(Cow::Owned(mid.to_owned())));
     }
     if let Some(aid) = f.account_id {
         clauses.push("account_id = ?".into());
-        params.push(Box::new(aid.0));
+        params.push(SqlParam::I64(aid.0));
     }
     if let Some(cid) = f.combo_id {
         clauses.push("combo_id = ?".into());
-        params.push(Box::new(cid.0));
+        params.push(SqlParam::I64(cid.0));
     }
     if let Some(kid) = f.api_key_id {
         clauses.push("api_key_id = ?".into());
-        params.push(Box::new(kid.0));
+        params.push(SqlParam::I64(kid.0));
     }
     if let Some(kind) = f.key_kind {
         // Subquery instead of a join: every aggregate query stays untouched and
         // SQLite resolves the key set once.
         clauses.push("api_key_id IN (SELECT id FROM api_keys WHERE kind = ?)".into());
-        params.push(Box::new(kind.as_str().to_owned()));
+        params.push(SqlParam::Text(Cow::Borrowed(kind.as_str())));
     }
     push_not_in(clauses, params, "upstream_model_id", &f.exclude_models);
     push_not_in(clauses, params, "provider_id", &f.exclude_providers);
@@ -180,15 +203,15 @@ fn push_public_entity_filters(
     f: &UsageFilter,
     scope: &PublicScope,
     clauses: &mut Vec<String>,
-    params: &mut Vec<Box<dyn ToSql>>,
+    params: &mut Vec<SqlParam>,
 ) {
     if let Some(cid) = f.combo_id {
         clauses.push("combo_id = ?".into());
-        params.push(Box::new(cid.0));
+        params.push(SqlParam::I64(cid.0));
     }
     if let Some(kid) = f.api_key_id {
         clauses.push("api_key_id = ?".into());
-        params.push(Box::new(kid.0));
+        params.push(SqlParam::I64(kid.0));
     }
     if let Some(mid) = &f.model_id {
         // Map the public model filter to its two possible origins: a combo
@@ -199,33 +222,30 @@ fn push_public_entity_filters(
              (SELECT m.id FROM models m WHERE m.model_id = ?)))"
                 .into(),
         );
-        params.push(Box::new(mid.clone()));
-        params.push(Box::new(mid.clone()));
+        params.push(SqlParam::Text(Cow::Owned(mid.clone())));
+        params.push(SqlParam::Text(Cow::Owned(mid.clone())));
     }
     push_public_visibility(scope, clauses, params);
 }
 
-fn push_in_list(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, col: &str, values: &[String]) {
+fn push_in_list(sql: &mut String, params: &mut Vec<SqlParam>, col: &str, values: &[String]) {
     if values.is_empty() {
         return;
     }
-    let placeholders = std::iter::repeat_n("?", values.len())
-        .collect::<Vec<_>>()
-        .join(", ");
     sql.push_str(" AND ");
     sql.push_str(col);
     sql.push_str(" IN (");
-    sql.push_str(&placeholders);
+    write_placeholders(sql, values.len());
     sql.push(')');
     for v in values {
-        params.push(Box::new(v.clone()));
+        params.push(SqlParam::Text(Cow::Owned(v.clone())));
     }
 }
 
 fn push_public_visibility(
     scope: &PublicScope,
     clauses: &mut Vec<String>,
-    params: &mut Vec<Box<dyn ToSql>>,
+    params: &mut Vec<SqlParam>,
 ) {
     let excluded = &scope.excluded_public;
 
@@ -265,19 +285,21 @@ fn push_public_visibility(
 
 fn push_not_in(
     clauses: &mut Vec<String>,
-    params: &mut Vec<Box<dyn ToSql>>,
+    params: &mut Vec<SqlParam>,
     col: &str,
     values: &[String],
 ) {
     if values.is_empty() {
         return;
     }
-    let placeholders = std::iter::repeat_n("?", values.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    clauses.push(format!("{col} NOT IN ({placeholders})"));
+    let mut clause = String::with_capacity(col.len() + 10 + values.len() * 3);
+    clause.push_str(col);
+    clause.push_str(" NOT IN (");
+    write_placeholders(&mut clause, values.len());
+    clause.push(')');
+    clauses.push(clause);
     for v in values {
-        params.push(Box::new(v.clone()));
+        params.push(SqlParam::Text(Cow::Owned(v.clone())));
     }
 }
 
@@ -291,7 +313,7 @@ impl BuiltWhere {
         }
 
         let mut clauses: Vec<String> = Vec::new();
-        let mut params: Vec<Box<dyn ToSql>> = Vec::new();
+        let mut params: Vec<SqlParam> = Vec::new();
 
         push_date_filters(
             f.from.as_deref(),
@@ -315,14 +337,10 @@ impl BuiltWhere {
         if self.sql.is_empty() {
             format!("WHERE {expr}")
         } else {
-            let bare = self.sql.trim_start_matches("WHERE ");
+            let bare = self.sql.strip_prefix("WHERE ").unwrap_or(&self.sql);
             format!("WHERE ({bare}) AND {expr}")
         }
     }
-}
-
-pub(crate) fn to_params(v: &[Box<dyn ToSql>]) -> Vec<&dyn ToSql> {
-    v.iter().map(|b| b.as_ref() as &dyn ToSql).collect()
 }
 
 pub(crate) fn get_u64_col(row: &Row<'_>, idx: usize, field: &'static str) -> rusqlite::Result<u64> {
@@ -381,14 +399,24 @@ pub(crate) fn parse_opt_json<T: serde::de::DeserializeOwned>(
     row: &Row<'_>,
     idx: usize,
 ) -> rusqlite::Result<Option<T>> {
-    let raw: Option<String> = row.get(idx)?;
-    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Text(bytes) => Ok(serde_json::from_slice(bytes).ok()),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            other.data_type(),
+            Box::new(SimpleErr(format!(
+                "expected TEXT or NULL for JSON column, got {:?}",
+                other.data_type()
+            ))),
+        )),
+    }
 }
 
 pub(crate) fn query_filtered_rows<T, F>(
     conn: &rusqlite::Connection,
     sql: &str,
-    params: &[Box<dyn ToSql>],
+    params: &[SqlParam],
     query_name: &'static str,
     mapper: F,
 ) -> openproxy_types::Result<Vec<T>>
@@ -398,9 +426,8 @@ where
     let mut stmt = conn
         .prepare(sql)
         .map_err(openproxy_db::error::map_db_error)?;
-    let params_slice = to_params(params);
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(params_slice), mapper)
+        .query_map(rusqlite::params_from_iter(params), mapper)
         .map_err(openproxy_db::error::map_db_error)?;
     collect_rows(rows, query_name)
 }

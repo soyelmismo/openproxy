@@ -57,14 +57,15 @@ pub fn cleaned_connection_tokens(value: &str) -> Option<String> {
 
 /// Axum middleware fn: see module docs.
 pub async fn h2c_downgrade(mut req: Request, next: Next) -> Response {
-    let upgrade_values: Vec<&str> = req
+    let is_h2c = req
         .headers()
         .get_all(axum::http::header::UPGRADE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .collect();
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("h2c"));
 
-    if is_h2c_upgrade(&upgrade_values) {
+    if is_h2c {
         let headers = req.headers_mut();
         headers.remove(axum::http::header::UPGRADE);
         headers.remove("http2-settings");

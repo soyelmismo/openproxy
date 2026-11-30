@@ -9,6 +9,8 @@ pub mod smart_truncate;
 
 pub use line_filter::{RTK_RULES, RtkCommandRule};
 
+use std::borrow::Cow;
+
 use crate::visitor::mutate_message_text;
 use line_filter::{apply_line_filter, get_builtin_filter, get_generic_filter};
 use openproxy_types::OpenAIMessage;
@@ -17,7 +19,7 @@ use openproxy_types::OpenAIMessage;
 ///
 /// Each builtin filter and the generic filter are looked up from
 /// `std::sync::LazyLock` statics (built once at first use, then shared
-/// via `Arc<CompiledFilter>`). `apply_line_filter` returns
+/// via `&'static CompiledFilter`). `apply_line_filter` returns
 /// `Vec<&'static str>` rule names — converted to `Vec<String>` at this
 /// boundary to preserve the `Vec<String>` API expected by
 /// `compression::apply_compression`.
@@ -27,11 +29,12 @@ fn compress_with_filter(
     techniques: &mut Vec<String>,
 ) -> Option<String> {
     let (filtered, rules) = apply_line_filter(content_str, filter);
-    if filtered != content_str {
-        techniques.extend(rules.into_iter().map(String::from));
-        Some(filtered)
-    } else {
-        None
+    match filtered {
+        Cow::Owned(s) => {
+            techniques.extend(rules.into_iter().map(String::from));
+            Some(s)
+        }
+        Cow::Borrowed(_) => None,
     }
 }
 
@@ -64,12 +67,12 @@ fn compress_rtk_content(content_str: &str, techniques: &mut Vec<String>) -> Opti
     let detected_id = command_detector::detect_id(content_str);
     if detected_id != "unknown"
         && let Some(filter) = get_builtin_filter(detected_id)
-        && let Some(filtered) = compress_with_filter(content_str, &filter, techniques)
+        && let Some(filtered) = compress_with_filter(content_str, filter, techniques)
     {
         return Some(filtered);
     }
 
-    compress_with_filter(content_str, &get_generic_filter(), techniques)
+    compress_with_filter(content_str, get_generic_filter(), techniques)
 }
 
 fn process_rtk_message(msg: &mut OpenAIMessage, all_techniques: &mut Vec<String>) {
@@ -95,7 +98,7 @@ pub(crate) fn apply_rtk_skipping(msgs: &mut [OpenAIMessage], skip: &[bool]) -> V
 ///
 /// Each builtin filter and the generic filter are looked up from
 /// `std::sync::LazyLock` statics (built once at first use, then shared
-/// via `Arc<CompiledFilter>`). `apply_line_filter` returns
+/// via `&'static CompiledFilter`). `apply_line_filter` returns
 /// `Vec<&'static str>` rule names — converted to `Vec<String>` at this
 /// boundary to preserve the `Vec<String>` API expected by
 /// `compression::apply_compression`.

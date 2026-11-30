@@ -14,9 +14,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use openproxy_core::images::{
-    MultipartFile, ParsedImageMultipartBody, execute_image_edit, execute_image_generation,
-    execute_image_variation,
+    ImageServiceContext, MultipartFile, ParsedImageMultipartBody,
+    execute_image_edit_with_recording, execute_image_generation_with_recording,
+    execute_image_variation_with_recording,
 };
+use openproxy_core::unary::UnaryDeps;
 use openproxy_types::{CoreError, images::ImageGenerationRequest};
 
 use crate::{error::ApiError, state::AppState};
@@ -67,7 +69,21 @@ pub async fn generate_images(
         crate::middleware::auth::authenticate_and_authorize_model(&state, &headers, &req.model)
             .await?;
 
-    let response = call_unary_executor!(execute_image_generation, state, req, api_key_id);
+    let cb = state.circuit_breaker();
+    let response = execute_image_generation_with_recording(
+        UnaryDeps {
+            db_pool: state.db_pool().as_ref(),
+            adapters: state.adapters().as_slice(),
+            upstream_client: state.upstream_client(),
+            circuit_breaker: &cb,
+            master_key: state.master_key().as_ref(),
+        },
+        req,
+        api_key_id,
+        state.is_recording(),
+    )
+    .await
+    .map_err(ApiError)?;
 
     Ok(Json(response).into_response())
 }
@@ -134,7 +150,21 @@ pub async fn edit_images(
     .await?;
     validate_image_edit_body(&parsed_body)?;
 
-    let response = call_unary_executor!(execute_image_edit, state, parsed_body, api_key_id);
+    let cb = state.circuit_breaker();
+    let response = execute_image_edit_with_recording(
+        ImageServiceContext {
+            db_pool: state.db_pool().as_ref(),
+            adapters: state.adapters().as_slice(),
+            upstream_client: state.upstream_client(),
+            circuit_breaker: &cb,
+            master_key: state.master_key().as_ref(),
+        },
+        parsed_body,
+        api_key_id,
+        state.is_recording(),
+    )
+    .await
+    .map_err(ApiError)?;
 
     Ok(Json(response).into_response())
 }
@@ -156,7 +186,21 @@ pub async fn create_image_variation(
 
     require_non_empty_image(&parsed_body)?;
 
-    let response = call_unary_executor!(execute_image_variation, state, parsed_body, api_key_id);
+    let cb = state.circuit_breaker();
+    let response = execute_image_variation_with_recording(
+        ImageServiceContext {
+            db_pool: state.db_pool().as_ref(),
+            adapters: state.adapters().as_slice(),
+            upstream_client: state.upstream_client(),
+            circuit_breaker: &cb,
+            master_key: state.master_key().as_ref(),
+        },
+        parsed_body,
+        api_key_id,
+        state.is_recording(),
+    )
+    .await
+    .map_err(ApiError)?;
 
     Ok(Json(response).into_response())
 }

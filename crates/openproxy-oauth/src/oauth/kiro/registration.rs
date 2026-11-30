@@ -1,8 +1,10 @@
-use dashmap::DashMap;
 use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
 use crate::error::{CoreError, Result};
 
@@ -89,32 +91,57 @@ pub(crate) struct LastKiroClient {
     pub(crate) stored_at: Instant,
 }
 
+impl LastKiroClient {
+    fn into_credentials(mut self) -> (String, String) {
+        (
+            std::mem::take(&mut self.client_id),
+            std::mem::take(&mut self.client_secret),
+        )
+    }
+}
+
+impl Drop for LastKiroClient {
+    fn drop(&mut self) {
+        self.client_secret.zeroize();
+    }
+}
+
 pub const LAST_KIRO_CLIENT_TTL: Duration = Duration::from_mins(10);
 pub const MAX_PENDING_KIRO_CLIENTS: usize = 256;
 
-/// Bounded per-`device_code` (SHA-256 keyed) store for dynamically registered
+/// Bounded per-`device_code` (raw SHA-256 digest keyed) store for dynamically registered
 /// Kiro OIDC clients so concurrent device-code flows never overwrite each other.
-pub(crate) static PENDING_KIRO_CLIENTS: LazyLock<DashMap<String, LastKiroClient>> =
-    LazyLock::new(DashMap::new);
+pub(crate) static PENDING_KIRO_CLIENTS: LazyLock<
+    parking_lot::Mutex<HashMap<[u8; 32], LastKiroClient>>,
+> = LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
-fn prune_pending_kiro_clients() {
-    PENDING_KIRO_CLIENTS.retain(|_, v| v.stored_at.elapsed() <= LAST_KIRO_CLIENT_TTL);
-    while PENDING_KIRO_CLIENTS.len() >= MAX_PENDING_KIRO_CLIENTS {
-        let oldest_key = PENDING_KIRO_CLIENTS
-            .iter()
-            .min_by_key(|entry| entry.value().stored_at)
-            .map(|entry| entry.key().clone());
-        let Some(k) = oldest_key else {
+fn device_code_digest(device_code: &str) -> [u8; 32] {
+    Sha256::digest(device_code.as_bytes()).into()
+}
+
+fn retain_fresh_kiro_clients_locked(map: &mut HashMap<[u8; 32], LastKiroClient>) {
+    let before = map.len();
+    map.retain(|_, v| v.stored_at.elapsed() <= LAST_KIRO_CLIENT_TTL);
+    if map.len() < before || (map.capacity() > map.len().saturating_mul(4) && map.capacity() > 32) {
+        map.shrink_to_fit();
+    }
+}
+
+fn prune_pending_kiro_clients_locked(map: &mut HashMap<[u8; 32], LastKiroClient>) {
+    retain_fresh_kiro_clients_locked(map);
+    while map.len() >= MAX_PENDING_KIRO_CLIENTS {
+        let Some(oldest_key) = map.iter().min_by_key(|(_, v)| v.stored_at).map(|(k, _)| *k) else {
             break;
         };
-        PENDING_KIRO_CLIENTS.remove(&k);
+        map.remove(&oldest_key);
     }
 }
 
 pub(crate) fn store_client_for_device(device_code: &str, client_id: String, client_secret: String) {
-    prune_pending_kiro_clients();
-    let key = crate::oauth::tickets::device_code_hash(device_code);
-    PENDING_KIRO_CLIENTS.insert(
+    let key = device_code_digest(device_code);
+    let mut map = PENDING_KIRO_CLIENTS.lock();
+    prune_pending_kiro_clients_locked(&mut map);
+    map.insert(
         key,
         LastKiroClient {
             client_id,
@@ -125,44 +152,45 @@ pub(crate) fn store_client_for_device(device_code: &str, client_id: String, clie
 }
 
 pub fn peek_client_for_device(device_code: &str) -> Option<(String, String)> {
-    let key = crate::oauth::tickets::device_code_hash(device_code);
-    let entry = PENDING_KIRO_CLIENTS.get(&key)?;
-    if entry.stored_at.elapsed() > LAST_KIRO_CLIENT_TTL {
-        drop(entry);
-        PENDING_KIRO_CLIENTS.remove(&key);
+    let key = device_code_digest(device_code);
+    let mut map = PENDING_KIRO_CLIENTS.lock();
+    if map.get(&key)?.stored_at.elapsed() > LAST_KIRO_CLIENT_TTL {
+        map.remove(&key);
         return None;
     }
-    Some((entry.client_id.clone(), entry.client_secret.clone()))
+    map.get(&key)
+        .map(|entry| (entry.client_id.clone(), entry.client_secret.clone()))
 }
 
 pub fn take_client_for_device(device_code: &str) -> Option<(String, String)> {
-    let key = crate::oauth::tickets::device_code_hash(device_code);
-    let (_, entry) = PENDING_KIRO_CLIENTS.remove(&key)?;
+    let key = device_code_digest(device_code);
+    let entry = PENDING_KIRO_CLIENTS.lock().remove(&key)?;
     if entry.stored_at.elapsed() > LAST_KIRO_CLIENT_TTL {
         return None;
     }
-    Some((entry.client_id, entry.client_secret))
+    Some(entry.into_credentials())
 }
 
 /// Legacy helper returning and removing the most recently registered non-expired
 /// Kiro OIDC client (for callers that do not pass `device_code`).
 pub fn take_last_client() -> Option<(String, String)> {
-    PENDING_KIRO_CLIENTS.retain(|_, v| v.stored_at.elapsed() <= LAST_KIRO_CLIENT_TTL);
-    let newest_key = PENDING_KIRO_CLIENTS
+    let mut map = PENDING_KIRO_CLIENTS.lock();
+    retain_fresh_kiro_clients_locked(&mut map);
+    let newest_key = map
         .iter()
-        .max_by_key(|entry| entry.value().stored_at)
-        .map(|entry| entry.key().clone())?;
-    let (_, entry) = PENDING_KIRO_CLIENTS.remove(&newest_key)?;
-    Some((entry.client_id, entry.client_secret))
+        .max_by_key(|(_, v)| v.stored_at)
+        .map(|(k, _)| *k)?;
+    let entry = map.remove(&newest_key)?;
+    Some(entry.into_credentials())
 }
 
 /// Legacy helper peeking the most recently registered non-expired Kiro OIDC client.
 pub fn peek_last_client() -> Option<(String, String)> {
-    PENDING_KIRO_CLIENTS.retain(|_, v| v.stored_at.elapsed() <= LAST_KIRO_CLIENT_TTL);
-    PENDING_KIRO_CLIENTS
-        .iter()
-        .max_by_key(|entry| entry.value().stored_at)
-        .map(|entry| (entry.client_id.clone(), entry.client_secret.clone()))
+    let mut map = PENDING_KIRO_CLIENTS.lock();
+    retain_fresh_kiro_clients_locked(&mut map);
+    map.iter()
+        .max_by_key(|(_, v)| v.stored_at)
+        .map(|(_, entry)| (entry.client_id.clone(), entry.client_secret.clone()))
 }
 
 pub(crate) async fn register_oidc_client(

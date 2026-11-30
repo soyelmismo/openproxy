@@ -66,16 +66,22 @@ pub enum ResponsesInputItem {
     Unknown,
 }
 
-fn value_as_string(v: &Value) -> String {
-    v.as_str().map_or_else(|| v.to_string(), str::to_string)
+fn value_into_string(v: Value) -> String {
+    match v {
+        Value::String(s) => s,
+        other => other.to_string(),
+    }
+}
+
+fn remove_string_field(map: &mut Map<String, Value>, key: &str) -> Option<String> {
+    match map.remove(key) {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    }
 }
 
 fn parse_message_item(mut map: Map<String, Value>) -> ResponsesInputItem {
-    let role = map
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or("user")
-        .to_string();
+    let role = remove_string_field(&mut map, "role").unwrap_or_else(|| "user".to_string());
     let content = map
         .remove("content")
         .and_then(|v| serde_json::from_value(v).ok())
@@ -83,21 +89,14 @@ fn parse_message_item(mut map: Map<String, Value>) -> ResponsesInputItem {
     ResponsesInputItem::Message { role, content }
 }
 
-fn parse_function_call_item(map: &Map<String, Value>) -> ResponsesInputItem {
-    let call_id = map
-        .get("call_id")
-        .or_else(|| map.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let name = map
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+fn parse_function_call_item(mut map: Map<String, Value>) -> ResponsesInputItem {
+    let call_id = remove_string_field(&mut map, "call_id")
+        .or_else(|| remove_string_field(&mut map, "id"))
+        .unwrap_or_default();
+    let name = remove_string_field(&mut map, "name").unwrap_or_default();
     let arguments = map
-        .get("arguments")
-        .map(value_as_string)
+        .remove("arguments")
+        .map(value_into_string)
         .unwrap_or_default();
     ResponsesInputItem::FunctionCall {
         call_id,
@@ -106,14 +105,14 @@ fn parse_function_call_item(map: &Map<String, Value>) -> ResponsesInputItem {
     }
 }
 
-fn parse_function_call_output_item(map: &Map<String, Value>) -> ResponsesInputItem {
-    let call_id = map
-        .get("call_id")
-        .or_else(|| map.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let output = map.get("output").map(value_as_string).unwrap_or_default();
+fn parse_function_call_output_item(mut map: Map<String, Value>) -> ResponsesInputItem {
+    let call_id = remove_string_field(&mut map, "call_id")
+        .or_else(|| remove_string_field(&mut map, "id"))
+        .unwrap_or_default();
+    let output = map
+        .remove("output")
+        .map(value_into_string)
+        .unwrap_or_default();
     ResponsesInputItem::FunctionCallOutput { call_id, output }
 }
 
@@ -147,37 +146,33 @@ impl<'de> Deserialize<'de> for ResponsesInputItem {
                 role: "user".to_string(),
                 content: ResponsesContent::Plain(s),
             },
-            Value::Object(map) => {
-                let type_tag = map
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .map(str::to_lowercase);
-                match type_tag.as_deref() {
-                    Some("message") => parse_message_item(map),
-                    Some("function_call") => parse_function_call_item(&map),
-                    Some("function_call_output") => parse_function_call_output_item(&map),
-                    Some("reasoning") => parse_reasoning_item(map),
-                    Some(_) => ResponsesInputItem::Unknown,
-                    None => {
-                        if map.get("role").and_then(Value::as_str).is_some() {
-                            parse_message_item(map)
-                        } else if map.contains_key("call_id") && map.contains_key("output") {
-                            parse_function_call_output_item(&map)
-                        } else if (map.contains_key("call_id") || map.contains_key("id"))
-                            && (map.contains_key("name") || map.contains_key("arguments"))
-                        {
-                            parse_function_call_item(&map)
-                        } else if map.contains_key("encrypted_content")
-                            || (map.contains_key("summary")
-                                && (map.contains_key("content") || map.contains_key("id")))
-                        {
-                            parse_reasoning_item(map)
-                        } else {
-                            ResponsesInputItem::Unknown
-                        }
+            Value::Object(map) => match map.get("type").and_then(Value::as_str) {
+                Some(t) if t.eq_ignore_ascii_case("message") => parse_message_item(map),
+                Some(t) if t.eq_ignore_ascii_case("function_call") => parse_function_call_item(map),
+                Some(t) if t.eq_ignore_ascii_case("function_call_output") => {
+                    parse_function_call_output_item(map)
+                }
+                Some(t) if t.eq_ignore_ascii_case("reasoning") => parse_reasoning_item(map),
+                Some(_) => ResponsesInputItem::Unknown,
+                None => {
+                    if map.get("role").and_then(Value::as_str).is_some() {
+                        parse_message_item(map)
+                    } else if map.contains_key("call_id") && map.contains_key("output") {
+                        parse_function_call_output_item(map)
+                    } else if (map.contains_key("call_id") || map.contains_key("id"))
+                        && (map.contains_key("name") || map.contains_key("arguments"))
+                    {
+                        parse_function_call_item(map)
+                    } else if map.contains_key("encrypted_content")
+                        || (map.contains_key("summary")
+                            && (map.contains_key("content") || map.contains_key("id")))
+                    {
+                        parse_reasoning_item(map)
+                    } else {
+                        ResponsesInputItem::Unknown
                     }
                 }
-            }
+            },
             _ => ResponsesInputItem::Unknown,
         })
     }

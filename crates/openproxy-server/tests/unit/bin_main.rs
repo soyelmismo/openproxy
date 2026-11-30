@@ -83,19 +83,16 @@ async fn shutdown_finishes_an_inflight_response() {
 fn test_allocator_options_configured() {
     configure_allocator();
     unsafe {
-        assert_eq!(libmimalloc_sys::mi_option_get(27), 1);
-        assert_eq!(libmimalloc_sys::mi_option_get(15), 10);
+        assert_eq!(libmimalloc_sys::mi_option_get(26), 1);
+        assert_eq!(libmimalloc_sys::mi_option_get(5), 1);
         assert_eq!(libmimalloc_sys::mi_option_get(4), 0);
-        assert_eq!(libmimalloc_sys::mi_option_get(3), 0);
-        assert_eq!(libmimalloc_sys::mi_option_get(23), 64 * 1024);
-        assert_eq!(libmimalloc_sys::mi_option_get(12), 1);
+        assert_eq!(libmimalloc_sys::mi_option_get(15), 10);
+        assert_eq!(libmimalloc_sys::mi_option_get(23), 16 * 1024);
+        assert_eq!(libmimalloc_sys::mi_option_get(24), 1);
+        assert_eq!(libmimalloc_sys::mi_option_get(36), 0);
+        assert_eq!(libmimalloc_sys::mi_option_get(43), 0);
+        assert_eq!(libmimalloc_sys::mi_option_get(44), 64);
     }
-    assert_eq!(std::env::var("MIMALLOC_DISALLOW_ARENA_ALLOC").unwrap(), "1");
-    assert_eq!(std::env::var("MIMALLOC_PURGE_DELAY").unwrap(), "10");
-    assert_eq!(std::env::var("MIMALLOC_ARENA_EAGER_COMMIT").unwrap(), "0");
-    assert_eq!(std::env::var("MIMALLOC_EAGER_COMMIT").unwrap(), "0");
-    assert_eq!(std::env::var("MIMALLOC_ARENA_RESERVE").unwrap(), "65536");
-    assert_eq!(std::env::var("MIMALLOC_ABANDONED_PAGE_PURGE").unwrap(), "1");
 }
 
 #[test]

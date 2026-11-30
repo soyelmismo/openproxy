@@ -89,19 +89,19 @@ pub struct GeminiPart {
         rename = "inlineData",
         skip_serializing_if = "Option::is_none"
     )]
-    pub inline_data: Option<GeminiInlineData>,
+    pub inline_data: Option<Box<GeminiInlineData>>,
     #[serde(
         default,
         rename = "functionCall",
         skip_serializing_if = "Option::is_none"
     )]
-    pub function_call: Option<GeminiFunctionCall>,
+    pub function_call: Option<Box<GeminiFunctionCall>>,
     #[serde(
         default,
         rename = "functionResponse",
         skip_serializing_if = "Option::is_none"
     )]
-    pub function_response: Option<GeminiFunctionResponse>,
+    pub function_response: Option<Box<GeminiFunctionResponse>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
