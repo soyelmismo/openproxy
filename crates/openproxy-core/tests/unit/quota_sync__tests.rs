@@ -343,3 +343,51 @@ fn mismatched_master_key_writes_nothing_and_preserves_the_blob() {
         "no metadata may be written under a mismatched key"
     );
 }
+
+#[test]
+fn load_quota_refresh_credentials_decrypts_oauth_provider_specific_for_zai() {
+    let (pool, aid, mk) = zai_pool();
+    let plaintext_json =
+        r#"{"autoclaw_access_token":"ac-tok-123","coding_plan_api_key":"cp-key-456"}"#;
+    let encrypted_specific =
+        openproxy_db::accounts::encrypt_oauth_provider_specific(plaintext_json, &mk)
+            .expect("encrypt oauth_provider_specific");
+    let encrypted_access = mk
+        .encrypt("oauth-access-xyz")
+        .expect("encrypt access token");
+
+    {
+        let w = pool.writer();
+        w.execute(
+            "UPDATE accounts SET auth_type = 'oauth', access_token_encrypted = ?1, oauth_provider_specific = ?2 WHERE id = ?3",
+            rusqlite::params![encrypted_access, encrypted_specific, aid.0],
+        )
+        .expect("seed encrypted oauth credentials");
+    }
+
+    let r = pool.reader();
+    let creds = refresh::load_quota_refresh_credentials(&r, aid, &["zai"], &mk)
+        .expect("load credentials")
+        .expect("zai must be supported");
+
+    assert_eq!(creds.provider_id, "zai");
+    assert_eq!(creds.access_token.as_deref(), Some("oauth-access-xyz"));
+    assert_eq!(
+        creds.provider_specific.as_deref(),
+        Some(plaintext_json),
+        "oauth_provider_specific must be decrypted plaintext JSON, never ciphertext"
+    );
+
+    let tokens =
+        openproxy_adapters::adapters::zai::quota::ZaiTokens::from_provider_specific_and_args(
+            &creds.api_key,
+            creds.access_token.as_deref(),
+            creds.provider_specific.as_deref(),
+        );
+    assert_eq!(
+        tokens.autoclaw_access_token.as_deref(),
+        Some("ac-tok-123"),
+        "ZaiTokens must extract autoclaw_access_token from decrypted oauth_provider_specific"
+    );
+    assert_eq!(tokens.autoclaw_credential(), Some("ac-tok-123"));
+}

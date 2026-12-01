@@ -16,6 +16,90 @@ use openproxy_db::DbPool;
 use openproxy_db::secrets::MasterKey;
 use std::sync::Arc;
 
+/// Decrypted credentials and metadata needed to refresh a single account's quota.
+pub(crate) struct QuotaRefreshCredentials {
+    pub(crate) provider_id: String,
+    pub(crate) api_key: String,
+    pub(crate) access_token: Option<String>,
+    pub(crate) provider_specific: Option<String>,
+}
+
+/// Loads the account row in a single cached query and decrypts both the active
+/// credential (`access_token_encrypted` or `api_key_encrypted`) and
+/// `oauth_provider_specific` via `openproxy_db::accounts::decrypt_oauth_provider_specific`.
+pub(crate) fn load_quota_refresh_credentials(
+    conn: &rusqlite::Connection,
+    account_id: AccountId,
+    supported_providers: &[&str],
+    master_key: &MasterKey,
+) -> crate::error::Result<Option<QuotaRefreshCredentials>> {
+    use rusqlite::OptionalExtension;
+
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT provider_id, auth_type, oauth_provider_specific,                     access_token_encrypted, api_key_encrypted              FROM accounts WHERE id = ?1",
+        )
+        .map_err(openproxy_db::error::map_db_error)?;
+    type QuotaAccountRow = (
+        String,
+        String,
+        Option<String>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    );
+    let row: Option<QuotaAccountRow> = stmt
+        .query_row(rusqlite::params![account_id.0], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .optional()
+        .map_err(openproxy_db::error::map_db_error)?;
+
+    let Some((provider_str, auth_type, provider_specific_raw, access_token_blob, api_key_blob)) =
+        row
+    else {
+        return Err(crate::error::CoreError::AccountNotFound(account_id.0));
+    };
+
+    let supports_quota = supported_providers.contains(&provider_str.as_str());
+    if !supports_quota {
+        return Ok(None);
+    }
+
+    let provider_specific = openproxy_db::accounts::decrypt_oauth_provider_specific(
+        provider_specific_raw.as_deref(),
+        master_key,
+    );
+
+    let (api_key, access_token) = if auth_type == "oauth" {
+        let blob = access_token_blob.ok_or_else(|| {
+            crate::error::CoreError::Validation(
+                "account has no access token (not an OAuth account?)".into(),
+            )
+        })?;
+        let t = master_key.decrypt(&blob)?;
+        (String::new(), Some(t))
+    } else {
+        let blob = api_key_blob.ok_or_else(|| {
+            crate::error::CoreError::Validation("account has no API key (OAuth account?)".into())
+        })?;
+        let k = master_key.decrypt(&blob)?;
+        (k, None)
+    };
+
+    Ok(Some(QuotaRefreshCredentials {
+        provider_id: provider_str,
+        api_key,
+        access_token,
+        provider_specific,
+    }))
+}
+
 /// Core logic to refresh a single account's quota, including OAuth token refresh retries
 /// and low-quota notifications. Used by both the background daemon and the manual UI endpoint.
 pub async fn refresh_single_account_quota(
@@ -26,7 +110,12 @@ pub async fn refresh_single_account_quota(
     upstream_client: &Arc<UpstreamClient>,
     oauth_registry: &Arc<OAuthProviderRegistry>,
 ) -> crate::error::Result<Option<AccountQuota>> {
-    let (provider_id_str, api_key, access_token, provider_specific) = {
+    let QuotaRefreshCredentials {
+        provider_id: provider_id_str,
+        api_key,
+        access_token,
+        provider_specific,
+    } = {
         let db_pool = Arc::clone(db_pool);
         let master_key = Arc::clone(master_key);
         // Extract the strings to avoid cloning the whole slice into the move closure
@@ -35,70 +124,9 @@ pub async fn refresh_single_account_quota(
             .map(std::string::ToString::to_string)
             .collect();
         let res = tokio::task::spawn_blocking(move || {
-            use rusqlite::OptionalExtension;
-
             let r = db_pool.reader();
-            let mut stmt = r
-                .prepare_cached(
-                    "SELECT provider_id, auth_type, oauth_provider_specific,                             access_token_encrypted, api_key_encrypted                      FROM accounts WHERE id = ?1",
-                )
-                .map_err(openproxy_db::error::map_db_error)?;
-            type QuotaAccountRow = (
-                String,
-                String,
-                Option<String>,
-                Option<Vec<u8>>,
-                Option<Vec<u8>>,
-            );
-            let row: Option<QuotaAccountRow> = stmt
-                .query_row(rusqlite::params![account_id.0], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                })
-                .optional()
-                .map_err(openproxy_db::error::map_db_error)?;
-
-            let Some((
-                provider_str,
-                auth_type,
-                provider_specific,
-                access_token_blob,
-                api_key_blob,
-            )) = row
-            else {
-                return Err(crate::error::CoreError::AccountNotFound(account_id.0));
-            };
-
-            let supports_quota = supported_providers
-                .iter()
-                .any(|id| id.as_str() == provider_str.as_str());
-            if !supports_quota {
-                return Ok::<_, crate::error::CoreError>(None);
-            }
-
-            let (k, token) = if auth_type == "oauth" {
-                let blob = access_token_blob.ok_or_else(|| {
-                    crate::error::CoreError::Validation(
-                        "account has no access token (not an OAuth account?)".into(),
-                    )
-                })?;
-                let t = master_key.decrypt(&blob)?;
-                (String::new(), Some(t))
-            } else {
-                let blob = api_key_blob.ok_or_else(|| {
-                    crate::error::CoreError::Validation(
-                        "account has no API key (OAuth account?)".into(),
-                    )
-                })?;
-                let k = master_key.decrypt(&blob)?;
-                (k, None)
-            };
-            Ok(Some((provider_str, k, token, provider_specific)))
+            let refs: Vec<&str> = supported_providers.iter().map(String::as_str).collect();
+            load_quota_refresh_credentials(&r, account_id, &refs, master_key.as_ref())
         })
         .await
         .map_err(|e| crate::error::CoreError::Internal(e.to_string()))??;
@@ -182,6 +210,7 @@ pub async fn refresh_single_account_quota(
     }
 
     let mut effective_token = access_token.clone();
+    let mut effective_provider_specific = provider_specific;
     let q = if q.fetch_error.as_deref().is_some_and(|e| e.contains("401")) && access_token.is_some()
     {
         let refresh_result = {
@@ -218,13 +247,38 @@ pub async fn refresh_single_account_quota(
             {
                 Ok(new_tokens) => {
                     effective_token = Some(new_tokens.access_token.clone());
-                    // Retry quota fetch with the new access token
+                    let refreshed_specific = {
+                        let db_pool = Arc::clone(db_pool);
+                        let master_key = Arc::clone(master_key);
+                        tokio::task::spawn_blocking(move || {
+                            let r = db_pool.reader();
+                            let raw: Option<String> = r
+                                .query_row(
+                                    "SELECT oauth_provider_specific FROM accounts WHERE id = ?1",
+                                    rusqlite::params![account_id.0],
+                                    |row| row.get(0),
+                                )
+                                .ok()
+                                .flatten();
+                            openproxy_db::accounts::decrypt_oauth_provider_specific(
+                                raw.as_deref(),
+                                master_key.as_ref(),
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    };
+                    if refreshed_specific.is_some() {
+                        effective_provider_specific = refreshed_specific;
+                    }
+                    // Retry quota fetch with the new access token and decrypted provider metadata
                     admin::fetch_account_quota_with_proxy(
                         &provider_id_str,
                         upstream_client,
                         &api_key,
                         Some(&new_tokens.access_token),
-                        provider_specific.as_deref(),
+                        effective_provider_specific.as_deref(),
                         active_proxy.as_deref(),
                     )
                     .await
@@ -271,7 +325,7 @@ pub async fn refresh_single_account_quota(
             upstream_client,
             token,
             active_proxy.clone(),
-            provider_specific.as_deref().map(Box::from),
+            effective_provider_specific.as_deref().map(Box::from),
         );
     }
 

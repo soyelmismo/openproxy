@@ -82,3 +82,55 @@ fn test_parse_poll_json_ok() {
     );
     assert_eq!(json.get("login").and_then(|v| v.as_str()), Some("dev_user"));
 }
+
+#[tokio::test]
+async fn post_exchange_decrypts_oauth_provider_specific_and_sets_label() {
+    let pool = Arc::new(
+        openproxy_db::DbPool::test_pool_with_prefix("openproxy-eac-post-exchange")
+            .expect("open test pool"),
+    );
+    let master_key = MasterKey::generate().expect("generate master key");
+    let upstream = Arc::new(UpstreamClient::new());
+
+    let meta_json = serde_json::to_string(&EacAccountMeta {
+        login: "octocat".into(),
+        avatar: "https://github.com/images/octocat.png".into(),
+        auth_provider: "github".into(),
+    })
+    .expect("serialize meta");
+    let encrypted_meta =
+        openproxy_db::accounts::encrypt_oauth_provider_specific(&meta_json, &master_key)
+            .expect("encrypt oauth_provider_specific");
+
+    let account_id = {
+        let w = pool.writer();
+        w.execute(
+            "INSERT INTO providers(id, name, base_url, auth_type, format) VALUES ('eac', 'EAC', 'https://example.com', 'oauth', 'openai')",
+            [],
+        )
+        .expect("seed eac provider");
+        w.execute(
+            "INSERT INTO accounts(provider_id, auth_type, label, oauth_provider_specific) VALUES ('eac', 'oauth', '', ?1)",
+            rusqlite::params![encrypted_meta],
+        )
+        .expect("seed eac account");
+        AccountId(w.last_insert_rowid())
+    };
+
+    let provider = EacOAuthProvider::new();
+    provider
+        .post_exchange(account_id, &pool, &master_key, &upstream)
+        .await
+        .expect("post_exchange must succeed");
+
+    let label: Option<String> = {
+        let r = pool.reader();
+        r.query_row(
+            "SELECT label FROM accounts WHERE id = ?1",
+            rusqlite::params![account_id.0],
+            |row| row.get(0),
+        )
+        .expect("read account label")
+    };
+    assert_eq!(label.as_deref(), Some("EAC (octocat)"));
+}

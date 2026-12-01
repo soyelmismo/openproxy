@@ -266,9 +266,10 @@ impl OAuthProvider for EacOAuthProvider {
         &self,
         account_id: AccountId,
         db_pool: &Arc<openproxy_db::DbPool>,
-        _master_key: &MasterKey,
+        master_key: &MasterKey,
         _upstream: &Arc<UpstreamClient>,
     ) -> Result<()> {
+        let master_key = master_key.clone();
         db_pool
             .spawn_write_with_timeout(
                 crate::oauth::util::DEFAULT_WRITER_LOCK_TIMEOUT,
@@ -283,7 +284,11 @@ impl OAuthProvider for EacOAuthProvider {
                     .ok()
                     .flatten();
 
-                if let Some(raw) = meta_raw
+                let meta_decrypted = openproxy_db::accounts::decrypt_oauth_provider_specific(
+                    meta_raw.as_deref(),
+                    &master_key,
+                );
+                if let Some(raw) = meta_decrypted
                     && let Ok(meta) = serde_json::from_str::<EacAccountMeta>(&raw)
                 {
                     let login = meta.login.trim();
