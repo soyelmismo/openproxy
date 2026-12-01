@@ -250,3 +250,22 @@ pub(crate) fn run_boot_backfill(w: &WriterGuard<'_>) -> anyhow::Result<usize> {
     ensure_bootstrap_key_logged(w)?;
     Ok(total)
 }
+
+/// Periodic post-boot backfill: skips provider seeding and bootstrap-key
+/// checks, running only historical usage pricing backfill.
+pub(crate) fn run_periodic_usage_backfill(w: &WriterGuard<'_>) -> usize {
+    let cost_backfilled = openproxy_db::with_busy_retry("backfill::backfill_usage_pricing", || {
+        openproxy_db::cost::backfill_usage_pricing(w)
+    })
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "backfill_usage_pricing failed in periodic pass");
+        0
+    });
+    if cost_backfilled > 0 {
+        tracing::info!(
+            cost_backfilled,
+            "backfilled cost_usd on historical usage rows from updated pricing"
+        );
+    }
+    cost_backfilled
+}

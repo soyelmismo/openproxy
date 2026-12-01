@@ -339,29 +339,35 @@ fn e2e_upsert_is_idempotent_for_same_host_port() {
 }
 
 #[tokio::test]
-async fn sync_proxifly_hits_injected_url_and_parses_json() {
+async fn sync_proxifly_hits_injected_url_and_parses_protocol_feeds() {
     use httpmock::prelude::*;
     let server = MockServer::start();
-    let mock = server.mock(|when, then| {
-        when.method(GET).path("/proxy");
-        then.status(200)
-            .header("content-type", "application/json")
-            .body(
-                r#"[{"ip":"1.2.3.4","port":8080,"protocol":"HTTP",
-                      "geolocation":{"country":"US"}}]"#,
-            );
+    let http_mock = server.mock(|when, then| {
+        when.method(GET).path("/protocols/http/data.txt");
+        then.status(200).body("http://1.2.3.4:8080\n");
+    });
+    let socks5_mock = server.mock(|when, then| {
+        when.method(GET).path("/protocols/socks5/data.txt");
+        then.status(200).body("socks5://1.2.3.5:1080\n");
+    });
+    let socks4_mock = server.mock(|when, then| {
+        when.method(GET).path("/protocols/socks4/data.txt");
+        then.status(200).body("socks4://1.2.3.6:1081\n");
     });
 
-    let url = format!("{}/proxy?format=json&quantity=100", server.base_url());
+    let url = format!("{}/protocols", server.base_url());
     let proxies = sync_proxifly(&url).await.expect("proxifly sync");
 
-    mock.assert();
-    assert_eq!(proxies.len(), 1);
+    http_mock.assert_calls(1);
+    socks5_mock.assert_calls(1);
+    socks4_mock.assert_calls(1);
+    assert_eq!(proxies.len(), 3);
     assert_eq!(proxies[0].host, "1.2.3.4");
     assert_eq!(proxies[0].port, 8080);
     assert_eq!(proxies[0].r#type, "http");
-    assert_eq!(proxies[0].country_code.as_deref(), Some("US"));
-    assert_eq!(proxies[0].source, "proxifly");
+    assert_eq!(proxies[1].r#type, "socks5");
+    assert_eq!(proxies[2].r#type, "socks4");
+    assert!(proxies.iter().all(|p| p.source == "proxifly"));
 }
 
 #[tokio::test]
@@ -438,11 +444,6 @@ async fn public_text_builtins_import_their_feed_formats() {
             "http://1.2.3.9:8080:path\nhttp://1.2.3.10:65536\n",
         ));
     });
-    let proxy_scraper = server.mock(|when, then| {
-        when.method(GET)
-            .path("/ProxyScraper/ProxyScraper/main/socks5.txt");
-        then.status(200).body("1.2.3.4:1080\n1.2.3.11:1080\n");
-    });
     let vpslab = server.mock(|when, then| {
         when.method(GET)
             .path("/VPSLabCloud/VPSLab-Free-Proxy-List/main/socks5_all.txt");
@@ -455,11 +456,6 @@ async fn public_text_builtins_import_their_feed_formats() {
             "builtin_proxyscrape_v4",
             "proxyscrape_v4",
             &["socks5", "socks4", "http", "https"][..],
-        ),
-        (
-            "builtin_proxyscraper",
-            "proxyscraper",
-            &["socks5", "socks5"][..],
         ),
         ("builtin_vpslab", "vpslab", &["socks5"][..]),
     ] {
@@ -483,7 +479,6 @@ async fn public_text_builtins_import_their_feed_formats() {
         upsert_scraped_proxies(&mut pool.writer(), &rows).expect("store feed candidates");
     }
     v4.assert_calls(1);
-    proxy_scraper.assert_calls(1);
     vpslab.assert_calls(1);
     let (total, unknown): (i64, i64) = pool
         .reader()
@@ -495,8 +490,8 @@ async fn public_text_builtins_import_their_feed_formats() {
         .expect("read imported candidates");
     assert_eq!(
         (total, unknown),
-        (6, 6),
-        "overlapping feeds deduplicate; candidates are not alive yet"
+        (5, 5),
+        "imported candidates deduplicate and start as unknown"
     );
 }
 
@@ -669,4 +664,64 @@ async fn protocol_scrapers_table_driven_errors_and_labels() {
             );
         }
     }
+}
+
+#[test]
+fn builtin_sources_exclude_duplicates_and_include_verified_feeds() {
+    assert!(BuiltinProxySourceDef::find_by_id("builtin_proxyscraper").is_none());
+
+    let proxifly =
+        BuiltinProxySourceDef::find_by_id("builtin_proxifly").expect("builtin_proxifly registered");
+    assert!(
+        proxifly
+            .url
+            .contains("cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols"),
+        "proxifly should use jsDelivr CDN, got {}",
+        proxifly.url
+    );
+
+    let github =
+        BuiltinProxySourceDef::find_by_id("builtin_github").expect("builtin_github registered");
+    assert!(!github.scraped_sources.contains(&"anonymouswork"));
+    for expected in ["skillter", "elliottophellia", "komutan234"] {
+        assert!(
+            github.scraped_sources.contains(&expected),
+            "builtin_github missing verified source {expected}"
+        );
+    }
+}
+
+#[test]
+fn parse_plain_proxy_lines_ignores_hideip_country_suffix() {
+    let body = "157.66.16.38:8070:Indonesia\n45.12.34.56:1080:US:elite\n";
+    let parsed = parse_plain_proxy_lines_with_limit(body, "hideip", "http", 10);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].host, "157.66.16.38");
+    assert_eq!(parsed[0].port, 8070);
+    assert!(parsed[0].username.is_none() && parsed[0].password.is_none());
+    assert_eq!(parsed[1].host, "45.12.34.56");
+    assert_eq!(parsed[1].port, 1080);
+    assert!(parsed[1].username.is_none() && parsed[1].password.is_none());
+}
+
+#[tokio::test]
+async fn sync_vakhov_preserves_real_protocol_flags() {
+    use httpmock::prelude::*;
+    let server = MockServer::start();
+    let mock = server.mock(|when, then| {
+        when.method(GET).path("/proxylist.json");
+        then.status(200).body(
+            r#"[
+                {"ip":"1.1.1.1","port":"1080","http":"0","ssl":"0","socks4":"0","socks5":"1","country_code":"US"},
+                {"ip":"1.1.1.2","port":1081,"http":"0","ssl":"0","socks4":"1","socks5":"0","country_code":"DE"},
+                {"ip":"1.1.1.3","port":"8443","http":"1","ssl":"1","socks4":"0","socks5":"0","country_code":"NL"},
+                {"ip":"1.1.1.4","port":"8080","http":"1","ssl":"0","socks4":"0","socks5":"0","country_code":"FR"}
+            ]"#,
+        );
+    });
+    let url = format!("{}/proxylist.json", server.base_url());
+    let rows = sync_vakhov(&url).await.expect("vakhov sync");
+    mock.assert_calls(1);
+    let protos: Vec<&str> = rows.iter().map(|p| p.r#type.as_str()).collect();
+    assert_eq!(protos, ["socks5", "socks4", "https", "http"]);
 }

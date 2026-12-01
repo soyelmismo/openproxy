@@ -307,6 +307,7 @@
   "proxies.kpi.total": "Total proxies",
   "proxies.kpi.alive": "Alive proxies",
   "proxies.kpi.dead": "Dead proxies",
+  "proxies.kpi.unknown": "Unchecked",
   "proxies.kpi.avg_latency": "Avg latency",
   "proxies.btn.sync": "Sync Providers",
   "proxies.btn.test_all": "Test All",

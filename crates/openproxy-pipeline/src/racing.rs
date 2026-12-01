@@ -175,12 +175,30 @@ async fn execute_race_worker(mut req: PipelineRequest, ctx: RaceContext) {
     }
 }
 
-fn extract_direct_sink(req: &PipelineRequest) -> Option<crate::race_sink::DirectSink> {
-    match req.stream_sink.as_ref() {
-        Some(crate::race_sink::StreamSink::Direct(tx)) => Some(tx.clone()),
-        _ => {
-            tracing::error!("run_race: expected StreamSink::Direct for original sink");
-            None
+fn build_race_sink(
+    original_sink: Option<&crate::race_sink::StreamSink>,
+    num_workers: usize,
+) -> (
+    Arc<crate::race_sink::RaceSink>,
+    Vec<openproxy_adapters::upstream::CancellationToken>,
+    bool,
+) {
+    match original_sink {
+        Some(crate::race_sink::StreamSink::Direct(tx)) => {
+            let (sink, tokens) = crate::race_sink::RaceSink::new(tx.clone(), num_workers);
+            (sink, tokens, false)
+        }
+        Some(crate::race_sink::StreamSink::Discard) | None => {
+            // Preserve `Discard`/`None` on worker requests so `stream_outcomes`
+            // materializes `final_response` for non-streaming callers without
+            // failing with a synthetic 502 error.
+            let (sink, tokens) = crate::race_sink::RaceSink::new_discard(num_workers);
+            (sink, tokens, true)
+        }
+        Some(crate::race_sink::StreamSink::Race(_)) => {
+            tracing::warn!("run_race: nested race stream sink, using discard race sink");
+            let (sink, tokens) = crate::race_sink::RaceSink::new_discard(num_workers);
+            (sink, tokens, false)
         }
     }
 }
@@ -211,22 +229,6 @@ pub(crate) async fn run_race(
         };
     }
 
-    let Some(original_tx) = extract_direct_sink(&req) else {
-        return RaceOutcome {
-            result: PipelineResult {
-                status_code: 502,
-                error: Some(CoreError::Internal(
-                    "run_race: missing direct stream sink".into(),
-                )),
-                final_response: None,
-                attempts: 0,
-                usage_tuple: None,
-            },
-            failed_targets: HashSet::new(),
-            failed_models: HashSet::new(),
-        };
-    };
-
     let total_targets = to_run.len() as u8;
     let queue = Arc::new(parking_lot::Mutex::new(VecDeque::from(to_run)));
     let last_err = Arc::new(parking_lot::Mutex::new(None));
@@ -237,13 +239,17 @@ pub(crate) async fn run_race(
     let winner = Arc::new(parking_lot::Mutex::new(None));
 
     let mut set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-    let (race_sink, worker_tokens) =
-        crate::race_sink::RaceSink::new(original_tx, num_workers as usize);
+    let (race_sink, worker_tokens, preserve_discard_sink) =
+        build_race_sink(req.stream_sink.as_ref(), num_workers as usize);
 
     for (worker_idx, token) in worker_tokens.iter().enumerate() {
         let mut worker_req = req.clone();
-        let handle = race_sink.handle(worker_idx);
-        worker_req.stream_sink = Some(crate::race_sink::StreamSink::Race(handle));
+        worker_req.stream_sink = if preserve_discard_sink {
+            req.stream_sink.clone()
+        } else {
+            let handle = race_sink.handle(worker_idx);
+            Some(crate::race_sink::StreamSink::Race(handle))
+        };
         worker_req.race_cancel = Some(openproxy_adapters::upstream::CancellationToken::clone(
             token,
         ));
@@ -303,3 +309,7 @@ pub(crate) async fn run_race(
         failed_models,
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/racing.rs"]
+mod tests;

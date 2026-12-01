@@ -35,26 +35,67 @@ pub async fn refresh_single_account_quota(
             .map(std::string::ToString::to_string)
             .collect();
         let res = tokio::task::spawn_blocking(move || {
+            use rusqlite::OptionalExtension;
+
             let r = db_pool.reader();
-            let acc = admin::account_for_quota_refresh(&r, account_id, master_key.as_ref())?;
+            let mut stmt = r
+                .prepare_cached(
+                    "SELECT provider_id, auth_type, oauth_provider_specific,                             access_token_encrypted, api_key_encrypted                      FROM accounts WHERE id = ?1",
+                )
+                .map_err(openproxy_db::error::map_db_error)?;
+            type QuotaAccountRow = (
+                String,
+                String,
+                Option<String>,
+                Option<Vec<u8>>,
+                Option<Vec<u8>>,
+            );
+            let row: Option<QuotaAccountRow> = stmt
+                .query_row(rusqlite::params![account_id.0], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .optional()
+                .map_err(openproxy_db::error::map_db_error)?;
+
+            let Some((
+                provider_str,
+                auth_type,
+                provider_specific,
+                access_token_blob,
+                api_key_blob,
+            )) = row
+            else {
+                return Err(crate::error::CoreError::AccountNotFound(account_id.0));
+            };
 
             let supports_quota = supported_providers
                 .iter()
-                .any(|id| id.as_str() == acc.provider_id.as_str());
-
+                .any(|id| id.as_str() == provider_str.as_str());
             if !supports_quota {
                 return Ok::<_, crate::error::CoreError>(None);
             }
 
-            let provider_str = acc.provider_id.to_string();
-            let is_oauth = acc.auth_type.as_ref() == "oauth";
-            let provider_specific = acc.oauth_provider_specific;
-
-            let (k, token) = if is_oauth {
-                let t = accounts::decrypt_access_token(&r, account_id, &master_key)?;
+            let (k, token) = if auth_type == "oauth" {
+                let blob = access_token_blob.ok_or_else(|| {
+                    crate::error::CoreError::Validation(
+                        "account has no access token (not an OAuth account?)".into(),
+                    )
+                })?;
+                let t = master_key.decrypt(&blob)?;
                 (String::new(), Some(t))
             } else {
-                let k = accounts::decrypt_api_key(&r, account_id, &master_key)?;
+                let blob = api_key_blob.ok_or_else(|| {
+                    crate::error::CoreError::Validation(
+                        "account has no API key (OAuth account?)".into(),
+                    )
+                })?;
+                let k = master_key.decrypt(&blob)?;
                 (k, None)
             };
             Ok(Some((provider_str, k, token, provider_specific)))
@@ -230,7 +271,7 @@ pub async fn refresh_single_account_quota(
             upstream_client,
             token,
             active_proxy.clone(),
-            provider_specific.clone(),
+            provider_specific.as_deref().map(Box::from),
         );
     }
 

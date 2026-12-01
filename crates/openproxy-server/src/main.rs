@@ -70,6 +70,8 @@ fn configure_allocator() {
         libmimalloc_sys::mi_option_set(24 /* mi_option_arena_purge_mult */, 1);
         // Collect thread heaps more frequently (every 1000 generic allocations).
         libmimalloc_sys::mi_option_set(34 /* mi_option_generic_collect */, 1000);
+        // Reclaim abandoned pages on free to keep steady-state RSS bounded.
+        libmimalloc_sys::mi_option_set(35 /* mi_option_page_reclaim_on_free */, 1);
         // Do not retain full small pages per size class.
         libmimalloc_sys::mi_option_set(36 /* mi_option_page_full_retain */, 0);
         // Cap abandoned page reclamation per size class (same-thread and cross-thread).
@@ -523,8 +525,8 @@ fn run_main() -> anyhow::Result<()> {
     // address space — pages are only committed as the pipeline actually
     // descends, so the cost of the extra headroom is virtual memory, not
     // RSS.
-    builder.max_blocking_threads(32);
-    builder.thread_keep_alive(std::time::Duration::from_secs(5));
+    builder.max_blocking_threads(16);
+    builder.thread_keep_alive(std::time::Duration::from_secs(2));
     #[cfg(debug_assertions)]
     builder.thread_stack_size(16 * 1024 * 1024);
     #[cfg(not(debug_assertions))]

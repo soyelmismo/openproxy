@@ -241,6 +241,19 @@ impl PipelineRepository for SqlitePipelineRepository {
             RepositoryConnections::Legacy(_) => None,
         };
         {
+            let cache = ACCOUNT_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            let file_unchanged = match probe {
+                Some((file_v, _, _)) => cache.file_version == file_v,
+                None => true,
+            };
+            if file_unchanged
+                && cache.epoch == epoch
+                && let Some(acc) = cache.map.get(&account_id.0)
+            {
+                return Ok(acc.clone());
+            }
+        }
+        {
             let mut cache = ACCOUNT_CACHE.write().unwrap_or_else(|e| e.into_inner());
             if let Some((file_v, write_v, pool)) = probe {
                 let file_moved = cache.file_version != file_v;
@@ -252,6 +265,9 @@ impl PipelineRepository for SqlitePipelineRepository {
                         || cache.external_version != pool.external_version());
                 if external_write {
                     cache.map.clear();
+                    if cache.map.capacity() > 64 {
+                        cache.map.shrink_to_fit();
+                    }
                     cache.epoch = epoch;
                 }
                 cache.file_version = file_v;
@@ -272,6 +288,9 @@ impl PipelineRepository for SqlitePipelineRepository {
             if cache.epoch != epoch {
                 cache.epoch = epoch;
                 cache.map.clear();
+                if cache.map.capacity() > 64 {
+                    cache.map.shrink_to_fit();
+                }
             }
             cache.map.insert(account_id.0, acc.clone());
         }

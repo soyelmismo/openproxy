@@ -47,10 +47,20 @@ pub(crate) trait UpstreamTransport: Send + Sync + std::fmt::Debug {
 ///
 type PhasedHyperClient = HyperClient<ObservedConnector<PhasedConnector>, RequestBody>;
 
-const MAX_PROXY_CLIENTS: usize = 128;
+const MAX_PROXY_CLIENTS: usize = 48;
+const PROXY_CLIENT_MAX_IDLE_PER_HOST: usize = 4;
 const PROXY_CLIENT_IDLE_MS: u64 = 10 * 60 * 1000;
+const PROXY_CLIENT_REAPER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const H2_INITIAL_STREAM_WINDOW: u32 = 256 * 1024;
 const H2_INITIAL_CONNECTION_WINDOW: u32 = 1024 * 1024;
+
+struct AtomicFlagGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct ProxyClientEntry {
@@ -85,15 +95,44 @@ pub(crate) struct ProductionTransport {
     pub(crate) direct_client_loopback: PhasedHyperClient,
     pub(crate) ephemeral_proxy_client: PhasedHyperClient,
     pub(crate) proxy_clients: Arc<DashMap<(String, bool), ProxyClientEntry>>,
+    evicting: std::sync::atomic::AtomicBool,
 }
 
 impl ProductionTransport {
     pub(crate) fn new() -> Self {
+        let proxy_clients: Arc<DashMap<(String, bool), ProxyClientEntry>> =
+            Arc::new(DashMap::with_shard_amount(4));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&proxy_clients);
+            handle.spawn(async move {
+                let mut interval = tokio::time::interval(PROXY_CLIENT_REAPER_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let Some(map) = weak.upgrade() else {
+                        break;
+                    };
+                    let cutoff = openproxy_types::now_ms().saturating_sub(PROXY_CLIENT_IDLE_MS);
+                    let before = map.len();
+                    map.retain(|_, entry| {
+                        entry
+                            .last_used_ms
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            >= cutoff
+                    });
+                    if map.len() < before && map.len().saturating_mul(4) < map.capacity() {
+                        map.shrink_to_fit();
+                    }
+                }
+            });
+        }
         Self {
             direct_client: build_hyper_client(8),
             direct_client_loopback: build_hyper_client(8),
             ephemeral_proxy_client: build_hyper_client(0),
-            proxy_clients: Arc::new(DashMap::with_shard_amount(4)),
+            proxy_clients,
+            evicting: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -101,6 +140,19 @@ impl ProductionTransport {
         if self.proxy_clients.len() < MAX_PROXY_CLIENTS {
             return;
         }
+        if self
+            .evicting
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _guard = AtomicFlagGuard(&self.evicting);
         let cutoff = now_ms.saturating_sub(PROXY_CLIENT_IDLE_MS);
         self.proxy_clients.retain(|_, entry| {
             entry
@@ -123,6 +175,9 @@ impl ProductionTransport {
                 break;
             };
             self.proxy_clients.remove(&oldest_key);
+        }
+        if self.proxy_clients.len().saturating_mul(4) < self.proxy_clients.capacity() {
+            self.proxy_clients.shrink_to_fit();
         }
     }
 
@@ -148,7 +203,7 @@ impl ProductionTransport {
                         .store(now_ms, std::sync::atomic::Ordering::Relaxed);
                     entry.client.clone()
                 } else {
-                    let client = build_hyper_client(8);
+                    let client = build_hyper_client(PROXY_CLIENT_MAX_IDLE_PER_HOST);
                     self.evict_proxy_clients_if_full(now_ms);
                     self.proxy_clients.insert(
                         key,

@@ -39,6 +39,7 @@ export interface ProxySource {
   proxies_total: number;
   proxies_alive: number;
   proxies_dead: number;
+  proxies_unknown?: number;
   created_at: string;
   updated_at: string;
 }

@@ -185,7 +185,7 @@ function renderPageHeader(isSyncing: boolean, syncBtnLabel: string): TemplateRes
   `;
 }
 
-function renderKpisDashboard(total: number, alive: number, dead: number, avgLatency: number | null): TemplateResult {
+function renderKpisDashboard(total: number, alive: number, dead: number, unknown: number, avgLatency: number | null): TemplateResult {
   return html`
     <div class="cx-kpi-strip">
       <div class="cx-kpi">
@@ -199,6 +199,10 @@ function renderKpisDashboard(total: number, alive: number, dead: number, avgLate
       <div class="cx-kpi cx-kpi-error">
         <span class="cx-kpi-label">${t("proxies.kpi.dead")}</span>
         <span class="cx-kpi-value">${dead}</span>
+      </div>
+      <div class="cx-kpi">
+        <span class="cx-kpi-label">${t("proxies.kpi.unknown")}</span>
+        <span class="cx-kpi-value">${unknown}</span>
       </div>
       <div class="cx-kpi">
         <span class="cx-kpi-label">${t("proxies.kpi.avg_latency")}</span>
@@ -404,6 +408,7 @@ function renderProxies(): TemplateResult {
   const total = summary.total;
   const alive = summary.alive;
   const dead = summary.dead;
+  const unknown = summary.unknown ?? Math.max(0, total - alive - dead);
   const avgLatency = summary.avg_latency_ms;
   const uniqueSources = summary.sources || [];
   const uniqueProtocols = summary.protocols || [];
@@ -415,7 +420,7 @@ function renderProxies(): TemplateResult {
   return html`
     ${renderPageHeader(isSyncing, syncBtnLabel)}
     <!-- KPIs dashboard -->
-    ${renderKpisDashboard(total, alive, dead, avgLatency)}
+    ${renderKpisDashboard(total, alive, dead, unknown, avgLatency)}
     <!-- Filter toolbar -->
     ${renderFilterBar(filterSearch, filterProtocol, filterSource, filterStatus, uniqueProtocols, uniqueSources)}
     <!-- Proxies list -->

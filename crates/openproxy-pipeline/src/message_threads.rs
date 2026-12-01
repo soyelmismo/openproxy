@@ -21,6 +21,9 @@ pub const THREAD_IDLE_TIMEOUT: Duration = Duration::from_secs(270);
 /// Maximum number of active thread entries kept in memory.
 pub const MAX_MESSAGE_THREAD_ENTRIES: usize = 10_000;
 
+/// Maximum number of trailing message hashes stored per thread entry.
+const MAX_CACHED_MESSAGE_HASHES: usize = 64;
+
 /// Tenant- and upstream-account-scoped key for synthetic message threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MessageThreadKey {
@@ -52,7 +55,11 @@ pub struct ActiveThreadState {
     pub target_id: Option<ComboTargetId>,
     /// Last message ID returned by the upstream (e.g. `msg_01...` or synthetic turn id).
     pub last_message_id: String,
-    /// Hashes of the messages included up to this turn.
+    /// Total number of messages included up to this turn.
+    pub(crate) total_messages: usize,
+    /// Sequential hash of `messages[0..offset]` when `total_messages > MAX_CACHED_MESSAGE_HASHES`.
+    pub(crate) prefix_hash: u64,
+    /// Trailing hashes (up to `MAX_CACHED_MESSAGE_HASHES`) of the messages included up to this turn.
     pub message_hashes: Vec<u64>,
     /// Monotonic timestamp of the latest activity.
     pub last_activity: Instant,
@@ -151,6 +158,16 @@ impl MessageThreadRegistry {
         hasher.finish()
     }
 
+    /// Computes a sequential 64-bit hash over `messages` without heap allocation.
+    fn hash_message_prefix(messages: &[OpenAIMessage]) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        messages.len().hash(&mut hasher);
+        for msg in messages {
+            Self::hash_message(msg).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     /// Evaluates whether the current request matches an active cached thread prefix.
     /// Returns either:
     /// - `Some((previous_message_id, slice_from))` if continuation is valid.
@@ -171,20 +188,30 @@ impl MessageThreadRegistry {
             return None;
         }
 
-        let current_hashes: Vec<u64> = messages.iter().map(Self::hash_message).collect();
         let cached_hashes = &entry.message_hashes;
+        let total_cached = entry.total_messages;
 
         // Continuation is only possible if current messages strictly extend cached messages.
-        if cached_hashes.is_empty() || current_hashes.len() <= cached_hashes.len() {
+        if cached_hashes.is_empty()
+            || total_cached < cached_hashes.len()
+            || messages.len() <= total_cached
+        {
             return None;
         }
 
-        // Check that cached_hashes is an exact prefix of current_hashes.
-        if current_hashes[..cached_hashes.len()] != cached_hashes[..] {
+        let offset = total_cached - cached_hashes.len();
+        if offset > 0 && Self::hash_message_prefix(&messages[..offset]) != entry.prefix_hash {
+            return None;
+        }
+        let matches_suffix = messages[offset..total_cached]
+            .iter()
+            .zip(cached_hashes.iter())
+            .all(|(msg, &expected_hash)| Self::hash_message(msg) == expected_hash);
+        if !matches_suffix {
             return None;
         }
 
-        Some((entry.last_message_id.clone(), cached_hashes.len()))
+        Some((entry.last_message_id.clone(), total_cached))
     }
 
     /// Records or updates the state of a thread following a successful upstream response,
@@ -206,13 +233,22 @@ impl MessageThreadRegistry {
             }
         }
 
-        let hashes: Vec<u64> = messages.iter().map(Self::hash_message).collect();
+        let total_messages = messages.len();
+        let start = total_messages.saturating_sub(MAX_CACHED_MESSAGE_HASHES);
+        let prefix_hash = if start > 0 {
+            Self::hash_message_prefix(&messages[..start])
+        } else {
+            0
+        };
+        let hashes: Vec<u64> = messages[start..].iter().map(Self::hash_message).collect();
 
         self.entries.insert(
             key,
             ActiveThreadState {
                 target_id,
                 last_message_id: response_message_id.to_string(),
+                total_messages,
+                prefix_hash,
                 message_hashes: hashes,
                 last_activity: Instant::now(),
                 degraded_to_stateless: false,
@@ -244,6 +280,9 @@ impl MessageThreadRegistry {
             self.max_entries,
             |entry| entry.last_activity,
         );
+        if self.entries.len().saturating_mul(4) < self.entries.capacity() {
+            self.entries.shrink_to_fit();
+        }
     }
 
     pub fn should_opt_in_synthetic_threads(&self, key: &MessageThreadKey) -> bool {

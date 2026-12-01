@@ -15,34 +15,55 @@ impl crate::background::BackgroundService for CreditsExpiryService {
     }
 
     async fn run(&self, cancel: openproxy_adapters::upstream::CancellationToken) {
-        crate::background::run_periodic_db_write(
-            &self.db_pool,
+        let mut tick_count: u32 = 0;
+        crate::background::run_periodic(
             self.interval,
+            false,
+            Some(tokio::time::MissedTickBehavior::Delay),
             cancel,
-            "credit expiry tick failed",
-            |w| {
-                let lots = openproxy_db::credits_ledger::expire_due(w)?;
-                let orders = openproxy_core::credits::orders::expire_stale_orders(w)?;
-                let sweeps = openproxy_core::credits::sweep_expired_minted_ciphertexts(w)?;
-                let audit = openproxy_db::credits_ledger::reconcile(w)?;
-                Ok((lots, orders, sweeps, audit))
-            },
-            |(lots, orders, sweeps, audit)| {
-                if lots > 0 || orders > 0 {
-                    tracing::info!(lots, orders, "expired credit lots/orders");
-                }
-                if sweeps > 0 {
-                    tracing::info!(sweeps, "expired minted-key deliveries (TTL)");
-                }
-                if !audit.is_consistent() {
-                    tracing::error!(
-                        paid_orders = audit.paid_orders,
-                        topup_rows = audit.topup_rows,
-                        expected_units = audit.credited_expected_units,
-                        actual_units = audit.credited_actual_units,
-                        orphans = audit.orphans,
-                        "CRITICAL: credit ledger invariant violated"
-                    );
+            || {
+                let run_reconcile = tick_count.is_multiple_of(15);
+                tick_count = tick_count.wrapping_add(1);
+                let pool = Arc::clone(&self.db_pool);
+                async move {
+                    match pool
+                        .spawn_write(move |w| {
+                            let lots = openproxy_db::credits_ledger::expire_due(w)?;
+                            let orders = openproxy_core::credits::orders::expire_stale_orders(w)?;
+                            let sweeps =
+                                openproxy_core::credits::sweep_expired_minted_ciphertexts(w)?;
+                            let audit = if run_reconcile {
+                                Some(openproxy_db::credits_ledger::reconcile(w)?)
+                            } else {
+                                None
+                            };
+                            Ok((lots, orders, sweeps, audit))
+                        })
+                        .await
+                    {
+                        Ok((lots, orders, sweeps, audit)) => {
+                            if lots > 0 || orders > 0 {
+                                tracing::info!(lots, orders, "expired credit lots/orders");
+                            }
+                            if sweeps > 0 {
+                                tracing::info!(sweeps, "expired minted-key deliveries (TTL)");
+                            }
+                            if let Some(audit) = audit
+                                && !audit.is_consistent()
+                            {
+                                tracing::error!(
+                                    paid_orders = audit.paid_orders,
+                                    topup_rows = audit.topup_rows,
+                                    expected_units = audit.credited_expected_units,
+                                    actual_units = audit.credited_actual_units,
+                                    orphans = audit.orphans,
+                                    "CRITICAL: credit ledger invariant violated"
+                                );
+                            }
+                        }
+                        Err(e) => tracing::warn!(error = %e, "credit expiry tick failed"),
+                    }
+                    true
                 }
             },
         )

@@ -103,7 +103,7 @@ mod interprocess_tests;
 /// Lanes kept before idle ones are pruned. One lane per (database, prepaid key);
 /// the map is pruned opportunistically so a long-lived process does not grow
 /// one entry per key ever seen.
-const LANE_PRUNE_THRESHOLD: usize = 1024;
+const LANE_PRUNE_THRESHOLD: usize = 128;
 
 /// `(database identity, api key id)`: the resource whose spend must be
 /// serialized.

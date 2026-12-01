@@ -24,7 +24,12 @@ pub(crate) fn prune_usage_and_dead_proxies(
         }
     }
     if let Some(w) = prune_pool.try_writer_for(std::time::Duration::from_secs(5)) {
-        let _ = openproxy_core::free_proxies::prune_dead_proxies(&w);
+        let max_rows = std::env::var("OPENPROXY_MAX_FREE_PROXIES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(5_000);
+        let _ = openproxy_db::free_proxies::prune_stale_and_excess_proxies(&w, max_rows, 24);
     } else {
         tracing::warn!(
             "prune_usage_and_dead_proxies: writer lock contention, skipping dead-proxy prune"
@@ -60,10 +65,9 @@ pub(crate) fn execute_vacuum_cycle(
         let mut st = vac_status.write();
         st.in_progress = true;
     }
-    // Reopen DB connections to refresh page cache before vacuum cycle
-    let _ = prune_pool.reopen();
-
-    let vacuum_result = match prune_pool.try_writer_for(std::time::Duration::from_secs(30)) {
+    let vacuum_result: rusqlite::Result<bool> = match prune_pool
+        .try_writer_for(std::time::Duration::from_secs(30))
+    {
         Some(w) => {
             let _ = w.pragma_update(None, "auto_vacuum", "INCREMENTAL");
             // Check how many free pages SQLite currently has
@@ -77,15 +81,15 @@ pub(crate) fn execute_vacuum_cycle(
                 match w.pragma_update(None, "incremental_vacuum", pages_to_vacuum) {
                     Ok(()) => {
                         let _ = w.pragma_update(None, "wal_checkpoint", "TRUNCATE");
-                        Ok(())
+                        Ok(true)
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "incremental_vacuum failed, falling back to full VACUUM");
-                        w.execute_batch("VACUUM;")
+                        w.execute_batch("VACUUM;").map(|()| true)
                     }
                 }
             } else {
-                Ok(())
+                Ok(false)
             }
         }
         None => {
@@ -98,8 +102,10 @@ pub(crate) fn execute_vacuum_cycle(
     };
     let now = chrono::Utc::now().to_rfc3339();
     let result_str = match vacuum_result {
-        Ok(()) => {
-            let _ = prune_pool.reopen();
+        Ok(did_vacuum) => {
+            if did_vacuum {
+                let _ = prune_pool.reopen();
+            }
             "ok".to_string()
         }
         Err(e) => e.to_string(),

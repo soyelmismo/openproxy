@@ -12,7 +12,7 @@ async fn json_scraper_rejects_oversized_feed() {
     });
 
     let url = format!("{}/big.json", server.base_url());
-    let err = crate::free_proxies::scrapers::sync_proxifly(&url)
+    let err = crate::free_proxies::scrapers::sync_vakhov(&url)
         .await
         .unwrap_err();
     assert!(

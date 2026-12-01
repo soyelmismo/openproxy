@@ -22,7 +22,7 @@ mod read_flights;
 mod tests;
 mod ws_tickets;
 
-pub(crate) use init::run_boot_backfill;
+pub(crate) use init::{run_boot_backfill, run_periodic_usage_backfill};
 pub use read_flights::ReadFlights;
 pub use ws_tickets::WsTicketStore;
 

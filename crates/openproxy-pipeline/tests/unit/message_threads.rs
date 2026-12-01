@@ -104,3 +104,30 @@ fn test_message_thread_registry_enforces_capacity_bound() {
         Some(("msg-31".to_string(), 1))
     );
 }
+
+#[test]
+fn test_message_thread_long_conversation_detects_early_prefix_mutation() {
+    let registry = MessageThreadRegistry::new();
+    let key = MessageThreadKey::new(ApiKeyId(7), Some(AccountId(3)), "long-conv-session");
+
+    let mut turn72: Vec<OpenAIMessage> = (0..72).map(|i| user_msg(&format!("turn-{i}"))).collect();
+    registry.record_success(key, None, &turn72, "msg_turn_72");
+
+    let mut next_turn = turn72.clone();
+    next_turn.push(user_msg("turn-72-new"));
+    assert_eq!(
+        registry.plan_continuation(&key, &next_turn),
+        Some(("msg_turn_72".to_string(), 72)),
+        "intact 72-message prefix must continue cleanly at offset 72"
+    );
+
+    // Mutate message[0], which lies outside the trailing 64-message hash window.
+    turn72[0] = user_msg("mutated-system-or-root-turn");
+    let mut mutated_next = turn72;
+    mutated_next.push(user_msg("turn-72-new"));
+    assert_eq!(
+        registry.plan_continuation(&key, &mutated_next),
+        None,
+        "mutating messages[0] outside the trailing 64-message window must invalidate continuation"
+    );
+}

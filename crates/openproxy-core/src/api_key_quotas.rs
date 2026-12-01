@@ -338,7 +338,7 @@ type QuotaRow = (Option<f64>, Option<f64>, Option<String>, i64);
 
 const MAX_SPEND_CACHE_ENTRIES: usize = 4096;
 const SPEND_CACHE_EVICT_BATCH: usize = 512;
-const SPEND_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+const SPEND_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct CachedQuotaSpend {
     week_start: Option<String>,

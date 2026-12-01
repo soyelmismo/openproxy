@@ -30,7 +30,6 @@ use rusqlite::Connection;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::loaders::{load_censored_max_for_phases, load_metric_samples};
 use super::stats::{BucketStats, MIN_BUCKET_SAMPLES, weighted_stats};
 use super::{BudgetKey, CENSORED_RELAX_MULT, LatencyBudget, TargetStats};
 
@@ -92,34 +91,18 @@ pub(super) fn budget_from_gap_stats(stats: &TargetStats, ceiling_ms: u64) -> Opt
     (budget_ms < ceiling_ms).then_some(budget_ms)
 }
 
-/// Pooled gap distribution of one level, or `None` below the sample gate.
-/// Called from `load_sync`, so every snapshot refresh feeds it too.
-pub(super) fn load_gap_stats(
-    conn: &Connection,
-    key: &BudgetKey,
+/// Pooled gap distribution of one level from pre-loaded gap samples, or `None`
+/// below the sample gate.
+pub(super) fn build_gap_stats(
+    rows: &[super::stats::Sample],
     half_life_h: f64,
 ) -> Option<BucketStats> {
-    let rows = load_gap_rows(conn, key)?;
+    if rows.len() < MIN_BUCKET_SAMPLES {
+        return None;
+    }
     let weighted: Vec<(u64, f64)> = rows
         .iter()
         .map(|r| (r.value_ms, 0.5f64.powf(r.age_hours / half_life_h)))
         .collect();
-    (weighted.len() >= MIN_BUCKET_SAMPLES).then(|| weighted_stats(&weighted))
-}
-
-/// Survived-gap rows for one level: successful streaming requests that
-/// recorded their largest inter-chunk gap.
-fn load_gap_rows(conn: &Connection, key: &BudgetKey) -> Option<Vec<super::stats::Sample>> {
-    load_metric_samples(conn, key, "max_chunk_gap_ms")
-}
-
-/// Largest `idle_chunk`-phase timeout for this target within the window.
-/// Rows look like `upstream timeout in phase idle_chunk after 30000ms`.
-pub(super) fn load_chunk_censored_max(conn: &Connection, key: &BudgetKey) -> u64 {
-    load_censored_max_for_phases(
-        conn,
-        key,
-        "error_msg LIKE '%in phase idle_chunk after %ms%'",
-        &["in phase idle_chunk after "],
-    )
+    Some(weighted_stats(&weighted))
 }

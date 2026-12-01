@@ -2,15 +2,14 @@
 
 use super::models::{
     CLEARPROXY_URL, GEONODE_URL, GITHUB_LISTS_BASE_URL, GPROXYNET_URL, PROXIFLY_URL, PROXMINT_URL,
-    PROXYSCRAPE_CDN_URL, PROXYSCRAPE_V4_URL, PROXYSCRAPER_URL, ScrapedProxy, VAKHOV_URL,
-    VPSLAB_URL,
+    PROXYSCRAPE_CDN_URL, PROXYSCRAPE_V4_URL, ScrapedProxy, VAKHOV_URL, VPSLAB_URL,
 };
 use super::scrapers::{
-    fetch_protocol_proxies, fetch_protocol_proxies_with_client, sync_geonode,
-    sync_geonode_with_client, sync_github_lists, sync_github_lists_with_client, sync_gproxynet,
-    sync_gproxynet_with_client, sync_proxifly, sync_proxifly_with_client, sync_proxmint,
-    sync_proxmint_with_client, sync_public_proxy_text, sync_public_proxy_text_with_client,
-    sync_vakhov, sync_vakhov_with_client,
+    fetch_protocol_proxies, fetch_protocol_proxies_with_client, sync_clearproxy,
+    sync_clearproxy_with_client, sync_geonode, sync_geonode_with_client, sync_github_lists,
+    sync_github_lists_with_client, sync_gproxynet, sync_gproxynet_with_client, sync_proxifly,
+    sync_proxifly_with_client, sync_proxmint, sync_proxmint_with_client, sync_public_proxy_text,
+    sync_public_proxy_text_with_client, sync_vakhov, sync_vakhov_with_client,
 };
 use openproxy_adapters::upstream::UpstreamClient;
 use std::sync::Arc;
@@ -60,10 +59,12 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
             "iplocate",
             "hideip",
             "r00tee",
-            "anonymouswork",
             "kael_odin",
             "thespeedx",
             "monosans",
+            "skillter",
+            "elliottophellia",
+            "komutan234",
         ],
         sync_fn: |url| {
             let u = url.to_string();
@@ -129,25 +130,6 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
         },
     },
     BuiltinProxySourceDef {
-        id: "builtin_proxyscraper",
-        name: "ProxyScraper SOCKS5 (Built-in)",
-        url: PROXYSCRAPER_URL,
-        scraped_sources: &["proxyscraper"],
-        sync_fn: |url| {
-            let u = url.to_string();
-            Box::pin(
-                async move { sync_public_proxy_text(&u, "proxyscraper", Some("socks5")).await },
-            )
-        },
-        sync_with_client: |client, url| {
-            let u = url.to_string();
-            Box::pin(async move {
-                sync_public_proxy_text_with_client(&client, &u, "proxyscraper", Some("socks5"))
-                    .await
-            })
-        },
-    },
-    BuiltinProxySourceDef {
         id: "builtin_vpslab",
         name: "VPSLab SOCKS5 (Built-in)",
         url: VPSLAB_URL,
@@ -184,13 +166,11 @@ pub static BUILTIN_PROXY_SOURCES: &[BuiltinProxySourceDef] = &[
         scraped_sources: &["clearproxy"],
         sync_fn: |url| {
             let u = url.to_string();
-            Box::pin(async move { fetch_protocol_proxies(&u, "clearproxy", "ClearProxy").await })
+            Box::pin(async move { sync_clearproxy(&u).await })
         },
         sync_with_client: |client, url| {
             let u = url.to_string();
-            Box::pin(async move {
-                fetch_protocol_proxies_with_client(&client, &u, "clearproxy", "ClearProxy").await
-            })
+            Box::pin(async move { sync_clearproxy_with_client(&client, &u).await })
         },
     },
     BuiltinProxySourceDef {

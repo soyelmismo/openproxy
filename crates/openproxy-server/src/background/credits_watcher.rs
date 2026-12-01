@@ -175,6 +175,20 @@ pub struct ScanReport {
 
 /// Background service: poll Base for USDC transfers into the collector and
 /// apply each one to the credit ledger.
+struct ReorgAuditState {
+    last_audited_finalized: std::sync::atomic::AtomicI64,
+    last_audited_safe_head: std::sync::atomic::AtomicI64,
+}
+
+impl ReorgAuditState {
+    const fn new() -> Self {
+        Self {
+            last_audited_finalized: std::sync::atomic::AtomicI64::new(-1),
+            last_audited_safe_head: std::sync::atomic::AtomicI64::new(-1),
+        }
+    }
+}
+
 pub struct CreditsWatcherService {
     pub db_pool: Arc<DbPool>,
     pub config: CreditsConfig,
@@ -246,6 +260,16 @@ impl CreditsWatcherService {
         &self,
         cancel: &openproxy_adapters::upstream::CancellationToken,
     ) -> Result<ScanReport, String> {
+        let audit_state = ReorgAuditState::new();
+        self.tick_cancellable_with_audit_state(cancel, &audit_state)
+            .await
+    }
+
+    async fn tick_cancellable_with_audit_state(
+        &self,
+        cancel: &openproxy_adapters::upstream::CancellationToken,
+        audit_state: &ReorgAuditState,
+    ) -> Result<ScanReport, String> {
         let pool = Arc::clone(&self.db_pool);
         let mut report = ScanReport::default();
 
@@ -306,7 +330,10 @@ impl CreditsWatcherService {
         // from a block in the reorgable (finalized, safe] zone and CRITICAL
         // the ones the chain no longer carries. Non-fatal by design: an RPC
         // hiccup must not hold the scan cursor.
-        match self.audit_reorged_credits(&pool, &rpc, head).await {
+        match self
+            .audit_reorged_credits(&pool, &rpc, head, audit_state)
+            .await
+        {
             Ok(alerts) => report.reorg_alerts += alerts,
             Err(e) => {
                 tracing::warn!(error = %e, "credits watcher reorg audit failed (non-fatal)")
@@ -326,7 +353,10 @@ impl CreditsWatcherService {
         pool: &Arc<DbPool>,
         rpc: &BaseRpc,
         safe_head: i64,
+        audit_state: &ReorgAuditState,
     ) -> Result<usize, String> {
+        use std::sync::atomic::Ordering;
+
         let finalized = match rpc.block_number("finalized").await {
             Ok(Some(n)) => n,
             // No finalized tag to audit against: nothing we can verify.
@@ -334,7 +364,9 @@ impl CreditsWatcherService {
             // The audit must not fail the tick on a flaky method.
             Err(e) => return Err(format!("finalized head unavailable: {e}")),
         };
-        if finalized >= safe_head {
+        let last_finalized = audit_state.last_audited_finalized.load(Ordering::Relaxed);
+        let last_safe = audit_state.last_audited_safe_head.load(Ordering::Relaxed);
+        if finalized >= safe_head || (finalized <= last_finalized && safe_head <= last_safe) {
             return Ok(0);
         }
         let rows = pool
@@ -374,6 +406,12 @@ impl CreditsWatcherService {
                 }
             }
         }
+        audit_state
+            .last_audited_finalized
+            .store(finalized, Ordering::Relaxed);
+        audit_state
+            .last_audited_safe_head
+            .store(safe_head, Ordering::Relaxed);
         Ok(alerts)
     }
 
@@ -539,6 +577,7 @@ impl crate::background::BackgroundService for CreditsWatcherService {
         let interval = std::time::Duration::from_secs(self.config.scan_interval_secs.max(2));
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let audit_state = ReorgAuditState::new();
         loop {
             tokio::select! {
                 () = cancel.cancelled() => {
@@ -546,7 +585,10 @@ impl crate::background::BackgroundService for CreditsWatcherService {
                     return;
                 }
                 _ = ticker.tick() => {
-                    match self.tick_cancellable(&cancel).await {
+                    match self
+                        .tick_cancellable_with_audit_state(&cancel, &audit_state)
+                        .await
+                    {
                         Ok(report) if report.logs_seen > 0 || report.credited > 0 => {
                             tracing::info!(
                                 from = report.from_block,

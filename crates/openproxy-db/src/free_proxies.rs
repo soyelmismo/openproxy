@@ -183,22 +183,26 @@ fn select_available_proxy(
     provider_id: &ProviderId,
     in_use_by_others: &std::collections::HashSet<String>,
 ) -> Result<Option<ProxyTuple>> {
-    use crate::cooldowns::is_provider_proxy_in_cooldown;
-
+    let now = chrono::Utc::now().to_rfc3339();
     let mut stmt = conn
-        .prepare(free_proxy_select!(
-            "WHERE status = 'alive' ORDER BY priority DESC, latency_ms ASC, random() LIMIT 2000"
+        .prepare_cached(free_proxy_select!(
+            "WHERE status = 'alive' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM provider_proxy_cooldowns c \
+                   WHERE c.provider_id = ?1 \
+                     AND c.proxy_id = free_proxies.id \
+                     AND c.cooldown_until > ?2 \
+               ) \
+             ORDER BY priority DESC, latency_ms ASC, random() LIMIT 2000"
         ))
         .map_err(crate::error::map_db_error)?;
 
     let candidate_rows = stmt
-        .query_map([], map_proxy_row)
+        .query_map(params![provider_id.as_str(), now], map_proxy_row)
         .map_err(crate::error::map_db_error)?;
 
     for item in candidate_rows.flatten() {
-        if !is_provider_proxy_in_cooldown(conn, provider_id.as_str(), &item.0)
-            && !in_use_by_others.contains(&item.0)
-        {
+        if !in_use_by_others.contains(&item.0) {
             return Ok(Some(item));
         }
     }
@@ -288,21 +292,26 @@ pub fn get_candidate_proxies_for_provider(
     provider_id: &ProviderId,
     limit: usize,
 ) -> Result<Vec<(String, String)>> {
-    use crate::cooldowns::is_provider_proxy_in_cooldown;
-
+    let now = chrono::Utc::now().to_rfc3339();
     let mut stmt = conn
-        .prepare(free_proxy_select!(
-            "WHERE status = 'alive' ORDER BY priority DESC, latency_ms ASC, random() LIMIT 2000"
+        .prepare_cached(free_proxy_select!(
+            "WHERE status = 'alive' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM provider_proxy_cooldowns c \
+                   WHERE c.provider_id = ?1 \
+                     AND c.proxy_id = free_proxies.id \
+                     AND c.cooldown_until > ?2 \
+               ) \
+             ORDER BY priority DESC, latency_ms ASC, random() LIMIT 2000"
         ))
         .map_err(crate::error::map_db_error)?;
 
     let rows = stmt
-        .query_map([], map_proxy_row)
+        .query_map(params![provider_id.as_str(), now], map_proxy_row)
         .map_err(crate::error::map_db_error)?;
 
     let candidates = rows
         .flatten()
-        .filter(|item| !is_provider_proxy_in_cooldown(conn, provider_id.as_str(), &item.0))
         .take(limit)
         .map(|item| {
             let url = format_proxy_url(
@@ -360,10 +369,69 @@ pub fn reorder_proxy_sources(conn: &Connection, ids: &[String]) -> Result<()> {
     })
 }
 
-/// Prune dead proxies from free_proxies table.
-pub fn prune_dead_proxies(conn: &Connection) -> Result<usize> {
-    conn.execute("DELETE FROM free_proxies WHERE status = 'dead'", [])
+/// Prune dead non-custom proxies older than `dead_ttl_hours`, preserving recent
+/// `dead` entries as a negative cache so re-scraping does not reset them to `unknown`.
+pub fn prune_stale_dead_proxies(conn: &Connection, dead_ttl_hours: i64) -> Result<usize> {
+    let cutoff = (chrono::Utc::now() - chrono::Duration::hours(dead_ttl_hours.max(0))).to_rfc3339();
+    let mut stmt = conn
+        .prepare_cached(
+            "DELETE FROM free_proxies \
+             WHERE status = 'dead' AND source != 'custom' \
+               AND (last_validated IS NULL OR last_validated < ?1)",
+        )
+        .map_err(crate::error::map_db_error)?;
+    stmt.execute(params![cutoff])
         .map_err(crate::error::map_db_error)
+}
+
+/// Prune dead non-custom proxies older than 24 hours (negative cache retention).
+pub fn prune_dead_proxies(conn: &Connection) -> Result<usize> {
+    prune_stale_dead_proxies(conn, 24)
+}
+
+/// Prune stale `dead` (24h) and `unknown` (`unknown_ttl_hours`) proxies and cap
+/// total rows at `max_rows`, always preserving `source = 'custom'` and `status = 'alive'`.
+pub fn prune_stale_and_excess_proxies(
+    conn: &Connection,
+    max_rows: usize,
+    unknown_ttl_hours: i64,
+) -> Result<usize> {
+    let mut deleted = prune_stale_dead_proxies(conn, 24)?;
+
+    let cutoff =
+        (chrono::Utc::now() - chrono::Duration::hours(unknown_ttl_hours.max(0))).to_rfc3339();
+    deleted += {
+        let mut stmt = conn
+            .prepare_cached(
+                "DELETE FROM free_proxies                  WHERE status = 'unknown' AND source != 'custom' AND updated_at < ?1",
+            )
+            .map_err(crate::error::map_db_error)?;
+        stmt.execute(params![cutoff])
+            .map_err(crate::error::map_db_error)?
+    };
+
+    let total: i64 = {
+        let mut stmt = conn
+            .prepare_cached("SELECT COUNT(*) FROM free_proxies")
+            .map_err(crate::error::map_db_error)?;
+        stmt.query_row([], |r| r.get(0))
+            .map_err(crate::error::map_db_error)?
+    };
+
+    let max_i64 = i64::try_from(max_rows).unwrap_or(i64::MAX);
+    let excess = total.saturating_sub(max_i64);
+    if excess > 0 {
+        let mut stmt = conn
+            .prepare_cached(
+                "DELETE FROM free_proxies                  WHERE id IN (                      SELECT id FROM free_proxies                      WHERE source != 'custom' AND status != 'alive'                      ORDER BY CASE status WHEN 'dead' THEN 0 ELSE 1 END ASC,                               priority ASC,                               updated_at ASC                      LIMIT ?1                  )",
+            )
+            .map_err(crate::error::map_db_error)?;
+        deleted += stmt
+            .execute(params![excess])
+            .map_err(crate::error::map_db_error)?;
+    }
+
+    Ok(deleted)
 }
 
 /// Delete a proxy source by ID.

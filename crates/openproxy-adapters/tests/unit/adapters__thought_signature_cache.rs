@@ -25,9 +25,9 @@ fn eviction_removes_oldest_entries_and_preserves_newest() {
     let old_key = "call_evict_test_oldest";
     let new_key = "call_evict_test_newest";
     THOUGHT_SIGNATURE_CACHE.insert(
-        (scope.to_string(), old_key.to_string()),
+        CacheKey::new(scope, old_key),
         CachedSignature {
-            signature: "old_sig_value_12345".to_string(),
+            signature: Box::from("old_sig_value_12345"),
             inserted_at: now.checked_sub(Duration::from_secs(1800)).unwrap_or(now),
         },
     );
@@ -36,11 +36,11 @@ fn eviction_removes_oldest_entries_and_preserves_newest() {
     let current_len = THOUGHT_SIGNATURE_CACHE.len();
     let needed = MAX_CACHE_ENTRIES.saturating_sub(current_len);
     for i in 0..needed {
-        let k = (scope.to_string(), format!("call_evict_filler_{i}"));
+        let k = CacheKey::new(scope, &format!("call_evict_filler_{i}"));
         THOUGHT_SIGNATURE_CACHE.insert(
             k.clone(),
             CachedSignature {
-                signature: format!("filler_sig_{i}"),
+                signature: Box::from(format!("filler_sig_{i}")),
                 inserted_at: now.checked_sub(Duration::from_secs(600)).unwrap_or(now),
             },
         );
@@ -61,7 +61,7 @@ fn eviction_removes_oldest_entries_and_preserves_newest() {
     );
 
     // Cleanup test entries
-    THOUGHT_SIGNATURE_CACHE.remove(&(scope.to_string(), new_key.to_string()));
+    THOUGHT_SIGNATURE_CACHE.remove(&CacheKey::new(scope, new_key));
     for k in temp_keys {
         THOUGHT_SIGNATURE_CACHE.remove(&k);
     }
@@ -91,6 +91,6 @@ fn thought_signature_scope_isolation_and_empty_scope_rejected() {
         Some(sig_b.as_str())
     );
 
-    THOUGHT_SIGNATURE_CACHE.remove(&("gemini:1".to_string(), call_id.to_string()));
-    THOUGHT_SIGNATURE_CACHE.remove(&("gemini:2".to_string(), call_id.to_string()));
+    THOUGHT_SIGNATURE_CACHE.remove(&CacheKey::new("gemini:1", call_id));
+    THOUGHT_SIGNATURE_CACHE.remove(&CacheKey::new("gemini:2", call_id));
 }

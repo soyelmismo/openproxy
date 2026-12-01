@@ -115,7 +115,7 @@ mod tests;
 #[path = "../tests/unit/latency_budget__chunk_tests.rs"]
 mod chunk_tests;
 
-use loaders::{load_censored_max, load_success_rows};
+use loaders::{load_censored_max_both, load_success_and_gap_rows};
 use stats::{BUCKET_COUNT, BucketStats, budget_from_stats, build_buckets};
 
 /// Global (target-wide) snapshot lifetime: 1 hour.
@@ -135,6 +135,12 @@ const CENSORED_RELAX_MULT: f64 = 1.5;
 /// Recency weighting half-life (correction 6): a sample from 48h ago
 /// weighs half of a fresh one.
 const RECENCY_HALF_LIFE_H: f64 = 48.0;
+/// Maximum number of session-scoped snapshots retained in cache.
+const MAX_SESSION_ENTRIES: usize = 1_024;
+/// Negative-miss TTL for global keys without history.
+const NEGATIVE_GLOBAL_TTL: Duration = Duration::from_secs(30);
+/// Negative-miss TTL for session keys without history.
+const NEGATIVE_SESSION_TTL: Duration = Duration::from_secs(15);
 
 /// Learned statistics for one cache key: the target (global level) or one
 /// session of that target.
@@ -161,7 +167,7 @@ pub(crate) struct TargetStats {
 /// level (the target norm); `Some(_)` is one session of that target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct BudgetKey {
-    provider: String,
+    provider: Arc<str>,
     model_row_id: i64,
     session_hash: Option<u64>,
 }
@@ -169,7 +175,7 @@ pub(crate) struct BudgetKey {
 impl BudgetKey {
     fn global(provider: &str, model_row_id: i64) -> Self {
         Self {
-            provider: provider.to_string(),
+            provider: Arc::from(provider),
             model_row_id,
             session_hash: None,
         }
@@ -177,7 +183,7 @@ impl BudgetKey {
 
     fn session(provider: &str, model_row_id: i64, session_hash: u64) -> Self {
         Self {
-            provider: provider.to_string(),
+            provider: Arc::from(provider),
             model_row_id,
             session_hash: Some(session_hash),
         }
@@ -227,6 +233,33 @@ impl LatencyBudgetCache {
         Self {
             cache: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Purges expired negative entries and stale session snapshots, shrinking
+    /// the backing map when over-allocated.
+    pub fn prune_expired(&self) {
+        self.prune_expired_with_ttls(GLOBAL_TTL, SESSION_TTL);
+    }
+
+    pub(crate) fn prune_expired_with_ttls(&self, global_ttl: Duration, session_ttl: Duration) {
+        let mut cache = self.cache.lock();
+        let stale_horizon = session_ttl * STALE_SERVE_MULT;
+        let neg_global = global_ttl.min(NEGATIVE_GLOBAL_TTL);
+        let neg_session = session_ttl.min(NEGATIVE_SESSION_TTL);
+        cache.retain(|k, v| match v {
+            CacheEntry::Stats(_) => !k.is_session() || v.loaded_at().elapsed() < stale_horizon,
+            CacheEntry::Empty { loaded_at } => {
+                let ttl = if k.is_session() {
+                    neg_session
+                } else {
+                    neg_global
+                };
+                loaded_at.elapsed() < ttl
+            }
+        });
+        if cache.capacity() > cache.len().saturating_mul(4) {
+            cache.shrink_to_fit();
         }
     }
 }
@@ -374,9 +407,18 @@ impl LatencyBudget {
         }
     }
 
+    /// Purges expired negative misses and stale session snapshots from the
+    /// shared cache.
+    pub fn prune_expired(&self) {
+        if self.global_ttl == GLOBAL_TTL && self.session_ttl == SESSION_TTL {
+            self.shared.prune_expired();
+        } else {
+            self.shared
+                .prune_expired_with_ttls(self.global_ttl, self.session_ttl);
+        }
+    }
+
     fn ttl_for_entry(&self, key: &BudgetKey, entry: &CacheEntry) -> Duration {
-        const NEGATIVE_GLOBAL_TTL: Duration = Duration::from_secs(30);
-        const NEGATIVE_SESSION_TTL: Duration = Duration::from_secs(15);
         match entry {
             CacheEntry::Stats(_) => self.ttl_for(key),
             CacheEntry::Empty { .. } => {
@@ -450,7 +492,7 @@ impl LatencyBudget {
     /// Returns the new stats, also landing them in the cache. Called inline
     /// (sync mode / tests) or from the background refresh task.
     pub(crate) fn load_sync(&self, conn: &Connection, key: BudgetKey) -> Option<Arc<TargetStats>> {
-        let Some(successes) = load_success_rows(conn, &key) else {
+        let Some((successes, gap_samples)) = load_success_and_gap_rows(conn, &key) else {
             self.insert_and_purge(
                 key,
                 CacheEntry::Empty {
@@ -459,15 +501,14 @@ impl LatencyBudget {
             );
             return None;
         };
-        let censored_max_ms = load_censored_max(conn, &key);
+        let (censored_max_ms, chunk_censored_max_ms) = load_censored_max_both(conn, &key);
         let half_life_h = if key.is_session() {
             SESSION_HALF_LIFE_H
         } else {
             RECENCY_HALF_LIFE_H
         };
         let buckets = build_buckets(&successes, half_life_h);
-        let gap_stats = chunk_budget::load_gap_stats(conn, &key, half_life_h);
-        let chunk_censored_max_ms = chunk_budget::load_chunk_censored_max(conn, &key);
+        let gap_stats = chunk_budget::build_gap_stats(&gap_samples, half_life_h);
         let stats = Arc::new(TargetStats {
             loaded_at: Instant::now(),
             buckets,
@@ -510,6 +551,22 @@ impl LatencyBudget {
             CacheEntry::Stats(_) => !k.is_session() || v.loaded_at().elapsed() < stale_horizon,
             CacheEntry::Empty { loaded_at } => loaded_at.elapsed() < self.ttl_for_entry(k, v),
         });
+        if key.is_session() && !cache.contains_key(&key) {
+            let session_count = cache.keys().filter(|k| k.is_session()).count();
+            if session_count >= MAX_SESSION_ENTRIES {
+                let to_drop =
+                    (session_count + 1 - MAX_SESSION_ENTRIES).max(MAX_SESSION_ENTRIES / 8);
+                let mut oldest_sessions: Vec<(BudgetKey, Instant)> = cache
+                    .iter()
+                    .filter(|(k, _)| k.is_session())
+                    .map(|(k, v)| (k.clone(), v.loaded_at()))
+                    .collect();
+                oldest_sessions.sort_by_key(|(_, at)| *at);
+                for (k, _) in oldest_sessions.into_iter().take(to_drop) {
+                    cache.remove(&k);
+                }
+            }
+        }
         if cache.len() >= self.cache_cap && !cache.contains_key(&key) {
             let mut oldest: Vec<(BudgetKey, Instant)> = cache
                 .iter()

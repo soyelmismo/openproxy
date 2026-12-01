@@ -18,116 +18,136 @@ pub(super) const HISTORY_WINDOW_DAYS: i64 = 7;
 /// regime it had before.
 pub(super) const SESSION_WINDOW_MINUTES: i64 = 10;
 
-/// Cut rows (`headers`-phase timeouts) considered for the relax.
+/// Cut rows (`headers`/`idle_chunk` timeouts) considered for the relax.
 pub(super) const CENSORED_LIMIT: i64 = 100;
 
-/// Pull recent successful latency/gap samples for one metric column from `usage`.
-/// The global level aggregates every row of the target (sessioned or not); a session
-/// level reads only its own rows, over the shorter session window.
-pub(super) fn load_metric_samples(
+const SQL_SUCCESS_GLOBAL: &str = "SELECT ttft_ms, max_chunk_gap_ms, prompt_tokens, prompt_tokens_estimated,             (julianday('now') - julianday(created_at)) * 24.0      FROM usage      WHERE provider_id = ?1 AND model_row_id = ?2        AND created_at >= datetime('now', ?3)        AND status_code >= 200 AND status_code < 400        AND (ttft_ms > 0 OR max_chunk_gap_ms > 0)      ORDER BY created_at DESC LIMIT ?4";
+
+const SQL_SUCCESS_SESSION: &str = "SELECT ttft_ms, max_chunk_gap_ms, prompt_tokens, prompt_tokens_estimated,             (julianday('now') - julianday(created_at)) * 24.0      FROM usage      WHERE provider_id = ?1 AND model_row_id = ?2        AND created_at >= datetime('now', ?3)        AND status_code >= 200 AND status_code < 400        AND (ttft_ms > 0 OR max_chunk_gap_ms > 0)        AND session_hash = ?5      ORDER BY created_at DESC LIMIT ?4";
+
+const SQL_CENSORED_GLOBAL: &str = "SELECT error_msg FROM (         SELECT error_msg FROM usage          WHERE provider_id = ?1 AND model_row_id = ?2            AND created_at >= datetime('now', ?3)            AND error_msg IS NOT NULL          ORDER BY created_at DESC LIMIT ?4     ) WHERE error_msg LIKE '%in phase % after %ms%'";
+
+const SQL_CENSORED_SESSION: &str = "SELECT error_msg FROM (         SELECT error_msg FROM usage          WHERE provider_id = ?1 AND model_row_id = ?2            AND created_at >= datetime('now', ?3)            AND error_msg IS NOT NULL            AND session_hash = ?5          ORDER BY created_at DESC LIMIT ?4     ) WHERE error_msg LIKE '%in phase % after %ms%'";
+
+const TTFT_PHASE_MARKERS: &[&str] = &["in phase ttft after ", "in phase headers after "];
+const CHUNK_PHASE_MARKERS: &[&str] = &["in phase idle_chunk after "];
+
+struct CombinedSampleRow {
+    ttft_ms: Option<f64>,
+    gap_ms: Option<f64>,
+    prompt_tokens: u64,
+    estimated: bool,
+    age_hours: f64,
+}
+
+fn map_combined_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CombinedSampleRow> {
+    Ok(CombinedSampleRow {
+        ttft_ms: row.get::<_, Option<f64>>(0)?,
+        gap_ms: row.get::<_, Option<f64>>(1)?,
+        prompt_tokens: row.get::<_, Option<i64>>(2)?.unwrap_or(0).max(0) as u64,
+        estimated: row.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0,
+        age_hours: row.get::<_, Option<f64>>(4)?.unwrap_or(0.0).max(0.0),
+    })
+}
+
+/// Pulls recent successful TTFT and inter-chunk gap samples in one cached SQLite
+/// query aligned to `idx_usage_provider_model_row_created`.
+pub(super) fn load_success_and_gap_rows(
     conn: &Connection,
     key: &BudgetKey,
-    metric_column: &str,
-) -> Option<Vec<Sample>> {
-    let (window, session_filter) = match key.session_hash {
-        Some(_) => (
-            format!("-{SESSION_WINDOW_MINUTES} minutes"),
-            "AND session_hash = ?5",
-        ),
-        None => (format!("-{HISTORY_WINDOW_DAYS} days"), ""),
+) -> Option<(Vec<Sample>, Vec<Sample>)> {
+    let mut ttft_samples = Vec::new();
+    let mut gap_samples = Vec::new();
+
+    let mut push_row = |row: CombinedSampleRow| {
+        if let Some(v) = row.ttft_ms
+            && v > 0.0
+        {
+            ttft_samples.push(Sample {
+                value_ms: (v as u64).max(1),
+                prompt_tokens: row.prompt_tokens,
+                estimated: row.estimated,
+                age_hours: row.age_hours,
+            });
+        }
+        if let Some(g) = row.gap_ms
+            && g > 0.0
+        {
+            gap_samples.push(Sample {
+                value_ms: (g as u64).max(1),
+                prompt_tokens: row.prompt_tokens,
+                estimated: row.estimated,
+                age_hours: row.age_hours,
+            });
+        }
     };
-    let sql = format!(
-        "SELECT {metric_column}, prompt_tokens, prompt_tokens_estimated, \
-                (julianday('now') - julianday(created_at)) * 24.0 \
-         FROM usage \
-         WHERE provider_id = ?1 AND model_row_id = ?2 \
-           AND status_code >= 200 AND status_code < 400 \
-           AND {metric_column} IS NOT NULL AND {metric_column} > 0 \
-           AND created_at >= datetime('now', ?3) \
-           {session_filter} \
-         ORDER BY id DESC LIMIT ?4"
-    );
-    let mut stmt = conn.prepare(&sql).ok()?;
-    let out: Vec<Sample> = match key.session_hash {
+
+    match key.session_hash {
         Some(hash) => {
+            let window = format!("-{SESSION_WINDOW_MINUTES} minutes");
+            let mut stmt = conn.prepare_cached(SQL_SUCCESS_SESSION).ok()?;
             let rows = stmt
                 .query_map(
                     rusqlite::params![
-                        key.provider,
+                        key.provider.as_ref(),
                         key.model_row_id,
                         window,
                         SAMPLE_LIMIT,
                         hash as i64
                     ],
-                    map_success_row,
+                    map_combined_row,
                 )
                 .ok()?;
-            rows.filter_map(|r| r.ok()).collect()
+            for r in rows.flatten() {
+                push_row(r);
+            }
         }
         None => {
+            let window = format!("-{HISTORY_WINDOW_DAYS} days");
+            let mut stmt = conn.prepare_cached(SQL_SUCCESS_GLOBAL).ok()?;
             let rows = stmt
                 .query_map(
-                    rusqlite::params![key.provider, key.model_row_id, window, SAMPLE_LIMIT],
-                    map_success_row,
+                    rusqlite::params![
+                        key.provider.as_ref(),
+                        key.model_row_id,
+                        window,
+                        SAMPLE_LIMIT
+                    ],
+                    map_combined_row,
                 )
                 .ok()?;
-            rows.filter_map(|r| r.ok()).collect()
+            for r in rows.flatten() {
+                push_row(r);
+            }
+        }
+    }
+
+    (!ttft_samples.is_empty()).then_some((ttft_samples, gap_samples))
+}
+
+/// Loads both largest `ttft`/`headers`-phase timeout and largest `idle_chunk`-phase
+/// timeout in a single cached SQLite query.
+pub(super) fn load_censored_max_both(conn: &Connection, key: &BudgetKey) -> (u64, u64) {
+    let mut ttft_max = 0u64;
+    let mut chunk_max = 0u64;
+
+    let mut fold_msg = |msg: &str| {
+        if let Some(ms) = parse_phase_timeout_ms(msg, TTFT_PHASE_MARKERS) {
+            ttft_max = ttft_max.max(ms);
+        } else if let Some(ms) = parse_phase_timeout_ms(msg, CHUNK_PHASE_MARKERS) {
+            chunk_max = chunk_max.max(ms);
         }
     };
-    (!out.is_empty()).then_some(out)
-}
 
-/// Pull recent successful TTFT samples for one key from `usage`.
-pub(super) fn load_success_rows(conn: &Connection, key: &BudgetKey) -> Option<Vec<Sample>> {
-    load_metric_samples(conn, key, "ttft_ms")
-}
-
-pub(super) fn map_success_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sample> {
-    Ok(Sample {
-        value_ms: (row.get::<_, Option<f64>>(0)?.unwrap_or(0.0) as u64).max(1),
-        prompt_tokens: row.get::<_, Option<i64>>(1)?.unwrap_or(0).max(0) as u64,
-        estimated: row.get::<_, Option<i64>>(2)?.unwrap_or(0) != 0,
-        age_hours: row.get::<_, Option<f64>>(3)?.unwrap_or(0.0).max(0.0),
-    })
-}
-
-/// Largest timeout recorded for this target within the window matching any of `phase_markers`.
-pub(super) fn load_censored_max_for_phases(
-    conn: &Connection,
-    key: &BudgetKey,
-    like_clause: &str,
-    phase_markers: &[&str],
-) -> u64 {
-    let (window, session_filter) = match key.session_hash {
-        Some(_) => (
-            format!("-{SESSION_WINDOW_MINUTES} minutes"),
-            "AND session_hash = ?5",
-        ),
-        None => (format!("-{HISTORY_WINDOW_DAYS} days"), ""),
-    };
-    // Filter first on `error_msg IS NOT NULL` inside a bounded recent window
-    // (timeouts may record `status_code` 0/NULL) so SQLite never
-    // runs an unbounded `LIKE '%...%'` full-table scan over the entire `usage`
-    // table.
-    let sql = format!(
-        "SELECT error_msg FROM (\
-             SELECT id, error_msg FROM usage \
-             WHERE provider_id = ?1 AND model_row_id = ?2 \
-               AND error_msg IS NOT NULL \
-               AND created_at >= datetime('now', ?3) \
-               {session_filter} \
-             ORDER BY id DESC LIMIT ?4\
-         ) WHERE {like_clause}"
-    );
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return 0;
-    };
-    let mut max_ms: u64 = 0;
     match key.session_hash {
         Some(hash) => {
+            let window = format!("-{SESSION_WINDOW_MINUTES} minutes");
+            let Ok(mut stmt) = conn.prepare_cached(SQL_CENSORED_SESSION) else {
+                return (0, 0);
+            };
             let Ok(rows) = stmt.query_map(
                 rusqlite::params![
-                    key.provider,
+                    key.provider.as_ref(),
                     key.model_row_id,
                     window,
                     CENSORED_LIMIT,
@@ -135,41 +155,35 @@ pub(super) fn load_censored_max_for_phases(
                 ],
                 |r| r.get::<_, Option<String>>(0),
             ) else {
-                return 0;
+                return (0, 0);
             };
-            for msg in rows.filter_map(|r| r.ok()).flatten() {
-                if let Some(ms) = parse_phase_timeout_ms(&msg, phase_markers) {
-                    max_ms = max_ms.max(ms);
-                }
+            for msg in rows.flatten().flatten() {
+                fold_msg(&msg);
             }
         }
         None => {
+            let window = format!("-{HISTORY_WINDOW_DAYS} days");
+            let Ok(mut stmt) = conn.prepare_cached(SQL_CENSORED_GLOBAL) else {
+                return (0, 0);
+            };
             let Ok(rows) = stmt.query_map(
-                rusqlite::params![key.provider, key.model_row_id, window, CENSORED_LIMIT],
+                rusqlite::params![
+                    key.provider.as_ref(),
+                    key.model_row_id,
+                    window,
+                    CENSORED_LIMIT
+                ],
                 |r| r.get::<_, Option<String>>(0),
             ) else {
-                return 0;
+                return (0, 0);
             };
-            for msg in rows.filter_map(|r| r.ok()).flatten() {
-                if let Some(ms) = parse_phase_timeout_ms(&msg, phase_markers) {
-                    max_ms = max_ms.max(ms);
-                }
+            for msg in rows.flatten().flatten() {
+                fold_msg(&msg);
             }
         }
     }
-    max_ms
-}
 
-/// Largest `headers`-phase timeout for this target within the window. Rows
-/// look like `upstream timeout in phase ttft after 8274ms` (correction 1);
-/// legacy rows may still say `in phase headers after ...`.
-pub(super) fn load_censored_max(conn: &Connection, key: &BudgetKey) -> u64 {
-    load_censored_max_for_phases(
-        conn,
-        key,
-        "(error_msg LIKE '%in phase ttft after %ms%' OR error_msg LIKE '%in phase headers after %ms%')",
-        &["in phase ttft after ", "in phase headers after "],
-    )
+    (ttft_max, chunk_max)
 }
 
 /// Parses a recorded timeout duration in ms after the first matching phase marker.
@@ -187,8 +201,5 @@ pub(super) fn parse_phase_timeout_ms(error_msg: &str, markers: &[&str]) -> Optio
 /// renames `Headers`), older/unary rows say `headers`. Both parse.
 #[cfg(test)]
 pub(super) fn parse_headers_timeout_ms(error_msg: &str) -> Option<u64> {
-    parse_phase_timeout_ms(
-        error_msg,
-        &["in phase ttft after ", "in phase headers after "],
-    )
+    parse_phase_timeout_ms(error_msg, TTFT_PHASE_MARKERS)
 }

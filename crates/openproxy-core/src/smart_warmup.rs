@@ -149,33 +149,58 @@ pub async fn run_warmup_cycle_with_strategies(
         let provider_name = strategy.provider_id().to_string();
         let provider_id = ProviderId::new(&provider_name);
 
-        // Read candidate accounts for this provider inside spawn_blocking
-        let accounts_list: Vec<WarmupAccountContext> = {
+        // Read non-unhealthy candidate accounts for this provider inside spawn_blocking,
+        // filtering `health_status != 'unhealthy'` in SQL before decrypting credentials.
+        let (accounts_list, models_to_ping): (Vec<WarmupAccountContext>, Vec<String>) = {
             let db_pool = Arc::clone(db_pool);
             let master_key = Arc::clone(master_key);
             let p_id = provider_id.clone();
+            let config_models = config.smart_warmup.models.to_vec();
             let strategy_clone = strategy.clone();
             tokio::task::spawn_blocking(move || {
                 let conn = db_pool.reader();
-                let accounts = match accounts::list(&conn, Some(&p_id), &master_key) {
-                    Ok(accs) => accs,
+                let candidate_ids: Vec<i64> = match conn.prepare_cached(
+                    "SELECT id FROM accounts                      WHERE provider_id = ?1 AND health_status != 'unhealthy'                      ORDER BY priority ASC, id ASC",
+                ) {
+                    Ok(mut stmt) => match stmt.query_map(rusqlite::params![p_id.as_str()], |r| {
+                        r.get::<_, i64>(0)
+                    }) {
+                        Ok(rows) => rows.filter_map(std::result::Result::ok).collect(),
+                        Err(e) => {
+                            tracing::warn!(
+                                provider = %p_id,
+                                error = %e,
+                                "[SmartWarmup] Failed to query account ids: {e}"
+                            );
+                            return (Vec::new(), Vec::new());
+                        }
+                    },
                     Err(e) => {
                         tracing::warn!(
                             provider = %p_id,
                             error = %e,
-                            "[SmartWarmup] Failed to list accounts: {e}"
+                            "[SmartWarmup] Failed to prepare account query: {e}"
                         );
-                        return Vec::new();
+                        return (Vec::new(), Vec::new());
                     }
                 };
 
-                accounts
+                let extracted: Vec<WarmupAccountContext> = candidate_ids
                     .into_iter()
-                    .filter(|a| {
-                        !matches!(a.health_status, crate::accounts::HealthStatus::Unhealthy)
+                    .filter_map(|id| {
+                        accounts::get(&conn, crate::ids::AccountId(id), &master_key)
+                            .ok()
+                            .flatten()
                     })
                     .filter_map(|a| strategy_clone.extract_account(&a, &conn, &master_key))
-                    .collect()
+                    .collect();
+
+                let models = if extracted.is_empty() {
+                    Vec::new()
+                } else {
+                    strategy_clone.resolve_models(&conn, &config_models)
+                };
+                (extracted, models)
             })
             .await
             .unwrap_or_default()
@@ -202,42 +227,35 @@ pub async fn run_warmup_cycle_with_strategies(
                 None => continue,
             };
 
-            // 2. Persist fresh quota so the UI / dashboard sees it
+            // 2. Persist fresh quota only when its payload changed from the stored snapshot
             {
                 let db_pool = Arc::clone(db_pool);
                 let q_persist = quota.clone();
                 let acc_id = acc.account_id;
                 let _ = tokio::task::spawn_blocking(move || {
-                    let conn = db_pool.writer();
-                    let _ = crate::accounts::set_quota(
-                        &conn,
-                        crate::ids::AccountId(acc_id),
-                        &q_persist,
-                    );
+                    let changed = {
+                        let r = db_pool.reader();
+                        quota_payload_changed(&r, acc_id, &q_persist)
+                    };
+                    if changed {
+                        let conn = db_pool.writer();
+                        let _ = crate::accounts::set_quota(
+                            &conn,
+                            crate::ids::AccountId(acc_id),
+                            &q_persist,
+                        );
+                    }
                 })
                 .await;
             }
 
-            // 3. Resolve target models for this strategy
-            let models_to_ping = {
-                let db_pool = Arc::clone(db_pool);
-                let config_models = config.smart_warmup.models.to_vec();
-                let strategy_clone = strategy.clone();
-                tokio::task::spawn_blocking(move || {
-                    let conn = db_pool.reader();
-                    strategy_clone.resolve_models(&conn, &config_models)
-                })
-                .await
-                .unwrap_or_default()
-            };
-
-            for true_model_id in models_to_ping {
+            for true_model_id in &models_to_ping {
                 if cancel.is_some_and(|c| c.is_cancelled()) {
                     break;
                 }
 
                 // 4. Check if quota is ready for warmup
-                if !strategy.is_quota_ready(&quota, &true_model_id, now) {
+                if !strategy.is_quota_ready(&quota, true_model_id, now) {
                     tracing::debug!(
                         provider = %provider_name,
                         account_id = acc.account_id,
@@ -284,7 +302,7 @@ pub async fn run_warmup_cycle_with_strategies(
                 );
 
                 // 6. Execute dummy ping
-                let success = strategy.ping_model(upstream, &acc, &true_model_id).await;
+                let success = strategy.ping_model(upstream, &acc, true_model_id).await;
 
                 if success {
                     {
@@ -366,4 +384,83 @@ pub fn is_model_quota_ready_for_warmup(
     now: i64,
 ) -> bool {
     AntigravityWarmupStrategy::new().is_quota_ready(quota, true_model_id, now)
+}
+
+fn quota_payload_changed(
+    conn: &rusqlite::Connection,
+    account_id: i64,
+    next: &openproxy_types::AccountQuota,
+) -> bool {
+    use rusqlite::OptionalExtension;
+
+    type StoredQuotaTuple = (
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT quota_session_used, quota_session_limit, quota_session_reset_at,                 quota_weekly_used, quota_weekly_limit, quota_weekly_reset_at,                 quota_plan_name, quota_fetch_error, quota_model_details, quota_pools          FROM accounts WHERE id = ?1",
+    ) else {
+        return true;
+    };
+
+    let Ok(Some(cur)) = stmt
+        .query_row(
+            rusqlite::params![account_id],
+            |r| -> rusqlite::Result<StoredQuotaTuple> {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()
+    else {
+        return true;
+    };
+
+    let prior = openproxy_types::AccountQuota {
+        pools: cur.9.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+        ..openproxy_types::AccountQuota::empty()
+    };
+    let merged = next.clone().merge_over_previous(Some(&prior));
+    let next_details: Option<String> = merged
+        .model_details
+        .as_ref()
+        .and_then(|d| serde_json::to_string(d).ok())
+        .filter(|s| s != "null" && s != "[]");
+    let next_pools: Option<String> = merged
+        .pools
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .and_then(|p| serde_json::to_string(p).ok());
+
+    cur != (
+        merged.session_used,
+        merged.session_limit,
+        merged.session_reset_at,
+        merged.weekly_used,
+        merged.weekly_limit,
+        merged.weekly_reset_at,
+        merged.plan_name,
+        merged.fetch_error,
+        next_details,
+        next_pools,
+    )
 }

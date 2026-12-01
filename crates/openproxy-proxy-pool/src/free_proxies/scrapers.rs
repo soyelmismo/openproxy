@@ -7,21 +7,8 @@ use openproxy_adapters::upstream::{TimeoutProfile, UpstreamClient, UpstreamReque
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
-#[derive(serde::Deserialize)]
-struct ProxiflyGeo {
-    country: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct ProxiflyItem {
-    ip: String,
-    port: u16,
-    protocol: String,
-    geolocation: Option<ProxiflyGeo>,
-}
-
 pub(super) const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
-pub(super) const MAX_PROXIES_PER_SOURCE: usize = 20_000;
+pub(super) const MAX_PROXIES_PER_SOURCE: usize = 1_500;
 
 /// Deserializes at most `MAX_PROXIES_PER_SOURCE` items from a JSON array and
 /// skips any remaining items via `serde::de::IgnoredAny` without allocating.
@@ -142,24 +129,35 @@ async fn fetch_upstream_json<T: serde::de::DeserializeOwned>(
 
 pub(super) async fn sync_proxifly_with_client(
     client: &Arc<UpstreamClient>,
-    url: &str,
+    base_url: &str,
 ) -> crate::error::Result<Vec<ScrapedProxy>> {
-    let BoundedVec(items): BoundedVec<ProxiflyItem> =
-        fetch_upstream_json(client, url, "Proxifly").await?;
-
-    let list = items
-        .into_iter()
-        .map(|item| {
-            ScrapedProxy::public(
-                "proxifly",
-                item.ip,
-                item.port,
-                item.protocol.to_lowercase(),
-                item.geolocation.and_then(|g| g.country),
-                0,
-            )
-        })
-        .collect();
+    const PROTOS: [&str; 3] = ["http", "socks5", "socks4"];
+    let base = base_url.trim_end_matches('/');
+    let mut list = Vec::new();
+    let mut last_err = None;
+    for (idx, &proto) in PROTOS.iter().enumerate() {
+        let remaining = MAX_PROXIES_PER_SOURCE.saturating_sub(list.len());
+        if remaining == 0 {
+            break;
+        }
+        let protos_left = PROTOS.len() - idx;
+        let proto_budget = (remaining / protos_left).clamp(1, remaining);
+        let url = format!("{base}/{proto}/data.txt");
+        match fetch_bounded_bytes(client, &url, "Proxifly", &[]).await {
+            Ok(body_bytes) => {
+                let text = bytes_to_cow_str(&body_bytes);
+                let mut proxies =
+                    parse_plain_proxy_lines_with_limit(&text, "proxifly", proto, proto_budget);
+                list.append(&mut proxies);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if list.is_empty()
+        && let Some(err) = last_err
+    {
+        return Err(err);
+    }
     Ok(list)
 }
 
@@ -173,6 +171,23 @@ pub fn parse_proxy_host_port(proxy: &str) -> Option<(String, u16)> {
     tail.is_none().then_some((host, port))
 }
 
+fn parse_public_proxy_line(line: &str, src_name: &str, default: &str) -> Option<ScrapedProxy> {
+    use openproxy_types::proxy_endpoint::canonical_scheme;
+    let line = line.trim_start_matches('\u{feff}').trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (scheme, address) = line.split_once("://").unwrap_or((default, line));
+    if address.contains('@') {
+        return None;
+    }
+    let proto = canonical_scheme(scheme)?;
+    // Ignore trailing colon-separated metadata (e.g. hideip.me `host:port:Country`)
+    // so country names are never misparsed as proxy usernames.
+    let (host, port, _tail) = split_host_port(address)?;
+    Some(ScrapedProxy::public(src_name, host, port, proto, None, 0))
+}
+
 pub fn parse_plain_proxy_lines_with_limit(
     text: &str,
     src_name: &str,
@@ -180,7 +195,7 @@ pub fn parse_plain_proxy_lines_with_limit(
     limit: usize,
 ) -> Vec<ScrapedProxy> {
     text.lines()
-        .filter_map(|line| parse_proxy_line(line, src_name, 0, proto))
+        .filter_map(|line| parse_public_proxy_line(line, src_name, proto))
         .take(limit)
         .collect()
 }
@@ -210,14 +225,29 @@ pub(super) async fn sync_github_lists_with_client(
     let mut list = Vec::new();
     let sources: &[(&str, &str, &[&str])] = &[
         (
+            "skillter",
+            "{base}/Skillter/ProxyGather/master/proxies/working-proxies-{}.txt",
+            &["http", "socks5"],
+        ),
+        (
+            "monosans",
+            "{base}/monosans/proxy-list/main/proxies/{}.txt",
+            &["http", "socks4", "socks5"],
+        ),
+        (
+            "elliottophellia",
+            "{base}/elliottophellia/proxylist/master/results/{}/global/{}_checked.txt",
+            &["http", "socks5"],
+        ),
+        (
+            "komutan234",
+            "{base}/komutan234/Proxy-List-Free/main/proxies/{}.txt",
+            &["http", "socks5"],
+        ),
+        (
             "iplocate",
             "{base}/iplocate/free-proxy-list/main/protocols/{}.txt",
             &["http", "https", "socks4", "socks5"],
-        ),
-        (
-            "hideip",
-            "{base}/zloi-user/hideip.me/main/{}.txt",
-            &["http", "socks4", "socks5"],
         ),
         (
             "r00tee",
@@ -225,9 +255,9 @@ pub(super) async fn sync_github_lists_with_client(
             &["socks5"],
         ),
         (
-            "anonymouswork",
-            "{base}/Anonym0usWork1221/Free-Proxies/main/proxy_files/https_proxies.txt",
-            &["https"],
+            "hideip",
+            "{base}/zloi-user/hideip.me/main/{}.txt",
+            &["http", "socks4", "socks5"],
         ),
         (
             "kael_odin",
@@ -239,24 +269,29 @@ pub(super) async fn sync_github_lists_with_client(
             "{base}/TheSpeedX/PROXY-List/master/{}.txt",
             &["http", "socks4", "socks5"],
         ),
-        (
-            "monosans",
-            "{base}/monosans/proxy-list/main/proxies/{}.txt",
-            &["socks5"],
-        ),
     ];
 
-    'outer: for &(src_name, url_template, protocols) in sources {
-        for &proto in protocols {
-            let remaining = MAX_PROXIES_PER_SOURCE.saturating_sub(list.len());
-            if remaining == 0 {
-                break 'outer;
+    for (idx, &(src_name, url_template, protocols)) in sources.iter().enumerate() {
+        let remaining = MAX_PROXIES_PER_SOURCE.saturating_sub(list.len());
+        if remaining == 0 {
+            break;
+        }
+        let sources_left = sources.len() - idx;
+        let mut source_remaining = (remaining / sources_left).clamp(1, remaining);
+        for (p_idx, &proto) in protocols.iter().enumerate() {
+            if source_remaining == 0 {
+                break;
             }
+            let protos_left = protocols.len() - p_idx;
+            let proto_budget = (source_remaining / protos_left).clamp(1, source_remaining);
             let url = url_template
                 .replace("{base}", base_url)
                 .replace("{}", proto);
             let mut proxies =
-                fetch_github_proxy_file(client, src_name, proto, &url, remaining).await;
+                fetch_github_proxy_file(client, src_name, proto, &url, proto_budget).await;
+            let taken = proxies.len().min(source_remaining);
+            proxies.truncate(taken);
+            source_remaining = source_remaining.saturating_sub(taken);
             list.append(&mut proxies);
         }
     }
@@ -350,6 +385,44 @@ pub async fn fetch_protocol_proxies(
 ) -> crate::error::Result<Vec<ScrapedProxy>> {
     let client = UpstreamClient::new();
     fetch_protocol_proxies_with_client(&client, url, source, label).await
+}
+
+pub(super) async fn sync_clearproxy_with_client(
+    client: &Arc<UpstreamClient>,
+    url_template: &str,
+) -> crate::error::Result<Vec<ScrapedProxy>> {
+    const PROTOS: [&str; 3] = ["http", "socks5", "socks4"];
+    if !url_template.contains("{}") {
+        return fetch_protocol_proxies_with_client(
+            client,
+            url_template,
+            "clearproxy",
+            "ClearProxy",
+        )
+        .await;
+    }
+    let mut list = Vec::new();
+    for (idx, &proto) in PROTOS.iter().enumerate() {
+        let remaining = MAX_PROXIES_PER_SOURCE.saturating_sub(list.len());
+        if remaining == 0 {
+            break;
+        }
+        let protos_left = PROTOS.len() - idx;
+        let proto_budget = (remaining / protos_left).clamp(1, remaining);
+        let url = url_template.replace("{}", proto);
+        if let Ok(mut batch) =
+            fetch_protocol_proxies_with_client(client, &url, "clearproxy", "ClearProxy").await
+        {
+            batch.truncate(proto_budget);
+            list.append(&mut batch);
+        }
+    }
+    Ok(list)
+}
+
+pub async fn sync_clearproxy(url: &str) -> crate::error::Result<Vec<ScrapedProxy>> {
+    let client = UpstreamClient::new();
+    sync_clearproxy_with_client(&client, url).await
 }
 
 pub(super) async fn sync_public_proxy_text_with_client(
@@ -491,11 +564,57 @@ impl VakhovPort {
     }
 }
 
+fn deserialize_vakhov_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Bool(bool),
+        Num(i64),
+        Str(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<Flag>::deserialize(deserializer)? {
+        Some(Flag::Bool(b)) => b,
+        Some(Flag::Num(n)) => n != 0,
+        Some(Flag::Str(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        }
+        _ => false,
+    })
+}
+
 #[derive(serde::Deserialize)]
 struct VakhovItem {
     ip: String,
     port: VakhovPort,
     country_code: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_vakhov_flag")]
+    http: bool,
+    #[serde(default, deserialize_with = "deserialize_vakhov_flag")]
+    ssl: bool,
+    #[serde(default, deserialize_with = "deserialize_vakhov_flag")]
+    socks4: bool,
+    #[serde(default, deserialize_with = "deserialize_vakhov_flag")]
+    socks5: bool,
+}
+
+impl VakhovItem {
+    fn resolved_protocol(&self) -> &'static str {
+        if self.socks5 {
+            "socks5"
+        } else if self.socks4 {
+            "socks4"
+        } else if self.ssl {
+            "https"
+        } else {
+            let _ = self.http;
+            "http"
+        }
+    }
 }
 
 pub fn parse_vakhov_port(port: &serde_json::Value) -> Option<u16> {
@@ -518,11 +637,12 @@ pub(super) async fn sync_vakhov_with_client(
         .into_iter()
         .filter_map(|item| {
             let port = item.port.parse()?;
+            let proto = item.resolved_protocol();
             Some(ScrapedProxy::public(
                 "vakhov",
                 item.ip,
                 port,
-                "http",
+                proto,
                 item.country_code,
                 0,
             ))

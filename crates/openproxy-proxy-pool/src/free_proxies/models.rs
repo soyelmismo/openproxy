@@ -52,20 +52,19 @@ impl ScrapedProxy {
     }
 }
 
-pub const PROXIFLY_URL: &str = "https://api.proxifly.dev/proxy?format=json&quantity=100";
+pub const PROXIFLY_URL: &str =
+    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols";
 pub const PROXMINT_URL: &str =
     "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.json";
 pub const PROXYSCRAPE_CDN_URL: &str =
     "https://cdn.jsdelivr.net/gh/proxyscrape/free-proxy-list@main/proxies/all/data.json";
 pub const PROXYSCRAPE_V4_URL: &str = "https://api.proxyscrape.com/v4/free-proxy-list/get?request=get_proxies&proxy_format=protocolipport&format=text&limit=15000";
-pub const PROXYSCRAPER_URL: &str =
-    "https://raw.githubusercontent.com/ProxyScraper/ProxyScraper/main/socks5.txt";
 pub const VPSLAB_URL: &str =
     "https://raw.githubusercontent.com/VPSLabCloud/VPSLab-Free-Proxy-List/main/socks5_all.txt";
 pub const GEONODE_URL: &str =
     "https://proxylist.geonode.com/api/proxy-list?limit=500&sort_by=lastChecked&sort_type=desc";
 pub const CLEARPROXY_URL: &str =
-    "https://raw.githubusercontent.com/ClearProxy/checked-proxy-list/main/http/json/all.json";
+    "https://raw.githubusercontent.com/ClearProxy/checked-proxy-list/main/{}/json/all.json";
 pub const VAKHOV_URL: &str = "https://vakhov.github.io/fresh-proxy-list/proxylist.json";
 pub const GPROXYNET_URL: &str =
     "https://raw.githubusercontent.com/gproxynet/free-proxy-list/main/proxies.json";
@@ -82,6 +81,7 @@ pub struct ProxySource {
     pub proxies_total: i64,
     pub proxies_alive: i64,
     pub proxies_dead: i64,
+    pub proxies_unknown: i64,
     pub created_at: String,
     pub updated_at: String,
 }

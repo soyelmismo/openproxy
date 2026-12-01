@@ -52,25 +52,40 @@ impl ProbeFailure {
     }
 }
 
+fn probe_timeout_profile(is_unknown_candidate: bool) -> TimeoutProfile {
+    if is_unknown_candidate {
+        TimeoutProfile::Custom(ResolvedTimeouts {
+            dns_ms: 1500,
+            dial_ms: 2000,
+            tls_ms: 2000,
+            write_ms: 1500,
+            headers_ms: 2500,
+            body_chunk_ms: 1500,
+            total_ms: 2500,
+        })
+    } else {
+        TimeoutProfile::Custom(ResolvedTimeouts {
+            dns_ms: 1500,
+            dial_ms: 2500,
+            tls_ms: 2500,
+            write_ms: 1500,
+            headers_ms: 3500,
+            body_chunk_ms: 1500,
+            total_ms: 3500,
+        })
+    }
+}
+
 async fn run_probe(
     client: &Arc<UpstreamClient>,
     test_url: &str,
     proxy_url: Option<String>,
+    profile: TimeoutProfile,
 ) -> ProbeResult {
     let req = match proxy_url {
         Some(url) => build_probe_request(test_url, url),
         None => UpstreamRequest::get(test_url),
     };
-
-    let profile = TimeoutProfile::Custom(ResolvedTimeouts {
-        dns_ms: 1500,
-        dial_ms: 2500,
-        tls_ms: 2500,
-        write_ms: 1500,
-        headers_ms: 3500,
-        body_chunk_ms: 1500,
-        total_ms: 3500,
-    });
     let cancel = openproxy_adapters::upstream::CancellationToken::new();
 
     let start = std::time::Instant::now();
@@ -100,7 +115,7 @@ async fn healthy_probe_targets(client: &Arc<UpstreamClient>, primary: &str) -> V
             }
             // Direct controls prevent a public target outage from poisoning the pool.
             let url = validated_probe_target(url).await?;
-            match run_probe(client, &url, None).await {
+            match run_probe(client, &url, None, probe_timeout_profile(false)).await {
                 Ok(_) => Some(url),
                 Err(reason) => {
                     tracing::warn!(category = reason.label(), "Proxy probe control failed");
@@ -146,7 +161,8 @@ async fn test_proxy_candidate(
         candidate.username.as_deref(),
         candidate.password.as_deref(),
     );
-    let first = run_probe(client, &targets[0], Some(proxy_url)).await;
+    let profile = probe_timeout_profile(&*candidate.status == "unknown");
+    let first = run_probe(client, &targets[0], Some(proxy_url), profile).await;
     let retry = matches!(first, Err(ProbeFailure::Status(_)))
         || (&*candidate.status == "alive"
             && matches!(first, Err(ProbeFailure::Timeout | ProbeFailure::Transport)));
@@ -159,7 +175,7 @@ async fn test_proxy_candidate(
             candidate.username.as_deref(),
             candidate.password.as_deref(),
         );
-        return run_probe(client, fallback, Some(retry_url)).await;
+        return run_probe(client, fallback, Some(retry_url), profile).await;
     }
     first
 }
@@ -374,7 +390,7 @@ pub async fn test_all_proxies(db_pool: Arc<DbPool>) {
 
     let _guard = ActiveGuard;
 
-    const CONCURRENT_PROBES: usize = 12;
+    const CONCURRENT_PROBES: usize = 36;
     const MAX_BATCHES: usize = 8;
 
     let raw_test_url = match db_pool

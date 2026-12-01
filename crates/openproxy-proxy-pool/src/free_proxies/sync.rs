@@ -4,10 +4,60 @@ use super::builtin::{BUILTIN_PROXY_SOURCES, BuiltinProxySourceDef};
 use super::crud::upsert_scraped_proxies;
 use super::models::{ProxySource, ScrapedProxy, SyncSummary};
 use super::scrapers::{bytes_to_cow_str, fetch_bounded_bytes, parse_custom_proxy_line};
-use super::sources::list_proxy_sources;
+use super::sources::list_proxy_sources_raw;
 use openproxy_adapters::upstream::UpstreamClient;
 use openproxy_db::DbPool;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+const DEFAULT_SYNC_COOLDOWN_SECS: u64 = 300;
+const DEFAULT_MAX_FREE_PROXIES: usize = 5_000;
+const UNKNOWN_PROXY_TTL_HOURS: i64 = 24;
+
+static SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_SYNC_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+
+struct SyncActiveGuard;
+
+impl SyncActiveGuard {
+    fn try_acquire() -> Option<Self> {
+        SYNC_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for SyncActiveGuard {
+    fn drop(&mut self) {
+        SYNC_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn sync_cooldown_secs() -> u64 {
+    std::env::var("OPENPROXY_PROXIES_SYNC_COOLDOWN_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SYNC_COOLDOWN_SECS)
+}
+
+fn max_free_proxies() -> usize {
+    std::env::var("OPENPROXY_MAX_FREE_PROXIES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_FREE_PROXIES)
+}
+
+fn is_in_memory_db(db_pool: &DbPool) -> bool {
+    let p = db_pool.path().as_os_str();
+    p.is_empty() || p == ":memory:"
+}
 
 async fn fetch_custom_proxy_source_with_client(
     client: &Arc<UpstreamClient>,
@@ -53,7 +103,7 @@ async fn sync_single_source(
     if !src.active {
         return (Vec::new(), None);
     }
-    if src.is_builtin {
+    let (mut list, err) = if src.is_builtin {
         let Some(def) = BuiltinProxySourceDef::find_by_id(&src.id) else {
             return (Vec::new(), None);
         };
@@ -80,10 +130,35 @@ async fn sync_single_source(
                 )),
             ),
         }
+    };
+    for p in &mut list {
+        p.priority = src.priority;
     }
+    (list, err)
 }
 
 pub async fn sync_all_providers(db_pool: Arc<DbPool>) -> crate::error::Result<SyncSummary> {
+    let in_memory = is_in_memory_db(&db_pool);
+    if !in_memory {
+        let cooldown = sync_cooldown_secs();
+        let last = LAST_SYNC_EPOCH_SECS.load(Ordering::Acquire);
+        if cooldown > 0 && last > 0 && now_epoch_secs().saturating_sub(last) < cooldown {
+            return Ok(SyncSummary {
+                fetched: 0,
+                added: 0,
+                errors: Vec::new(),
+            });
+        }
+    }
+
+    let Some(_active_guard) = SyncActiveGuard::try_acquire() else {
+        return Ok(SyncSummary {
+            fetched: 0,
+            added: 0,
+            errors: Vec::new(),
+        });
+    };
+
     let mut errors = Vec::new();
     let mut fetched = 0usize;
     let mut added = 0usize;
@@ -98,21 +173,26 @@ pub async fn sync_all_providers(db_pool: Arc<DbPool>) -> crate::error::Result<Sy
                 );
             }
             let _ = w.execute(
-                "DELETE FROM proxy_sources WHERE id = 'builtin_oneproxy'",
+                "DELETE FROM proxy_sources WHERE id IN ('builtin_oneproxy', 'builtin_proxyscraper')",
                 [],
             );
             let _ = super::sources::purge_inactive_sources_proxies(w);
             let before_count: i64 = w
                 .query_row("SELECT COUNT(*) FROM free_proxies", [], |r| r.get(0))
                 .unwrap_or(0);
-            let sources = list_proxy_sources(w)?;
+            let sources = list_proxy_sources_raw(w)?;
             Ok((before_count, sources))
         })
         .await;
 
-    if let Ok((before_count, custom_sources)) = sources_res {
+    if let Ok((before_count, mut custom_sources)) = sources_res {
         use futures::StreamExt;
         const MAX_CONCURRENT_SOURCE_SYNCS: usize = 4;
+        custom_sources.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.name.cmp(&b.name))
+        });
         // Ephemeral client scoped strictly to this sync run (zero idle RSS).
         let client = UpstreamClient::new();
         let mut stream = futures::stream::iter(custom_sources)
@@ -133,10 +213,19 @@ pub async fn sync_all_providers(db_pool: Arc<DbPool>) -> crate::error::Result<Sy
         }
 
         if fetched > 0 {
+            if !in_memory {
+                LAST_SYNC_EPOCH_SECS.store(now_epoch_secs(), Ordering::Release);
+            }
+            let max_rows = max_free_proxies();
             let after_count: i64 = db_pool
-                .spawn_read(|r| {
+                .spawn_write(move |w| {
+                    let _ = openproxy_db::free_proxies::prune_stale_and_excess_proxies(
+                        w,
+                        max_rows,
+                        UNKNOWN_PROXY_TTL_HOURS,
+                    );
                     Ok(
-                        r.query_row("SELECT COUNT(*) FROM free_proxies", [], |row| row.get(0))
+                        w.query_row("SELECT COUNT(*) FROM free_proxies", [], |row| row.get(0))
                             .unwrap_or(0),
                     )
                 })

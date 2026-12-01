@@ -240,6 +240,7 @@ pub(crate) fn tls_connector() -> TlsConnector {
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            config.resumption = rustls::client::Resumption::in_memory_sessions(64);
             Arc::new(config)
         });
     TlsConnector::from(Arc::clone(&CONFIG))

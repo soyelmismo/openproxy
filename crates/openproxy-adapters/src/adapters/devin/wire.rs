@@ -286,10 +286,11 @@ pub fn normalize_devin_uuid(raw: &str) -> String {
 /// session emits 0 (omitted on the wire), subsequent ones 1, 2, 3… Process
 /// scoped like devin-cli, capped like upstream's 5000-entry LRU.
 const MAX_SESSION_TURN_COUNTERS: usize = 5000;
+const SESSION_TURN_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 type SessionTurnCounters = (
-    std::collections::HashMap<String, u64>,
-    std::collections::VecDeque<String>,
+    std::collections::HashMap<std::sync::Arc<str>, (u64, std::time::Instant)>,
+    std::collections::VecDeque<std::sync::Arc<str>>,
 );
 
 static SESSION_TURN_COUNTERS: std::sync::LazyLock<std::sync::Mutex<SessionTurnCounters>> =
@@ -305,36 +306,73 @@ pub fn next_devin_session_turn_index(session_id: &str) -> u64 {
     if clean.is_empty() {
         return 0;
     }
+    let now = std::time::Instant::now();
     let mut guard = SESSION_TURN_COUNTERS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let (map, order) = &mut *guard;
-    if let std::collections::hash_map::Entry::Vacant(e) = map.entry(clean.to_string()) {
-        e.insert(0);
-        order.push_back(clean.to_string());
-        while map.len() > MAX_SESSION_TURN_COUNTERS
-            && let Some(old) = order.pop_front()
-        {
-            map.remove(&old);
+
+    // Fast path: zero heap allocations on existing sessions.
+    if let Some((count, last_seen)) = map.get_mut(clean) {
+        if now.saturating_duration_since(*last_seen) < SESSION_TURN_TTL {
+            *count += 1;
+            *last_seen = now;
+            return *count;
         }
+        *count = 0;
+        *last_seen = now;
         return 0;
     }
-    let counter = map.get_mut(clean).map(|c| {
-        *c += 1;
-        *c
-    });
-    counter.unwrap_or(0)
+
+    // Opportunistically purge expired entries from the oldest end of the queue.
+    while let Some(front) = order.front() {
+        let expired = map.get(front.as_ref()).is_none_or(|(_, last_seen)| {
+            now.saturating_duration_since(*last_seen) >= SESSION_TURN_TTL
+        });
+        if expired {
+            if let Some(old) = order.pop_front() {
+                map.remove(&old);
+            }
+        } else {
+            break;
+        }
+    }
+
+    if map.len() >= MAX_SESSION_TURN_COUNTERS {
+        map.retain(|_, (_, last_seen)| {
+            now.saturating_duration_since(*last_seen) < SESSION_TURN_TTL
+        });
+        order.retain(|k| map.contains_key(k));
+    }
+
+    let key: std::sync::Arc<str> = std::sync::Arc::from(clean);
+    map.insert(std::sync::Arc::clone(&key), (0, now));
+    order.push_back(key);
+
+    while map.len() > MAX_SESSION_TURN_COUNTERS
+        && let Some(old) = order.pop_front()
+    {
+        map.remove(&old);
+    }
+    if map.len().saturating_mul(4) < map.capacity() {
+        map.shrink_to_fit();
+    }
+    if order.len().saturating_mul(4) < order.capacity() {
+        order.shrink_to_fit();
+    }
+    0
 }
 
 /// Drop a session's turn counter (tests / explicit session resets).
 #[cfg(test)]
 pub fn reset_devin_session_turn_index(session_id: &str) {
+    let clean = session_id.trim();
     let mut guard = SESSION_TURN_COUNTERS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let (map, order) = &mut *guard;
-    map.remove(session_id.trim());
-    order.retain(|s| s != session_id.trim());
+    map.remove(clean);
+    order.retain(|s| s.as_ref() != clean);
 }
 
 /// Port of upstream `SanitizeDevinSystemPrompt`: strip Claude Code

@@ -278,12 +278,13 @@ function renderProxySourcesList(sources: ProxySource[]): TemplateResult {
     {
       key: "stats",
       label: "Stats",
-      max: 160,
+      max: 210,
       fold: 1,
       render: (s) => html`
         <span class="source-pill" title="Total Proxies">${s.proxies_total ?? 0}</span>
         <span class="source-pill success" title="Alive Proxies">🟢 ${s.proxies_alive ?? 0}</span>
         <span class="source-pill danger" title="Dead Proxies">🔴 ${s.proxies_dead ?? 0}</span>
+        <span class="source-pill" title="Unchecked Proxies">⚪ ${s.proxies_unknown ?? 0}</span>
       `,
     },
     {

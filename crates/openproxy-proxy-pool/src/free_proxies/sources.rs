@@ -12,6 +12,7 @@ struct SourceCounts {
     total: i64,
     alive: i64,
     dead: i64,
+    unknown: i64,
 }
 
 pub fn resolve_scraped_sources<'a>(is_builtin: bool, id: &str, name: &'a str) -> Vec<&'a str> {
@@ -32,6 +33,7 @@ fn row_to_proxy_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProxySource>
         proxies_total: 0,
         proxies_alive: 0,
         proxies_dead: 0,
+        proxies_unknown: 0,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
     })
@@ -45,7 +47,8 @@ fn fetch_proxy_source_stats(
             "SELECT source,
                     COUNT(*),
                     COALESCE(SUM(CASE WHEN status = 'alive' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'unknown' THEN 1 ELSE 0 END), 0)
              FROM free_proxies
              GROUP BY source",
         )
@@ -59,6 +62,7 @@ fn fetch_proxy_source_stats(
                     total: row.get(1)?,
                     alive: row.get(2)?,
                     dead: row.get(3)?,
+                    unknown: row.get(4)?,
                 },
             ))
         })
@@ -81,7 +85,8 @@ fn fetch_counts_for_sources(
             .prepare_cached(
                 "SELECT COUNT(*),
                         COALESCE(SUM(CASE WHEN status = 'alive' THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0)
+                        COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status = 'unknown' THEN 1 ELSE 0 END), 0)
                  FROM free_proxies
                  WHERE source = ?1",
             )
@@ -92,6 +97,7 @@ fn fetch_counts_for_sources(
                     total: row.get(0)?,
                     alive: row.get(1)?,
                     dead: row.get(2)?,
+                    unknown: row.get(3)?,
                 })
             })
             .map_err(map_db_error);
@@ -100,7 +106,8 @@ fn fetch_counts_for_sources(
     let mut sql = String::from(
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN status = 'alive' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'unknown' THEN 1 ELSE 0 END), 0)
          FROM free_proxies
          WHERE source IN (",
     );
@@ -118,6 +125,7 @@ fn fetch_counts_for_sources(
             total: row.get(0)?,
             alive: row.get(1)?,
             dead: row.get(2)?,
+            unknown: row.get(3)?,
         })
     })
     .map_err(map_db_error)
@@ -130,6 +138,7 @@ fn apply_source_stats(r: &mut ProxySource, stats: &HashMap<String, SourceCounts>
             r.proxies_total += counts.total;
             r.proxies_alive += counts.alive;
             r.proxies_dead += counts.dead;
+            r.proxies_unknown += counts.unknown;
         }
     }
 }
@@ -149,7 +158,8 @@ fn get_proxy_source_row(conn: &Connection, id: &str) -> crate::error::Result<Opt
         .map_err(map_db_error)
 }
 
-pub fn list_proxy_sources(conn: &Connection) -> crate::error::Result<Vec<ProxySource>> {
+/// List proxy sources ordered by `(priority DESC, name ASC)` without scanning `free_proxies`.
+pub fn list_proxy_sources_raw(conn: &Connection) -> crate::error::Result<Vec<ProxySource>> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT id, name, url, priority, active, is_builtin, created_at, updated_at
@@ -158,16 +168,22 @@ pub fn list_proxy_sources(conn: &Connection) -> crate::error::Result<Vec<ProxySo
         )
         .map_err(map_db_error)?;
 
-    let stats = fetch_proxy_source_stats(conn)?;
     let rows = stmt
         .query_map([], row_to_proxy_source)
         .map_err(map_db_error)?;
 
     let mut result = Vec::new();
     for row_res in rows {
-        let mut r = row_res.map_err(map_db_error)?;
-        apply_source_stats(&mut r, &stats);
-        result.push(r);
+        result.push(row_res.map_err(map_db_error)?);
+    }
+    Ok(result)
+}
+
+pub fn list_proxy_sources(conn: &Connection) -> crate::error::Result<Vec<ProxySource>> {
+    let mut result = list_proxy_sources_raw(conn)?;
+    let stats = fetch_proxy_source_stats(conn)?;
+    for r in &mut result {
+        apply_source_stats(r, &stats);
     }
     Ok(result)
 }
@@ -181,6 +197,7 @@ pub fn get_proxy_source(conn: &Connection, id: &str) -> crate::error::Result<Opt
     r.proxies_total = counts.total;
     r.proxies_alive = counts.alive;
     r.proxies_dead = counts.dead;
+    r.proxies_unknown = counts.unknown;
     Ok(Some(r))
 }
 
@@ -222,7 +239,7 @@ pub fn purge_proxies_for_source(
 }
 
 pub fn purge_inactive_sources_proxies(conn: &Connection) -> crate::error::Result<usize> {
-    let sources = list_proxy_sources(conn)?;
+    let sources = list_proxy_sources_raw(conn)?;
     let mut deleted = 0;
     for src in sources {
         if !src.active {
@@ -268,6 +285,7 @@ pub fn update_proxy_source(
     existing.proxies_total = counts.total;
     existing.proxies_alive = counts.alive;
     existing.proxies_dead = counts.dead;
+    existing.proxies_unknown = counts.unknown;
 
     Ok(existing)
 }

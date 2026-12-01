@@ -76,17 +76,20 @@ pub async fn update_source(
     Path(id): Path<String>,
     Json(body): Json<UpdateProxySourceInput>,
 ) -> Result<Json<ProxySource>, ApiError> {
-    let is_activating = body.active == Some(true);
-    let src = DbWriter(w)
+    let (updated, should_sync) = DbWriter(w)
         .run(move |w| {
-            let src = update_proxy_source(w, &id, body)?;
-            Ok(Json(src))
+            let prev = get_proxy_source(w, &id)?;
+            let updated = update_proxy_source(w, &id, body)?;
+            let should_sync = prev.map_or(updated.active, |old| {
+                (!old.active && updated.active) || old.url != updated.url
+            });
+            Ok((updated, should_sync))
         })
         .await?;
-    if is_activating {
+    if should_sync {
         spawn_source_sync_and_test(&state);
     }
-    Ok(src)
+    Ok(Json(updated))
 }
 
 fn validate_source_deletion(conn: &rusqlite::Connection, id: &str) -> Result<(), ApiError> {
