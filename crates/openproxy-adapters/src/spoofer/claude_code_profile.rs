@@ -75,9 +75,9 @@ fn default_cache_ttl() -> String {
 impl Default for ClaudeCodeProfile {
     fn default() -> Self {
         Self {
-            cli_version: "2.1.293".into(),
+            cli_version: "2.1.321".into(),
             package_version: "0.128.0".into(),
-            runtime_version: "v26.3.0".into(),
+            runtime_version: "v26.12.1".into(),
             cache_ttl: default_cache_ttl(),
             betas: [
                 "claude-code-20250219",
@@ -85,6 +85,7 @@ impl Default for ClaudeCodeProfile {
                 "thinking-token-count-2026-05-13",
                 "context-management-2025-06-27",
                 "prompt-caching-scope-2026-01-05",
+                "advanced-tool-use-2025-11-20",
                 "dangerous-tool-use-2026-09-03",
                 crate::adapters::claude_code::cloaking::BETA_THINKING_DISPLAY_UPDATES,
                 "afk-mode-2026-01-31",

@@ -29,7 +29,7 @@ pub use adapters::embed_engine;
 #[cfg(feature = "laya-engine")]
 pub use adapters::laya_engine;
 pub use adapters::{
-    AdapterAuthType, AdapterFactory, AdapterFormat, ProviderAdapter, ProviderAdapterConfig,
+    AdapterAuthType, AdapterFactory, AdapterFormat, ProviderAdapter, ProviderAdapterConfig, apply_client_profile_url,
     ProviderAdapterEnum, antigravity::AntigravityAdapter, atomesus::AtomesusAdapter,
     build_discovered_model_full, build_discovered_model_with, builtin_adapters,
     cline::ClineAdapter, cloudflare_workers_ai::CloudflareWorkersAIAdapter,

@@ -22,8 +22,10 @@ fn measured_bytes() -> Vec<u8> {
 #[test]
 fn captured_profile_roundtrip() {
     let profile = parse_profile(&measured_bytes()).unwrap();
-    assert_eq!(profile.cli_version, "2.1.293");
+    assert_eq!(profile.cli_version, "2.1.321");
     assert_eq!(profile.package_version, "0.128.0");
+    assert_eq!(profile.runtime_version, "v26.12.1");
+    assert!(profile.betas.iter().any(|b| b == "advanced-tool-use-2025-11-20"));
     assert_eq!(profile.request_defaults["thinking"]["display"], "updates");
 }
 
@@ -68,7 +70,7 @@ fn compare_versions_numerically() {
 fn seed_is_a_valid_snapshot() {
     let runtime = temp_runtime("seed");
     let snapshot = runtime.load().expect("la semilla debe servir");
-    assert_eq!(snapshot.payload.cli_version, "2.1.293");
+    assert_eq!(snapshot.payload.cli_version, "2.1.321");
     assert!(!snapshot.generation.is_empty());
 }
 
@@ -78,7 +80,7 @@ fn capture_candidate_declares_measured_provenance() {
     assert_eq!(candidate.contract_id, ContractId::ClaudeCode);
     assert_eq!(
         candidate.client_identity.version.as_deref(),
-        Some("2.1.293")
+        Some("2.1.321")
     );
     let payload = canonical_bytes(&candidate.payload).unwrap();
     assert_eq!(candidate.sources.len(), 1);
@@ -127,7 +129,7 @@ fn store_activates_newer_capture_and_keeps_previous_on_downgrade() {
             .cli_version,
         "2.2.0"
     );
-    assert_eq!(baseline.payload.cli_version, "2.1.293");
+    assert_eq!(baseline.payload.cli_version, "2.1.321");
 }
 
 #[test]

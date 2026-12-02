@@ -1,10 +1,10 @@
 use super::{ClientSpoofer, DynamicHeaderOverrides, merge_header_refs, parse_env_extra_headers};
 
-pub const DEFAULT_CLAUDE_CODE_CLI_VERSION: &str = "2.1.293";
+pub const DEFAULT_CLAUDE_CODE_CLI_VERSION: &str = "2.1.321";
 pub const DEFAULT_CLAUDE_CODE_PACKAGE_VERSION: &str = "0.128.0";
-pub const DEFAULT_CLAUDE_CODE_RUNTIME_VERSION: &str = "v26.3.0";
+pub const DEFAULT_CLAUDE_CODE_RUNTIME_VERSION: &str = "v26.12.1";
 pub const DEFAULT_CLAUDE_CODE_UA: &str = crate::adapters::claude_code::CLAUDE_CODE_USER_AGENT;
-pub const DEFAULT_CLAUDE_CODE_BETA: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,mid-conversation-tool-changes-2026-07-01,dangerous-tool-use-2026-09-03,thinking-display-updates-2026-08-18,afk-mode-2026-01-31";
+pub const DEFAULT_CLAUDE_CODE_BETA: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,advanced-tool-use-2025-11-20,mid-conversation-system-2026-04-07,mid-conversation-tool-changes-2026-07-01,dangerous-tool-use-2026-09-03,thinking-display-updates-2026-08-18,afk-mode-2026-01-31";
 pub const DEFAULT_CLAUDE_CODE_ANTHROPIC_VERSION: &str =
     crate::adapters::claude_code::ANTHROPIC_VERSION;
 

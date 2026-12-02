@@ -11,7 +11,7 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const CLAUDE_CODE_ANTHROPIC_VERSION: &str = ANTHROPIC_VERSION;
 pub const CLAUDE_CODE_BETA_HEADER: &str =
     "oauth-2025-04-20,claude-code-20250219,interleaved-thinking-2025-05-14";
-pub const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.293 (external, cli)";
+pub const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.321 (external, cli)";
 
 pub mod adapter_impl;
 mod betas;

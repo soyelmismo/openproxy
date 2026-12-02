@@ -155,3 +155,132 @@ fn test_build_custom_headers() {
     let h_empty = build_custom_headers(AdapterAuthType::Bearer, "", &bearer_buf, &extra);
     assert_eq!(h_empty, vec![("Custom-Header", "val1")]);
 }
+
+#[test]
+fn custom_adapter_claude_code_profile_appends_beta_query_without_breaking_path() {
+    use crate::adapters::apply_client_profile_url;
+    use openproxy_types::ClientProfile;
+
+    let adapter = CustomAdapter::from_config(ProviderAdapterConfig {
+        predictive_rate_limit_enabled: true,
+        id: openproxy_types::ProviderId::new("apikeyfan3"),
+        name: "apikeyfan-ant50".to_string(),
+        base_url: "https://api.apikey.fan".to_string(),
+        auth_type: AdapterAuthType::Bearer,
+        format: AdapterFormat::Anthropic,
+        extra_headers: vec![],
+        anonymous_fallback: false,
+        rate_limit_scope: "account".into(),
+        allow_loopback: false,
+    });
+
+    let base = adapter.build_chat_url(
+        TargetFormat::Anthropic,
+        &openproxy_types::ModelId::new("claude-opus-5-5"),
+    );
+    assert_eq!(base, "https://api.apikey.fan/messages");
+
+    // With ClientProfile::ClaudeCode on Anthropic -> appends ?beta=true
+    let with_profile = apply_client_profile_url(
+        base.clone(),
+        TargetFormat::Anthropic,
+        Some(ClientProfile::ClaudeCode),
+    );
+    assert_eq!(with_profile, "https://api.apikey.fan/messages?beta=true");
+
+    // Idempotent: never duplicates beta=
+    let dedup = apply_client_profile_url(
+        with_profile.clone(),
+        TargetFormat::Anthropic,
+        Some(ClientProfile::ClaudeCode),
+    );
+    assert_eq!(dedup, "https://api.apikey.fan/messages?beta=true");
+
+    // Preserves existing query params using &beta=true
+    let with_existing_q = apply_client_profile_url(
+        "https://api.apikey.fan/messages?foo=bar".to_string(),
+        TargetFormat::Anthropic,
+        Some(ClientProfile::ClaudeCode),
+    );
+    assert_eq!(
+        with_existing_q,
+        "https://api.apikey.fan/messages?foo=bar&beta=true"
+    );
+
+    // Without client_profile (None) -> unchanged
+    let without_profile = apply_client_profile_url(base.clone(), TargetFormat::Anthropic, None);
+    assert_eq!(without_profile, "https://api.apikey.fan/messages");
+
+    // Non-Anthropic target format -> unchanged
+    let openai_url = apply_client_profile_url(
+        "https://api.example.com/v1/chat/completions".to_string(),
+        TargetFormat::Openai,
+        Some(ClientProfile::ClaudeCode),
+    );
+    assert_eq!(openai_url, "https://api.example.com/v1/chat/completions");
+}
+
+#[test]
+fn claude_code_profile_preserves_advanced_tool_use_and_oauth_betas() {
+    let profile = crate::spoofer::claude_code_profile::ClaudeCodeProfile::default();
+    let body = serde_json::json!({
+        "model": "claude-opus-5-5",
+        "messages": [{"role": "user", "content": "hi"}],
+        "thinking": {"type": "adaptive", "display": "updates"},
+        "output_config": {"effort": "high"}
+    });
+    let betas = crate::adapters::claude_code::cloaking::build_claude_code_betas_for_body_from_profile(
+        "claude-opus-5-5",
+        &body,
+        true,
+        &profile,
+    );
+    let list: Vec<&str> = betas.split(',').collect();
+    assert!(
+        list.contains(&"advanced-tool-use-2025-11-20"),
+        "expected advanced-tool-use-2025-11-20 in {betas}"
+    );
+    assert!(
+        list.contains(&"oauth-2025-04-20"),
+        "expected oauth-2025-04-20 in {betas}"
+    );
+}
+
+#[test]
+fn claude_code_cloaking_skips_thinking_when_tool_choice_is_forced() {
+    let profile = crate::spoofer::claude_code_profile::ClaudeCodeProfile::default();
+    for kind in ["any", "tool"] {
+        let mut body = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "messages": [{"role": "user", "content": "call a tool"}],
+            "tool_choice": {"type": kind}
+        });
+        crate::adapters::claude_code::cloaking::cloak_claude_request_body_from_profile(
+            &mut body,
+            "claude-opus-5-5",
+            "acc-1",
+            "sess-1",
+            "dev-1",
+            &profile,
+        );
+        assert!(
+            body.get("thinking").is_none(),
+            "thinking must NOT be injected when tool_choice.type == {kind}"
+        );
+    }
+
+    let mut auto_body = serde_json::json!({
+        "model": "claude-opus-5-5",
+        "messages": [{"role": "user", "content": "hello"}],
+        "tool_choice": {"type": "auto"}
+    });
+    crate::adapters::claude_code::cloaking::cloak_claude_request_body_from_profile(
+        &mut auto_body,
+        "claude-opus-5-5",
+        "acc-1",
+        "sess-1",
+        "dev-1",
+        &profile,
+    );
+    assert_eq!(auto_body["thinking"]["type"], "adaptive");
+}

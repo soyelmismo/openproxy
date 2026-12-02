@@ -177,6 +177,36 @@ pub(crate) fn target_format_path(target_format: TargetFormat) -> &'static str {
     }
 }
 
+/// Appends `?beta=true` (or `&beta=true`) to Anthropic `/messages` URLs when
+/// `client_profile` is [`openproxy_types::ClientProfile::ClaudeCode`], without
+/// altering the path or duplicating an existing `beta=` query parameter.
+#[must_use]
+pub fn apply_client_profile_url(
+    url: String,
+    target_format: TargetFormat,
+    client_profile: Option<openproxy_types::ClientProfile>,
+) -> String {
+    if target_format != TargetFormat::Anthropic
+        || client_profile != Some(openproxy_types::ClientProfile::ClaudeCode)
+    {
+        return url;
+    }
+    if let Some((_, query)) = url.split_once('?') {
+        let has_beta = query
+            .split('&')
+            .any(|part| part == "beta" || part.starts_with("beta="));
+        if has_beta {
+            url
+        } else if query.is_empty() {
+            format!("{url}beta=true")
+        } else {
+            format!("{url}&beta=true")
+        }
+    } else {
+        format!("{url}?beta=true")
+    }
+}
+
 pub type LocalSystemOneExecutor = fn(
     &openproxy_types::systemone::SystemOneRequest,
 ) -> Result<openproxy_types::systemone::SystemOneResponse>;

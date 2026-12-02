@@ -88,6 +88,11 @@ impl PipelineStage for DispatchStage {
             },
             |prepared| prepared.route.url.clone(),
         );
+        let raw_url = openproxy_adapters::apply_client_profile_url(
+            raw_url,
+            target_format,
+            current.client_profile(),
+        );
         let effective_key = zai_route
             .as_ref()
             .map_or(api_key, |prepared| prepared.route.credential.as_str());
