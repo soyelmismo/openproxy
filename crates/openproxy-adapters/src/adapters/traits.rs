@@ -296,7 +296,8 @@ pub trait ProviderAdapter: Send + Sync {
         let base_url = &self.config().base_url;
         if self.format() == AdapterFormat::Gemini {
             let safe_model = sanitize_url_path_segment(model.as_str());
-            return format!("{base_url}/models/{safe_model}:streamGenerateContent?alt=sse");
+            let trimmed = base_url.trim_end_matches('/');
+            return format!("{trimmed}/models/{safe_model}:streamGenerateContent?alt=sse");
         }
         let eff_format = resolve_target_format(self.format(), target_format);
         format!("{base_url}{}", target_format_path(eff_format))
@@ -596,7 +597,13 @@ pub trait ProviderAdapter: Send + Sync {
         messages: &[openproxy_types::OpenAIMessage],
         stream: bool,
     ) -> std::result::Result<bytes::Bytes, openproxy_types::error::CoreError> {
-        let _ = target_format;
+        if target_format == TargetFormat::Gemini {
+            return crate::adapters::gemini::serialize_gemini_request_with_model(
+                req,
+                messages,
+                Some(model.as_str()),
+            );
+        }
         let mut view =
             openproxy_types::OpenAIRequestView::new(req, model.as_str(), messages, stream);
         self.normalize_openai_request(&mut view);
@@ -611,7 +618,10 @@ pub trait ProviderAdapter: Send + Sync {
         response_body: serde_json::Value,
     ) -> std::result::Result<openproxy_types::OpenAIResponse, openproxy_types::error::CoreError>
     {
-        let _ = target_format;
+        if target_format == TargetFormat::Gemini {
+            return crate::adapters::gemini::GeminiAdapter::new()
+                .translate_non_streaming_response(target_format, response_body);
+        }
         <openproxy_types::OpenAIResponse as serde::Deserialize>::deserialize(&response_body)
             .ctx_parse("parse openai response")
     }

@@ -284,3 +284,45 @@ fn claude_code_cloaking_skips_thinking_when_tool_choice_is_forced() {
     );
     assert_eq!(auto_body["thinking"]["type"], "adaptive");
 }
+
+#[test]
+fn custom_adapter_gemini_format_serializes_contents_and_url() {
+    let adapter = CustomAdapter::from_config(ProviderAdapterConfig {
+        predictive_rate_limit_enabled: true,
+        id: ProviderId::new("apikeyfan4"),
+        name: "apikeyfan_gemini".to_string(),
+        base_url: "https://api.apikey.fan/v1beta/".to_string(),
+        auth_type: AdapterAuthType::Bearer,
+        format: AdapterFormat::Gemini,
+        extra_headers: vec![],
+        anonymous_fallback: false,
+        rate_limit_scope: "account".into(),
+        allow_loopback: false,
+    });
+
+    let model = ModelId::new("gemini-4-hydrogen");
+    assert_eq!(
+        adapter.build_chat_url(TargetFormat::Gemini, &model),
+        "https://api.apikey.fan/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+    );
+
+    let req: openproxy_types::OpenAIRequest = serde_json::from_value(serde_json::json!({
+        "model": "gemini-4-hydrogen",
+        "messages": [{"role": "user", "content": "Hello Gemini"}],
+        "max_tokens": 16
+    }))
+    .unwrap();
+    let bytes = adapter
+        .format_request(TargetFormat::Gemini, &req, &model, &req.messages, true)
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        body.get("contents").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()),
+        "expected Gemini contents array, got {body}"
+    );
+    assert!(
+        body.get("messages").is_none(),
+        "must not emit OpenAI messages field for TargetFormat::Gemini: {body}"
+    );
+    assert_eq!(body["contents"][0]["parts"][0]["text"], "Hello Gemini");
+}
