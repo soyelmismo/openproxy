@@ -4,7 +4,7 @@
 // Some("")) and lowercased → uppercased (ISO-3166 alpha-2 is canonically upper).
 
 import { describe, it, expect, beforeEach } from "vitest";
-import { buildCustomProxyBodyFromForm } from "./proxy-handlers.js";
+import { buildCustomProxyBodyFromForm, validateProxyPoolLimit } from "./proxy-handlers.js";
 
 function makeProxyForm(fields: {
   host?: string;
@@ -84,5 +84,16 @@ describe("buildCustomProxyBodyFromForm", () => {
   it("parses port as a number (not a string)", () => {
     const form = makeProxyForm({ port: "3128" });
     expect(buildCustomProxyBodyFromForm(form).port).toBe(3128);
+  });
+});
+describe("validateProxyPoolLimit", () => {
+  it("accepts integers in [100, 1000000] and rejects out-of-range or decimals", () => {
+    expect(validateProxyPoolLimit("100")).toBe(100);
+    expect(validateProxyPoolLimit("50000")).toBe(50000);
+    expect(validateProxyPoolLimit(1_000_000)).toBe(1_000_000);
+    expect(validateProxyPoolLimit("99")).toBeNull();
+    expect(validateProxyPoolLimit("1000001")).toBeNull();
+    expect(validateProxyPoolLimit("5000.5")).toBeNull();
+    expect(validateProxyPoolLimit("abc")).toBeNull();
   });
 });

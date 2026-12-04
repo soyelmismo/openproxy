@@ -333,3 +333,80 @@ async fn test_all_proxies_endpoint_returns_started_when_admitted() {
 
     state.shutdown_usage_worker().await.expect("shutdown clean");
 }
+
+#[tokio::test]
+async fn proxy_pool_limit_get_and_put_persist_and_validate() {
+    let (state, _temp_dir) = create_test_state().await;
+    let initial = get_proxy_pool_limit(DbReader(Arc::clone(state.db_pool())))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(initial["max_free_proxies"], 5000);
+
+    let bad = update_proxy_pool_limit(
+        State(state.clone()),
+        Json(UpdateProxyPoolLimitInput {
+            max_free_proxies: 50,
+        }),
+    )
+    .await;
+    assert!(bad.is_err());
+
+    let updated = update_proxy_pool_limit(
+        State(state.clone()),
+        Json(UpdateProxyPoolLimitInput {
+            max_free_proxies: 25_000,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(updated["max_free_proxies"], 25_000);
+
+    let reloaded = get_proxy_pool_limit(DbReader(Arc::clone(state.db_pool())))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(reloaded["max_free_proxies"], 25_000);
+}
+
+#[tokio::test]
+async fn proxy_pool_limit_update_prunes_existing_rows_immediately() {
+    let (state, _temp_dir) = create_test_state().await;
+    let pool = state.db_pool();
+    let now = chrono::Utc::now().to_rfc3339();
+    pool.spawn_write(move |w| {
+        for i in 1..=120 {
+            w.execute(
+                "INSERT INTO free_proxies (id, source, host, port, type, status, priority, created_at, updated_at) \
+                 VALUES (?1, 'custom', ?2, ?3, 'socks5', 'unknown', 0, ?4, ?4)",
+                rusqlite::params![format!("limit-{i}"), format!("192.0.2.{i}"), 1080 + i, now],
+            )
+            .map_err(openproxy_db::error::map_db_error)?;
+        }
+        Ok(())
+    }).await.unwrap();
+
+    let updated = update_proxy_pool_limit(
+        State(state.clone()),
+        Json(UpdateProxyPoolLimitInput {
+            max_free_proxies: 100,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(updated["max_free_proxies"], 100);
+
+    let count: i64 = pool
+        .spawn_read(|w| {
+            w.query_row("SELECT COUNT(*) FROM free_proxies", [], |r| r.get(0))
+                .map_err(openproxy_db::error::map_db_error)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 100,
+        "lowering the limit must prune existing rows immediately"
+    );
+}

@@ -68,16 +68,20 @@ fn apply_proxy_rotation_marks_proxy_dead_on_connect_error() {
     };
 
     let c = conn_arc.lock();
-    let bad_status: String = c
+    let (status_1, failures_1): (String, i64) = c
         .query_row(
-            "SELECT status FROM free_proxies WHERE id = 'bad-1'",
+            "SELECT status, consecutive_failures FROM free_proxies WHERE id = 'bad-1'",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .expect("proxy 'bad-1' must exist");
     assert_eq!(
-        bad_status, "dead",
-        "ConnectError trigger must mark proxy as dead"
+        status_1, "alive",
+        "1st ConnectError must keep proxy alive for other providers"
+    );
+    assert_eq!(
+        failures_1, 1,
+        "1st ConnectError must increment consecutive_failures to 1"
     );
 
     let cooldown_count: i64 = c
@@ -108,6 +112,52 @@ fn apply_proxy_rotation_marks_proxy_dead_on_connect_error() {
     assert!(
         had_candidate,
         "with an alive seed, get_candidate_proxies_for_provider must return a candidate"
+    );
+
+    // 2nd ConnectError still keeps proxy alive
+    let _ = apply_proxy_rotation(ProxyRotationArgs {
+        conn: &c,
+        provider_id: &provider_id,
+        bad_proxy: "bad-1",
+        trigger: ProxyRotationTrigger::ConnectError,
+        is_per_account: false,
+        account_id: None,
+        cooldown_ms: Some(60_000),
+    });
+    let (status_2, failures_2): (String, i64) = c
+        .query_row(
+            "SELECT status, consecutive_failures FROM free_proxies WHERE id = 'bad-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("proxy 'bad-1' after 2nd failure");
+    assert_eq!(status_2, "alive");
+    assert_eq!(failures_2, 2);
+
+    // 3rd consecutive ConnectError reaches CONSECUTIVE_FAILURES_TO_KILL and marks dead
+    let _ = apply_proxy_rotation(ProxyRotationArgs {
+        conn: &c,
+        provider_id: &provider_id,
+        bad_proxy: "bad-1",
+        trigger: ProxyRotationTrigger::ConnectError,
+        is_per_account: false,
+        account_id: None,
+        cooldown_ms: Some(60_000),
+    });
+    let (status_3, failures_3): (String, i64) = c
+        .query_row(
+            "SELECT status, consecutive_failures FROM free_proxies WHERE id = 'bad-1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("proxy 'bad-1' after 3rd failure");
+    assert_eq!(
+        status_3, "dead",
+        "3rd consecutive ConnectError must mark proxy dead"
+    );
+    assert_eq!(
+        failures_3,
+        openproxy_db::free_proxies::CONSECUTIVE_FAILURES_TO_KILL
     );
 
     drop(c);

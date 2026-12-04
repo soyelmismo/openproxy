@@ -7,7 +7,7 @@ import { requestUpdate } from "../state/reactive.js";
 import { showToast } from "../components/toast.js";
 import { openFormModal, showApiError } from "../lib/ui-utils.js";
 import { showConfirm } from "../lib/show-confirm.js";
-import type { ProxySource } from "../lib/types/api.js";
+import type { CreateProxySourceInput, ProxySource } from "../lib/types/api.js";
 import { beginButtonBusy, resolveBusyButton } from "../lib/button-busy.js";
 
 export async function reloadProxySources(): Promise<void> {
@@ -57,6 +57,18 @@ export function showProxySourceModal(existing?: ProxySource): void {
           required
         />
       </div>
+      ${existing?.is_builtin ? "" : html`
+        <div class="field">
+          <label for="${prefix}-default-protocol">Default Protocol</label>
+          <select id="${prefix}-default-protocol" name="default_protocol">
+            <option value="" ?selected=${!existing?.default_protocol}>Auto</option>
+            <option value="http" ?selected=${existing?.default_protocol === "http"}>HTTP</option>
+            <option value="https" ?selected=${existing?.default_protocol === "https"}>HTTPS</option>
+            <option value="socks4" ?selected=${existing?.default_protocol === "socks4"}>SOCKS4</option>
+            <option value="socks5" ?selected=${existing?.default_protocol === "socks5"}>SOCKS5</option>
+          </select>
+        </div>
+      `}
       <div class="field">
         <label for="${prefix}-priority">Priority</label>
         <input
@@ -83,16 +95,22 @@ export function showAddProxySource(): void {
 /** Read the proxy-source form into the JSON body for `POST /admin/proxy-sources` (create) and
  *  `PUT /admin/proxy-sources/:id` (update).
  *
- *  Always-present fields (`name`, `url`) are trimmed; `priority` falls back to `0` when missing
- *  or blank; `active` is a checkbox whose value is the literal `"on"` when ticked.
+ *  Always-present fields (`name`, `url`) are trimmed; `default_protocol` is canonicalized to a
+ *  supported protocol or `null` for Auto; `priority` falls back to `0` when missing or blank;
+ *  `active` is a checkbox whose value is the literal `"on"` when ticked.
  *
  *  Pure (form reads + trim/number coercion); exported for `proxy-source-handlers.test.ts`. The
  *  inferred return type is `Name`-like and tests assert against it via `toEqual`. */
-export function buildProxySourceBodyFromForm(form: HTMLFormElement) {
+export function buildProxySourceBodyFromForm(form: HTMLFormElement): CreateProxySourceInput & { active: boolean } {
   const f = new FormData(form);
+  const protocol = (f.get("default_protocol") || "").toString().trim().toLowerCase();
+  const defaultProtocol = ["http", "https", "socks4", "socks5"].includes(protocol)
+    ? protocol
+    : null;
   return {
     name: (f.get("name") || "").toString().trim(),
     url: (f.get("url") || "").toString().trim(),
+    default_protocol: defaultProtocol,
     priority: Number(f.get("priority") || 0),
     active: f.get("active") === "on",
   };
@@ -183,6 +201,7 @@ export async function toggleProxySourceActive(id: string, _e?: Event): Promise<v
     const payload = {
       name: src.name,
       url: src.url,
+      default_protocol: src.default_protocol ?? null,
       priority: src.priority,
       active: newValue,
     };

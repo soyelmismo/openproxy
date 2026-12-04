@@ -39,6 +39,10 @@ pub fn router() -> axum::Router<AppState> {
             "/test-url",
             axum::routing::get(get_proxy_test_url).put(update_proxy_test_url),
         )
+        .route(
+            "/limit",
+            axum::routing::get(get_proxy_pool_limit).put(update_proxy_pool_limit),
+        )
         .route("/{id}/test", axum::routing::post(test_proxy))
         .route("/{id}", axum::routing::delete(delete_proxy))
 }
@@ -80,7 +84,8 @@ pub async fn get_proxy_summary(
 pub async fn sync_proxies(
     State(s): State<AppState>,
 ) -> Result<Json<openproxy_core::free_proxies::SyncSummary>, ApiError> {
-    let summary = openproxy_core::free_proxies::sync_all_providers(Arc::clone(s.db_pool())).await?;
+    let summary =
+        openproxy_core::free_proxies::sync_all_providers_forced(Arc::clone(s.db_pool())).await?;
     Ok(Json(summary))
 }
 
@@ -259,6 +264,48 @@ pub async fn update_proxy_test_url(
     .map_err(ApiError)?;
 
     Ok(Json(serde_json::json!({ "proxy_test_url": url })))
+}
+
+pub async fn get_proxy_pool_limit(
+    DbReader(r): DbReader,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    DbReader(r)
+        .run(move |r| {
+            let max_free_proxies = openproxy_db::app_config::load_max_free_proxies(r)?;
+            Ok(Json(
+                serde_json::json!({ "max_free_proxies": max_free_proxies }),
+            ))
+        })
+        .await
+}
+
+#[derive(serde::Deserialize)]
+pub struct UpdateProxyPoolLimitInput {
+    pub max_free_proxies: usize,
+}
+
+pub async fn update_proxy_pool_limit(
+    State(s): State<AppState>,
+    Json(body): Json<UpdateProxyPoolLimitInput>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let min = openproxy_db::app_config::MAX_FREE_PROXIES_MIN;
+    let max = openproxy_db::app_config::MAX_FREE_PROXIES_MAX;
+    if !(min..=max).contains(&body.max_free_proxies) {
+        return Err(ApiError(CoreError::Validation(format!(
+            "max_free_proxies must be between {min} and {max}"
+        ))));
+    }
+    let value = body.max_free_proxies;
+    s.db_pool()
+        .spawn_write(move |w| {
+            let tx = w.transaction().map_err(openproxy_db::error::map_db_error)?;
+            openproxy_db::app_config::save_max_free_proxies(&tx, value)?;
+            openproxy_db::free_proxies::prune_stale_and_excess_proxies(&tx, value, 24)?;
+            tx.commit().map_err(openproxy_db::error::map_db_error)?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(serde_json::json!({ "max_free_proxies": value })))
 }
 
 #[cfg(test)]

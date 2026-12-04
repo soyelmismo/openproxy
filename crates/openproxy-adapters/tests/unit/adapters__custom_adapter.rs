@@ -190,7 +190,7 @@ fn custom_adapter_claude_code_profile_appends_beta_query_without_breaking_path()
 
     // Idempotent: never duplicates beta=
     let dedup = apply_client_profile_url(
-        with_profile.clone(),
+        with_profile,
         TargetFormat::Anthropic,
         Some(ClientProfile::ClaudeCode),
     );
@@ -208,7 +208,7 @@ fn custom_adapter_claude_code_profile_appends_beta_query_without_breaking_path()
     );
 
     // Without client_profile (None) -> unchanged
-    let without_profile = apply_client_profile_url(base.clone(), TargetFormat::Anthropic, None);
+    let without_profile = apply_client_profile_url(base, TargetFormat::Anthropic, None);
     assert_eq!(without_profile, "https://api.apikey.fan/messages");
 
     // Non-Anthropic target format -> unchanged
@@ -229,12 +229,13 @@ fn claude_code_profile_preserves_advanced_tool_use_and_oauth_betas() {
         "thinking": {"type": "adaptive", "display": "updates"},
         "output_config": {"effort": "high"}
     });
-    let betas = crate::adapters::claude_code::cloaking::build_claude_code_betas_for_body_from_profile(
-        "claude-opus-5-5",
-        &body,
-        true,
-        &profile,
-    );
+    let betas =
+        crate::adapters::claude_code::cloaking::build_claude_code_betas_for_body_from_profile(
+            "claude-opus-5-5",
+            &body,
+            true,
+            &profile,
+        );
     let list: Vec<&str> = betas.split(',').collect();
     assert!(
         list.contains(&"advanced-tool-use-2025-11-20"),
@@ -317,7 +318,9 @@ fn custom_adapter_gemini_format_serializes_contents_and_url() {
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(
-        body.get("contents").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()),
+        body.get("contents")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty()),
         "expected Gemini contents array, got {body}"
     );
     assert!(

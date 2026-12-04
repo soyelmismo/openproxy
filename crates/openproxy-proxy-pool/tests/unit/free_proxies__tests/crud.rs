@@ -205,6 +205,7 @@ fn test_proxy_sources_crud() {
             url: "http://example.com/proxies.txt".to_string(),
             priority: Some(5),
             active: Some(true),
+            default_protocol: Some("socks5".to_string()),
         },
     )
     .unwrap();
@@ -212,6 +213,7 @@ fn test_proxy_sources_crud() {
     assert_eq!(src.name, "Test Source");
     assert_eq!(src.url, "http://example.com/proxies.txt");
     assert_eq!(src.priority, 5);
+    assert_eq!(src.default_protocol.as_deref(), Some("socks5"));
 
     let list = list_proxy_sources(&conn).unwrap();
     assert_eq!(list.len(), 1);
@@ -228,6 +230,7 @@ fn test_proxy_sources_crud() {
             url: None,
             priority: Some(10),
             active: None,
+            default_protocol: PatchField::Missing,
         },
     )
     .unwrap();
@@ -235,6 +238,7 @@ fn test_proxy_sources_crud() {
     assert_eq!(updated.name, "Updated Source");
     assert_eq!(updated.priority, 10);
     assert!(updated.active);
+    assert_eq!(updated.default_protocol.as_deref(), Some("socks5"));
 
     // Insert a proxy belonging to this source
     conn.execute(
@@ -259,6 +263,7 @@ fn test_proxy_sources_crud() {
             url: None,
             priority: None,
             active: Some(false),
+            default_protocol: PatchField::Missing,
         },
     )
     .unwrap();
@@ -288,6 +293,7 @@ fn test_proxy_sources_crud() {
             url: None,
             priority: None,
             active: Some(true),
+            default_protocol: PatchField::Missing,
         },
     )
     .unwrap();
@@ -336,5 +342,153 @@ fn test_direct_first_get_or_assign_provider_proxy() {
     assert_eq!(
         proxy_reset, None,
         "must return None again after resetting current_proxy_id"
+    );
+}
+
+#[test]
+fn test_proxy_source_default_protocol_update_semantics() {
+    let conn = setup_test_db();
+    let src = create_proxy_source(
+        &conn,
+        &CreateProxySourceInput {
+            name: "Protocol Source".to_string(),
+            url: "http://example.com/socks5.txt".to_string(),
+            priority: None,
+            active: None,
+            default_protocol: Some("SOCKS5H".to_string()),
+        },
+    )
+    .unwrap();
+    assert_eq!(src.default_protocol.as_deref(), Some("socks5"));
+
+    let preserved = update_proxy_source(
+        &conn,
+        &src.id,
+        UpdateProxySourceInput {
+            name: None,
+            url: None,
+            priority: None,
+            active: None,
+            default_protocol: PatchField::Missing,
+        },
+    )
+    .unwrap();
+    assert_eq!(preserved.default_protocol.as_deref(), Some("socks5"));
+
+    let cleared = update_proxy_source(
+        &conn,
+        &src.id,
+        UpdateProxySourceInput {
+            name: None,
+            url: None,
+            priority: None,
+            active: None,
+            default_protocol: PatchField::Clear,
+        },
+    )
+    .unwrap();
+    assert_eq!(cleared.default_protocol, None);
+
+    let invalid = update_proxy_source(
+        &conn,
+        &src.id,
+        UpdateProxySourceInput {
+            name: None,
+            url: None,
+            priority: None,
+            active: None,
+            default_protocol: PatchField::Set("ftp".to_string()),
+        },
+    );
+    assert!(invalid.is_err());
+}
+
+#[test]
+fn test_builtin_proxy_source_rejects_default_protocol() {
+    let conn = setup_test_db();
+    let src = create_proxy_source(
+        &conn,
+        &CreateProxySourceInput {
+            name: "Built-in test".into(),
+            url: "https://example.com/list.json".into(),
+            priority: None,
+            active: None,
+            default_protocol: None,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE proxy_sources SET is_builtin = 1 WHERE id = ?1",
+        [&src.id],
+    )
+    .unwrap();
+
+    let result = update_proxy_source(
+        &conn,
+        &src.id,
+        UpdateProxySourceInput {
+            name: None,
+            url: None,
+            priority: None,
+            active: None,
+            default_protocol: PatchField::Set("socks5".into()),
+        },
+    );
+    assert!(
+        result.is_err(),
+        "built-in sources must reject a custom default protocol"
+    );
+}
+
+#[test]
+fn test_update_proxy_source_input_patch_field_json_roundtrip() {
+    let missing_in = UpdateProxySourceInput {
+        name: Some("Src".into()),
+        url: None,
+        priority: None,
+        active: None,
+        default_protocol: PatchField::Missing,
+    };
+    let missing_json = serde_json::to_string(&missing_in).expect("serialize missing");
+    assert!(
+        !missing_json.contains("default_protocol"),
+        "Missing must omit key from JSON: {missing_json}"
+    );
+    let missing_out: UpdateProxySourceInput =
+        serde_json::from_str(&missing_json).expect("deserialize missing");
+    assert_eq!(missing_out.default_protocol, PatchField::Missing);
+
+    let clear_in = UpdateProxySourceInput {
+        name: None,
+        url: None,
+        priority: None,
+        active: None,
+        default_protocol: PatchField::Clear,
+    };
+    let clear_json = serde_json::to_string(&clear_in).expect("serialize clear");
+    assert!(
+        clear_json.contains("\"default_protocol\":null"),
+        "Clear must serialize as null: {clear_json}"
+    );
+    let clear_out: UpdateProxySourceInput =
+        serde_json::from_str(&clear_json).expect("deserialize clear");
+    assert_eq!(clear_out.default_protocol, PatchField::Clear);
+
+    let set_in = UpdateProxySourceInput {
+        name: None,
+        url: None,
+        priority: None,
+        active: None,
+        default_protocol: PatchField::Set("socks5".to_string()),
+    };
+    let set_json = serde_json::to_string(&set_in).expect("serialize set");
+    assert!(
+        set_json.contains("\"default_protocol\":\"socks5\""),
+        "Set must serialize string value: {set_json}"
+    );
+    let set_out: UpdateProxySourceInput = serde_json::from_str(&set_json).expect("deserialize set");
+    assert_eq!(
+        set_out.default_protocol,
+        PatchField::Set("socks5".to_string())
     );
 }

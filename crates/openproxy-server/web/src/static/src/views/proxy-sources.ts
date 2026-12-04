@@ -95,6 +95,7 @@ async function onRenameSource(s: ProxySource, newName: string): Promise<void> {
     const payload = {
       name: trimmed,
       url: s.url,
+      default_protocol: s.default_protocol ?? null,
       priority: s.priority,
       active: s.active,
     };
@@ -225,7 +226,14 @@ function renderProxySourcesList(sources: ProxySource[]): TemplateResult {
       label: "Name",
       min: 120,
       elastic: true,
-      render: (s) => html`<strong class="source-name-text" title=${s.name}>${s.name}</strong>`,
+      render: (s) => html`
+        <strong class="source-name-text" title=${s.name}>${s.name}</strong>
+        ${s.is_builtin ? "" : html`
+          <span class="badge source-protocol-badge" title="Default protocol">
+            ${s.default_protocol?.toUpperCase() || "Auto"}
+          </span>
+        `}
+      `,
     },
     {
       key: "url",

@@ -41,7 +41,7 @@ fn spawn_source_sync_and_test(state: &crate::state::AppState) {
     let supervisor = Arc::clone(state.supervisor());
     let pool = Arc::clone(state.db_pool());
     let admitted = supervisor.spawn_cancellable_one_shot("source_sync_and_test", async move {
-        match openproxy_core::free_proxies::sync_all_providers(Arc::clone(&pool)).await {
+        match openproxy_core::free_proxies::sync_all_providers_forced(Arc::clone(&pool)).await {
             Ok(summary) => {
                 if summary.added > 0 || summary.fetched > 0 {
                     openproxy_core::free_proxies::test_all_proxies(pool).await;
@@ -70,6 +70,16 @@ pub async fn create_source(
     Ok(Json(src))
 }
 
+fn should_sync_source_update(prev: Option<&ProxySource>, updated: &ProxySource) -> bool {
+    prev.map_or(updated.active, |old| {
+        (!old.active && updated.active)
+            || old.url != updated.url
+            || (updated.active
+                && !updated.is_builtin
+                && old.default_protocol != updated.default_protocol)
+    })
+}
+
 pub async fn update_source(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     DbWriter(w): DbWriter,
@@ -80,9 +90,7 @@ pub async fn update_source(
         .run(move |w| {
             let prev = get_proxy_source(w, &id)?;
             let updated = update_proxy_source(w, &id, body)?;
-            let should_sync = prev.map_or(updated.active, |old| {
-                (!old.active && updated.active) || old.url != updated.url
-            });
+            let should_sync = should_sync_source_update(prev.as_ref(), &updated);
             Ok((updated, should_sync))
         })
         .await?;
@@ -127,12 +135,7 @@ pub async fn delete_source(
 #[derive(serde::Deserialize)]
 pub struct TestSourceInput {
     pub url: Option<String>,
-}
-
-fn fetch_source_url_by_id(r: &rusqlite::Connection, id: &str) -> Result<String, ApiError> {
-    let src = get_proxy_source(r, id)?
-        .ok_or_else(|| CoreError::Validation(format!("proxy source '{id}' not found")))?;
-    Ok(src.url)
+    pub default_protocol: Option<String>,
 }
 
 pub async fn test_source_by_id(
@@ -140,10 +143,15 @@ pub async fn test_source_by_id(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let source_id = id.clone();
-    let url = DbReader(r)
-        .run(move |r| fetch_source_url_by_id(r, &source_id))
+    let (url, default_protocol) = DbReader(r)
+        .run(move |r| {
+            let src = get_proxy_source(r, &source_id)?.ok_or_else(|| {
+                CoreError::Validation(format!("proxy source '{source_id}' not found"))
+            })?;
+            Ok::<_, ApiError>((src.url, src.default_protocol))
+        })
         .await?;
-    let count = test_proxy_source_url(&url).await?;
+    let count = test_proxy_source_url(&url, default_protocol.as_deref()).await?;
     Ok(Json(serde_json::json!({
         "id": id,
         "url": url,
@@ -155,10 +163,25 @@ pub async fn test_source_url(
     Json(body): Json<TestSourceInput>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let url = body.url.as_deref().unwrap_or("").trim();
+    let default_protocol = match body
+        .default_protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => None,
+        Some(value) => Some(
+            openproxy_types::proxy_endpoint::canonical_scheme(value).ok_or_else(|| {
+                ApiError(CoreError::Validation(
+                    "default_protocol must be http, https, socks4 or socks5".into(),
+                ))
+            })?,
+        ),
+    };
     if url.is_empty() {
         return Err(ApiError(CoreError::Validation("url is required".into())));
     }
-    let count = test_proxy_source_url(url).await?;
+    let count = test_proxy_source_url(url, default_protocol).await?;
     Ok(Json(serde_json::json!({
         "url": url,
         "proxy_count": count

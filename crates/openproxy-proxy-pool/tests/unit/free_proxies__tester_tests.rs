@@ -456,3 +456,306 @@ fn test_active_guard_drop_resets_flag() {
         "ActiveGuard::drop must reset TESTING_ACTIVE to false"
     );
 }
+
+#[test]
+fn test_probe_timeout_profiles_and_direct_control_timeout() {
+    match probe_timeout_profile(true) {
+        TimeoutProfile::Custom(t) => {
+            assert_eq!(t.dns_ms, 2000);
+            assert_eq!(t.dial_ms, 3500);
+            assert_eq!(t.tls_ms, 3500);
+            assert_eq!(t.write_ms, 2000);
+            assert_eq!(t.headers_ms, 5000);
+            assert_eq!(t.total_ms, 6000);
+        }
+        other => panic!("expected Custom profile for unknown, got {other:?}"),
+    }
+    match probe_timeout_profile(false) {
+        TimeoutProfile::Custom(t) => {
+            assert_eq!(t.dns_ms, 2000);
+            assert_eq!(t.dial_ms, 4000);
+            assert_eq!(t.tls_ms, 4000);
+            assert_eq!(t.write_ms, 2000);
+            assert_eq!(t.headers_ms, 6000);
+            assert_eq!(t.total_ms, 7000);
+        }
+        other => panic!("expected Custom profile for alive/dead, got {other:?}"),
+    }
+    match direct_control_timeout_profile() {
+        TimeoutProfile::Custom(t) => assert_eq!(t.total_ms, 5000),
+        other => panic!("expected Custom profile for direct control, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_dedup_probe_targets_and_retry_target_selection() {
+    assert_eq!(
+        dedup_probe_targets("https://example.com/204"),
+        vec![
+            "https://example.com/204",
+            "https://www.gstatic.com/generate_204",
+            "https://1.1.1.1/cdn-cgi/trace",
+        ]
+    );
+    assert_eq!(
+        dedup_probe_targets("https://www.gstatic.com/generate_204"),
+        vec![
+            "https://www.gstatic.com/generate_204",
+            "https://1.1.1.1/cdn-cgi/trace",
+        ]
+    );
+    assert_eq!(
+        dedup_probe_targets("https://1.1.1.1/cdn-cgi/trace"),
+        vec![
+            "https://1.1.1.1/cdn-cgi/trace",
+            "https://www.gstatic.com/generate_204",
+        ]
+    );
+
+    let one = vec!["https://a.example/204".to_string()];
+    let three = vec![
+        "https://a.example/204".to_string(),
+        "https://b.example/204".to_string(),
+        "https://c.example/204".to_string(),
+    ];
+
+    // Never re-hit targets[0] when only 1 target exists.
+    assert_eq!(
+        select_retry_target("alive", 0, &ProbeFailure::Status(503), &one),
+        None
+    );
+    assert_eq!(
+        select_retry_target("unknown", 0, &ProbeFailure::Timeout, &one),
+        None
+    );
+
+    // Transient errors retry distinct targets[1] for both unknown and alive.
+    for status in ["unknown", "alive", "dead"] {
+        for err in [
+            ProbeFailure::Status(503),
+            ProbeFailure::Timeout,
+            ProbeFailure::Transport,
+        ] {
+            assert_eq!(
+                select_retry_target(status, 0, &err, &three),
+                Some("https://b.example/204")
+            );
+        }
+    }
+
+    // Alive retries 3rd target on Status(_) after attempt 1; unknown does not.
+    assert_eq!(
+        select_retry_target("alive", 1, &ProbeFailure::Status(403), &three),
+        Some("https://c.example/204")
+    );
+    assert_eq!(
+        select_retry_target("unknown", 1, &ProbeFailure::Status(403), &three),
+        None
+    );
+    assert_eq!(
+        select_retry_target("alive", 1, &ProbeFailure::Timeout, &three),
+        None
+    );
+
+    // Permanent errors never retry.
+    for err in [ProbeFailure::Authentication, ProbeFailure::Invalid] {
+        assert_eq!(select_retry_target("alive", 0, &err, &three), None);
+        assert_eq!(select_retry_target("unknown", 0, &err, &three), None);
+    }
+}
+
+#[test]
+fn test_three_strike_circuit_breaker_recovery_and_permanent_kill() {
+    let pool = openproxy_db::conn::DbPool::test_pool_with_prefix("openproxy-test-3-strikes")
+        .expect("test pool");
+    let mut conn = pool.writer();
+
+    let alive =
+        super::super::crud::add_custom_proxy(&conn, "1.2.3.4", 8080, "http", None, None, None)
+            .expect("add alive");
+    super::super::crud::update_proxy_status(&conn, &alive.id, "alive", Some(120)).expect("alive");
+
+    let read_meta = |c: &Connection, id: &str| -> (String, Option<i64>, i64, Option<String>) {
+        c.query_row(
+            "SELECT status, latency_ms, consecutive_failures, last_error FROM free_proxies WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("read proxy meta")
+    };
+
+    // Strike 1 (transient): survives as alive with previous latency preserved.
+    let c1 = fetch_proxy_test_target(&conn, &alive.id).expect("c1");
+    execute_proxy_batch_update(&mut conn, &[(c1, Err(ProbeFailure::Timeout))]).expect("strike 1");
+    assert_eq!(
+        read_meta(&conn, &alive.id),
+        ("alive".into(), Some(120), 1, Some("timeout".into()))
+    );
+
+    // Strike 2 (transient): still survives as alive with previous latency preserved.
+    let c2 = fetch_proxy_test_target(&conn, &alive.id).expect("c2");
+    execute_proxy_batch_update(&mut conn, &[(c2, Err(ProbeFailure::Status(503)))])
+        .expect("strike 2");
+    assert_eq!(
+        read_meta(&conn, &alive.id),
+        (
+            "alive".into(),
+            Some(120),
+            2,
+            Some("target_status:503".into())
+        )
+    );
+
+    // Recovery resets consecutive_failures and last_error.
+    let c_rec = fetch_proxy_test_target(&conn, &alive.id).expect("c_rec");
+    execute_proxy_batch_update(&mut conn, &[(c_rec, Ok(85))]).expect("recover");
+    assert_eq!(
+        read_meta(&conn, &alive.id),
+        ("alive".into(), Some(85), 0, None)
+    );
+
+    // 3 consecutive transient strikes kill on strike 3.
+    for (strike, err) in [
+        (1, ProbeFailure::Timeout),
+        (2, ProbeFailure::Transport),
+        (3, ProbeFailure::Status(502)),
+    ] {
+        let cand = fetch_proxy_test_target(&conn, &alive.id).expect("cand");
+        execute_proxy_batch_update(&mut conn, &[(cand, Err(err))]).expect("apply strike");
+        let (st, lat, fails, _) = read_meta(&conn, &alive.id);
+        assert_eq!(fails, strike);
+        if strike < openproxy_db::free_proxies::CONSECUTIVE_FAILURES_TO_KILL {
+            assert_eq!(st, "alive");
+            assert_eq!(lat, Some(85));
+        } else {
+            assert_eq!(st, "dead");
+            assert_eq!(lat, None);
+        }
+    }
+
+    // Permanent errors kill alive proxies immediately on strike 1.
+    for (host, err) in [
+        ("1.2.3.5", ProbeFailure::Authentication),
+        ("1.2.3.6", ProbeFailure::Invalid),
+    ] {
+        let p = super::super::crud::add_custom_proxy(&conn, host, 8080, "http", None, None, None)
+            .expect("add");
+        super::super::crud::update_proxy_status(&conn, &p.id, "alive", Some(100)).expect("alive");
+        let cand = fetch_proxy_test_target(&conn, &p.id).expect("cand");
+        execute_proxy_batch_update(&mut conn, &[(cand, Err(err))]).expect("perm kill");
+        let (st, lat, fails, last_err) = read_meta(&conn, &p.id);
+        assert_eq!((st.as_str(), lat, fails), ("dead", None, 1));
+        assert!(last_err.is_some());
+    }
+}
+
+#[test]
+fn test_fetch_background_test_proxies_uses_2h_dead_cutoff() {
+    let pool = openproxy_db::conn::DbPool::test_pool_with_prefix("openproxy-test-2h-dead-cutoff")
+        .expect("test pool");
+    let conn = pool.writer();
+    let now = chrono::Utc::now();
+    let recent_dead = (now - chrono::Duration::hours(1)).to_rfc3339();
+    let stale_dead = (now - chrono::Duration::hours(3)).to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO free_proxies (id, source, host, port, type, status, last_validated)
+         VALUES ('dead-1h', 'custom', '5.5.5.1', 8080, 'http', 'dead', ?1),
+                ('dead-3h', 'custom', '5.5.5.2', 8080, 'http', 'dead', ?2)",
+        rusqlite::params![recent_dead, stale_dead],
+    )
+    .expect("seed dead proxies");
+
+    let ids: Vec<String> = fetch_background_test_proxies_with_limit(&conn, 10)
+        .into_iter()
+        .map(|c| c.id.into_string())
+        .collect();
+    assert!(ids.contains(&"dead-3h".to_string()));
+    assert!(!ids.contains(&"dead-1h".to_string()));
+}
+
+#[tokio::test]
+async fn test_report_proxy_failure_applies_three_strikes() {
+    let pool = Arc::new(
+        openproxy_db::conn::DbPool::test_pool_with_prefix("openproxy-test-crud-3-strikes")
+            .expect("test pool"),
+    );
+    let pid = openproxy_types::ids::ProviderId("p-strikes".to_string());
+    let proxy_id = {
+        let conn = pool.writer();
+        conn.execute(
+            "INSERT INTO providers (id, name, format, auth_type, base_url, use_proxies, proxy_rotation_mode)
+             VALUES (?1, 'P', 'openai', 'bearer', 'https://api.example.com', 1, 'provider')",
+            [pid.as_str()],
+        )
+        .expect("insert provider");
+        let p =
+            super::super::crud::add_custom_proxy(&conn, "9.9.9.1", 8080, "http", None, None, None)
+                .expect("add proxy");
+        super::super::crud::update_proxy_status(&conn, &p.id, "alive", Some(90)).expect("alive");
+        p.id
+    };
+
+    for strike in 1..=openproxy_db::free_proxies::CONSECUTIVE_FAILURES_TO_KILL {
+        {
+            let conn = pool.writer();
+            openproxy_db::providers::update_current_proxy(&conn, &pid, Some(&proxy_id))
+                .expect("bind proxy");
+        }
+        let reported = super::super::crud::report_proxy_failure(&pool, &pid, None, true)
+            .await
+            .expect("report failure");
+        assert!(reported);
+
+        let conn = pool.reader();
+        let (status, fails): (String, i64) = conn
+            .query_row(
+                "SELECT status, consecutive_failures FROM free_proxies WHERE id = ?1",
+                [&proxy_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("read status");
+        assert_eq!(fails, strike);
+        if strike < openproxy_db::free_proxies::CONSECUTIVE_FAILURES_TO_KILL {
+            assert_eq!(status, "alive");
+        } else {
+            assert_eq!(status, "dead");
+        }
+    }
+}
+
+#[test]
+fn test_probe_transient_failure_respects_concurrent_runtime_strikes() {
+    let pool =
+        openproxy_db::conn::DbPool::test_pool_with_prefix("openproxy-test-concurrent-strikes")
+            .expect("test pool");
+    let mut conn = pool.writer();
+    let p = super::super::crud::add_custom_proxy(&conn, "7.7.7.1", 8080, "http", None, None, None)
+        .expect("add");
+    super::super::crud::update_proxy_status(&conn, &p.id, "alive", Some(110)).expect("alive");
+
+    // Snapshot taken before concurrent runtime failures occur during the probe.
+    let cand = fetch_proxy_test_target(&conn, &p.id).expect("snapshot");
+
+    // Two runtime strikes arrive while probe is in flight (status stays alive, last_validated intact).
+    assert!(
+        !openproxy_db::free_proxies::record_proxy_connect_failure(&conn, &p.id, Some("c1"))
+            .expect("s1")
+    );
+    assert!(
+        !openproxy_db::free_proxies::record_proxy_connect_failure(&conn, &p.id, Some("c2"))
+            .expect("s2")
+    );
+
+    // Probe fails transiently: atomic SQL increment must reach strike 3 -> dead, latency_ms = NULL.
+    execute_proxy_batch_update(&mut conn, &[(cand, Err(ProbeFailure::Timeout))]).expect("apply");
+    let (status, latency, fails, last_err): (String, Option<i64>, i64, Option<String>) = conn
+        .query_row(
+            "SELECT status, latency_ms, consecutive_failures, last_error FROM free_proxies WHERE id = ?1",
+            [&p.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("read");
+    assert_eq!((status.as_str(), latency, fails), ("dead", None, 3));
+    assert_eq!(last_err.as_deref(), Some("timeout"));
+}

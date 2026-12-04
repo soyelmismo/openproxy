@@ -382,8 +382,10 @@ pub async fn report_proxy_failure(
                 };
 
                 if is_connect_error {
-                    let _ = openproxy_db::free_proxies::update_proxy_status(
-                        conn, &bad_proxy, "dead", None,
+                    let _ = openproxy_db::free_proxies::record_proxy_connect_failure(
+                        conn,
+                        &bad_proxy,
+                        Some("connect_error"),
                     );
                 }
 

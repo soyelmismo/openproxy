@@ -108,6 +108,45 @@ export async function getProxyTestUrl(): Promise<string> {
   }
 }
 
+export const PROXY_POOL_LIMIT_MIN = 100;
+export const PROXY_POOL_LIMIT_MAX = 1_000_000;
+
+export interface ProxyPoolLimit {
+  max_free_proxies: number;
+}
+
+export function validateProxyPoolLimit(raw: string | number): number | null {
+  const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < PROXY_POOL_LIMIT_MIN || n > PROXY_POOL_LIMIT_MAX) {
+    return null;
+  }
+  return n;
+}
+
+export async function getProxyPoolLimit(): Promise<number> {
+  try {
+    const res = (await api("/proxies/limit", { method: "GET" })) as ProxyPoolLimit;
+    return res.max_free_proxies;
+  } catch (e: unknown) {
+    console.error("getProxyPoolLimit failed", e);
+    return 5000;
+  }
+}
+
+export async function updateProxyPoolLimit(limit: number): Promise<number> {
+  try {
+    const res = (await api("/proxies/limit", {
+      method: "PUT",
+      body: JSON.stringify({ max_free_proxies: limit }),
+    })) as ProxyPoolLimit;
+    showToast(t("proxies.toast.limit_updated", { limit: res.max_free_proxies }), "success");
+    return res.max_free_proxies;
+  } catch (e: unknown) {
+    showApiError(e, "Failed to update pool limit");
+    throw e;
+  }
+}
+
 export async function updateProxyTestUrl(url: string): Promise<void> {
   try {
     await api("/proxies/test-url", {

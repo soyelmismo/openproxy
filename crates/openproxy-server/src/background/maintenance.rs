@@ -24,11 +24,8 @@ pub(crate) fn prune_usage_and_dead_proxies(
         }
     }
     if let Some(w) = prune_pool.try_writer_for(std::time::Duration::from_secs(5)) {
-        let max_rows = std::env::var("OPENPROXY_MAX_FREE_PROXIES")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(5_000);
+        let max_rows = openproxy_db::app_config::load_max_free_proxies(&w)
+            .unwrap_or(openproxy_db::app_config::MAX_FREE_PROXIES_DEFAULT);
         let _ = openproxy_db::free_proxies::prune_stale_and_excess_proxies(&w, max_rows, 24);
     } else {
         tracing::warn!(

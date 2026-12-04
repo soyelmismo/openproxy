@@ -95,7 +95,7 @@ fn partial_and_targeted_perf_indexes_are_used_and_redundant_ones_dropped()
 }
 
 #[test]
-fn prune_stale_and_excess_proxies_preserves_custom_and_alive_and_caps_total()
+fn prune_stale_and_excess_proxies_prefers_custom_and_alive_but_hard_caps_total()
 -> Result<(), Box<dyn std::error::Error>> {
     let conn = openproxy_db::testing::open_in_memory();
     let now = chrono::Utc::now();
@@ -226,13 +226,11 @@ fn prune_stale_and_excess_proxies_preserves_custom_and_alive_and_caps_total()
         ]
     );
 
-    // Pass 3: cap at 1 -> drops remaining non-custom unknown, but preserves custom + alive.
+    // Pass 3: cap at 1 -> hard cap wins: drop the remaining scraped rows first,
+    // then custom dead, preserving only the last custom row.
     let deleted_3 = openproxy_db::free_proxies::prune_stale_and_excess_proxies(&conn, 1, 24)?;
-    assert_eq!(deleted_3, 1);
-    assert_eq!(
-        remaining_ids(&conn)?,
-        vec!["alive-old", "custom-dead", "custom-unknown"]
-    );
+    assert_eq!(deleted_3, 3);
+    assert_eq!(remaining_ids(&conn)?, vec!["custom-unknown"]);
 
     Ok(())
 }

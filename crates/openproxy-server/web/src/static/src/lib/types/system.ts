@@ -33,6 +33,7 @@ export interface ProxySource {
   id: string;
   name: string;
   url: string;
+  default_protocol?: string | null;
   priority: number;
   active: boolean;
   is_builtin: boolean;
@@ -47,11 +48,13 @@ export interface ProxySource {
 export interface CreateProxySourceInput {
   name: string;
   url: string;
+  default_protocol?: string | null;
   priority?: number;
 }
 
 export interface UpdateProxySourceInput {
   name?: string;
   url?: string;
+  default_protocol?: string | null;
   priority?: number;
 }

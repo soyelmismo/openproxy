@@ -102,3 +102,32 @@ fn notifications_enabled_roundtrip_through_db() {
         assert_eq!(got, Some(true));
     }
 }
+
+#[test]
+fn max_free_proxies_resolution_prefers_configured_then_env_then_default() {
+    assert_eq!(resolve_max_free_proxies(None, None), 5_000);
+    assert_eq!(resolve_max_free_proxies(None, Some(12_345)), 12_345);
+    assert_eq!(resolve_max_free_proxies(Some(25_000), Some(12_345)), 25_000);
+    assert_eq!(
+        resolve_max_free_proxies(Some(0), None),
+        MAX_FREE_PROXIES_MIN
+    );
+    assert_eq!(
+        resolve_max_free_proxies(None, Some(2_000_000)),
+        MAX_FREE_PROXIES_MAX
+    );
+}
+
+#[test]
+fn max_free_proxies_persisted_value_roundtrips() {
+    let pool = DbPool::test_pool_with_prefix("openproxy-appcfg-pool-limit").unwrap();
+    {
+        let w = pool.writer();
+        save_max_free_proxies(&w, 25_000).unwrap();
+    }
+    let got = {
+        let w = pool.writer();
+        load_max_free_proxies_override(&w).unwrap()
+    };
+    assert_eq!(got, Some(25_000));
+}

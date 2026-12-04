@@ -1,5 +1,6 @@
-use super::*;
-use crate::free_proxies::scrapers::{MAX_FEED_BYTES, MAX_PROXIES_PER_SOURCE};
+use crate::free_proxies::scrapers::{
+    MAX_FEED_BYTES, MAX_PROXIES_PER_SOURCE, parse_custom_proxy_line,
+};
 use httpmock::prelude::*;
 
 #[tokio::test]
@@ -134,4 +135,14 @@ async fn fetch_bounded_bytes_enforces_exact_boundary_headers_and_status() {
             .contains("BoundaryTest HTTP status: 502"),
         "expected formatted status error, got: {err_status}"
     );
+}
+
+#[test]
+fn net_added_count_clamps_negative_delta_to_zero() {
+    assert_eq!(super::net_added_count(100, 40), 0);
+    assert_eq!(super::net_added_count(1, 0), 0);
+    assert_eq!(super::net_added_count(i64::MAX, 0), 0);
+    assert_eq!(super::net_added_count(5, -10), 0);
+    assert_eq!(super::net_added_count(50, 50), 0);
+    assert_eq!(super::net_added_count(10, 27), 17);
 }

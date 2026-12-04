@@ -5,6 +5,13 @@
   color: var(--color-text);
 }
 
+.proxy-sources-table .source-protocol-badge {
+  margin-left: var(--space-1);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  vertical-align: middle;
+}
+
 .proxy-sources-table .source-url-text {
   font-family: var(--font-mono);
   font-size: var(--fs-xs);

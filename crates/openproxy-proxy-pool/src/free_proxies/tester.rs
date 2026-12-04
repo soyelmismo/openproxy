@@ -27,7 +27,10 @@ async fn validated_probe_target(raw: &str) -> Option<String> {
     }
 }
 
-const FALLBACK_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+const FALLBACK_PROBE_URLS: &[&str] = &[
+    "https://www.gstatic.com/generate_204",
+    "https://1.1.1.1/cdn-cgi/trace",
+];
 
 type ProbeResult = Result<i64, ProbeFailure>;
 
@@ -50,29 +53,87 @@ impl ProbeFailure {
             Self::Status(_) => "target_status",
         }
     }
+
+    fn is_transient(&self) -> bool {
+        matches!(self, Self::Timeout | Self::Transport | Self::Status(_))
+    }
+
+    fn error_message(&self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Invalid => std::borrow::Cow::Borrowed("invalid_configuration"),
+            Self::Authentication => std::borrow::Cow::Borrowed("authentication"),
+            Self::Timeout => std::borrow::Cow::Borrowed("timeout"),
+            Self::Transport => std::borrow::Cow::Borrowed("transport"),
+            Self::Status(code) => std::borrow::Cow::Owned(format!("target_status:{code}")),
+        }
+    }
 }
 
 fn probe_timeout_profile(is_unknown_candidate: bool) -> TimeoutProfile {
     if is_unknown_candidate {
         TimeoutProfile::Custom(ResolvedTimeouts {
-            dns_ms: 1500,
-            dial_ms: 2000,
-            tls_ms: 2000,
-            write_ms: 1500,
-            headers_ms: 2500,
-            body_chunk_ms: 1500,
-            total_ms: 2500,
+            dns_ms: 2000,
+            dial_ms: 3500,
+            tls_ms: 3500,
+            write_ms: 2000,
+            headers_ms: 5000,
+            body_chunk_ms: 2000,
+            total_ms: 6000,
         })
     } else {
         TimeoutProfile::Custom(ResolvedTimeouts {
-            dns_ms: 1500,
-            dial_ms: 2500,
-            tls_ms: 2500,
-            write_ms: 1500,
-            headers_ms: 3500,
-            body_chunk_ms: 1500,
-            total_ms: 3500,
+            dns_ms: 2000,
+            dial_ms: 4000,
+            tls_ms: 4000,
+            write_ms: 2000,
+            headers_ms: 6000,
+            body_chunk_ms: 2000,
+            total_ms: 7000,
         })
+    }
+}
+
+fn direct_control_timeout_profile() -> TimeoutProfile {
+    TimeoutProfile::Custom(ResolvedTimeouts {
+        dns_ms: 2000,
+        dial_ms: 3500,
+        tls_ms: 3500,
+        write_ms: 2000,
+        headers_ms: 4500,
+        body_chunk_ms: 2000,
+        total_ms: 5000,
+    })
+}
+
+fn dedup_probe_targets(primary: &str) -> Vec<&str> {
+    let mut out = Vec::with_capacity(1 + FALLBACK_PROBE_URLS.len());
+    let trimmed = primary.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed);
+    }
+    for &fallback in FALLBACK_PROBE_URLS {
+        if !out.contains(&fallback) {
+            out.push(fallback);
+        }
+    }
+    out
+}
+
+fn select_retry_target<'a>(
+    status: &str,
+    attempt: usize,
+    failure: &ProbeFailure,
+    targets: &'a [String],
+) -> Option<&'a str> {
+    if !failure.is_transient() {
+        return None;
+    }
+    match attempt {
+        0 => targets.get(1).map(String::as_str),
+        1 if status == "alive" && matches!(failure, ProbeFailure::Status(_)) => {
+            targets.get(2).map(String::as_str)
+        }
+        _ => None,
     }
 }
 
@@ -107,23 +168,19 @@ async fn run_probe(
 }
 
 async fn healthy_probe_targets(client: &Arc<UpstreamClient>, primary: &str) -> Vec<String> {
-    let checks = [primary, FALLBACK_PROBE_URL];
-    let results =
-        futures::future::join_all(checks.into_iter().enumerate().map(|(i, url)| async move {
-            if i == 1 && url == primary {
-                return None;
+    let checks = dedup_probe_targets(primary);
+    let results = futures::future::join_all(checks.into_iter().map(|url| async move {
+        // Direct controls prevent a public target outage from poisoning the pool.
+        let url = validated_probe_target(url).await?;
+        match run_probe(client, &url, None, direct_control_timeout_profile()).await {
+            Ok(_) => Some(url),
+            Err(reason) => {
+                tracing::warn!(category = reason.label(), "Proxy probe control failed");
+                None
             }
-            // Direct controls prevent a public target outage from poisoning the pool.
-            let url = validated_probe_target(url).await?;
-            match run_probe(client, &url, None, probe_timeout_profile(false)).await {
-                Ok(_) => Some(url),
-                Err(reason) => {
-                    tracing::warn!(category = reason.label(), "Proxy probe control failed");
-                    None
-                }
-            }
-        }))
-        .await;
+        }
+    }))
+    .await;
     results.into_iter().flatten().collect()
 }
 
@@ -143,6 +200,9 @@ async fn test_proxy_candidate(
     targets: &[String],
     candidate: &ProxyTestCandidate,
 ) -> ProbeResult {
+    let Some(first_target) = targets.first() else {
+        return Err(ProbeFailure::Invalid);
+    };
     let scheme = canonical_scheme(&candidate.scheme).ok_or(ProbeFailure::Invalid)?;
     let host = canonical_host(&candidate.host)
         .filter(|_| candidate.port != 0)
@@ -162,12 +222,13 @@ async fn test_proxy_candidate(
         candidate.password.as_deref(),
     );
     let profile = probe_timeout_profile(&*candidate.status == "unknown");
-    let first = run_probe(client, &targets[0], Some(proxy_url), profile).await;
-    let retry = matches!(first, Err(ProbeFailure::Status(_)))
-        || (&*candidate.status == "alive"
-            && matches!(first, Err(ProbeFailure::Timeout | ProbeFailure::Transport)));
-    if retry {
-        let fallback = targets.get(1).unwrap_or(&targets[0]);
+    let mut result = run_probe(client, first_target, Some(proxy_url), profile).await;
+    let mut attempt = 0usize;
+    while let Err(ref failure) = result {
+        let Some(next_target) = select_retry_target(&candidate.status, attempt, failure, targets)
+        else {
+            break;
+        };
         let retry_url = openproxy_db::free_proxies::format_proxy_url(
             scheme,
             &host,
@@ -175,9 +236,10 @@ async fn test_proxy_candidate(
             candidate.username.as_deref(),
             candidate.password.as_deref(),
         );
-        return run_probe(client, fallback, Some(retry_url), profile).await;
+        result = run_probe(client, next_target, Some(retry_url), profile).await;
+        attempt += 1;
     }
-    first
+    result
 }
 
 fn map_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProxyTestCandidate> {
@@ -206,9 +268,25 @@ fn fetch_proxy_test_target(
 // A concurrent import or validation may have changed the candidate while the
 // network request was in flight. Never apply a result to that newer snapshot.
 const UPDATE_PROBE: &str = "UPDATE free_proxies
-    SET status = ?1, latency_ms = ?2, last_validated = ?3, updated_at = ?3
-    WHERE id = ?4 AND type = ?5 AND host = ?6 AND port = ?7
-    AND username IS ?8 AND password IS ?9 AND status = ?10 AND last_validated IS ?11";
+    SET status = CASE
+            WHEN ?1 = 0 THEN 'alive'
+            WHEN ?1 = 1 THEN CASE WHEN COALESCE(consecutive_failures, 0) + 1 >= ?2 THEN 'dead' ELSE 'alive' END
+            ELSE 'dead'
+        END,
+        latency_ms = CASE
+            WHEN ?1 = 0 THEN ?3
+            WHEN ?1 = 1 THEN CASE WHEN COALESCE(consecutive_failures, 0) + 1 >= ?2 THEN NULL ELSE latency_ms END
+            ELSE NULL
+        END,
+        consecutive_failures = CASE
+            WHEN ?1 = 0 THEN 0
+            ELSE COALESCE(consecutive_failures, 0) + 1
+        END,
+        last_error = ?4,
+        last_validated = ?5,
+        updated_at = ?5
+    WHERE id = ?6 AND type = ?7 AND host = ?8 AND port = ?9
+    AND username IS ?10 AND password IS ?11 AND status = ?12 AND last_validated IS ?13";
 
 fn apply_proxy_test_result(
     stmt: &mut rusqlite::Statement<'_>,
@@ -216,13 +294,20 @@ fn apply_proxy_test_result(
     result: &ProbeResult,
     now: &str,
 ) -> crate::error::Result<()> {
-    let (status, latency) = match result {
-        Ok(ms) => ("alive", Some(*ms)),
-        Err(_) => ("dead", None),
+    // mode: 0 = probe ok, 1 = transient failure on alive (atomic 3-strike in SQL),
+    // 2 = permanent failure or failure on unknown/dead (immediate dead + atomic increment).
+    let (mode, latency, last_error) = match result {
+        Ok(ms) => (0i64, Some(*ms), None),
+        Err(failure) if &*candidate.status == "alive" && failure.is_transient() => {
+            (1i64, None, Some(failure.error_message()))
+        }
+        Err(failure) => (2i64, None, Some(failure.error_message())),
     };
     stmt.execute(rusqlite::params![
-        status,
+        mode,
+        openproxy_db::free_proxies::CONSECUTIVE_FAILURES_TO_KILL,
         latency,
+        last_error.as_deref(),
         now,
         &*candidate.id,
         &*candidate.scheme,
@@ -298,7 +383,7 @@ pub(crate) fn fetch_background_test_proxies_with_limit(
 ) -> Vec<ProxyTestCandidate> {
     let now = chrono::Utc::now();
     let alive_cutoff = (now - chrono::Duration::minutes(30)).to_rfc3339();
-    let dead_cutoff = (now - chrono::Duration::hours(24)).to_rfc3339();
+    let dead_cutoff = (now - chrono::Duration::hours(2)).to_rfc3339();
     let mut stmt = match conn.prepare_cached(
         "
         SELECT id, type, host, port, username, password, status, last_validated FROM free_proxies

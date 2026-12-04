@@ -10,7 +10,7 @@ async fn main() {
     let name = "example-source";
 
     println!("Fetching from: {url}");
-    match fetch_custom_proxy_source(name, &url, 0).await {
+    match fetch_custom_proxy_source(name, &url, 0, None).await {
         Ok(list) => {
             println!("Fetched {} proxies", list.len());
             for p in list.iter().take(2) {

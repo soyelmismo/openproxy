@@ -78,6 +78,7 @@ pub struct ProxySource {
     pub priority: i32,
     pub active: bool,
     pub is_builtin: bool,
+    pub default_protocol: Option<String>,
     pub proxies_total: i64,
     pub proxies_alive: i64,
     pub proxies_dead: i64,
@@ -92,6 +93,48 @@ pub struct CreateProxySourceInput {
     pub url: String,
     pub priority: Option<i32>,
     pub active: Option<bool>,
+    pub default_protocol: Option<String>,
+}
+
+/// Tri-state JSON patch field distinguishing an omitted key (`Missing`),
+/// an explicit `null` (`Clear`), and an explicit value (`Set(T)`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PatchField<T> {
+    #[default]
+    Missing,
+    Clear,
+    Set(T),
+}
+
+impl<T> PatchField<T> {
+    #[must_use]
+    pub const fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for PatchField<T> {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match Option::<T>::deserialize(deserializer)? {
+            Some(v) => Ok(Self::Set(v)),
+            None => Ok(Self::Clear),
+        }
+    }
+}
+
+impl<T: serde::Serialize> serde::Serialize for PatchField<T> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Missing | Self::Clear => serializer.serialize_none(),
+            Self::Set(v) => v.serialize(serializer),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -100,6 +143,8 @@ pub struct UpdateProxySourceInput {
     pub url: Option<String>,
     pub priority: Option<i32>,
     pub active: Option<bool>,
+    #[serde(default, skip_serializing_if = "PatchField::is_missing")]
+    pub default_protocol: PatchField<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

@@ -13,6 +13,11 @@ import {
   testAllProxies,
   getProxyTestUrl,
   updateProxyTestUrl,
+  getProxyPoolLimit,
+  updateProxyPoolLimit,
+  validateProxyPoolLimit,
+  PROXY_POOL_LIMIT_MIN,
+  PROXY_POOL_LIMIT_MAX,
   deleteProxy,
   showAddCustomProxy,
   reloadProxies,
@@ -33,6 +38,10 @@ let currentPage = 1;
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 let proxyTestUrl = "https://cloudflare.com/cdn-cgi/trace";
 let isSavingTestUrl = false;
+let proxyPoolLimit = 5000;
+let proxyPoolLimitInput = "5000";
+let isSavingPoolLimit = false;
+let poolLimitError: string | null = null;
 
 interface ProxyQueryParams {
   limit: number;
@@ -167,6 +176,52 @@ function renderPageHeader(isSyncing: boolean, syncBtnLabel: string): TemplateRes
             placeholder=${t("proxies.list.test_url_placeholder")}
           />
           ${isSavingTestUrl ? html`<span class="spinner"></span>` : ""}
+        </div>
+      </details>
+      <details class="cx-details cx-proxies-limit">
+        <summary title=${t("proxies.limit.label")}>
+          <span class="cx-details-label">${t("proxies.limit.label")}: ${proxyPoolLimit}</span>
+        </summary>
+        <div class="cx-details-panel">
+          <label class="sr-only" for="proxy-pool-limit">${t("proxies.limit.label")}</label>
+          <input
+            id="proxy-pool-limit"
+            type="number"
+            min=${PROXY_POOL_LIMIT_MIN}
+            max=${PROXY_POOL_LIMIT_MAX}
+            .value=${proxyPoolLimitInput}
+            @input=${(e: Event) => {
+              proxyPoolLimitInput = (e.target as HTMLInputElement).value;
+              poolLimitError = null;
+              requestUpdate();
+            }}
+          />
+          <button
+            type="button"
+            class="secondary small"
+            ?disabled=${isSavingPoolLimit}
+            @click=${async () => {
+              const parsed = validateProxyPoolLimit(proxyPoolLimitInput);
+              if (parsed === null) {
+                poolLimitError = t("proxies.limit.invalid");
+                requestUpdate();
+                return;
+              }
+              isSavingPoolLimit = true;
+              poolLimitError = null;
+              requestUpdate();
+              try {
+                proxyPoolLimit = await updateProxyPoolLimit(parsed);
+                proxyPoolLimitInput = String(proxyPoolLimit);
+              } finally {
+                isSavingPoolLimit = false;
+                requestUpdate();
+              }
+            }}
+          >
+            ${isSavingPoolLimit ? html`<span class="spinner"></span>` : t("proxies.limit.save")}
+          </button>
+          ${poolLimitError ? html`<span class="cx-field-error">${poolLimitError}</span>` : ""}
         </div>
       </details>
       <div class="cx-toolbar-actions">
@@ -434,7 +489,9 @@ export async function mountProxies(
   const container = (target instanceof HTMLElement) ? target : document.getElementById("main");
   loadError = null;
   currentPage = 1;
-  proxyTestUrl = await getProxyTestUrl();
+  [proxyTestUrl, proxyPoolLimit] = await Promise.all([getProxyTestUrl(), getProxyPoolLimit()]);
+  proxyPoolLimitInput = String(proxyPoolLimit);
+  poolLimitError = null;
   if (container && !container.isConnected) return;
   return createView(
     renderProxies,

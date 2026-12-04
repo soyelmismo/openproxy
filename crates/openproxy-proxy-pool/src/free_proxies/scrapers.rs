@@ -708,7 +708,24 @@ pub fn parse_custom_proxy_line(
     source_name: &str,
     priority: i32,
 ) -> Option<ScrapedProxy> {
-    parse_proxy_line(line, source_name, priority, "http")
+    parse_custom_proxy_line_with_default(line, source_name, priority, None)
+}
+
+/// Parse a custom-source line, using `default_protocol` only when the line
+/// does not carry an explicit scheme. `None` preserves the historical HTTP
+/// fallback for API/backward compatibility.
+pub fn parse_custom_proxy_line_with_default(
+    line: &str,
+    source_name: &str,
+    priority: i32,
+    default_protocol: Option<&str>,
+) -> Option<ScrapedProxy> {
+    parse_proxy_line(
+        line,
+        source_name,
+        priority,
+        default_protocol.unwrap_or("http"),
+    )
 }
 
 fn split_host_port(value: &str) -> Option<(String, u16, Option<&str>)> {

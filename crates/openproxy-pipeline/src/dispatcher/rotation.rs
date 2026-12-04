@@ -104,10 +104,11 @@ fn clear_assigned_proxy(
     }
 }
 
-/// Aplica la rotación en BD. `ConnectError` marca el proxy como `dead`; en
-/// ambos casos inserta el cooldown de `(provider_id, bad_proxy)` (15 minutos
-/// por defecto) y limpia `current_proxy_id` del provider o de la cuenta según
-/// el modo.
+/// Aplica la rotación en BD. `ConnectError` registra un fallo consecutivo vía
+/// `record_proxy_connect_failure` (marcando `dead` solo al alcanzar el umbral
+/// `CONSECUTIVE_FAILURES_TO_KILL`); en todos los casos inserta el cooldown de
+/// `(provider_id, bad_proxy)` (15 minutos por defecto) y limpia
+/// `current_proxy_id` del provider o de la cuenta según el modo.
 ///
 /// Las escrituras son fire-and-forget. Solo el cómputo final de candidatos
 /// propaga resultado, para que el caller sepa si queda alguno disponible
@@ -119,11 +120,10 @@ pub(super) fn apply_proxy_rotation(args: ProxyRotationArgs<'_>) -> bool {
     );
 
     if matches!(args.trigger, ProxyRotationTrigger::ConnectError) {
-        let _ = openproxy_db::free_proxies::update_proxy_status(
+        let _ = openproxy_db::free_proxies::record_proxy_connect_failure(
             args.conn,
             args.bad_proxy,
-            "dead",
-            None,
+            Some("upstream_connect_error"),
         );
     }
 

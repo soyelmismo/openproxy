@@ -9,6 +9,7 @@ function makeSourceForm(fields: {
   name?: string;
   url?: string;
   priority?: string;
+  default_protocol?: string;
   active?: boolean;
 } = {}): HTMLFormElement {
   const form = document.createElement("form");
@@ -31,6 +32,17 @@ function makeSourceForm(fields: {
   input("name", fields.name ?? "");
   input("url", fields.url ?? "");
   input("priority", fields.priority ?? "0", "number");
+  if (fields.default_protocol !== undefined) {
+    const select = document.createElement("select");
+    select.name = "default_protocol";
+    for (const value of ["", "http", "https", "socks4", "socks5"]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.selected = value === fields.default_protocol;
+      select.appendChild(option);
+    }
+    form.appendChild(select);
+  }
   checkbox("active", fields.active ?? false);
   return form;
 }
@@ -45,11 +57,13 @@ describe("buildProxySourceBodyFromForm", () => {
       name: "  My Proxy List  ",
       url: "https://example.com/proxies.txt",
       priority: "5",
+      default_protocol: "socks5",
       active: true,
     });
     expect(buildProxySourceBodyFromForm(form)).toEqual({
       name: "My Proxy List",         // trimmed
       url: "https://example.com/proxies.txt",
+      default_protocol: "socks5",
       priority: 5,
       active: true,
     });
@@ -77,5 +91,9 @@ describe("buildProxySourceBodyFromForm", () => {
   it("preserves leading/trailing url spaces only via trim (no whitespace tolerated)", () => {
     const form = makeSourceForm({ url: "  https://x.test  " });
     expect(buildProxySourceBodyFromForm(form).url).toBe("https://x.test");
+  });
+  it("normalizes default_protocol and maps Auto/invalid to null", () => {
+    expect(buildProxySourceBodyFromForm(makeSourceForm({ default_protocol: "socks4" })).default_protocol).toBe("socks4");
+    expect(buildProxySourceBodyFromForm(makeSourceForm({ default_protocol: "" })).default_protocol).toBeNull();
   });
 });

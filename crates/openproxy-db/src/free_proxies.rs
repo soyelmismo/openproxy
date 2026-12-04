@@ -3,20 +3,74 @@
 use openproxy_types::{AccountId, ProviderId, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// Update status, latency, and timestamps of a proxy.
+/// Consecutive runtime connection failures required before transitioning a proxy to `'dead'`.
+pub const CONSECUTIVE_FAILURES_TO_KILL: i64 = 3;
+
+/// Negative-cache retention window (in hours) before pruning `'dead'` non-custom proxies.
+pub const DEAD_PROXY_PRUNE_TTL_HOURS: i64 = 72;
+
+/// Update status, failure tracking, latency, and timestamps of a proxy.
 pub fn update_proxy_status(
     conn: &Connection,
     proxy_id: &str,
     status: &str,
-    _error_msg: Option<&str>,
+    error_msg: Option<&str>,
 ) -> Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
-    conn.execute(
-        "UPDATE free_proxies SET status = ?1, latency_ms = ?2, last_validated = ?3, updated_at = ?4 WHERE id = ?5",
-        params![status, None::<i64>, now, now, proxy_id],
-    )
-    .map(|_| ())
-    .map_err(crate::error::map_db_error)
+    if status == "alive" {
+        conn.execute(
+            "UPDATE free_proxies \
+             SET status = ?1, latency_ms = ?2, consecutive_failures = 0, last_error = NULL, \
+                 last_validated = ?3, updated_at = ?4 \
+             WHERE id = ?5",
+            params![status, None::<i64>, now, now, proxy_id],
+        )
+        .map(|_| ())
+        .map_err(crate::error::map_db_error)
+    } else {
+        conn.execute(
+            "UPDATE free_proxies \
+             SET status = ?1, latency_ms = ?2, last_error = COALESCE(?3, last_error), \
+                 last_validated = ?4, updated_at = ?5 \
+             WHERE id = ?6",
+            params![status, None::<i64>, error_msg, now, now, proxy_id],
+        )
+        .map(|_| ())
+        .map_err(crate::error::map_db_error)
+    }
+}
+
+/// Records a runtime proxy connection failure strike.
+///
+/// Increments `consecutive_failures` and updates `last_error` and `updated_at`.
+/// Transitions `status` to `'dead'` (and clears `latency_ms`) only once
+/// `consecutive_failures + 1 >= CONSECUTIVE_FAILURES_TO_KILL`.
+///
+/// Returns `Ok(true)` if the proxy is now `'dead'`, or `Ok(false)` if it remains
+/// alive after the strike (or if `proxy_id` does not exist).
+pub fn record_proxy_connect_failure(
+    conn: &Connection,
+    proxy_id: &str,
+    error_msg: Option<&str>,
+) -> Result<bool> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let updated_status: Option<String> = conn
+        .query_row(
+            "UPDATE free_proxies \
+             SET consecutive_failures = consecutive_failures + 1, \
+                 last_error = COALESCE(?1, last_error), \
+                 status = CASE WHEN consecutive_failures + 1 >= ?2 THEN 'dead' ELSE status END, \
+                 latency_ms = CASE WHEN consecutive_failures + 1 >= ?2 THEN NULL ELSE latency_ms END, \
+                 last_validated = CASE WHEN consecutive_failures + 1 >= ?2 THEN ?3 ELSE last_validated END, \
+                 updated_at = ?3 \
+             WHERE id = ?4 \
+             RETURNING status",
+            params![error_msg, CONSECUTIVE_FAILURES_TO_KILL, now, proxy_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(crate::error::map_db_error)?;
+    Ok(updated_status.as_deref() == Some("dead"))
 }
 
 /// Format a full proxy URL with optional authentication.
@@ -384,19 +438,20 @@ pub fn prune_stale_dead_proxies(conn: &Connection, dead_ttl_hours: i64) -> Resul
         .map_err(crate::error::map_db_error)
 }
 
-/// Prune dead non-custom proxies older than 24 hours (negative cache retention).
+/// Prune dead non-custom proxies older than [`DEAD_PROXY_PRUNE_TTL_HOURS`] (negative cache retention).
 pub fn prune_dead_proxies(conn: &Connection) -> Result<usize> {
-    prune_stale_dead_proxies(conn, 24)
+    prune_stale_dead_proxies(conn, DEAD_PROXY_PRUNE_TTL_HOURS)
 }
 
-/// Prune stale `dead` (24h) and `unknown` (`unknown_ttl_hours`) proxies and cap
-/// total rows at `max_rows`, always preserving `source = 'custom'` and `status = 'alive'`.
+/// Prune stale `dead` ([`DEAD_PROXY_PRUNE_TTL_HOURS`]) and `unknown` (`unknown_ttl_hours`) proxies
+/// and cap total rows at `max_rows`. Custom proxies and alive proxies are preferred over
+/// scraped rows, but they are not exempt from the hard cap.
 pub fn prune_stale_and_excess_proxies(
     conn: &Connection,
     max_rows: usize,
     unknown_ttl_hours: i64,
 ) -> Result<usize> {
-    let mut deleted = prune_stale_dead_proxies(conn, 24)?;
+    let mut deleted = prune_stale_dead_proxies(conn, DEAD_PROXY_PRUNE_TTL_HOURS)?;
 
     let cutoff =
         (chrono::Utc::now() - chrono::Duration::hours(unknown_ttl_hours.max(0))).to_rfc3339();
@@ -423,7 +478,7 @@ pub fn prune_stale_and_excess_proxies(
     if excess > 0 {
         let mut stmt = conn
             .prepare_cached(
-                "DELETE FROM free_proxies                  WHERE id IN (                      SELECT id FROM free_proxies                      WHERE source != 'custom' AND status != 'alive'                      ORDER BY CASE status WHEN 'dead' THEN 0 ELSE 1 END ASC,                               priority ASC,                               updated_at ASC                      LIMIT ?1                  )",
+                "DELETE FROM free_proxies                  WHERE id IN (                      SELECT id FROM free_proxies                      ORDER BY CASE WHEN source = 'custom' THEN 1 ELSE 0 END ASC,                               CASE status WHEN 'dead' THEN 0 WHEN 'unknown' THEN 1 WHEN 'alive' THEN 2 ELSE 3 END ASC,                               priority ASC,                               updated_at ASC                      LIMIT ?1                  )",
             )
             .map_err(crate::error::map_db_error)?;
         deleted += stmt

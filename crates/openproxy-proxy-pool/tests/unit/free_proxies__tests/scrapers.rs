@@ -725,3 +725,28 @@ async fn sync_vakhov_preserves_real_protocol_flags() {
     let protos: Vec<&str> = rows.iter().map(|p| p.r#type.as_str()).collect();
     assert_eq!(protos, ["socks5", "socks4", "https", "http"]);
 }
+
+#[test]
+fn parse_custom_proxy_line_uses_default_protocol_only_without_scheme() {
+    let plain =
+        parse_custom_proxy_line_with_default("1.2.3.4:1080", "mysrc", 2, Some("socks5")).unwrap();
+    assert_eq!(plain.r#type, "socks5");
+    assert_eq!(plain.host, "1.2.3.4");
+    assert_eq!(plain.port, 1080);
+
+    let explicit =
+        parse_custom_proxy_line_with_default("http://1.2.3.4:8080", "mysrc", 2, Some("socks5"))
+            .unwrap();
+    assert_eq!(explicit.r#type, "http");
+
+    let alias =
+        parse_custom_proxy_line_with_default("5.6.7.8:1080", "mysrc", 2, Some("socks5h")).unwrap();
+    assert_eq!(alias.r#type, "socks5");
+}
+
+#[test]
+fn parse_custom_proxy_line_rejects_unsupported_default_protocol() {
+    assert!(
+        parse_custom_proxy_line_with_default("1.2.3.4:1080", "mysrc", 0, Some("ftp"),).is_none()
+    );
+}

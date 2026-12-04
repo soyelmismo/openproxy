@@ -58,6 +58,11 @@ pub const MAX_CONCURRENT_PER_KEY_KEY: &str = "max_concurrent_per_key";
 /// Key under which the proxy-wide concurrent-request cap is stored.
 pub const MAX_CONCURRENT_GLOBAL_KEY: &str = "max_concurrent_global";
 
+pub const MAX_FREE_PROXIES_KEY: &str = "max_free_proxies";
+pub const MAX_FREE_PROXIES_DEFAULT: usize = 5_000;
+pub const MAX_FREE_PROXIES_MIN: usize = 100;
+pub const MAX_FREE_PROXIES_MAX: usize = 1_000_000;
+
 pub const PROXY_TEST_URL_KEY: &str = "proxy_test_url";
 pub const PROXY_TEST_URL_DEFAULT: &str = "https://cloudflare.com/cdn-cgi/trace";
 
@@ -239,6 +244,47 @@ pub fn save_pii_config_to_db(conn: &Connection, cfg: &PiiConfig, now_unix_secs: 
         now_unix_secs,
     )?;
     Ok(())
+}
+
+pub fn load_max_free_proxies_override(conn: &Connection) -> Result<Option<usize>> {
+    let Some(raw) = load_raw_config_value(conn, MAX_FREE_PROXIES_KEY)? else {
+        return Ok(None);
+    };
+    let parsed = raw
+        .parse::<usize>()
+        .or_else(|_| serde_json::from_str::<usize>(&raw))
+        .unwrap_or(MAX_FREE_PROXIES_DEFAULT);
+    Ok(Some(
+        parsed.clamp(MAX_FREE_PROXIES_MIN, MAX_FREE_PROXIES_MAX),
+    ))
+}
+
+pub fn load_max_free_proxies_from_env() -> Option<usize> {
+    std::env::var("OPENPROXY_MAX_FREE_PROXIES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.clamp(MAX_FREE_PROXIES_MIN, MAX_FREE_PROXIES_MAX))
+}
+
+pub fn resolve_max_free_proxies(configured: Option<usize>, env_value: Option<usize>) -> usize {
+    configured
+        .or(env_value)
+        .unwrap_or(MAX_FREE_PROXIES_DEFAULT)
+        .clamp(MAX_FREE_PROXIES_MIN, MAX_FREE_PROXIES_MAX)
+}
+
+pub fn load_max_free_proxies(conn: &Connection) -> Result<usize> {
+    Ok(resolve_max_free_proxies(
+        load_max_free_proxies_override(conn)?,
+        load_max_free_proxies_from_env(),
+    ))
+}
+
+pub fn save_max_free_proxies(conn: &Connection, value: usize) -> Result<()> {
+    let value = value.clamp(MAX_FREE_PROXIES_MIN, MAX_FREE_PROXIES_MAX);
+    let now = chrono::Utc::now().timestamp();
+    save_config_val(conn, MAX_FREE_PROXIES_KEY, &value, now)
 }
 
 pub fn load_proxy_test_url(conn: &Connection) -> Result<String> {

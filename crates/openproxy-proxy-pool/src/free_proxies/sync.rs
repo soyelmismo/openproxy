@@ -3,7 +3,9 @@
 use super::builtin::{BUILTIN_PROXY_SOURCES, BuiltinProxySourceDef};
 use super::crud::upsert_scraped_proxies;
 use super::models::{ProxySource, ScrapedProxy, SyncSummary};
-use super::scrapers::{bytes_to_cow_str, fetch_bounded_bytes, parse_custom_proxy_line};
+use super::scrapers::{
+    bytes_to_cow_str, fetch_bounded_bytes, parse_custom_proxy_line_with_default,
+};
 use super::sources::list_proxy_sources_raw;
 use openproxy_adapters::upstream::UpstreamClient;
 use openproxy_db::DbPool;
@@ -11,7 +13,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const DEFAULT_SYNC_COOLDOWN_SECS: u64 = 300;
-const DEFAULT_MAX_FREE_PROXIES: usize = 5_000;
 const UNKNOWN_PROXY_TTL_HOURS: i64 = 24;
 
 static SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -47,11 +48,15 @@ fn sync_cooldown_secs() -> u64 {
         .unwrap_or(DEFAULT_SYNC_COOLDOWN_SECS)
 }
 
-fn max_free_proxies() -> usize {
-    std::env::var("OPENPROXY_MAX_FREE_PROXIES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_MAX_FREE_PROXIES)
+async fn max_free_proxies(db_pool: &DbPool) -> usize {
+    if let Ok(value) = db_pool
+        .spawn_read(openproxy_db::app_config::load_max_free_proxies)
+        .await
+    {
+        return value;
+    }
+    openproxy_db::app_config::load_max_free_proxies_from_env()
+        .unwrap_or(openproxy_db::app_config::MAX_FREE_PROXIES_DEFAULT)
 }
 
 fn is_in_memory_db(db_pool: &DbPool) -> bool {
@@ -64,6 +69,7 @@ async fn fetch_custom_proxy_source_with_client(
     source_name: &str,
     url: &str,
     priority: i32,
+    default_protocol: Option<&str>,
 ) -> crate::error::Result<Vec<ScrapedProxy>> {
     super::validate_public_http_url(url).await.map_err(|e| {
         crate::error::CoreError::Internal(format!(
@@ -75,7 +81,9 @@ async fn fetch_custom_proxy_source_with_client(
     let text = bytes_to_cow_str(&body_bytes);
     let list = text
         .lines()
-        .filter_map(|l| parse_custom_proxy_line(l, source_name, priority))
+        .filter_map(|l| {
+            parse_custom_proxy_line_with_default(l, source_name, priority, default_protocol)
+        })
         .take(super::scrapers::MAX_PROXIES_PER_SOURCE)
         .collect();
 
@@ -86,13 +94,18 @@ pub async fn fetch_custom_proxy_source(
     source_name: &str,
     url: &str,
     priority: i32,
+    default_protocol: Option<&str>,
 ) -> crate::error::Result<Vec<ScrapedProxy>> {
     let client = UpstreamClient::new();
-    fetch_custom_proxy_source_with_client(&client, source_name, url, priority).await
+    fetch_custom_proxy_source_with_client(&client, source_name, url, priority, default_protocol)
+        .await
 }
 
-pub async fn test_proxy_source_url(url: &str) -> crate::error::Result<usize> {
-    let list = fetch_custom_proxy_source("test", url, 0).await?;
+pub async fn test_proxy_source_url(
+    url: &str,
+    default_protocol: Option<&str>,
+) -> crate::error::Result<usize> {
+    let list = fetch_custom_proxy_source("test", url, 0, default_protocol).await?;
     Ok(list.len())
 }
 
@@ -118,8 +131,14 @@ async fn sync_single_source(
             ),
         }
     } else {
-        match fetch_custom_proxy_source_with_client(&client, &src.name, &src.url, src.priority)
-            .await
+        match fetch_custom_proxy_source_with_client(
+            &client,
+            &src.name,
+            &src.url,
+            src.priority,
+            src.default_protocol.as_deref(),
+        )
+        .await
         {
             Ok(list) => (list, None),
             Err(e) => (
@@ -138,8 +157,21 @@ async fn sync_single_source(
 }
 
 pub async fn sync_all_providers(db_pool: Arc<DbPool>) -> crate::error::Result<SyncSummary> {
+    sync_all_providers_inner(db_pool, false).await
+}
+
+/// Sync immediately, bypassing the periodic cooldown while retaining the single-flight guard.
+/// Used by explicit admin source edits and the manual sync endpoint.
+pub async fn sync_all_providers_forced(db_pool: Arc<DbPool>) -> crate::error::Result<SyncSummary> {
+    sync_all_providers_inner(db_pool, true).await
+}
+
+async fn sync_all_providers_inner(
+    db_pool: Arc<DbPool>,
+    force: bool,
+) -> crate::error::Result<SyncSummary> {
     let in_memory = is_in_memory_db(&db_pool);
-    if !in_memory {
+    if !in_memory && !force {
         let cooldown = sync_cooldown_secs();
         let last = LAST_SYNC_EPOCH_SECS.load(Ordering::Acquire);
         if cooldown > 0 && last > 0 && now_epoch_secs().saturating_sub(last) < cooldown {
@@ -212,26 +244,24 @@ pub async fn sync_all_providers(db_pool: Arc<DbPool>) -> crate::error::Result<Sy
                 .await?;
         }
 
-        if fetched > 0 {
-            if !in_memory {
-                LAST_SYNC_EPOCH_SECS.store(now_epoch_secs(), Ordering::Release);
-            }
-            let max_rows = max_free_proxies();
-            let after_count: i64 = db_pool
-                .spawn_write(move |w| {
-                    let _ = openproxy_db::free_proxies::prune_stale_and_excess_proxies(
-                        w,
-                        max_rows,
-                        UNKNOWN_PROXY_TTL_HOURS,
-                    );
-                    Ok(
-                        w.query_row("SELECT COUNT(*) FROM free_proxies", [], |row| row.get(0))
-                            .unwrap_or(0),
-                    )
-                })
-                .await?;
-            added = after_count.saturating_sub(before_count) as usize;
+        if fetched > 0 && !in_memory {
+            LAST_SYNC_EPOCH_SECS.store(now_epoch_secs(), Ordering::Release);
         }
+        let max_rows = max_free_proxies(&db_pool).await;
+        let after_count: i64 = db_pool
+            .spawn_write(move |w| {
+                let _ = openproxy_db::free_proxies::prune_stale_and_excess_proxies(
+                    w,
+                    max_rows,
+                    UNKNOWN_PROXY_TTL_HOURS,
+                );
+                Ok(
+                    w.query_row("SELECT COUNT(*) FROM free_proxies", [], |row| row.get(0))
+                        .unwrap_or(0),
+                )
+            })
+            .await?;
+        added = net_added_count(before_count, after_count);
     }
 
     Ok(SyncSummary {
@@ -239,6 +269,10 @@ pub async fn sync_all_providers(db_pool: Arc<DbPool>) -> crate::error::Result<Sy
         added,
         errors,
     })
+}
+
+fn net_added_count(before_count: i64, after_count: i64) -> usize {
+    usize::try_from(after_count.saturating_sub(before_count)).unwrap_or(0)
 }
 
 #[cfg(test)]
