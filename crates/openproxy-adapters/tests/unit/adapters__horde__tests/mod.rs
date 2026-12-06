@@ -390,3 +390,20 @@ fn test_is_interrogate_done() {
         );
     }
 }
+
+#[test]
+fn test_build_horde_payload_disables_r2() {
+    let adapter = HordeAdapter::new();
+    let req: openproxy_types::ImageGenerationRequest = serde_json::from_value(serde_json::json!({
+        "prompt": "a red fox in snow",
+        "model": "Deliberate",
+        "n": 1,
+        "size": "512x512"
+    }))
+    .expect("deserialize ImageGenerationRequest");
+    let bytes = adapter
+        .build_horde_payload(&req, "Deliberate", None, None, None, None)
+        .expect("build horde payload");
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("valid json");
+    assert_eq!(json.get("r2"), Some(&serde_json::Value::Bool(false)));
+}

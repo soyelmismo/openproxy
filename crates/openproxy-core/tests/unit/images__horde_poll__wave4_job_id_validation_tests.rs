@@ -84,3 +84,53 @@ async fn horde_job_id_validation_rejects_malformed_and_accepts_valid() {
     .expect("valid UUID job_id should pass validation and complete");
     assert_eq!(res.data.len(), 1);
 }
+
+#[test]
+fn normalize_horde_base64_image_handles_webp_png_jpeg_and_invalid_inputs() {
+    use base64::Engine as _;
+
+    // 1. Raw WebP base64 (RIFF....WEBP magic bytes)
+    let webp_bytes = b"RIFF\x24\x00\x00\x00WEBPfake_webp_body";
+    let webp_b64 = base64::engine::general_purpose::STANDARD.encode(webp_bytes);
+    let (clean_webp, mime, ext) =
+        normalize_horde_base64_image(&webp_b64).expect("valid webp base64");
+    assert_eq!((mime, ext), ("image/webp", "webp"));
+    assert_eq!(clean_webp, webp_b64);
+
+    // 2. PNG with data URI prefix and embedded newlines/spaces
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake_png_body";
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let split_at = png_b64.len() / 2;
+    let messy_png = format!(
+        "  data:image/png;base64,{}\r\n  {}\n",
+        &png_b64[..split_at],
+        &png_b64[split_at..]
+    );
+    let (clean_png, mime_png, ext_png) =
+        normalize_horde_base64_image(&messy_png).expect("valid data-uri png");
+    assert_eq!((mime_png, ext_png), ("image/png", "png"));
+    assert_eq!(clean_png, png_b64);
+
+    // 3. Unpadded JPEG base64 (STANDARD_NO_PAD) -> normalized to STANDARD with padding
+    let jpeg_bytes = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x01];
+    let jpeg_no_pad = base64::engine::general_purpose::STANDARD_NO_PAD.encode(jpeg_bytes);
+    let jpeg_padded = base64::engine::general_purpose::STANDARD.encode(jpeg_bytes);
+    assert_ne!(jpeg_no_pad, jpeg_padded);
+    let (clean_jpeg, mime_jpeg, ext_jpeg) =
+        normalize_horde_base64_image(&jpeg_no_pad).expect("unpadded jpeg base64");
+    assert_eq!((mime_jpeg, ext_jpeg), ("image/jpeg", "jpeg"));
+    assert_eq!(clean_jpeg, jpeg_padded);
+
+    // 4. Empty or invalid base64 -> Err
+    for bad in [
+        "",
+        "   ",
+        "not!valid!base64@@@",
+        "data:image/png,no_base64_marker",
+    ] {
+        assert!(
+            normalize_horde_base64_image(bad).is_err(),
+            "expected error for malformed input: {bad:?}"
+        );
+    }
+}

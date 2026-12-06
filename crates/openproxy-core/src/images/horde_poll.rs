@@ -180,6 +180,7 @@ pub(crate) async fn poll_horde_image_generation(
     }
 
     let mut data = Vec::with_capacity(generations.len());
+    let mut detected_format: Option<String> = None;
     for gen_item in generations {
         if gen_item.censored == Some(true) || gen_item.state.as_deref() == Some("censored") {
             cancel_horde_job(upstream_client, base_url, &job_id, &auth_headers).await;
@@ -200,7 +201,13 @@ pub(crate) async fn poll_horde_image_generation(
         };
 
         if img.starts_with("http://") || img.starts_with("https://") {
-            if ctx.response_format == Some("b64_json") {
+            if ctx.response_format == Some("url") {
+                data.push(ImageData {
+                    url: Some(img),
+                    b64_json: None,
+                    revised_prompt: None,
+                });
+            } else {
                 // Security (OP-22): the `img` URL is supplied by an AI Horde
                 // WORKER — anyone can register one. Apply the same guards the
                 // server-side image fetch uses: scheme restricted to http(s),
@@ -214,6 +221,10 @@ pub(crate) async fn poll_horde_image_generation(
                     HORDE_IMAGE_FETCH_LIMIT_BYTES,
                 )
                 .await?;
+                let (_mime, ext) = detect_horde_image_format(&dl_bytes);
+                if detected_format.is_none() {
+                    detected_format = Some(ext.to_string());
+                }
                 use base64::Engine as _;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&dl_bytes);
                 data.push(ImageData {
@@ -221,25 +232,39 @@ pub(crate) async fn poll_horde_image_generation(
                     b64_json: Some(b64),
                     revised_prompt: None,
                 });
-            } else {
+            }
+        } else {
+            let (clean_b64, mime, ext) = match normalize_horde_base64_image(&img) {
+                Ok(normalized) => normalized,
+                Err(err) => {
+                    tracing::warn!(
+                        request_id = ctx.request_id,
+                        job_id = %job_id,
+                        error = %err,
+                        "horde returned malformed inline base64 image"
+                    );
+                    cancel_horde_job(upstream_client, base_url, &job_id, &auth_headers).await;
+                    return Err(CoreError::UpstreamConnection(format!(
+                        "horde returned malformed base64 image: {err}"
+                    )));
+                }
+            };
+            if detected_format.is_none() {
+                detected_format = Some(ext.to_string());
+            }
+            if ctx.response_format == Some("url") {
                 data.push(ImageData {
-                    url: Some(img),
+                    url: Some(format!("data:{mime};base64,{clean_b64}")),
                     b64_json: None,
                     revised_prompt: None,
                 });
+            } else {
+                data.push(ImageData {
+                    url: None,
+                    b64_json: Some(clean_b64),
+                    revised_prompt: None,
+                });
             }
-        } else if ctx.response_format == Some("url") {
-            data.push(ImageData {
-                url: Some(format!("data:image/webp;base64,{img}")),
-                b64_json: None,
-                revised_prompt: None,
-            });
-        } else {
-            data.push(ImageData {
-                url: None,
-                b64_json: Some(img),
-                revised_prompt: None,
-            });
         }
     }
 
@@ -259,10 +284,78 @@ pub(crate) async fn poll_horde_image_generation(
         data: data.into_boxed_slice(),
         usage: None,
         background: None,
-        output_format: None,
+        output_format: detected_format,
         quality: None,
         size: None,
     })
+}
+
+fn detect_horde_image_format(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ("image/webp", "webp")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        ("image/png", "png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ("image/jpeg", "jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ("image/gif", "gif")
+    } else {
+        ("image/webp", "webp")
+    }
+}
+
+/// Normalizes an inline base64 image string returned by AI Horde:
+/// strips optional `data:...;base64,` prefixes and embedded whitespace,
+/// decodes with standard (or unpadded) base64, sniffs real magic bytes,
+/// and re-encodes to canonical padded `STANDARD` base64.
+///
+/// Returns `(canonical_b64, mime_type, format_ext)`.
+pub(crate) fn normalize_horde_base64_image(
+    raw: &str,
+) -> std::result::Result<(String, &'static str, &'static str), String> {
+    use base64::Engine as _;
+    use std::borrow::Cow;
+
+    let trimmed = raw.trim();
+    let payload = if trimmed.starts_with("data:") {
+        let Some((_, rest)) = trimmed.split_once(";base64,") else {
+            return Err("malformed data URI without ';base64,' marker".to_string());
+        };
+        rest.trim()
+    } else {
+        trimmed
+    };
+
+    let clean: Cow<'_, str> = if payload
+        .bytes()
+        .any(|b| matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
+    {
+        Cow::Owned(
+            payload
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | ' ' | '\t'))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(payload)
+    };
+
+    if clean.is_empty() {
+        return Err("empty base64 image payload".to_string());
+    }
+
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(clean.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean.as_bytes()))
+        .map_err(|e| format!("invalid base64 image payload: {e}"))?;
+
+    if decoded.is_empty() {
+        return Err("empty decoded image payload".to_string());
+    }
+
+    let (mime, ext) = detect_horde_image_format(&decoded);
+    let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(&decoded);
+    Ok((canonical_b64, mime, ext))
 }
 
 /// Hard cap on a worker-supplied Horde image download (OP-22).

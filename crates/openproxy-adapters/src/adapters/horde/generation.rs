@@ -200,7 +200,7 @@ pub fn build_horde_payload(
         models,
         nsfw: true,
         censor_nsfw: false,
-        r2: true,
+        r2: false,
         slow_workers: parsed.slow_workers.unwrap_or(false),
         trusted_workers: parsed.trusted_workers.unwrap_or(true),
         workers,
