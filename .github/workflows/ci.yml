@@ -198,6 +198,14 @@ jobs:
       - name: cargo test
         run: cargo test --workspace
 
+      - name: Checkout RPC and atomic settlement regressions (payments)
+        run: |
+          python3 scripts/test-checkout-recovery.py
+          cargo test --locked -p openproxy-types --lib test_checkout_rpc_uri_validation_redacts_endpoints
+          cargo test --locked -p openproxy-core --features payments --lib watcher_checkpoint_and_payments_rollback_together
+          cargo test --locked -p openproxy-server --features payments --lib credits_watcher
+          cargo test --locked -p openproxy-server --features payments --test e2e_suite watcher_tests::
+
   # -----------------------------------------------------------------------------
   # cargo-deny — advisories (RUSTSEC), bans (duplicate versions), licenses, sources.
   # -----------------------------------------------------------------------------

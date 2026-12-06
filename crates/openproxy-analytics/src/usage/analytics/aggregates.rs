@@ -387,19 +387,33 @@ pub fn monthly_by_provider(
 }
 
 pub fn by_day(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByDayRow>> {
+    by_time_bucket(conn, f, "%Y-%m-%d", "by_day")
+}
+
+/// Like `by_day`, but each row's `date` is the UTC start of an hour (RFC 3339).
+pub fn by_hour(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByDayRow>> {
+    by_time_bucket(conn, f, "%Y-%m-%dT%H:00:00Z", "by_hour")
+}
+
+fn by_time_bucket(
+    conn: &Connection,
+    f: &UsageFilter,
+    date_format: &str,
+    tag: &'static str,
+) -> Result<Vec<ByDayRow>> {
     let w = BuiltWhere::from_filter(f);
     let sql = format!(
         "SELECT \
-             strftime('%Y-%m-%d', created_at) AS date, \
+             strftime('{date_format}', created_at) AS date, \
              {CORE_AGG_COLS}, \
              SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS errors \
          FROM usage {} \
-         GROUP BY strftime('%Y-%m-%d', created_at) \
+         GROUP BY strftime('{date_format}', created_at) \
          ORDER BY date ASC",
         w.sql,
     );
 
-    query_filtered_rows(conn, &sql, &w.params, "by_day", |row| {
+    query_filtered_rows(conn, &sql, &w.params, tag, |row| {
         Ok(ByDayRow {
             date: row.get(0)?,
             unique_requests: get_u64_col(row, 1, "unique_requests")?,

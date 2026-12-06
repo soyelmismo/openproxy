@@ -45,30 +45,39 @@ impl BaseRpc {
                 http::HeaderValue::from_static("application/json"),
             );
         let cancel = self.cancel.child();
-        let resp = self
-            .client
-            .call(
-                req,
-                openproxy_adapters::upstream::TimeoutProfile::ModelDiscovery,
-                cancel,
-            )
-            .await
-            .map_err(|e| format!("rpc {method} transport error: {e}"))?;
-        let status = resp.status;
-        let raw = resp
-            .collect()
-            .await
-            .map_err(|e| format!("rpc {method} body error: {e}"))?;
-        if !status.is_success() {
-            return Err(format!(
-                "rpc {method} HTTP {status}: {}",
-                String::from_utf8_lossy(&raw)
-            ));
-        }
+        let read = async {
+            let resp = self
+                .client
+                .call(
+                    req,
+                    openproxy_adapters::upstream::TimeoutProfile::ModelDiscovery,
+                    cancel.clone(),
+                )
+                .await
+                .map_err(|_| format!("rpc {method} transport error"))?;
+            let status = resp.status;
+            if !status.is_success() {
+                return Err(format!("rpc {method} HTTP {}", status.as_u16()));
+            }
+            resp.collect()
+                .await
+                .map_err(|_| format!("rpc {method} body error"))
+        };
+        let raw = match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
+            Ok(result) => result?,
+            Err(_) => {
+                cancel.cancel();
+                return Err(format!("rpc {method} timed out"));
+            }
+        };
         let parsed: serde_json::Value =
-            serde_json::from_slice(&raw).map_err(|e| format!("rpc {method} invalid JSON: {e}"))?;
+            serde_json::from_slice(&raw).map_err(|_| format!("rpc {method} invalid JSON"))?;
         if let Some(err) = parsed.get("error") {
-            return Err(format!("rpc {method} error: {err}"));
+            if method == "eth_getLogs" && super::rpc_pool::is_provider_log_range_limit(err) {
+                return Err("rpc eth_getLogs explicit range limit".into());
+            }
+            let code = err.get("code").and_then(serde_json::Value::as_i64);
+            return Err(format!("rpc {method} JSON-RPC error (code {code:?})"));
         }
         parsed
             .get("result")
@@ -83,7 +92,29 @@ impl BaseRpc {
     pub async fn chain_id(&self) -> Result<u64, String> {
         let v = self.call("eth_chainId", serde_json::json!([])).await?;
         let raw = v.as_str().ok_or("eth_chainId is not a string")?;
-        u64::try_from(parse_quantity(raw)?).map_err(|_| format!("negative chain id {raw}"))
+        u64::try_from(parse_quantity(raw)?).map_err(|_| "negative chain id".into())
+    }
+
+    pub(super) async fn finalized_identity(&self) -> Result<(i64, String), String> {
+        let block = self
+            .call(
+                "eth_getBlockByNumber",
+                serde_json::json!(["finalized", false]),
+            )
+            .await?;
+        let number = parse_quantity(
+            block
+                .get("number")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("RPC has no finalized head number")?,
+        )?;
+        let hash = super::logs::block_hash(
+            block
+                .get("hash")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("RPC has no finalized head hash")?,
+        )?;
+        Ok((number, hash))
     }
 
     /// Block number for a tag (`safe`, `finalized`) or an exact hex number.
@@ -123,7 +154,15 @@ impl BaseRpc {
         match self.block_number("safe").await {
             Ok(Some(n)) => return Ok((n, "safe")),
             Ok(None) => tracing::warn!("rpc returned a null `safe` block; trying `finalized`"),
-            Err(e) => tracing::warn!(error = %e, "`safe` tag unsupported; trying `finalized`"),
+            Err(e)
+                if e.contains("HTTP ")
+                    || e.contains("timed out")
+                    || e.contains("transport error")
+                    || e.contains("Some(429)") =>
+            {
+                return Err(e);
+            }
+            Err(e) => tracing::warn!(error = %e, "`safe` tag unavailable; trying `finalized`"),
         }
         match self.block_number("finalized").await {
             Ok(Some(n)) => Ok((n, "finalized")),
@@ -156,28 +195,68 @@ impl BaseRpc {
         Ok(Some(parse_quantity(status)? == 1))
     }
 
+    async fn block_header(&self, number: i64) -> Result<serde_json::Value, String> {
+        if number < 0 {
+            return Err(format!("negative block number {number}"));
+        }
+        let v = self
+            .call(
+                "eth_getBlockByNumber",
+                serde_json::json!([format!("0x{number:x}"), false]),
+            )
+            .await?;
+        let got = parse_quantity(
+            v.get("number")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("block missing number")?,
+        )?;
+        if got != number {
+            return Err(format!("rpc returned block {got} instead of {number}"));
+        }
+        Ok(v)
+    }
+
+    pub(super) async fn block_identity(&self, number: i64) -> Result<(String, i64), String> {
+        let v = self.block_header(number).await?;
+        Self::identity(&v)
+    }
+
+    pub(super) async fn linked_block(&self, number: i64) -> Result<(String, i64, String), String> {
+        let v = self.block_header(number).await?;
+        let (hash, timestamp) = Self::identity(&v)?;
+        let parent = super::logs::block_hash(
+            v.get("parentHash")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("block missing parentHash")?,
+        )?;
+        Ok((hash, timestamp, parent))
+    }
+
+    fn identity(v: &serde_json::Value) -> Result<(String, i64), String> {
+        let hash = super::logs::block_hash(
+            v.get("hash")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("block missing hash")?,
+        )?;
+        let ts = parse_quantity(
+            v.get("timestamp")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("block missing timestamp")?,
+        )?;
+        if ts <= 0 {
+            return Err("non-positive block timestamp".into());
+        }
+        Ok((hash, ts))
+    }
+
     /// Unix timestamp (UTC seconds) of a block.
     ///
     /// # Errors
     /// Transport, RPC or malformed-timestamp failures.
     pub async fn block_timestamp(&self, block_number: i64) -> Result<i64, String> {
-        let v = self
-            .call(
-                "eth_getBlockByNumber",
-                serde_json::json!([format!("0x{block_number:x}"), false]),
-            )
-            .await?;
-        let raw = v
-            .get("timestamp")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| format!("block {block_number} missing timestamp"))?;
-        parse_quantity(raw).and_then(|ts| {
-            if ts > 0 {
-                Ok(ts)
-            } else {
-                Err(format!("block {block_number} has non-positive timestamp"))
-            }
-        })
+        let v = self.block_header(block_number).await?;
+        let (_, ts) = Self::identity(&v)?;
+        Ok(ts)
     }
 
     /// Lowest block in `[0, head]` whose timestamp is `>= target_ts`.
@@ -240,7 +319,13 @@ impl BaseRpc {
         collector: &str,
         from_block: i64,
         to_block: i64,
+        pinned_hash: Option<&str>,
     ) -> Result<(Vec<UsdcTransfer>, Vec<(String, i64)>), String> {
+        if from_block < 0 || to_block < from_block {
+            return Err(format!(
+                "invalid log block range [{from_block}, {to_block}]"
+            ));
+        }
         // Validate once before building the filter: a truncated collector
         // address would otherwise become a topic that matches nothing, and the
         // checkout would look "empty" instead of broken.
@@ -253,12 +338,23 @@ impl BaseRpc {
                 .ok_or("configured collector_address is not a 20-byte hex address")?
                 .to_lowercase()
         );
-        let filter = serde_json::json!({
+        let mut filter = serde_json::json!({
             "address": usdc,
             "fromBlock": format!("0x{from_block:x}"),
             "toBlock": format!("0x{to_block:x}"),
             "topics": [TRANSFER_TOPIC, null, collector_topic],
         });
+        if let Some(hash) = pinned_hash {
+            filter
+                .as_object_mut()
+                .ok_or("invalid log filter")?
+                .remove("fromBlock");
+            filter
+                .as_object_mut()
+                .ok_or("invalid log filter")?
+                .remove("toBlock");
+            filter["blockHash"] = serde_json::json!(hash);
+        }
         let v = self
             .call("eth_getLogs", serde_json::json!([filter]))
             .await?;
@@ -279,7 +375,11 @@ impl BaseRpc {
                     tracing::debug!(reason, "credits watcher: transfer ignored");
                 }
                 Err(reason) => {
-                    tracing::error!(reason = %reason, log = %log, "credits watcher: malformed log in range; cursor held");
+                    tracing::error!(
+                        from_block,
+                        to_block,
+                        "credits watcher: malformed log in range; cursor held"
+                    );
                     return Err(format!(
                         "malformed log in [{from_block}, {to_block}]: {reason}"
                     ));

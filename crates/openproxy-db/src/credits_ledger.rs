@@ -193,18 +193,87 @@ pub fn last_scanned_block(conn: &Connection) -> openproxy_types::Result<i64> {
         .map_err(crate::error::map_db_error)
 }
 
-/// Persist the last scanned block.
+/// Read the persisted cursor and its canonical block hash (NULL for legacy cursors).
 ///
 /// # Errors
 /// Propagates DB failures.
-pub fn set_last_scanned_block(conn: &Connection, block: i64) -> openproxy_types::Result<()> {
+pub fn watcher_checkpoint(conn: &Connection) -> openproxy_types::Result<(i64, Option<String>)> {
     let mut stmt = conn
         .prepare_cached(
-            "UPDATE credits_watcher_state SET last_scanned_block = ?1, updated_at = datetime('now') WHERE id = 1",
+            "SELECT last_scanned_block, last_scanned_hash FROM credits_watcher_state WHERE id = 1",
         )
         .map_err(crate::error::map_db_error)?;
-    stmt.execute(params![block])
+    stmt.query_row([], |r| crate::map_row_tuple!(r => (0, 1)))
+        .map_err(crate::error::map_db_error)
+}
+
+/// Advance the checkpoint only from the snapshot the watcher read.
+///
+/// # Errors
+/// Rejects empty hashes, non-increasing heights, or stale snapshots.
+pub fn advance_watcher_checkpoint(
+    conn: &Connection,
+    prev: i64,
+    prev_hash: Option<&str>,
+    next: i64,
+    hash: &str,
+) -> openproxy_types::Result<()> {
+    if hash.trim().is_empty() {
+        return Err(CoreError::Database {
+            message: "checkout watcher checkpoint hash must be non-empty".into(),
+            source: None,
+        });
+    }
+    if next <= prev {
+        return Err(CoreError::Database {
+            message: "checkout watcher checkpoint must advance strictly forward".into(),
+            source: None,
+        });
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "UPDATE credits_watcher_state SET last_scanned_block = ?3, last_scanned_hash = ?4, updated_at = datetime('now') WHERE id = 1 AND last_scanned_block = ?1 AND last_scanned_hash IS ?2 AND ?3 > ?1",
+        )
         .map_err(crate::error::map_db_error)?;
+    let rows = stmt
+        .execute(params![prev, prev_hash, next, hash])
+        .map_err(crate::error::map_db_error)?;
+    if rows != 1 {
+        return Err(CoreError::Database {
+            message: "checkout watcher checkpoint changed before commit".into(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+/// Persist the last scanned block (monotonic, non-negative, and only while no
+/// canonical block hash has been anchored yet).
+///
+/// # Errors
+/// Rejects negative blocks, cursor regressions, or overwriting a hashed checkpoint.
+pub fn set_last_scanned_block(conn: &Connection, block: i64) -> openproxy_types::Result<()> {
+    if block < 0 {
+        return Err(CoreError::Database {
+            message: "credits_watcher_state.last_scanned_block must be non-negative".into(),
+            source: None,
+        });
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "UPDATE credits_watcher_state SET last_scanned_block = ?1, last_scanned_hash = NULL, updated_at = datetime('now') WHERE id = 1 AND ?1 >= last_scanned_block AND last_scanned_hash IS NULL",
+        )
+        .map_err(crate::error::map_db_error)?;
+    let rows = stmt
+        .execute(params![block])
+        .map_err(crate::error::map_db_error)?;
+    if rows != 1 {
+        return Err(CoreError::Database {
+            message: "checkout watcher cursor cannot regress or overwrite a hashed checkpoint"
+                .into(),
+            source: None,
+        });
+    }
     Ok(())
 }
 

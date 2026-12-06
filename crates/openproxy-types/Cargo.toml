@@ -10,6 +10,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+http.workspace = true
 serde = { workspace = true }
 percent-encoding = { workspace = true }
 serde_json = { workspace = true }

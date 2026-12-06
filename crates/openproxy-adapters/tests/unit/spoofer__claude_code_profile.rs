@@ -25,7 +25,12 @@ fn captured_profile_roundtrip() {
     assert_eq!(profile.cli_version, "2.1.321");
     assert_eq!(profile.package_version, "0.128.0");
     assert_eq!(profile.runtime_version, "v26.12.1");
-    assert!(profile.betas.iter().any(|b| b == "advanced-tool-use-2025-11-20"));
+    assert!(
+        profile
+            .betas
+            .iter()
+            .any(|b| b == "advanced-tool-use-2025-11-20")
+    );
     assert_eq!(profile.request_defaults["thinking"]["display"], "updates");
 }
 

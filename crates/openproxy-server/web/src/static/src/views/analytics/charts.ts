@@ -14,6 +14,8 @@ import {
   byModel,
   charts,
   dailyUsageData,
+  hourlyUsageData,
+  usageSnapshotTime,
   PRESETS,
   PRESET_LABEL_KEYS,
   providers,
@@ -28,24 +30,32 @@ import {
 } from "./shared.js";
 import { kindOf } from "../../lib/keys-api.js";
 
+function usageData(container: HTMLElement): ReturnType<typeof dailyUsageData> {
+  return container.dataset["hourly"] === "true" ? hourlyUsageData(byDay, usageSnapshotTime) : dailyUsageData(byDay);
+}
+
 /** Create the uPlot chart instance after the first data-bearing render. Idempotent. */
 export function createAnalyticsCharts(): void {
-  if (charts) return;
-
   const dailyEl: HTMLElement | null = document.getElementById("chart-daily-usage");
   if (!dailyEl) {
     // Containers absent: the render hasn't committed. Caller defers via rAF.
     return;
   }
 
+  if (charts) {
+    ensureAnalyticsChartsAlive();
+    charts?.dailyUsage.setData(usageData(dailyEl));
+    return;
+  }
+
   const resizeDisposers: Array<() => void> = [];
-  const dailyUsage = buildDailyUsageChart(dailyEl);
+  const dailyUsage = buildDailyUsageChart(dailyEl, dailyEl.dataset["hourly"] === "true");
   resizeDisposers.push(observeResize(dailyUsage, dailyEl));
 
   const instance: AnalyticsCharts = { dailyUsage, resizeDisposers };
   setCharts(instance);
 
-  dailyUsage.setData(dailyUsageData(byDay));
+  dailyUsage.setData(usageData(dailyEl));
 }
 
 /** Destroy all uPlot instances + disconnect their ResizeObservers. */
@@ -71,10 +81,10 @@ export function ensureAnalyticsChartsAlive(): void {
   if (!dailyEl || !dailyEl.isConnected) return;
   if (charts && dailyEl.querySelector(".uplot") !== null) return; // alive
   if (charts) destroyAnalyticsCharts();
-  const dailyUsage = buildDailyUsageChart(dailyEl);
+  const dailyUsage = buildDailyUsageChart(dailyEl, dailyEl.dataset["hourly"] === "true");
   const disposer = observeResize(dailyUsage, dailyEl);
   setCharts({ dailyUsage, resizeDisposers: [disposer] });
-  dailyUsage.setData(dailyUsageData(byDay));
+  dailyUsage.setData(usageData(dailyEl));
 }
 
 /** Recreate chart instances after a theme change. */

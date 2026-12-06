@@ -2227,6 +2227,7 @@ version = "1.0.0"
 dependencies = [
  "bytes",
  "chrono",
+ "http",
  "openproxy-build-guards",
  "parking_lot",
  "percent-encoding",

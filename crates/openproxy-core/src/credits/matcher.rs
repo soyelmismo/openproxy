@@ -141,11 +141,13 @@ pub fn apply_payment_at(
 ) -> Result<PaymentOutcome> {
     // The pool serializes writers but does NOT start a SQL transaction.
     // Own the transaction here so every caller gets rollback on any failure.
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
-        .map_err(openproxy_db::error::map_db_error)?;
-    let outcome = settle_and_record(&tx, master_key, transfer, tolerance_units)?;
-    tx.commit().map_err(openproxy_db::error::map_db_error)?;
-    Ok(outcome)
+    openproxy_db::error::with_busy_retry("apply_payment_at", || {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .map_err(openproxy_db::error::map_db_error)?;
+        let outcome = settle_and_record(&tx, master_key, transfer, tolerance_units)?;
+        tx.commit().map_err(openproxy_db::error::map_db_error)?;
+        Ok(outcome)
+    })
 }
 
 /// One verified transfer, in chain order. Group settlement keeps FULL durability
@@ -190,16 +192,55 @@ pub fn apply_payments_batch(
     })
 }
 
+/// Atomically apply a scanned range and persist its checkpoint. A stale
+/// checkpoint rejects the entire range before any balance is written.
+pub fn apply_payments_and_checkpoint(
+    conn: &Connection,
+    master: &MasterKey,
+    payments: &[PaymentInput],
+    tolerance_units: i64,
+    previous: (i64, Option<&str>),
+    next: (i64, &str),
+) -> Result<Vec<PaymentOutcome>> {
+    openproxy_db::error::with_busy_retry("apply_payments_and_checkpoint", || {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .map_err(openproxy_db::error::map_db_error)?;
+        openproxy_db::credits_ledger::advance_watcher_checkpoint(
+            &tx, previous.0, previous.1, next.0, next.1,
+        )?;
+        let outcomes = payments
+            .iter()
+            .map(|payment| {
+                settle_and_record(
+                    &tx,
+                    master,
+                    PaymentTransfer::from_input(payment),
+                    tolerance_units,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit().map_err(openproxy_db::error::map_db_error)?;
+        Ok(outcomes)
+    })
+}
+
 fn settle_and_record(
     conn: &Connection,
     master_key: &MasterKey,
     transfer: PaymentTransfer<'_>,
     tolerance_units: i64,
 ) -> Result<PaymentOutcome> {
-    let outcome = settle_payment(conn, master_key, transfer, tolerance_units)?;
-    let PaymentTransfer {
-        tx_hash, log_index, ..
-    } = transfer;
+    let tx_hash = transfer.tx_hash.trim().to_ascii_lowercase();
+    if tx_hash.is_empty() {
+        return Err(crate::error::CoreError::Validation(
+            "invalid payment coordinates".into(),
+        ));
+    }
+    let normalized = PaymentTransfer {
+        tx_hash: &tx_hash,
+        ..transfer
+    };
+    let outcome = settle_payment(conn, master_key, normalized, tolerance_units)?;
     let (kind, code) = match &outcome {
         PaymentOutcome::Credited { order_code, .. } => ("credited", Some(order_code.as_str())),
         PaymentOutcome::Unmatched { .. } => ("unmatched", None),
@@ -211,7 +252,7 @@ fn settle_and_record(
             "UPDATE matched_payments SET outcome = ?1, order_id = \
             (SELECT id FROM credit_orders WHERE order_code = ?2) \
             WHERE tx_hash = ?3 AND log_index = ?4",
-            rusqlite::params![kind, code, tx_hash, log_index],
+            rusqlite::params![kind, code, tx_hash, transfer.log_index],
         )
         .map_err(openproxy_db::error::map_db_error)?;
     }
@@ -257,8 +298,16 @@ fn settle_payment(
         amount_units,
         from_address,
     } = transfer;
+    let tx_hash = tx_hash.trim().to_ascii_lowercase();
+    let tx_hash = tx_hash.as_str();
     let block_number = block.number;
-    if amount_units <= 0 || block_number < 0 || log_index < 0 || block.timestamp < 0 {
+    if tx_hash.is_empty()
+        || amount_units <= 0
+        || block_number < 0
+        || log_index < 0
+        || block.timestamp <= 0
+        || block.timestamp > 4_102_444_800
+    {
         return Err(crate::error::CoreError::Validation(
             "invalid payment coordinates".into(),
         ));
@@ -334,50 +383,86 @@ fn settle_payment(
         )
         .optional()
         .map_err(openproxy_db::error::map_db_error)?;
-    // An exact, unambiguous match wins by contract. Do not scan every other
-    // pending order for tolerance candidates when the exact match exists.
-    let near = if exact.is_none() {
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT {PAYABLE_ORDER_COLS} FROM credit_orders \
-                 WHERE status IN ('pending', 'expired') \
-                   AND ABS(amount_units - ?1) <= ?4 \
-                   AND ABS(amount_units - ?1) > 0 \
+    // Block fallthrough to `near` if ANY non-cancelled order (including paid/minted
+    // or an exact collision) already occupies `amount_units` in the acceptance window.
+    if exact.is_none() {
+        let exact_non_cancelled: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM credit_orders \
+                 WHERE amount_units = ?1 AND status != 'cancelled' \
                    AND created_at <= datetime(?2, 'unixepoch') \
-                   AND datetime(expires_at, ?3) >= datetime(?2, 'unixepoch')"
-            ))
+                   AND datetime(expires_at, ?3) >= datetime(?2, 'unixepoch')",
+                rusqlite::params![amount_units, block.timestamp, grace],
+                |row| row.get(0),
+            )
             .map_err(openproxy_db::error::map_db_error)?;
-        let near: Vec<(PayableOrder, i64)> = stmt
-            .query_map(
+        if exact_non_cancelled > 0 {
+            tracing::warn!(
+                %tx_hash,
+                amount_units,
+                block_number,
+                exact_non_cancelled,
+                "exact-amount payment blocked by existing non-cancelled order(s): refusing tolerance fallthrough"
+            );
+            return Ok(PaymentOutcome::Unmatched {
+                tx_hash: tx_hash.to_string(),
+                amount_units,
+            });
+        }
+    }
+    // An exact, unambiguous match wins by contract. Otherwise the tolerance path
+    // requires TOTAL non-cancelled orders (including paid/minted) within tolerance
+    // and the acceptance window to be exactly 1 before crediting that single live order.
+    let mut near_non_cancelled: i64 = 0;
+    let near = if exact.is_none() {
+        near_non_cancelled = conn
+            .query_row(
+                "SELECT COUNT(*) FROM credit_orders \
+                 WHERE status != 'cancelled' \
+                   AND ABS(amount_units - ?1) <= ?4 \
+                   AND created_at <= datetime(?2, 'unixepoch') \
+                   AND datetime(expires_at, ?3) >= datetime(?2, 'unixepoch')",
+                rusqlite::params![amount_units, block.timestamp, grace, tolerance_units],
+                |row| row.get(0),
+            )
+            .map_err(openproxy_db::error::map_db_error)?;
+        if near_non_cancelled == 1 {
+            conn.query_row(
+                &format!(
+                    "SELECT {PAYABLE_ORDER_COLS} FROM credit_orders \
+                     WHERE status IN ('pending', 'expired') \
+                       AND ABS(amount_units - ?1) <= ?4 \
+                       AND ABS(amount_units - ?1) > 0 \
+                       AND created_at <= datetime(?2, 'unixepoch') \
+                       AND datetime(expires_at, ?3) >= datetime(?2, 'unixepoch')"
+                ),
                 rusqlite::params![amount_units, block.timestamp, grace, tolerance_units],
                 row_to_payable_order,
             )
+            .optional()
             .map_err(openproxy_db::error::map_db_error)?
-            .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()
-            .map_err(openproxy_db::error::map_db_error)?;
-        drop(stmt);
-        near
+        } else {
+            None
+        }
     } else {
-        Vec::new()
+        None
     };
-    // Exact first; otherwise the tolerance path credits only an unambiguous
-    // single candidate.
     let had_exact = exact.is_some();
-    let had_candidates = !near.is_empty();
+    let had_candidates = near_non_cancelled > 0;
     let chosen: Option<(PayableOrder, i64)> = match exact {
         Some(hit) => Some(hit),
         None => {
-            if near.len() > 1 {
+            if near_non_cancelled > 1 {
                 tracing::warn!(
                     %tx_hash,
                     amount_units,
                     block_number,
-                    candidates = near.len(),
-                    "ambiguous short payment near several live orders: no order credited"
+                    candidates = near_non_cancelled,
+                    "ambiguous short payment near several non-cancelled orders: no order credited"
                 );
                 None
             } else {
-                near.into_iter().next()
+                near
             }
         }
     };
@@ -403,7 +488,7 @@ fn settle_payment(
         tier_id,
         credit_units,
     } = payable;
-    let short_units = quoted_units - amount_units; // negative when overpaid
+    let short_units = quoted_units.saturating_sub(amount_units);
 
     if let Some(existing) = api_key_id
         && crate::api_keys::crud::get_by_id(conn, ApiKeyId(existing))?.is_none()
@@ -425,6 +510,32 @@ fn settle_payment(
             amount_units,
         });
     }
+    // Compute prorated credit BEFORE flipping the order: a 0-unit prorated
+    // payment must never mark an order paid/minted or apply a paid tier.
+    let credited_units = if quoted_units <= 0 {
+        0
+    } else {
+        openproxy_db::credits_ledger::prorated_credit_units(
+            credit_units,
+            amount_units,
+            quoted_units,
+        )
+    };
+    if quoted_units <= 0 || credited_units <= 0 {
+        tracing::warn!(
+            %tx_hash,
+            %order_code,
+            amount_units,
+            quoted_units,
+            credited_units,
+            "prorated credit resolved to zero units; leaving order unpaid for operator review"
+        );
+        return Ok(PaymentOutcome::Unmatched {
+            tx_hash: tx_hash.to_string(),
+            amount_units,
+        });
+    }
+
     // 3. CAS: exactly one concurrent caller can flip pending/expired→paid.
     // A payment broadcast before the deadline but confirmed after it still
     // credits (10-minute grace): money received for an issued order must
@@ -500,11 +611,6 @@ fn settle_payment(
     //    credits PRO RATA what it actually paid and an overpay never credits
     //    more than the plan promises. Exact payments are unaffected
     //    (`received == quoted` credits the full amount).
-    let credited_units = openproxy_db::credits_ledger::prorated_credit_units(
-        credit_units,
-        amount_units,
-        quoted_units,
-    );
     crate::credits::ledger::credit_topup(
         conn,
         key_id,

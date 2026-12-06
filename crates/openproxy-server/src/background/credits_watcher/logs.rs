@@ -32,6 +32,7 @@ pub struct UsdcTransfer {
     pub tx_hash: String,
     pub log_index: i64,
     pub block_number: i64,
+    pub block_hash: String,
     /// Amount in micro-USDC (6 decimals).
     pub amount_units: i64,
     pub from_address: String,
@@ -66,6 +67,13 @@ fn hex_body<'a>(raw: &'a str, len: usize, what: &str) -> Result<&'a str, String>
     Ok(body)
 }
 
+pub(super) fn block_hash(raw: &str) -> Result<String, String> {
+    Ok(format!(
+        "0x{}",
+        hex_body(raw, WORD_HEX, "block hash")?.to_ascii_lowercase()
+    ))
+}
+
 /// Validate and canonicalise a 20-byte address (`0x` + 40 hex).
 fn normalize_address(raw: &str, what: &str) -> Result<String, String> {
     let body = hex_body(raw, ADDRESS_HEX, what)?;
@@ -94,18 +102,18 @@ pub(super) fn parse_quantity(raw: &str) -> Result<i64, String> {
     let body = raw
         .strip_prefix("0x")
         .or_else(|| raw.strip_prefix("0X"))
-        .ok_or_else(|| format!("quantity is not a hex string: {raw}"))?;
+        .ok_or("quantity is not a hex string")?;
     if body.is_empty() || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid hex quantity {raw}"));
+        return Err("invalid hex quantity".into());
     }
     let digits = body.trim_start_matches('0');
     if digits.is_empty() {
         return Ok(0);
     }
     if digits.len() > 16 {
-        return Err(format!("hex quantity {raw} exceeds i64"));
+        return Err("hex quantity exceeds i64".into());
     }
-    i64::from_str_radix(digits, 16).map_err(|e| format!("invalid hex quantity {raw}: {e}"))
+    i64::from_str_radix(digits, 16).map_err(|_| "hex quantity exceeds i64".into())
 }
 
 /// Decode one `eth_getLogs` entry.
@@ -126,7 +134,7 @@ pub(super) fn decode_log(
         let tx_hash = log
             .get("transactionHash")
             .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
+            .and_then(|raw| block_hash(raw).ok());
         let log_index = log
             .get("logIndex")
             .and_then(serde_json::Value::as_str)
@@ -141,7 +149,7 @@ pub(super) fn decode_log(
         .and_then(serde_json::Value::as_str)
         .ok_or("log has no address")?;
     if normalize_address(address, "log address")? != usdc {
-        return Err(format!("log address {address} is not the USDC contract"));
+        return Err("log address is not the USDC contract".into());
     }
 
     let topics = log
@@ -219,6 +227,11 @@ pub(super) fn decode_log(
         tx_hash,
         log_index,
         block_number,
+        block_hash: block_hash(
+            log.get("blockHash")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("log has no blockHash")?,
+        )?,
         amount_units,
         from_address,
         to_address,

@@ -30,6 +30,38 @@ fn late_confirmed_payment_within_grace_still_credits() {
 }
 
 #[test]
+fn zero_tolerance_requires_the_exact_quoted_amount() {
+    let conn = test_conn();
+    let key = seed_key(&conn, "exact-only");
+    let mk = mk();
+    let order = paid_order(&conn, key, 5, 15);
+    for (hash, delta) in [
+        ("0xshort223019", -223_019),
+        ("0xshort1", -1),
+        ("0xover1", 1),
+    ] {
+        let outcome = matcher::apply_payment(
+            &conn,
+            &mk,
+            matcher::PaymentTransfer::now(hash, 0, 10, order.amount_units + delta, None),
+            0,
+        )
+        .expect("apply mismatched transfer");
+        assert!(matches!(outcome, PaymentOutcome::Unmatched { .. }));
+        assert_eq!(ledger::balance_units(&conn, key).unwrap(), 0);
+    }
+    let outcome = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xexact", 0, 10, order.amount_units, None),
+        0,
+    )
+    .expect("apply exact transfer");
+    assert!(matches!(outcome, PaymentOutcome::Credited { .. }));
+    assert_eq!(ledger::balance_units(&conn, key).unwrap(), order.base_units);
+}
+
+#[test]
 fn a_transfer_short_by_the_exchange_fee_still_pays_the_order() {
     // Binance deducts its withdrawal fee from the sent amount: the buyer pays
     // the quoted 5.004103 and 4.804103 arrive. Within the configured
@@ -586,4 +618,167 @@ fn concurrent_duplicate_payments_credit_once() {
         .expect("sum");
     assert_eq!(balance, 20 * USD, "no duplicate credits, no leaks");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_payment_for_paid_order_never_falls_through_to_other_buyers_order() {
+    let conn = test_conn();
+    let key_a = seed_key(&conn, "buyer-a");
+    let key_b = seed_key(&conn, "buyer-b");
+    let mk = mk();
+    let order_a = paid_order(&conn, key_a, 10, 15);
+    let order_b = paid_order(&conn, key_b, 10, 15);
+    // Place buyer B within tolerance of buyer A's exact amount.
+    conn.execute(
+        "UPDATE credit_orders SET amount_units = ?1 WHERE id = ?2",
+        rusqlite::params![order_a.amount_units + 50_000, order_b.id],
+    )
+    .expect("adjust order_b amount");
+
+    let first = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xpay-a-1", 0, 100, order_a.amount_units, None),
+        250_000,
+    )
+    .expect("first payment");
+    assert!(matches!(first, PaymentOutcome::Credited { .. }));
+
+    // Buyer A accidentally sends the same exact amount a second time (new tx_hash).
+    // Must stay Unmatched instead of falling through to `near` and crediting buyer B.
+    let dup = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xpay-a-2", 0, 101, order_a.amount_units, None),
+        250_000,
+    )
+    .expect("duplicate payment");
+    assert!(
+        matches!(dup, PaymentOutcome::Unmatched { .. }),
+        "duplicate exact payment must not cross-credit buyer B, got {dup:?}"
+    );
+    assert_eq!(ledger::balance_units(&conn, key_b).expect("bal b"), 0);
+}
+
+#[test]
+fn tx_hash_idempotency_is_case_insensitive_and_rejects_blank() {
+    let conn = test_conn();
+    let key = seed_key(&conn, "case-idem");
+    let mk = mk();
+    let order = paid_order(&conn, key, 10, 15);
+
+    let blank = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("   ", 0, 100, order.amount_units, None),
+        250_000,
+    );
+    assert!(matches!(blank, Err(crate::error::CoreError::Validation(_))));
+
+    let first = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("  0xAbCdEf01  ", 0, 100, order.amount_units, None),
+        250_000,
+    )
+    .expect("first");
+    assert!(matches!(first, PaymentOutcome::Credited { .. }));
+
+    let replay_upper = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0XABCDEF01", 0, 100, order.amount_units, None),
+        250_000,
+    )
+    .expect("replay upper");
+    assert!(matches!(replay_upper, PaymentOutcome::AlreadySeen { .. }));
+
+    let replay_reorg = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xabcdef01", 7, 101, order.amount_units, None),
+        250_000,
+    )
+    .expect("replay reorg");
+    assert!(matches!(replay_reorg, PaymentOutcome::AlreadySeen { .. }));
+}
+
+#[test]
+fn zero_prorated_credit_stays_unmatched_without_mutating_order() {
+    let conn = test_conn();
+    let key = seed_key(&conn, "zero-prorate");
+    let mk = mk();
+    let order = paid_order(&conn, key, 10, 15);
+    // Keep credit_units/base_units positive (respecting CHECK constraint), raise
+    // quoted amount_units above credit_units, and send 1 micro-unit so
+    // `(credit_units * 1) / quoted_units` truncates to 0.
+    let quoted_units = order.base_units + 500;
+    conn.execute(
+        "UPDATE credit_orders SET amount_units = ?1 WHERE id = ?2",
+        rusqlite::params![quoted_units, order.id],
+    )
+    .expect("raise quoted amount");
+
+    let outcome = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xzero-credit", 0, 100, 1, None),
+        quoted_units,
+    )
+    .expect("apply");
+    assert!(matches!(outcome, PaymentOutcome::Unmatched { .. }));
+
+    let (status, tier_id): (String, Option<i64>) = conn
+        .query_row(
+            "SELECT status, tier_id FROM credit_orders WHERE id = ?1",
+            [order.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("status");
+    assert_eq!(status, "pending");
+    assert!(tier_id.is_none());
+    assert_eq!(ledger::balance_units(&conn, key).expect("bal"), 0);
+}
+
+#[test]
+fn out_of_range_millisecond_timestamp_rejected_without_burning_matched_payments() {
+    let conn = test_conn();
+    let key = seed_key(&conn, "ms-ts");
+    let mk = mk();
+    let order = paid_order(&conn, key, 10, 15);
+
+    let ms_transfer = matcher::PaymentTransfer {
+        tx_hash: "0xms-ts-tx",
+        log_index: 0,
+        block: matcher::PaymentBlock {
+            number: 100,
+            timestamp: chrono::Utc::now().timestamp_millis(),
+        },
+        amount_units: order.amount_units,
+        from_address: None,
+    };
+    let err = matcher::apply_payment(&conn, &mk, ms_transfer, 250_000);
+    assert!(matches!(err, Err(crate::error::CoreError::Validation(_))));
+
+    let recorded: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM matched_payments WHERE tx_hash = '0xms-ts-tx'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(
+        recorded, 0,
+        "invalid timestamp must not burn matched_payments"
+    );
+
+    // Re-submitting the same tx_hash with valid seconds timestamp succeeds cleanly.
+    let ok = matcher::apply_payment(
+        &conn,
+        &mk,
+        matcher::PaymentTransfer::now("0xms-ts-tx", 0, 100, order.amount_units, None),
+        250_000,
+    )
+    .expect("valid retry");
+    assert!(matches!(ok, PaymentOutcome::Credited { .. }));
 }

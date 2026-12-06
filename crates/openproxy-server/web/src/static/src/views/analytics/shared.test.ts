@@ -8,10 +8,12 @@ import {
   fmtPercent,
   formatRankValue,
   groupByStatus,
+  hourlyUsageData,
   parseHashParams,
   parseRank,
   pivotMonthlyByProvider,
   rankMetricValue,
+  usageTrendPath,
   type RankingItem,
 } from "./shared.js";
 
@@ -261,4 +263,29 @@ describe("formatters", () => {
     expect(dateToSeconds("")).toBe(0);
     expect(dateToSeconds("2026-13-01")).toBe(0);
   });
+});
+
+
+it("uses hourly buckets only for Today and keeps distinct UTC hours on the chart", () => {
+  expect(usageTrendPath("today")).toBe("/usage/by-hour");
+  for (const preset of ["7d", "30d", "this_month", "custom"] as const) {
+    expect(usageTrendPath(preset)).toBe("/usage/by-day");
+  }
+  const hourly = dailyUsageData([
+    drow("2026-06-21T00:00:00Z", 1, 0, 2, 3, 4),
+    drow("2026-06-21T13:00:00Z", 1, 0, 5, 6, 7),
+  ]);
+  expect(hourly).toEqual([[Date.UTC(2026, 5, 21) / 1000, Date.UTC(2026, 5, 21, 13) / 1000], [2, 5], [7, 13]]);
+});
+
+
+it("fills elapsed hours but does not plot future hours", () => {
+  const midnight = Date.UTC(2026, 5, 21);
+  const [times, cost, tokens] = hourlyUsageData([
+    drow("2026-06-21T01:00:00Z", 1, 0, 2, 3, 4),
+  ], midnight + 2.5 * 3600_000);
+  expect(times).toHaveLength(24);
+  expect(times[23]).toBe(midnight / 1000 + 23 * 3600);
+  expect(cost?.slice(0, 4)).toEqual([0, 2, 0, null]);
+  expect(tokens?.slice(0, 4)).toEqual([0, 7, 0, null]);
 });

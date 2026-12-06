@@ -25,9 +25,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 114 live tier link · 115 plan tiers · 117 plan quota windows ·
     // 118 plan grant · 121 checkout resilience · 122 receipt binding ·
     // 123 checkout replay target · 124 credit reservations ·
-    // 126 credit key-kind backfill · 130 tier stock · 131 minted-key TTL.
+    // 126 credit key-kind backfill · 130 tier stock · 131 minted-key TTL ·
+    // 152 credit watcher checkpoint.
     const PAYMENTS_ONLY_MIGRATIONS: &[i64] = &[
-        110, 111, 112, 113, 114, 115, 117, 118, 121, 122, 123, 124, 126, 127, 130, 131,
+        110, 111, 112, 113, 114, 115, 117, 118, 121, 122, 123, 124, 126, 127, 130, 131, 152,
     ];
     let mut entries = Vec::new();
 

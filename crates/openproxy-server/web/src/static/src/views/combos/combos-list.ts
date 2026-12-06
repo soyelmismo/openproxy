@@ -19,35 +19,56 @@ import { showConfirm } from "../../lib/show-confirm.js";
 import type { ByComboRow, Combo } from "../../lib/types/api.js";
 import { renderDataGrid, type GridColumn } from "../../components/data-grid.js";
 import { requestUpdate } from "../../state/reactive.js";
+import { analyticsRangeQuery, getAnalyticsRange, todayQuery, utcDayStart } from "../../state/analytics-range.js";
 
 
 
 /** Combo health snapshot, keyed by combo id. Loaded lazily alongside the
  *  list so a failed/absent health query never blocks the grid itself. */
 let comboHealth = new Map<number, ByComboRow>();
-let comboHealthLoaded = false;
+let comboHealthScope: string | undefined;
+let pendingHealth: { scope: string; task: Promise<void> } | undefined;
 
-/** Fetch request-level health for every combo (last 7 days). Failures are
- *  swallowed: the health columns simply render empty until the next load. */
-export async function loadComboHealth(): Promise<void> {
-  if (comboHealthLoaded) return;
-  try {
-    const rows = (await api("/usage/by-combo?preset=7d")) as ByComboRow[];
-    comboHealth = new Map(rows.map((r) => [r.combo_id, r]));
-    comboHealthLoaded = true;
+/** Reload health in the shared time range; stale responses cannot overwrite it. */
+export function loadComboHealth(): Promise<void> {
+  const preset = getAnalyticsRange();
+  const now = Date.now();
+  const scope = preset === "today" ? `${preset}:${utcDayStart(now)}` : preset;
+  if (pendingHealth?.scope === scope) return pendingHealth.task;
+  if (comboHealthScope !== scope) {
+    comboHealthScope = scope;
+    comboHealth = new Map();
     requestUpdate();
-  } catch {
-    // Health is optional chrome on the combos list; keep the grid usable.
   }
+  const isCurrent = () => pendingHealth?.task === task && getAnalyticsRange() === preset
+    && (preset !== "today" || utcDayStart(now) === utcDayStart(Date.now()));
+  const task: Promise<void> = Promise.resolve().then(async () => {
+    try {
+      const query = preset === "today" ? `?${new URLSearchParams(todayQuery(now))}` : analyticsRangeQuery(preset);
+      const rows = (await api(`/usage/by-combo${query}`)) as ByComboRow[];
+      if (!isCurrent()) return;
+      comboHealth = new Map(rows.map((r) => [r.combo_id, r]));
+      requestUpdate();
+    } catch {
+      // A failed refresh must not present a previous snapshot as current.
+      if (isCurrent()) {
+        comboHealth = new Map();
+        requestUpdate();
+      }
+    } finally {
+      if (pendingHealth?.task === task) pendingHealth = undefined;
+    }
+  });
+  pendingHealth = { scope, task };
+  return task;
 }
 
 /** Test/reset hook. */
 export function resetComboHealth(): void {
   comboHealth = new Map();
-  comboHealthLoaded = false;
+  comboHealthScope = undefined;
+  pendingHealth = undefined;
 }
-
-
 
 function healthToneClass(successRatePct: number): string {
   return successRatePct >= 99 ? "good" : successRatePct >= 95 ? "warn" : "bad";

@@ -2,6 +2,7 @@
 
 import { html, nothing, type TemplateResult } from "lit-html";
 import { state } from "../../state/index.js";
+import { rememberAnalyticsRange, subscribeUtcDay, todayQuery, utcDayStart } from "../../state/analytics-range.js";
 import { api } from "../../state/api.js";
 import { mountView, requestUpdate } from "../../state/reactive.js";
 import { t } from "../../i18n/index.js";
@@ -25,6 +26,7 @@ import {
   setViewState,
   summary,
   toggleRankExclusion,
+  usageTrendPath,
   type ApiKeyFilterRow,
   type LatencyPayload,
   type RaceStatsPayload,
@@ -87,7 +89,7 @@ function onDetailsToggle(e: Event): void {
   requestUpdate();
 }
 
-function renderBody(): TemplateResult {
+function renderBody(hourly: boolean): TemplateResult {
   if (loading) return html`<div class="loading">${t("common.loading")}</div>`;
   if (errorMsg) return html`<div class="banner banner-error">${errorMsg}</div>`;
   if (!summary) return html`<div class="loading">${t("common.loading")}</div>`;
@@ -121,8 +123,8 @@ function renderBody(): TemplateResult {
   const rankSubtitle = t("analytics.rank.by", { metric: t(RANK_LABEL_KEYS[rankMetric]) });
 
   const trendCard = html`<section class="card analytics-trend-card">
-    <div class="analytics-card-heading"><div><h3>${t("analytics.chart.daily_usage")}</h3><p>${t("analytics.chart.daily_usage.subtitle")}</p></div></div>
-    <div class="analytics-chart-container" id="chart-daily-usage"></div>
+    <div class="analytics-card-heading"><div><h3>${t(hourly ? "analytics.chart.hourly_usage" : "analytics.chart.daily_usage")}</h3><p>${t(hourly ? "analytics.chart.hourly_usage.subtitle" : "analytics.chart.daily_usage.subtitle")}</p></div></div>
+    <div class="analytics-chart-container" id="chart-daily-usage" data-hourly=${String(hourly)}></div>
   </section>`;
   const rankHead = html`<div class="analytics-rank-head">
     <span class="analytics-rank-head-label">${t("analytics.rank.label")}</span>
@@ -195,15 +197,15 @@ function renderAnalytics(): TemplateResult {
         </div>
       </div>
       ${renderAnalyticsToolbar(providerId, apiKeyId, modelId, preset, keyKind)}
-      ${renderBody()}
+      ${renderBody(preset === "today")}
     </div>`;
 }
 
 // ── Mount ───────────────────────────────────────────────────────────
 
-export async function mountAnalytics(
+export function mountAnalytics(
   target?: HTMLElement | null | string,
-): Promise<(() => void) | void> {
+): (() => void) | void {
   const el = (target instanceof HTMLElement) ? target : document.getElementById("main");
   if (!el || !el.isConnected) return;
 
@@ -219,44 +221,56 @@ export async function mountAnalytics(
   const cleanupReactive = mountView(el, renderAnalytics);
   document.addEventListener("themechange", refreshAnalyticsChartTheme);
 
-  const { rank } = parseHashParams();
+  const { rank, preset } = parseHashParams();
+  rememberAnalyticsRange(preset);
   setRankMetric(rank);
-  if (!(await fetchAndApply(el, { showLoading: true }))) {
-    cleanupReactive();
-    mountedEl = null;
-    return () => {
-      stopCountdownTicker();
-      destroyAnalyticsCharts();
-      document.removeEventListener("themechange", refreshAnalyticsChartTheme);
-    };
-  }
+  const stopUtcDay = preset === "today" ? subscribeUtcDay(() => {
+    if (mountedEl === el && el.isConnected) void fetchAndApply(el, { showLoading: true });
+  }) : undefined;
+  void fetchAndApply(el, { showLoading: true });
   return () => {
+    stopUtcDay?.();
+    cleanupReactive();
+    if (mountedEl !== el) return;
+    mountedEl = null;
+    fetchGeneration++;
     stopCountdownTicker();
     destroyAnalyticsCharts();
     document.removeEventListener("themechange", refreshAnalyticsChartTheme);
-    cleanupReactive();
-    if (mountedEl === el) mountedEl = null;
   };
 }
 
 // ── Data fetch (mount + ranking exclusion toggles) ──────────────────
 
 let mountedEl: HTMLElement | null = null;
+let fetchGeneration = 0;
 
-/** Fetch every analytics payload and paint. Returns `false` when the view
- *  was unmounted mid-flight (the caller must run its cleanup). */
+/** Fetch every analytics payload and paint only if this load is still current. */
 async function fetchAndApply(
   el: HTMLElement,
   opts: { showLoading: boolean } = { showLoading: false },
-): Promise<boolean> {
-  if (opts.showLoading) setViewState({ loading: true, errorMsg: null });
+): Promise<void> {
+  const generation = ++fetchGeneration;
+  const isCurrent = () => el.isConnected && mountedEl === el && generation === fetchGeneration;
+  if (opts.showLoading) {
+    setViewState({ loading: true, errorMsg: null });
+    requestUpdate();
+  }
   const { preset, providerId, apiKeyId, modelId, keyKind } = parseHashParams();
+  const snapshot = Date.now();
+  const queryPreset = preset === "today" ? "custom" : preset;
+  const dayBounds = preset === "today" ? todayQuery(snapshot) : {};
+  const refreshIfDayChanged = (): boolean => {
+    if (preset !== "today" || utcDayStart(snapshot) === utcDayStart(Date.now())) return false;
+    void fetchAndApply(el, { showLoading: true });
+    return true;
+  };
   try {
     // Shared by every `/usage/*` fetch; errors adds `limit=10` to cap the table.
     // Ranking exclusions ride along on every aggregate.
     const modelFilter = modelId ? { model_id: modelId } : {};
-    const usageQ = buildUsageQuery(preset, providerId, apiKeyId, { ...modelFilter, ...keyKindExtra(keyKind), ...exclusionsExtra() });
-    const errorsQ = buildUsageQuery(preset, providerId, apiKeyId, { limit: "10", ...modelFilter, ...keyKindExtra(keyKind), ...exclusionsExtra() });
+    const usageQ = buildUsageQuery(queryPreset, providerId, apiKeyId, { ...dayBounds, ...modelFilter, ...keyKindExtra(keyKind), ...exclusionsExtra() });
+    const errorsQ = buildUsageQuery(queryPreset, providerId, apiKeyId, { limit: "10", ...dayBounds, ...modelFilter, ...keyKindExtra(keyKind), ...exclusionsExtra() });
     const [
       summaryResp, byModelResp, byProviderResp, monthlyByProviderResp, latencyResp, racesResp,
       byDayResp, byStatusResp, byComboResp, errorsResp, providersResp, apiKeysResp, kindsResp,
@@ -280,7 +294,7 @@ async function fetchAndApply(
       isFullAdmin()
         ? (api(`/usage/races${usageQ}`) as Promise<RaceStatsPayload>)
         : Promise.resolve(null as RaceStatsPayload | null),
-      api(`/usage/by-day${usageQ}`) as Promise<ByDayRow[]>,
+      api(`${usageTrendPath(preset)}${usageQ}`) as Promise<ByDayRow[]>,
       isFullAdmin()
         ? (api(`/usage/by-status${usageQ}`) as Promise<ByStatusRow[]>)
         : Promise.resolve([] as ByStatusRow[]),
@@ -318,7 +332,7 @@ async function fetchAndApply(
         : Promise.resolve([] as { id: number; kind: string }[]),
     ]);
 
-    if (!el.isConnected) return false;
+    if (!isCurrent() || refreshIfDayChanged()) return;
 
     const kindById = new Map<number, string>(kindsResp.map((r) => [r.id, r.kind]));
     const keysScoped: ApiKeyFilterRow[] = apiKeysResp.map((k) => ({
@@ -334,6 +348,7 @@ async function fetchAndApply(
       latency: latencyResp,
       races: racesResp,
       byDay: byDayResp,
+      usageSnapshotTime: snapshot,
       byStatus: byStatusResp,
       byCombo: byComboResp,
       errors: errorsResp,
@@ -351,12 +366,10 @@ async function fetchAndApply(
     // rAF runs after the `requestUpdate()` re-render paints, so the chart
     // containers exist. `createAnalyticsCharts` is idempotent.
     requestAnimationFrame(() => {
-      if (!el.isConnected) return;
-      createAnalyticsCharts();
+      if (isCurrent()) createAnalyticsCharts();
     });
-    return true;
   } catch (e: unknown) {
-    if (!el.isConnected) return false;
+    if (!isCurrent() || refreshIfDayChanged()) return;
     setViewState({
       errorMsg: e instanceof Error ? e.message : String(e),
       providers: state.providers || [],
@@ -364,7 +377,6 @@ async function fetchAndApply(
       loading: false,
     });
     requestUpdate();
-    return true;
   }
 }
 

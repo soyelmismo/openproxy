@@ -236,11 +236,25 @@ function costAxisFormatter(_u: uPlot, vals: number[]): string[] {
   });
 }
 
-/** Daily spend (left axis) and token volume (right axis) per day. */
-export function buildDailyUsageChart(container: HTMLElement): uPlot {
+/** Usage bucket formatter in UTC. */
+function utcHour(value: number): string {
+  const date = new Date(value * 1000);
+  return Number.isFinite(date.getTime()) ? `${String(date.getUTCHours()).padStart(2, "0")}:${String(date.getUTCMinutes()).padStart(2, "0")}` : "";
+}
+
+/** Align ticks to epoch multiples, independently of the browser timezone. */
+export function utcHourSplits(min: number, max: number, increment: number): number[] {
+  const step = Math.max(3600, Math.ceil(increment / 3600) * 3600);
+  const ticks: number[] = [];
+  for (let tick = Math.ceil(min / step) * step; tick <= max; tick += step) ticks.push(tick);
+  return ticks;
+}
+
+/** Spend and token volume per usage bucket. */
+export function buildDailyUsageChart(container: HTMLElement, hourly = false): uPlot {
   return createLiveChart(container, {
     series: [
-      { label: "Date" },
+      hourly ? { label: "Hour (UTC)", value: (_u, value) => utcHour(value) } : { label: "Date" },
       pointSeries("Cost", CHART_COLORS.orange, {
         fill: areaFill(CHART_COLORS.orange, 0.14),
         scale: "cost",
@@ -258,7 +272,11 @@ export function buildDailyUsageChart(container: HTMLElement): uPlot {
       tokens: { auto: true, range: positiveRange },
     },
     axes: [
-      timeXAxis(dateFormatter),
+      hourly ? {
+        ...timeXAxis((_u, vals) => vals.map(utcHour)),
+        incrs: [3600, 7200, 10800, 21600, 43200],
+        splits: (_u, _axis, min, max, increment) => utcHourSplits(min, max, increment),
+      } : timeXAxis(dateFormatter),
       yAxis({ scale: "cost", side: 3, stroke: CHART_COLORS.orange, values: costAxisFormatter, size: 44 }),
       yAxis({ scale: "tokens", side: 1, stroke: CHART_COLORS.green, size: 52 }),
     ],

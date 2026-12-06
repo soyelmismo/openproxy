@@ -86,6 +86,7 @@ pub fn router() -> axum::Router<AppState> {
             axum::routing::get(usage_monthly_by_provider),
         )
         .route("/by-day", axum::routing::get(usage_by_day))
+        .route("/by-hour", axum::routing::get(usage_by_hour))
         .route("/by-account", axum::routing::get(usage_by_account))
         .route("/by-status", axum::routing::get(usage_by_status))
         .route("/errors", axum::routing::get(usage_errors))
@@ -253,6 +254,12 @@ analytics_handler!(
     usage_by_day,
     "by_day",
     core_usage::by_day,
+    Vec<core_usage::ByDayRow>
+);
+analytics_handler!(
+    usage_by_hour,
+    "by_hour",
+    core_usage::by_hour,
     Vec<core_usage::ByDayRow>
 );
 analytics_handler!(

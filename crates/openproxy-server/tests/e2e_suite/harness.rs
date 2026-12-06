@@ -504,6 +504,8 @@ impl TestHarness {
             chain_id: 8453,
             max_block_chunk: 500,
             payment_tolerance_units: 250_000,
+            ignored_transfer_senders: Vec::new(),
+            rpc_fallbacks: Vec::new(),
             // The suite drives hundreds of orders from a single loopback IP
             // across parallel tests; production admission-control defaults
             // (30 orders / 10 min / IP) would throttle it spuriously. The

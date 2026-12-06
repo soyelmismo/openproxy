@@ -229,6 +229,8 @@
   "analytics.metric.p95_latency": "p95 total latency",
   "analytics.metric.successful_samples": "successful samples",
   "analytics.metric.generation_speed": "Generation speed",
+  "analytics.chart.hourly_usage": "Hourly usage",
+  "analytics.chart.hourly_usage.subtitle": "Spend and tokens by hour (UTC)",
   "analytics.chart.daily_usage": "Daily usage",
   "analytics.chart.daily_usage.subtitle": "Requests, errors, and spend by day",
   "analytics.chart.by_model": "Usage by model",

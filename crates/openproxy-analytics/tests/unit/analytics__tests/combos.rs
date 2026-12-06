@@ -184,3 +184,38 @@ fn a_combo_with_only_successes_reports_no_failure_time() {
     assert_eq!(r.avg_ok_ms, Some(1_500.0));
     assert_eq!(r.avg_error_ms, None, "no failures -> no failure time");
 }
+
+#[test]
+fn hourly_usage_separates_utc_hours_while_daily_usage_combines_them() {
+    use crate::usage::analytics::{by_day, by_hour};
+
+    let (conn, _) = fresh_conn();
+    for (id, timestamp) in [
+        ("one", "2026-12-05 00:00:00"),
+        ("two", "2026-12-05 00:59:59"),
+        ("three", "2026-12-05 01:00:00"),
+        ("tomorrow", "2026-12-06 00:00:00"),
+    ] {
+        insert_row(&conn, id, None, 200);
+        conn.execute(
+            "UPDATE usage SET created_at = ?1 WHERE request_id = ?2",
+            params![timestamp, id],
+        )
+        .unwrap();
+    }
+    let filter = UsageFilter {
+        from: Some("2026-12-05 00:00:00".into()),
+        to: Some("2026-12-06 00:00:00".into()),
+        ..UsageFilter::default()
+    };
+    let hourly = by_hour(&conn, &filter).unwrap();
+    assert_eq!(hourly.len(), 2);
+    assert_eq!(hourly[0].date, "2026-12-05T00:00:00Z");
+    assert_eq!(hourly[0].unique_requests, 2);
+    assert_eq!(hourly[1].date, "2026-12-05T01:00:00Z");
+    assert_eq!(hourly[1].unique_requests, 1);
+    let daily = by_day(&conn, &filter).unwrap();
+    assert_eq!(daily.len(), 1);
+    assert_eq!(daily[0].date, "2026-12-05");
+    assert_eq!(daily[0].unique_requests, 3);
+}

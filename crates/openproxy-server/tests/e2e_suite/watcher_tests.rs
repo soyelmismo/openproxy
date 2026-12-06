@@ -21,6 +21,8 @@ struct MockChain {
     /// `None` = the node does not answer the `finalized` tag.
     finalized_block: Mutex<Option<i64>>,
     chain_id: Mutex<i64>,
+    receipt_rate_limited: Mutex<bool>,
+    receipt_calls: Mutex<usize>,
     /// Logs held by the mock; `eth_getLogs` filters them by range/address.
     logs: Mutex<Vec<Value>>,
     /// Simulates a node lagging behind the chain: hex-tag block lookups and
@@ -31,6 +33,8 @@ struct MockChain {
     hide_blocks_above: Mutex<Option<i64>>,
     /// Seconds between blocks of the mock chain clock.
     block_secs: i64,
+    hash_salt: Mutex<i64>,
+    finalized_tag_hash_offset: Mutex<i64>,
     /// Frozen genesis timestamp. `None` anchors the safe head at the wall clock,
     /// so a transfer at `head - k` is `k * block_secs` seconds old. Tests that
     /// replay a days-old order pin it instead.
@@ -43,9 +47,13 @@ impl Default for MockChain {
             safe_block: Mutex::new(Some(0)),
             finalized_block: Mutex::new(Some(0)),
             chain_id: Mutex::new(8453),
+            receipt_rate_limited: Mutex::new(false),
+            receipt_calls: Mutex::new(0),
             logs: Mutex::new(Vec::new()),
             hide_blocks_above: Mutex::new(None),
             block_secs: 2,
+            hash_salt: Mutex::new(0),
+            finalized_tag_hash_offset: Mutex::new(0),
             genesis_ts: Mutex::new(None),
         }
     }
@@ -114,9 +122,15 @@ async fn rpc_entry(
             // Block times follow the linear chain clock, so a transfer in a
             // days-old block carries a days-old timestamp (the matcher's whole
             // "payment made before the outage" rule depends on it).
+            let salt = *state.hash_salt.lock();
+            let offset = if tag == "finalized" {
+                *state.finalized_tag_hash_offset.lock()
+            } else {
+                0
+            };
             let result = number.map_or(
                 Value::Null,
-                |n| json!({"number": hex_qty(n), "timestamp": hex_qty(state.block_ts(n))}),
+                |n| json!({"number": hex_qty(n), "timestamp": hex_qty(state.block_ts(n)), "hash": format!("0x{:064x}", n + salt + offset), "parentHash": format!("0x{:064x}", (n - 1).max(0) + salt)}),
             );
             json!({"jsonrpc": "2.0", "id": 1, "result": result})
         }
@@ -133,6 +147,7 @@ async fn rpc_entry(
                     .and_then(|h| i64::from_str_radix(h.trim_start_matches("0x"), 16).ok())
                     .unwrap_or(default)
             };
+            let pin = filter.get("blockHash").and_then(Value::as_str);
             let from = parse("fromBlock", 0);
             let to = parse("toBlock", i64::MAX);
             // A lagging node also misses the logs of the blocks it has not
@@ -158,13 +173,23 @@ async fn rpc_entry(
                             .is_some_and(|x| x.eq_ignore_ascii_case(a))
                     });
                     let visible = visible_up_to.is_none_or(|limit| block <= limit);
-                    block >= from && block <= to && addr_ok && visible
+                    block >= from
+                        && block <= to
+                        && addr_ok
+                        && visible
+                        && pin.is_none_or(|hash| {
+                            l.get("blockHash").and_then(Value::as_str) == Some(hash)
+                        })
                 })
                 .cloned()
                 .collect();
             json!({"jsonrpc": "2.0", "id": 1, "result": logs})
         }
         "eth_getTransactionReceipt" => {
+            *state.receipt_calls.lock() += 1;
+            if *state.receipt_rate_limited.lock() {
+                return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
             // Receipt exists (status 0x1) while the mock chain still carries
             // a non-removed log for the tx; a dropped/reorged-out tx returns
             // null — exactly what the reorg audit probes.
@@ -237,6 +262,7 @@ fn transfer_log_at(amount_units: i64, tx: &str, log_index: i64, block: i64) -> V
         "data": format!("0x{:0>64}", format!("{amount_units:x}")),
         "logIndex": format!("0x{log_index:x}"),
         "blockNumber": format!("0x{block:x}"),
+        "blockHash": format!("0x{block:064x}"),
         "transactionHash": format!("0x{padded}")
     })
 }
@@ -281,6 +307,8 @@ async fn watcher_scan_credits_exactly_once_e2e() {
         .clone()
         .expect("credits config in harness");
     cfg.rpc_url = format!("http://{rpc_addr}");
+    cfg.payment_tolerance_units = 0;
+    cfg.ignored_transfer_senders = vec!["0X0F7A3A8F4DA01637D1202BB5443FCF7F88F99FD2".into()];
 
     // A live order for the admin session key ($5 / 7-day plan, 1:1 credit).
     let plan = seed_plan(&h, 5.0, 5.0, 7).await;
@@ -316,7 +344,20 @@ async fn watcher_scan_credits_exactly_once_e2e() {
     assert_eq!(init.to_block, 50, "init: {init:?}");
     assert_eq!(init.head_tag, "safe", "init: {init:?}");
 
-    // Tick 2 at head 100: discovers both creditable logs, credits exactly
+    // A sender on the exclusion list cannot settle the order, even with the
+    // exact quote. Its block is still consumed, and a later real payer works.
+    *chain.safe_block.lock() = Some(75);
+    let mut excluded = transfer_log_at(amount_units, "0xabc123", 0, 75);
+    excluded["topics"][1] =
+        json!("0x0000000000000000000000000f7a3a8f4da01637d1202bb5443fcf7f88f99fd2");
+    *chain.logs.lock() = vec![excluded];
+    let skipped = service.tick().await.expect("scan excluded sender");
+    assert_eq!(skipped.ignored_senders, 1, "{skipped:?}");
+    assert_eq!(skipped.credited, 0, "{skipped:?}");
+    assert_eq!(skipped.unmatched, 0, "{skipped:?}");
+    assert_eq!(skipped.to_block, 75, "{skipped:?}");
+
+    // Tick at head 100: discovers both creditable logs, credits exactly
     // one. A 0-value transfer and a > i64 uint256 transfer are VALID ERC-20
     // logs a dust attacker can emit every block: they must be ignored
     // terminally, not abort the tick and wedge the cursor.
@@ -329,10 +370,19 @@ async fn watcher_scan_credits_exactly_once_e2e() {
         transfer_log(0, "0x0d0570", 2),
         big,
     ];
+    // A throttled receipt lookup is not evidence of an orphaned payment.
+    *chain.receipt_rate_limited.lock() = true;
     let report = service.tick().await.expect("scan tick");
+    assert_eq!(*chain.receipt_calls.lock(), 1, "audit attempted a receipt");
+    assert_eq!(report.reorg_alerts, 0, "429 is not a reorg alert");
+    *chain.receipt_rate_limited.lock() = false;
     assert_eq!(
         report.logs_seen, 2,
         "ignored logs are not creditable: {report:?}"
+    );
+    assert_eq!(
+        report.from_block, 76,
+        "cursor passed excluded block: {report:?}"
     );
     assert_eq!(report.credited, 1, "report: {report:?}");
     assert_eq!(report.unmatched, 1, "report: {report:?}");
@@ -619,3 +669,127 @@ async fn watcher_first_boot_credits_a_payment_days_after_the_order_expired_e2e()
 }
 
 mod recovery;
+
+#[tokio::test]
+async fn watcher_rpc_fallback_retries_range_before_applying() {
+    let primary = Arc::new(MockChain::default());
+    let backup = Arc::new(MockChain::default());
+    let p = spawn_mock_rpc(Arc::clone(&primary));
+    let b = spawn_mock_rpc(Arc::clone(&backup));
+    let witness = Arc::new(MockChain::default());
+    let w = spawn_mock_rpc(Arc::clone(&witness));
+    let h = TestHarness::new().await;
+    let mut cfg = h.app_state.config().credits.clone().expect("credits");
+    cfg.rpc_url = format!("http://{p}");
+    cfg.rpc_fallbacks = [b, w]
+        .into_iter()
+        .map(|addr| openproxy_types::config::CreditsRpcFallback {
+            url: format!("http://{addr}"),
+            max_block_chunk: 10,
+        })
+        .collect();
+    let watcher = openproxy_server::background::credits_watcher::CreditsWatcherService {
+        db_pool: Arc::clone(&h.db_pool),
+        config: cfg,
+        master_key: Arc::clone(&h.master_key),
+        upstream_client: Arc::clone(h.app_state.upstream_client()),
+    };
+    h.db_pool
+        .spawn_write(|w| openproxy_db::credits_ledger::set_last_scanned_block(w, 90))
+        .await
+        .expect("seed cursor");
+    let legacy = watcher
+        .tick()
+        .await
+        .expect_err("must not seal a legacy cursor blindly");
+    assert!(legacy.contains("legacy cursor 90 has no verified hash"));
+    h.db_pool.spawn_write(|w| {
+        w.execute("UPDATE credits_watcher_state SET last_scanned_hash=?1 WHERE id=1 AND last_scanned_block=90", [format!("0x{:064x}", 90)])
+            .map_err(openproxy_db::error::map_db_error)?;
+        Ok(())
+    }).await.expect("seed verified test checkpoint");
+    *primary.finalized_block.lock() = Some(90);
+    *backup.finalized_block.lock() = Some(91);
+    *witness.finalized_block.lock() = Some(91);
+    let ahead = watcher.tick().await.expect("backup ahead of idle primary");
+    assert_eq!(
+        (ahead.rpc_index, ahead.from_block, ahead.to_block),
+        (1, 91, 91)
+    );
+
+    *primary.finalized_block.lock() = Some(100);
+    // A safe tag alone does not establish the node can serve that range.
+    *primary.hide_blocks_above.lock() = Some(91);
+    assert!(
+        watcher.tick().await.is_err(),
+        "an idle backup must not mask a pending range failure"
+    );
+    assert_eq!(
+        h.db_pool
+            .spawn_read(openproxy_db::credits_ledger::last_scanned_block)
+            .await
+            .unwrap(),
+        91
+    );
+
+    *backup.finalized_block.lock() = Some(100);
+    *backup.hash_salt.lock() = 1000;
+    assert!(
+        watcher
+            .tick()
+            .await
+            .expect_err("different checkpoint must be rejected")
+            .contains("disagrees")
+    );
+    *backup.hash_salt.lock() = 0;
+    *backup.finalized_tag_hash_offset.lock() = 1000;
+    assert!(
+        watcher
+            .tick()
+            .await
+            .expect_err("split finalized view")
+            .contains("disagrees")
+    );
+    assert_eq!(
+        h.db_pool
+            .spawn_read(openproxy_db::credits_ledger::last_scanned_block)
+            .await
+            .unwrap(),
+        91
+    );
+    *backup.finalized_tag_hash_offset.lock() = 0;
+    *backup.logs.lock() = vec![transfer_log(77_000_000, "0xabc333", 1)];
+    *witness.finalized_block.lock() = Some(100);
+    assert!(
+        watcher
+            .tick()
+            .await
+            .expect_err("one valid empty response is not sufficient")
+            .contains("disagree")
+    );
+    assert_eq!(
+        h.db_pool
+            .spawn_read(openproxy_db::credits_ledger::last_scanned_block)
+            .await
+            .unwrap(),
+        91
+    );
+    *witness.logs.lock() = backup.logs.lock().clone();
+    let report = watcher.tick().await.expect("backup scans pending range");
+    assert_eq!(
+        (
+            report.rpc_index,
+            report.from_block,
+            report.to_block,
+            report.unmatched
+        ),
+        (1, 92, 100, 1)
+    );
+    assert_eq!(
+        h.db_pool
+            .spawn_read(openproxy_db::credits_ledger::last_scanned_block)
+            .await
+            .unwrap(),
+        100
+    );
+}

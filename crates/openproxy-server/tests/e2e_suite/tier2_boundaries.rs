@@ -610,10 +610,50 @@ async fn test_tier2_customer_analytics_is_minimal_body() {
         "/admin/api/usage/summary",
         "/admin/api/usage/by-model",
         "/admin/api/usage/by-day",
+        "/admin/api/usage/by-hour?preset=today",
     ] {
         let (status, _) = client_get(&harness, path).await;
         assert_eq!(status, StatusCode::OK, "{path} must stay readable");
     }
+
+    // Distinct UTC buckets owned by distinct keys. A customer sees only its bucket.
+    {
+        let conn = harness.db_pool.writer();
+        conn.execute(
+            "INSERT INTO combos (id, name, strategy) VALUES (101, 'hourly-fixture', 'priority')",
+            [],
+        )
+        .unwrap();
+        for (request, at, key) in [
+            ("own-hour", "2026-11-12 01:10:00", harness.client_key_id.0),
+            ("other-hour", "2026-11-12 02:10:00", harness.admin_key_id.0),
+        ] {
+            conn.execute(
+                "INSERT INTO usage (request_id, trace_id, provider_id, upstream_model_id, combo_id, api_key_id, status_code, created_at, client_response, prompt_tokens) VALUES (?1, ?1, ?2, ?3, 101, ?4, 200, ?5, 1, 10)",
+                rusqlite::params![request, harness.provider_id.as_str(), harness.model_id, key, at],
+            ).unwrap();
+        }
+    }
+    let hours_path = "/admin/api/usage/by-hour?from=2026-11-12T00:00:00Z&to=2026-11-13T00:00:00Z";
+    let (status, hours) = client_get(&harness, hours_path).await;
+    assert_eq!(status, StatusCode::OK);
+    let hours = hours.as_array().expect("customer hours array");
+    assert_eq!(
+        hours.len(),
+        1,
+        "customer must not see the other key: {hours:?}"
+    );
+    assert_eq!(hours[0]["date"], "2026-11-12T01:00:00Z");
+    assert_eq!(hours[0]["unique_requests"], 1);
+    let (status, operator_hours) = harness.admin_get(hours_path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        operator_hours
+            .as_array()
+            .expect("operator hours array")
+            .len(),
+        2
+    );
 
     // The summary carries the customer KPIs and nothing else.
     let (status, summary) = client_get(&harness, "/admin/api/usage/summary").await;

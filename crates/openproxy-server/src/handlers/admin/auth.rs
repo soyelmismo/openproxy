@@ -347,7 +347,8 @@ fn client_allowed(path: &str, method: &axum::http::Method) -> bool {
         // stats, status distribution, combo health, detailed rows and the
         // provider matrix are operator telemetry: they stay off this list so
         // the payload is never even built for a customer.
-        "/usage/summary" | "/usage/by-model" | "/usage/by-day" | "/usage/quota" => get,
+        "/usage/summary" | "/usage/by-model" | "/usage/by-day" | "/usage/by-hour"
+        | "/usage/quota" => get,
         // Self-service plan status (own plan, balance and expiry). Plan,
         // order and gateway management is not listed → operator-only.
         "/credits/quota" => get,

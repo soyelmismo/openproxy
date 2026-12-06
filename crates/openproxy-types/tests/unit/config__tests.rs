@@ -193,6 +193,8 @@ fn test_credits_config_debug_redacts_rpc_url() {
         chain_id: 8453,
         max_block_chunk: 500,
         payment_tolerance_units: 250_000,
+        ignored_transfer_senders: Vec::new(),
+        rpc_fallbacks: Vec::new(),
         checkout_order_creations_per_ip: 30,
         checkout_order_window_secs: 600,
         checkout_poll_per_ip_per_min: 240,
@@ -201,4 +203,201 @@ fn test_credits_config_debug_redacts_rpc_url() {
     assert!(debug_str.contains("CreditsConfig"));
     assert!(!debug_str.contains("secret_alchemy_key_123"));
     assert!(debug_str.contains("[REDACTED]"));
+}
+
+#[test]
+fn test_checkout_rpc_uri_validation_redacts_endpoints() {
+    let mut cfg: CreditsConfig = serde_json::from_value(serde_json::json!({
+        "rpc_url": "https://base.example:443/v2/key?token=fake",
+        "usdc_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "collector_address": "0x1111111111111111111111111111111111111111"
+    }))
+    .unwrap();
+    assert!(cfg.validate().is_ok());
+    for bad in [
+        "/fake_secret",
+        "https://?fake_secret",
+        "ftp://example/fake_secret",
+        "https://fake_secret@example/",
+        "https://example:65536/fake_secret",
+        "https://example/#fake_secret",
+    ] {
+        let good = std::mem::replace(&mut cfg.rpc_url, bad.into());
+        let error = cfg.validate().unwrap_err();
+        assert!(error.contains("credits.rpc_url"));
+        assert!(!error.contains("fake_secret"));
+        cfg.rpc_url = good;
+        cfg.rpc_fallbacks.push(CreditsRpcFallback {
+            url: bad.into(),
+            max_block_chunk: 10,
+        });
+        let error = cfg.validate().unwrap_err();
+        assert!(error.contains("credits.rpc_fallbacks[0].url"));
+        assert!(!error.contains("fake_secret"));
+        cfg.rpc_fallbacks.clear();
+    }
+    cfg.rpc_fallbacks.push(CreditsRpcFallback {
+        url: "http://[::1]:8545/rpc".into(),
+        max_block_chunk: 10,
+    });
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn test_credits_rpc_fallback_debug_and_serialize_redact_secrets() {
+    let fallback = CreditsRpcFallback {
+        url: "https://base-backup.g.alchemy.com/v2/secret_fallback_key_999".to_string(),
+        max_block_chunk: 120,
+    };
+    let fallback_debug = format!("{fallback:?}");
+    assert!(fallback_debug.contains("CreditsRpcFallback"));
+    assert!(fallback_debug.contains("[REDACTED]"));
+    assert!(!fallback_debug.contains("secret_fallback_key_999"));
+
+    let fallback_json = serde_json::to_string(&fallback).unwrap();
+    assert!(fallback_json.contains("[REDACTED]"));
+    assert!(!fallback_json.contains("secret_fallback_key_999"));
+
+    let cfg = CreditsConfig {
+        rpc_url: "https://base-mainnet.g.alchemy.com/v2/secret_primary_key_888".to_string(),
+        usdc_address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_string(),
+        collector_address: "0x1111111111111111111111111111111111111111".to_string(),
+        payment_window_minutes: 15,
+        scan_interval_secs: 5,
+        ttl_days: vec![7, 15, 30],
+        chain_id: 8453,
+        max_block_chunk: 500,
+        payment_tolerance_units: 250_000,
+        ignored_transfer_senders: Vec::new(),
+        rpc_fallbacks: vec![fallback],
+        checkout_order_creations_per_ip: 30,
+        checkout_order_window_secs: 600,
+        checkout_poll_per_ip_per_min: 240,
+    };
+    let debug_str = format!("{cfg:?}");
+    assert!(!debug_str.contains("secret_primary_key_888"));
+    assert!(!debug_str.contains("secret_fallback_key_999"));
+
+    let json_str = serde_json::to_string(&cfg).unwrap();
+    assert!(!json_str.contains("secret_primary_key_888"));
+    assert!(!json_str.contains("secret_fallback_key_999"));
+    assert!(json_str.contains("[REDACTED]"));
+
+    let empty_fallback = CreditsRpcFallback {
+        url: String::new(),
+        max_block_chunk: 10,
+    };
+    let empty_json = serde_json::to_string(&empty_fallback).unwrap();
+    assert!(empty_json.contains(r#""url":"""#));
+}
+
+#[test]
+fn test_canonical_rpc_url_key_and_fallback_dedup() {
+    assert_eq!(
+        credits::canonical_rpc_url_key("https://MAINNET.BASE.ORG:443/"),
+        credits::canonical_rpc_url_key("https://mainnet.base.org")
+    );
+    assert_eq!(
+        credits::canonical_rpc_url_key("HTTP://LOCALHOST:80/rpc/?k=1"),
+        Some("http://localhost/rpc?k=1".to_string())
+    );
+    assert_ne!(
+        credits::canonical_rpc_url_key("https://mainnet.base.org/v2?k=1"),
+        credits::canonical_rpc_url_key("https://mainnet.base.org/v2?k=2")
+    );
+
+    let mut cfg: CreditsConfig = serde_json::from_value(serde_json::json!({
+        "rpc_url": "https://mainnet.base.org",
+        "usdc_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "collector_address": "0x1111111111111111111111111111111111111111",
+        "rpc_fallbacks": [
+            { "url": "https://MAINNET.BASE.ORG:443/", "max_block_chunk": 100 }
+        ]
+    }))
+    .unwrap();
+    let err = cfg.validate().unwrap_err();
+    assert!(err.contains("credits.rpc_fallbacks[0].url"));
+
+    cfg.rpc_fallbacks = vec![
+        CreditsRpcFallback {
+            url: "https://backup.base.org/v2/".into(),
+            max_block_chunk: 100,
+        },
+        CreditsRpcFallback {
+            url: "HTTPS://BACKUP.BASE.ORG:443/v2".into(),
+            max_block_chunk: 100,
+        },
+    ];
+    let err = cfg.validate().unwrap_err();
+    assert!(err.contains("credits.rpc_fallbacks[1].url"));
+}
+
+#[test]
+fn test_credits_config_validation_bounds() {
+    let base: CreditsConfig = serde_json::from_value(serde_json::json!({
+        "rpc_url": "https://mainnet.base.org",
+        "usdc_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "collector_address": "0x1111111111111111111111111111111111111111"
+    }))
+    .unwrap();
+    assert!(base.validate().is_ok());
+
+    // scan_interval_secs: 1..=3_600
+    let mut cfg = base.clone();
+    cfg.scan_interval_secs = 0;
+    assert!(cfg.validate().unwrap_err().contains("scan_interval_secs"));
+    cfg.scan_interval_secs = 3_601;
+    assert!(cfg.validate().unwrap_err().contains("scan_interval_secs"));
+    cfg.scan_interval_secs = 3_600;
+    assert!(cfg.validate().is_ok());
+
+    // checkout_order_window_secs: 1..=86_400
+    let mut cfg = base.clone();
+    cfg.checkout_order_window_secs = 0;
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .contains("checkout_order_window_secs")
+    );
+    cfg.checkout_order_window_secs = 86_401;
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .contains("checkout_order_window_secs")
+    );
+    cfg.checkout_order_window_secs = 86_400;
+    assert!(cfg.validate().is_ok());
+
+    // ttl_days: non-empty and each in 1..=36_500
+    let mut cfg = base.clone();
+    cfg.ttl_days = Vec::new();
+    assert!(cfg.validate().unwrap_err().contains("ttl_days"));
+    cfg.ttl_days = vec![7, 0];
+    assert!(cfg.validate().unwrap_err().contains("ttl_days[1]"));
+    cfg.ttl_days = vec![36_501];
+    assert!(cfg.validate().unwrap_err().contains("ttl_days[0]"));
+    cfg.ttl_days = vec![1, 36_500];
+    assert!(cfg.validate().is_ok());
+
+    // ignored_transfer_senders: <= 64 and no case-insensitive duplicates
+    let mut cfg = base;
+    cfg.ignored_transfer_senders = vec![
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+    ];
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .contains("ignored_transfer_senders[1]")
+    );
+
+    cfg.ignored_transfer_senders = (1u64..=65).map(|i| format!("0x{i:040x}")).collect();
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .contains("ignored_transfer_senders")
+    );
+
+    cfg.ignored_transfer_senders.pop();
+    assert!(cfg.validate().is_ok());
 }

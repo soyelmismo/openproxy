@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use openproxy_types::accounts::{Account, HealthStatus, StoreOAuthTokensParams};
 use openproxy_types::backup::{BackupAccount, BackupBundle, BackupPayload, RestoreOptions};
-use openproxy_types::config::{CreditsConfig, ServerConfig};
+use openproxy_types::config::{CreditsConfig, CreditsRpcFallback, ServerConfig};
 use openproxy_types::context::{CustomProviderMeta, ResolvedTarget};
 use openproxy_types::endpoint::EndpointKind;
 use openproxy_types::ids::{AccountId, ProviderId, UsageId};
@@ -214,6 +214,22 @@ fn context_and_config_types_debug_redact_secrets() {
         ],
     );
 
+    let fallback = CreditsRpcFallback {
+        url: "https://base-backup.g.alchemy.com/v2/rpc_fallback_sec_24".into(),
+        max_block_chunk: 250,
+    };
+    assert_redacted(
+        "CreditsRpcFallback",
+        &format!("{fallback:?}"),
+        &["rpc_fallback_sec_24"],
+    );
+    let fallback_json = serde_json::to_string(&fallback).expect("serialize CreditsRpcFallback");
+    assert_redacted(
+        "CreditsRpcFallback JSON",
+        &fallback_json,
+        &["rpc_fallback_sec_24"],
+    );
+
     let credits = CreditsConfig {
         rpc_url: "https://base-mainnet.g.alchemy.com/v2/rpc_key_sec_23".into(),
         usdc_address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".into(),
@@ -224,6 +240,8 @@ fn context_and_config_types_debug_redact_secrets() {
         chain_id: 8453,
         max_block_chunk: 500,
         payment_tolerance_units: 250_000,
+        ignored_transfer_senders: Vec::new(),
+        rpc_fallbacks: vec![fallback],
         checkout_order_creations_per_ip: 30,
         checkout_order_window_secs: 600,
         checkout_poll_per_ip_per_min: 240,
@@ -231,14 +249,30 @@ fn context_and_config_types_debug_redact_secrets() {
     assert_redacted(
         "CreditsConfig",
         &format!("{credits:?}"),
-        &["rpc_key_sec_23"],
+        &["rpc_key_sec_23", "rpc_fallback_sec_24"],
+    );
+    let credits_json = serde_json::to_string(&credits).expect("serialize CreditsConfig");
+    assert_redacted(
+        "CreditsConfig JSON",
+        &credits_json,
+        &["rpc_key_sec_23", "rpc_fallback_sec_24"],
     );
 
     let server = ServerConfig {
         credits: Some(credits),
         ..ServerConfig::default()
     };
-    assert_redacted("ServerConfig", &format!("{server:?}"), &["rpc_key_sec_23"]);
+    assert_redacted(
+        "ServerConfig",
+        &format!("{server:?}"),
+        &["rpc_key_sec_23", "rpc_fallback_sec_24"],
+    );
+    let server_json = serde_json::to_string(&server).expect("serialize ServerConfig");
+    assert_redacted(
+        "ServerConfig JSON",
+        &server_json,
+        &["rpc_key_sec_23", "rpc_fallback_sec_24"],
+    );
 }
 
 #[test]

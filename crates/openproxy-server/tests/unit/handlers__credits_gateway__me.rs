@@ -17,6 +17,8 @@ fn test_credits_config() -> openproxy_core::AppConfig {
         chain_id: 8453,
         max_block_chunk: 500,
         payment_tolerance_units: 250_000,
+        ignored_transfer_senders: Vec::new(),
+        rpc_fallbacks: Vec::new(),
         checkout_order_creations_per_ip: 30,
         checkout_order_window_secs: 600,
         checkout_poll_per_ip_per_min: 240,

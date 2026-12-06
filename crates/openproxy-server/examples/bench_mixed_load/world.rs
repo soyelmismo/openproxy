@@ -448,6 +448,8 @@ pub async fn build_world(cfg: &Config, upstream_url: &str) -> anyhow::Result<Wor
         chain_id: 8453,
         max_block_chunk: 500,
         payment_tolerance_units: 250_000,
+        ignored_transfer_senders: Vec::new(),
+        rpc_fallbacks: Vec::new(),
         checkout_order_creations_per_ip: 100_000,
         checkout_order_window_secs: 300,
         checkout_poll_per_ip_per_min: 100_000,

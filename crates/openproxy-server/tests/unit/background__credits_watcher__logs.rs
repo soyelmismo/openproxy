@@ -15,6 +15,7 @@ fn log(to: &str, value_hex: &str, idx: &str) -> serde_json::Value {
         "data": format!("0x{value_hex:0>64}"),
         "logIndex": idx,
         "blockNumber": "0x10",
+        "blockHash": TX,
         "transactionHash": TX,
     })
 }
@@ -221,4 +222,19 @@ fn six_decimal_precision_is_preserved_exactly() {
         panic!("expected transfer");
     };
     assert_eq!(t.amount_units, amount_units);
+}
+
+#[test]
+fn malformed_rpc_fields_do_not_echo_credentials() {
+    let secret = "https://rpc.example/v2/fake-secret";
+    for field in ["logIndex", "blockNumber"] {
+        let mut v = log(COLLECTOR, "1", "0x0");
+        v[field] = serde_json::json!(secret);
+        let error = decode(&v).expect_err("reject malformed field");
+        assert!(!error.contains(secret));
+    }
+    let mut removed = log(COLLECTOR, "1", "0x0");
+    removed["removed"] = serde_json::json!(true);
+    removed["transactionHash"] = serde_json::json!(secret);
+    assert_eq!(decode(&removed), Ok(DecodedLog::Removed(None, Some(0))));
 }

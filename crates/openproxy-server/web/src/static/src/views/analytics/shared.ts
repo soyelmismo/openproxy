@@ -3,6 +3,8 @@
 import { html, type TemplateResult } from "lit-html";
 import { formatCostCurrency, formatDuration } from "../../lib/format.js";
 import type uPlot from "uplot";
+import { analyticsRangeQuery, getAnalyticsRange, validAnalyticsRange } from "../../state/analytics-range.js";
+export { PRESETS } from "../../state/analytics-range.js";
 import type {
   ByDayRow,
   ByComboRow,
@@ -113,13 +115,6 @@ export const RANK_LABEL_KEYS = {
 
 // ── Presets ─────────────────────────────────────────────────────────
 
-/** Ordered presets rendered as buttons in the time-range selector. */
-export const PRESETS: readonly UsagePreset[] = [
-  "today", "7d", "30d",
-  "this_month", "last_month", "last_6_months",
-  "ytd", "custom",
-];
-
 /** Friendly labels for the preset buttons, keyed by preset value. */
 export const PRESET_LABEL_KEYS = {
   today: "analytics.preset.today",
@@ -162,10 +157,7 @@ export function parseHashParams(): AnalyticsHashParams {
   const qIdx = hash.indexOf("?");
   const query = qIdx >= 0 ? hash.slice(qIdx + 1) : "";
   const params = new URLSearchParams(query);
-  const rangeRaw = params.get("range") || "this_month";
-  const preset: UsagePreset = (PRESETS as readonly string[]).includes(rangeRaw)
-    ? rangeRaw as UsagePreset
-    : "this_month";
+  const preset = validAnalyticsRange(params.get("range")) ?? getAnalyticsRange();
   return {
     preset,
     providerId: params.get("provider_id") || "",
@@ -226,8 +218,7 @@ export function buildUsageQuery(
   apiKeyId: string,
   extra: Record<string, string> = {},
 ): string {
-  const params = new URLSearchParams();
-  if (preset !== "custom") params.set("preset", preset);
+  const params = new URLSearchParams(analyticsRangeQuery(preset));
   if (providerId) params.set("provider_id", providerId);
   if (apiKeyId) params.set("api_key_id", apiKeyId);
   for (const [k, v] of Object.entries(extra)) {
@@ -386,9 +377,13 @@ export function groupByStatus(rows: ByStatusRow[]): StatusBuckets {
   return { s2xx: s2, s4xx: s4, s5xx: s5, other };
 }
 
-/** Parse "YYYY-MM-DD" into a UTC-midnight timestamp (seconds) for uPlot. */
+export function usageTrendPath(preset: UsagePreset): string {
+  return preset === "today" ? "/usage/by-hour" : "/usage/by-day";
+}
+
+/** Parse daily dates and RFC 3339 hour buckets into UTC seconds. */
 export function dateToSeconds(date: string): number {
-  const ms: number = Date.parse(date + "T00:00:00Z");
+  const ms: number = Date.parse(date.length === 10 ? date + "T00:00:00Z" : date);
   if (!Number.isFinite(ms)) return 0;
   return ms / 1000;
 }
@@ -407,6 +402,20 @@ export function dailyUsageData(rows: ByDayRow[]): uPlot.AlignedData {
   return [xs, cost, tokens];
 }
 
+/** Fill elapsed UTC hours with zero and leave future hours unplotted. */
+export function hourlyUsageData(rows: ByDayRow[], now = Date.now()): uPlot.AlignedData {
+  const hour = 3600;
+  const current = Math.floor(now / 1000 / hour) * hour;
+  const midnight = Math.floor(current / 86400) * 86400;
+  const byHour = new Map(rows.map((row) => [dateToSeconds(row.date), row]));
+  const times = Array.from({ length: 24 }, (_, i) => midnight + i * hour);
+  const values = (getValue: (row: ByDayRow) => number) => times.map((time) => {
+    const row = byHour.get(time);
+    return row ? getValue(row) : time <= current ? 0 : null;
+  });
+  return [times, values((row) => row.total_cost_usd), values((row) => row.total_prompt_tokens + row.total_completion_tokens)];
+}
+
 // ── View-local mutable state ────────────────────────────────────────
 // Reset on every mount; read by all render functions via live bindings.
 
@@ -414,6 +423,7 @@ export let loading = true;
 export let errorMsg: string | null = null;
 export let summary: UsageSummary | null = null;
 export let byDay: ByDayRow[] = [];
+export let usageSnapshotTime = 0;
 export let byModel: ByModelRow[] = [];
 export let byProvider: ByProviderRow[] = [];
 export let byStatus: ByStatusRow[] = [];
@@ -431,6 +441,7 @@ export function setViewState(next: {
   errorMsg?: string | null;
   summary?: UsageSummary | null;
   byDay?: ByDayRow[];
+  usageSnapshotTime?: number;
   byModel?: ByModelRow[];
   byProvider?: ByProviderRow[];
   byStatus?: ByStatusRow[];
@@ -445,6 +456,7 @@ export function setViewState(next: {
   if (next.loading !== undefined) loading = next.loading;
   if (next.errorMsg !== undefined) errorMsg = next.errorMsg;
   if (next.summary !== undefined) summary = next.summary;
+  if (next.usageSnapshotTime !== undefined) usageSnapshotTime = next.usageSnapshotTime;
   if (next.byDay !== undefined) byDay = next.byDay;
   if (next.byModel !== undefined) byModel = next.byModel;
   if (next.byProvider !== undefined) byProvider = next.byProvider;

@@ -117,3 +117,28 @@ fn aborted_batch_commit_publishes_no_outcomes_or_rows() {
         3
     );
 }
+
+#[test]
+fn watcher_checkpoint_and_payments_rollback_together() {
+    let (db, master, items) = fixture();
+    use openproxy_db::credits_ledger::watcher_checkpoint;
+    db.execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON credit_transactions WHEN (SELECT COUNT(*) FROM credit_transactions)=1 BEGIN SELECT RAISE(ABORT,'batch fail'); END").unwrap();
+    assert!(
+        apply_payments_and_checkpoint(&db, &master, &items, 0, (0, None), (100, "hash-a")).is_err()
+    );
+    assert_eq!(watcher_checkpoint(&db).unwrap(), (0, None));
+    assert_eq!(count(&db, "credit_transactions"), 0);
+    assert_eq!(count(&db, "matched_payments"), 0);
+    db.execute_batch("DROP TRIGGER fail_second").unwrap();
+    assert!(
+        apply_payments_and_checkpoint(&db, &master, &items, 0, (0, None), (100, "hash-a")).is_ok()
+    );
+    assert!(
+        apply_payments_and_checkpoint(&db, &master, &items, 0, (0, None), (101, "hash-b")).is_err()
+    );
+    assert_eq!(
+        watcher_checkpoint(&db).unwrap(),
+        (100, Some("hash-a".to_string()))
+    );
+    assert_eq!(count(&db, "credit_transactions"), 3);
+}

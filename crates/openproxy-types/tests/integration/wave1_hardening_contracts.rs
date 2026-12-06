@@ -74,6 +74,12 @@ fn credits_config_requires_0x_prefix_and_rejects_zero_evm_address() {
     };
 
     assert!(make(valid_addr).validate().is_ok());
+    let mut cfg = make(valid_addr);
+    assert!(cfg.ignored_transfer_senders.is_empty());
+    cfg.ignored_transfer_senders = vec!["0X0F7A3A8F4DA01637D1202BB5443FCF7F88F99FD2".into()];
+    assert!(cfg.validate().is_ok());
+    cfg.ignored_transfer_senders.push("0xnot-an-address".into());
+    assert!(matches!(cfg.validate(), Err(e) if e.contains("ignored_transfer_senders[1]")));
     assert!(
         make("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913")
             .validate()

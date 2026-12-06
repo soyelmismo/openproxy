@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 
 mod credits;
 
-pub use self::credits::{CreditsConfig, MAX_BLOCK_CHUNK, MAX_PAYMENT_TOLERANCE_UNITS};
+pub use self::credits::{
+    CreditsConfig, CreditsRpcFallback, MAX_BLOCK_CHUNK, MAX_PAYMENT_TOLERANCE_UNITS,
+};
 
 impl_string_enum! {
     #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]

@@ -17,6 +17,7 @@ import {
   clearSubComboCache,
 } from "./combos/subcombo-group.js";
 import { renderCombosList, loadComboHealth } from "./combos/combos-list.js";
+import { getAnalyticsRange, subscribeAnalyticsRange, subscribeUtcDay } from "../state/analytics-range.js";
 import {
   loadComboTimeoutOverrides,
   renderTimeoutOverridesPanel,
@@ -385,6 +386,7 @@ export async function mountCombos(
       error: (err) => html`<div class="banner banner-error">${err instanceof Error ? err.message : String(err)}</div>`,
     });
   }
+  let unsubscribe: (() => void) | undefined;
   return createView<Combo[]>({
     container,
     loader: () => api("/combos") as Promise<Combo[]>,
@@ -392,8 +394,14 @@ export async function mountCombos(
       state.combos = combos;
       // Health loads after the grid is usable: the columns fill in when the
       // aggregate lands, and a failure leaves them as em dashes.
+      const stopRange = subscribeAnalyticsRange(() => void loadComboHealth());
+      const stopDay = subscribeUtcDay(() => {
+        if (getAnalyticsRange() === "today") void loadComboHealth();
+      });
+      unsubscribe = () => { stopRange(); stopDay(); };
       void loadComboHealth();
     },
+    cleanup: () => unsubscribe?.(),
     render: () => renderCombosList(),
     loading: () => html`<div class="loading">${t("common.loading")}</div>`,
     empty: () => false,

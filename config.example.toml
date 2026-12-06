@@ -93,3 +93,19 @@ enabled = true
 # let the upstream reject it, instead of failing with `no_healthy_targets`.
 # Set to false to answer 502 immediately. Default: true.
 fallback_to_text_only = true
+
+# Payments are optional. If you already have a [credits] section, put the
+# keys below in that section; do not add a second [credits] header.
+# For upgrades: an omitted payment_tolerance_units now defaults to 0 (exact
+# amount). Only set a nonzero allowance explicitly, on a dedicated collector.
+#
+# [credits]
+# payment_tolerance_units = 0
+# ignored_transfer_senders = [] # ERC-20 Transfer `from` addresses
+# Example for excluding AntseedDeposits on Base instead of the empty array:
+# ignored_transfer_senders = ["0x0F7a3a8f4Da01637d1202bb5443fcF7F88F99fD2"]
+# Optional, ordered Base JSON-RPC backups. Put these after the [credits] keys
+# and before the next unrelated TOML section. Keep the primary in rpc_url.
+# [[credits.rpc_fallbacks]]
+# url = "https://base-rpc.publicnode.com"
+# max_block_chunk = 10

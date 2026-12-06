@@ -180,8 +180,10 @@ impl AppConfig {
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let contents = std::fs::read_to_string(path.as_ref())
             .map_err(|e| CoreError::Config(format!("read {}: {}", path.as_ref().display(), e)))?;
-        let cfg: AppConfig =
-            toml::from_str(&contents).map_err(|e| CoreError::Config(format!("parse: {e}")))?;
+        let cfg: AppConfig = toml::from_str(&contents).map_err(|e| {
+            let offset = e.span().map_or(0, |span| span.start);
+            CoreError::Config(format!("invalid TOML configuration near byte {offset}"))
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
