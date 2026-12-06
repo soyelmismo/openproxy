@@ -221,12 +221,28 @@ pub(crate) async fn poll_horde_image_generation(
                     HORDE_IMAGE_FETCH_LIMIT_BYTES,
                 )
                 .await?;
-                let (_mime, ext) = detect_horde_image_format(&dl_bytes);
+                let (b64, _mime, ext) =
+                    tokio::task::spawn_blocking(move || finalize_horde_image_bytes(&dl_bytes))
+                        .await
+                        .map_err(|e| {
+                            CoreError::UpstreamConnection(format!(
+                                "horde image transcode task failed: {e}"
+                            ))
+                        })?
+                        .map_err(|err| {
+                            tracing::warn!(
+                                request_id = ctx.request_id,
+                                job_id = %job_id,
+                                error = %err,
+                                "horde worker URL returned invalid image bytes"
+                            );
+                            CoreError::UpstreamConnection(format!(
+                                "horde returned malformed image: {err}"
+                            ))
+                        })?;
                 if detected_format.is_none() {
                     detected_format = Some(ext.to_string());
                 }
-                use base64::Engine as _;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&dl_bytes);
                 data.push(ImageData {
                     url: None,
                     b64_json: Some(b64),
@@ -234,7 +250,15 @@ pub(crate) async fn poll_horde_image_generation(
                 });
             }
         } else {
-            let (clean_b64, mime, ext) = match normalize_horde_base64_image(&img) {
+            let normalized_res =
+                tokio::task::spawn_blocking(move || normalize_horde_base64_image(&img))
+                    .await
+                    .map_err(|e| {
+                        CoreError::UpstreamConnection(format!(
+                            "horde image normalize task failed: {e}"
+                        ))
+                    })?;
+            let (clean_b64, mime, ext) = match normalized_res {
                 Ok(normalized) => normalized,
                 Err(err) => {
                     tracing::warn!(
@@ -290,8 +314,12 @@ pub(crate) async fn poll_horde_image_generation(
     })
 }
 
+fn is_webp_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
 fn detect_horde_image_format(bytes: &[u8]) -> (&'static str, &'static str) {
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+    if is_webp_bytes(bytes) {
         ("image/webp", "webp")
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         ("image/png", "png")
@@ -304,9 +332,37 @@ fn detect_horde_image_format(bytes: &[u8]) -> (&'static str, &'static str) {
     }
 }
 
+fn transcode_webp_to_png(webp_bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    let img = image::load_from_memory_with_format(webp_bytes, image::ImageFormat::WebP)
+        .map_err(|e| format!("failed to decode webp image: {e}"))?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| format!("failed to encode png image: {e}"))?;
+    Ok(out.into_inner())
+}
+
+fn finalize_horde_image_bytes(
+    decoded: &[u8],
+) -> std::result::Result<(String, &'static str, &'static str), String> {
+    use base64::Engine as _;
+
+    if decoded.is_empty() {
+        return Err("empty decoded image payload".to_string());
+    }
+    if is_webp_bytes(decoded) {
+        let png_bytes = transcode_webp_to_png(decoded)?;
+        let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        return Ok((canonical_b64, "image/png", "png"));
+    }
+    let (mime, ext) = detect_horde_image_format(decoded);
+    let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(decoded);
+    Ok((canonical_b64, mime, ext))
+}
+
 /// Normalizes an inline base64 image string returned by AI Horde:
 /// strips optional `data:...;base64,` prefixes and embedded whitespace,
 /// decodes with standard (or unpadded) base64, sniffs real magic bytes,
+/// transcodes WebP (`RIFF....WEBP`) to PNG for OpenAI/Telegram compatibility,
 /// and re-encodes to canonical padded `STANDARD` base64.
 ///
 /// Returns `(canonical_b64, mime_type, format_ext)`.
@@ -349,13 +405,7 @@ pub(crate) fn normalize_horde_base64_image(
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean.as_bytes()))
         .map_err(|e| format!("invalid base64 image payload: {e}"))?;
 
-    if decoded.is_empty() {
-        return Err("empty decoded image payload".to_string());
-    }
-
-    let (mime, ext) = detect_horde_image_format(&decoded);
-    let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(&decoded);
-    Ok((canonical_b64, mime, ext))
+    finalize_horde_image_bytes(&decoded)
 }
 
 /// Hard cap on a worker-supplied Horde image download (OP-22).

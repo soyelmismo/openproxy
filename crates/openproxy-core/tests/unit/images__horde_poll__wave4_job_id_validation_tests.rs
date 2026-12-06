@@ -89,13 +89,32 @@ async fn horde_job_id_validation_rejects_malformed_and_accepts_valid() {
 fn normalize_horde_base64_image_handles_webp_png_jpeg_and_invalid_inputs() {
     use base64::Engine as _;
 
-    // 1. Raw WebP base64 (RIFF....WEBP magic bytes)
-    let webp_bytes = b"RIFF\x24\x00\x00\x00WEBPfake_webp_body";
-    let webp_b64 = base64::engine::general_purpose::STANDARD.encode(webp_bytes);
-    let (clean_webp, mime, ext) =
-        normalize_horde_base64_image(&webp_b64).expect("valid webp base64");
-    assert_eq!((mime, ext), ("image/webp", "webp"));
-    assert_eq!(clean_webp, webp_b64);
+    // 1. Real 1x1 WebP image is transcoded automatically to valid 1x1 PNG
+    let mut webp_buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(1, 1)
+        .write_to(&mut webp_buf, image::ImageFormat::WebP)
+        .expect("encode 1x1 webp");
+    let webp_bytes = webp_buf.into_inner();
+    assert!(is_webp_bytes(&webp_bytes));
+    let webp_b64 = base64::engine::general_purpose::STANDARD.encode(&webp_bytes);
+    let (clean_b64, mime, ext) =
+        normalize_horde_base64_image(&webp_b64).expect("valid webp transcoded to png");
+    assert_eq!((mime, ext), ("image/png", "png"));
+    let decoded_png = base64::engine::general_purpose::STANDARD
+        .decode(clean_b64.as_bytes())
+        .expect("decode canonical png base64");
+    assert!(decoded_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let parsed_png = image::load_from_memory_with_format(&decoded_png, image::ImageFormat::Png)
+        .expect("re-decode transcoded png");
+    assert_eq!((parsed_png.width(), parsed_png.height()), (1, 1));
+
+    // Corrupt WebP with RIFF....WEBP header must fail cleanly instead of returning corrupt data
+    let corrupt_webp_b64 =
+        base64::engine::general_purpose::STANDARD.encode(b"RIFF\x24\x00\x00\x00WEBPcorrupt");
+    assert!(
+        normalize_horde_base64_image(&corrupt_webp_b64).is_err(),
+        "corrupt WebP payload must return Err"
+    );
 
     // 2. PNG with data URI prefix and embedded newlines/spaces
     let png_bytes = b"\x89PNG\r\n\x1a\nfake_png_body";

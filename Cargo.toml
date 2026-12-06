@@ -43,6 +43,7 @@ parking_lot = { version = "0.12", features = ["arc_lock"] }
 rand = "0.10"
 aes-gcm = "0.11"
 base64 = "0.23"
+image = { version = "0.25", default-features = false, features = ["webp", "png"] }
 qrcode = { version = "0.14", default-features = false }
 tdigest = "1.0.0"
 dashmap = "6"
