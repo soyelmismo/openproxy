@@ -156,9 +156,13 @@ async fn test_commandcode_remote_or_local_upstream_code_parity() {
         executor_src.contains("/alpha/generate"),
         "Upstream commandCode.ts must reference /alpha/generate"
     );
+    let legacy_inline_limit = executor_src.contains("MAX_COMMAND_CODE_TOKENS = 200_000");
+    let registry_limit = executor_src
+        .contains("Math.min(Math.floor(numeric), COMMAND_CODE_MAX_OUTPUT_TOKENS)")
+        && registry_src.contains("COMMAND_CODE_MAX_OUTPUT_TOKENS = 200_000");
     assert!(
-        executor_src.contains("MAX_COMMAND_CODE_TOKENS = 200_000"),
-        "Upstream commandCode.ts must specify 200_000 token ceiling"
+        legacy_inline_limit || registry_limit,
+        "Upstream CommandCode must apply a 200_000 token ceiling"
     );
 
     assert!(

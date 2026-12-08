@@ -1,5 +1,5 @@
 import { api } from "../../state/api.js";
-import { state } from "../../state/index.js";
+import { state, type ComboTestResult } from "../../state/index.js";
 import { showToast } from "../../components/toast.js";
 import { flashButton } from "../../lib/ui-utils.js";
 import { showConfirm, showPrompt } from "../../lib/show-confirm.js";
@@ -17,6 +17,16 @@ export interface ComboActionsDeps {
   orderedTargets: () => ComboTargetWithModel[];
   executeTargetReorder: (draggedId: number, dropTargetId: number) => Promise<void>;
   refreshComboDetail: () => Promise<void>;
+}
+
+export async function testSelectedComboTarget(comboId: number, targetId: number): Promise<ComboTestResult> {
+  const results = await api(`/combos/${comboId}/test-all?target_id=${targetId}`, { method: "POST" }) as ComboTestResult[];
+  const previous = (state.comboTestResults[comboId] ?? []).filter((r) => r.target_id !== targetId);
+  const first = results[0] ?? {
+    target_id: targetId, provider_id: "", status: 0, elapsed_ms: null, error_msg: null, skipped: true,
+  };
+  state.comboTestResults[comboId] = [...previous, first, ...results.slice(1)];
+  return first;
 }
 
 export function createComboActions(deps: ComboActionsDeps) {
@@ -110,13 +120,12 @@ export function createComboActions(deps: ComboActionsDeps) {
     const oldText = btn?.textContent ?? null;
     if (btn) { btn.disabled = true; btn.textContent = t("combos.target.testing"); }
     try {
-      const res = await api(`/models/${modelRowId}/test`, { method: "POST" }) as { status: number; elapsed_ms?: number };
-      if (btn) flashButton(btn, res.status >= 200 && res.status < 300 ? "✓" : `✗ ${res.status || "net"}`, res.status >= 200 && res.status < 300 ? "#a6e3a1" : "#f38ba8");
       const cid = deps.getDetailComboId();
-      if (cid) {
-        const prev = (state.comboTestResults[cid] || []).filter((r) => r.target_id !== targetId);
-        prev.push({ target_id: targetId, provider_id: "", model_row_id: modelRowId, status: res.status, elapsed_ms: res.elapsed_ms ?? null, error_msg: null, skipped: false });
-        state.comboTestResults[cid] = prev;
+      if (cid == null) return;
+      const res = await testSelectedComboTarget(cid, targetId);
+      if (btn) {
+        const ok = res.status >= 200 && res.status < 300;
+        flashButton(btn, res.skipped ? "—" : ok ? "✓" : `✗ ${res.status || "net"}`, ok ? "#a6e3a1" : "#f38ba8");
       }
       requestUpdate();
     } catch (err: unknown) {

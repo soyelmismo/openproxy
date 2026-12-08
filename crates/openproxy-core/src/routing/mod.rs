@@ -27,65 +27,7 @@ use openproxy_types::combos::{Combo, ComboTarget, Strategy};
 use openproxy_types::error::CoreError;
 use rusqlite::{Connection, OptionalExtension};
 
-fn fetch_healthy_account_ids(
-    conn: &Connection,
-    provider_id: &ProviderId,
-) -> Result<Vec<AccountId>> {
-    let mut stmt = conn
-        .prepare("SELECT id FROM accounts WHERE provider_id = ?1 AND health_status = 'healthy' ORDER BY priority ASC, id ASC")
-        .map_err(|e| openproxy_types::error::CoreError::Internal(e.to_string()))?;
-    let ids = stmt
-        .query_map(rusqlite::params![provider_id.as_str()], |r| {
-            r.get::<_, i64>(0).map(AccountId)
-        })
-        .map_err(|e| openproxy_types::error::CoreError::Internal(e.to_string()))?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| openproxy_types::error::CoreError::Internal(e.to_string()))?;
-    Ok(ids)
-}
-
-fn expand_single_target(conn: &Connection, target: ComboTarget) -> Result<Vec<ComboTarget>> {
-    if target.sub_combo_id.is_some() {
-        return Ok(vec![target]);
-    }
-    if let Some(aid) = target.account_id {
-        let is_healthy: bool = conn
-            .query_row(
-                "SELECT health_status = 'healthy' FROM accounts WHERE id = ?1",
-                rusqlite::params![aid.0],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-        if is_healthy {
-            return Ok(vec![target]);
-        }
-        return Ok(vec![]);
-    }
-    let account_ids = fetch_healthy_account_ids(conn, &target.provider_id)?;
-    if account_ids.is_empty() {
-        return Ok(vec![target]);
-    }
-    let targets = account_ids
-        .into_iter()
-        .map(|aid| {
-            let mut ct = target.clone();
-            ct.account_id = Some(aid);
-            ct
-        })
-        .collect();
-    Ok(targets)
-}
-
-pub fn expand_account_rotation(
-    conn: &Connection,
-    targets: Vec<ComboTarget>,
-) -> Result<Vec<ComboTarget>> {
-    let mut out = Vec::with_capacity(targets.len());
-    for t in targets {
-        out.extend(expand_single_target(conn, t)?);
-    }
-    Ok(out)
-}
+pub use openproxy_db::combos::expand_account_rotation;
 
 pub fn flatten_targets(conn: &Connection, targets: Vec<ComboTarget>) -> Result<Vec<ComboTarget>> {
     if !targets.iter().any(|t| t.sub_combo_id.is_some()) {

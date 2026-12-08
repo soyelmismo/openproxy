@@ -285,6 +285,51 @@ fn test_resolve_combo_ignores_deactivated_paused_accounts() {
 }
 
 #[test]
+fn test_account_rotation_intersects_fixed_account_with_selected_accounts() {
+    use openproxy_types::AccountId;
+
+    let (pool, _path) = fresh_pool();
+    let conn = pool.writer();
+    conn.execute_batch(
+        "INSERT INTO providers (id, name, base_url, auth_type, format) VALUES
+            ('p_fixed', 'Fixed', 'https://example.com', 'bearer', 'openai');
+         INSERT INTO models (id, provider_id, model_id, target_format, active) VALUES
+            (500, 'p_fixed', 'model-a', 'openai', 1);
+         INSERT INTO accounts (id, provider_id, label, health_status, priority, api_key_encrypted) VALUES
+            (10, 'p_fixed', 'fixed', 'healthy', 1, X'010203'),
+            (20, 'p_fixed', 'other', 'healthy', 2, X'010203');
+         INSERT INTO combos (id, name, strategy) VALUES (100, 'fixed_selection', 'priority');
+         INSERT INTO combo_targets (id, combo_id, provider_id, model_row_id, account_id, priority_order) VALUES
+            (1000, 100, 'p_fixed', 500, 10, 1);",
+    )
+    .unwrap();
+
+    for (selection, expected) in [
+        (None, vec![Some(AccountId(10))]),
+        (Some("[10,20]"), vec![Some(AccountId(10))]),
+        (Some("[20]"), vec![]),
+        (Some("[]"), vec![]),
+    ] {
+        update_target_selected_accounts(&conn, ComboTargetId(1000), selection).unwrap();
+        let live =
+            expand_account_rotation(&conn, list_targets(&conn, ComboId(100)).unwrap()).unwrap();
+        let tester = expand_target_with_model_rotation(
+            &conn,
+            list_targets_with_model(&conn, ComboId(100)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            live.iter().map(|t| t.account_id).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            tester.iter().map(|t| t.account_id).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn test_clone_combo() {
     let (pool, _path) = fresh_pool();
     let mut conn = pool.writer();

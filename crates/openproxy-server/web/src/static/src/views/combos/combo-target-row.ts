@@ -1,4 +1,5 @@
 import { html, type TemplateResult } from "lit-html";
+import { live } from "lit-html/directives/live.js";
 import { state } from "../../state/index.js";
 import { api } from "../../state/api.js";
 import { showToast } from "../../components/toast.js";
@@ -22,6 +23,7 @@ import type { ClientProfile } from "../../lib/types/client-profile.js";
 import { PARAM_TOOLTIPS, formatTokens } from "./combo-settings-bars.js";
 
 let openAccountMenuTargetId: number | null = null;
+const savingAccountTargets = new Set<number>();
 let openAccountMenuPos: { top: number; left: number } | null = null;
 
 export interface ComboTargetRowDeps {
@@ -256,26 +258,53 @@ export function renderTargetRow(
     accountCell = html`—`;
   } else {
     const provAccounts = (state.accounts || []).filter((a) => a.provider_id === target.provider_id);
-    if (provAccounts.length <= 1) {
-      accountCell = target.account_id ? html`#${target.account_id}` : html`<em>${t("combos.target.rotate")}</em>`;
+    if (provAccounts.length === 0) {
+      accountCell = target.selected_accounts == null ? html`<em>${t("combos.target.rotate")}</em>` : html`None (skipped)`;
     } else {
       const isOpen = openAccountMenuTargetId === target.id;
       const selected = target.selected_accounts ?? null;
+      const visibleSelected = provAccounts.filter((acc) => selected === null || selected.includes(acc.id));
+      const isAllSelected = visibleSelected.length === provAccounts.length;
+      const saving = savingAccountTargets.has(target.id);
       let label = t("combos.target.rotate");
       if (selected !== null) {
-        if (selected.length === 0) {
+        if (visibleSelected.length === 0) {
           label = "None (skipped)";
-        } else if (selected.length === 1) {
-          const acc = provAccounts.find((a) => a.id === selected[0]);
-          label = acc ? (acc.label || `#${acc.id}`) : `#${selected[0]}`;
-        } else if (selected.length === provAccounts.length) {
+        } else if (visibleSelected.length === 1 && visibleSelected[0]) {
+          label = visibleSelected[0].label || `#${visibleSelected[0].id}`;
+        } else if (isAllSelected) {
           label = `All (${provAccounts.length})`;
         } else {
-          label = `${selected.length}/${provAccounts.length} selected`;
+          label = `${visibleSelected.length}/${provAccounts.length} selected`;
         }
       }
+      if (target.account_id != null && (selected === null || selected.includes(target.account_id))) {
+        const fixed = provAccounts.find((acc) => acc.id === target.account_id);
+        label = `🔒 ${fixed?.label || `#${target.account_id}`}`;
+      } else if (target.account_id != null) {
+        label = "None (skipped)";
+      }
 
-      const isAllSelected = selected === null || selected.length === provAccounts.length;
+      async function saveSelection(next: number[] | null): Promise<void> {
+        if (savingAccountTargets.has(target.id)) {
+          requestUpdate();
+          return;
+        }
+        savingAccountTargets.add(target.id);
+        requestUpdate();
+        try {
+          await api(`/combos/${detailComboId}/targets/${target.id}`, {
+            method: "PATCH",
+            body: JSON.stringify({ selected_accounts: next }),
+          });
+          target.selected_accounts = next;
+        } catch (err: unknown) {
+          showToast(t("combos.toast.error", { message: err instanceof Error ? err.message : String(err) }), "error");
+        } finally {
+          savingAccountTargets.delete(target.id);
+          requestUpdate();
+        }
+      }
 
       accountCell = html`
         <div class="target-accounts-dropdown ${isOpen ? "open" : ""}" @click=${(e: Event) => e.stopPropagation()}>
@@ -323,17 +352,9 @@ export function renderTargetRow(
                  @click=${(e: Event) => e.stopPropagation()}>
               <label class="target-accounts-item" style="font-weight:600">
                 <input type="checkbox"
-                       .checked=${isAllSelected}
-                       @change=${async (e: Event) => {
-                         const chk = (e.target as HTMLInputElement).checked;
-                         const newVal = chk ? null : [];
-                         await api(`/combos/${detailComboId}/targets/${target.id}`, {
-                           method: "PATCH",
-                           body: JSON.stringify({ selected_accounts: newVal }),
-                         });
-                         target.selected_accounts = newVal;
-                         requestUpdate();
-                       }}>
+                       .checked=${live(isAllSelected)}
+                       ?disabled=${saving}
+                       @change=${(e: Event) => saveSelection((e.target as HTMLInputElement).checked ? null : [])}>
                 <span>All (${t("combos.target.rotate")})</span>
               </label>
               <div class="target-accounts-divider"></div>
@@ -342,24 +363,14 @@ export function renderTargetRow(
                 return html`
                   <label class="target-accounts-item">
                     <input type="checkbox"
-                           .checked=${isChecked}
-                           @change=${async (e: Event) => {
+                           .checked=${live(isChecked)}
+                           ?disabled=${saving}
+                           @change=${(e: Event) => {
                              const chk = (e.target as HTMLInputElement).checked;
-                             let currentList: number[] = selected === null
-                               ? provAccounts.map((a) => a.id)
-                               : [...selected];
-                             if (chk) {
-                               if (!currentList.includes(acc.id)) currentList.push(acc.id);
-                             } else {
-                               currentList = currentList.filter((id) => id !== acc.id);
-                             }
-                             const toSend = currentList.length === provAccounts.length ? null : currentList;
-                             await api(`/combos/${detailComboId}/targets/${target.id}`, {
-                               method: "PATCH",
-                               body: JSON.stringify({ selected_accounts: toSend }),
-                             });
-                             target.selected_accounts = toSend;
-                             requestUpdate();
+                             const ids = new Set(selected ?? provAccounts.map((a) => a.id));
+                             if (chk) ids.add(acc.id);
+                             else ids.delete(acc.id);
+                             return saveSelection([...ids]);
                            }}>
                     <span>${acc.label ? `${acc.label} (#${acc.id})` : `#${acc.id}`}${acc.active === false ? " (paused)" : ""}</span>
                   </label>

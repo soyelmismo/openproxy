@@ -383,6 +383,9 @@ fn resolve_target_candidate_accounts(
     selected_accounts: Option<&[AccountId]>,
 ) -> Result<Option<Vec<AccountId>>> {
     if let Some(aid) = account_id {
+        if selected_accounts.is_some_and(|allowed| !allowed.contains(&aid)) {
+            return Ok(None);
+        }
         // Explicit single account target: drop it when deactivated / paused
         // from routing. While the rate-limit machinery is ON for the
         // provider, a pinned account inside a live rate_limited_until window

@@ -4,7 +4,7 @@ use super::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
 use openproxy_core::admin as core_admin;
 use openproxy_types::UpdateField;
@@ -135,12 +135,19 @@ async fn run_and_format_single_combo_target(
 async fn fetch_combo_targets_for_test(
     s: &AppState,
     id: i64,
+    target_id: Option<i64>,
 ) -> Result<Vec<types_combos::ComboTargetWithModel>, ApiError> {
     tokio::task::spawn_blocking({
         let pool = Arc::clone(s.db_pool());
         move || {
             let w = pool.writer();
-            let targets = core_combos::list_targets_with_model(&w, ComboId(id))?;
+            let mut targets = core_combos::list_targets_with_model(&w, ComboId(id))?;
+            if let Some(target_id) = target_id {
+                targets.retain(|t| t.id.0 == target_id);
+                if targets.is_empty() {
+                    return Err(CoreError::not_found("combo target", target_id.to_string()));
+                }
+            }
             // Expand through the same account-selection rules live traffic
             // uses: a target with `account_id = NULL` and a `selected_accounts`
             // restriction is not one testable unit, it is one per allowed
@@ -217,14 +224,20 @@ async fn run_fan_out_combo_tests(
         })
 }
 
+#[derive(Deserialize)]
+pub struct ComboTestQuery {
+    target_id: Option<i64>,
+}
+
 pub async fn test_combo_targets(
     State(s): State<AppState>,
     Path(id): Path<i64>,
+    Query(query): Query<ComboTestQuery>,
     cancel_watch: Option<axum::Extension<crate::disconnect::CancelWatch>>,
     identity: Option<axum::Extension<super::auth::AdminIdentity>>,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     let cancel_rx = cancel_watch.map(|axum::Extension(cw)| cw.rx);
-    let targets = fetch_combo_targets_for_test(&s, id).await?;
+    let targets = fetch_combo_targets_for_test(&s, id, query.target_id).await?;
     let attribution = super::model_tester::resolve_tester_api_key_id(
         &s,
         identity.and_then(|axum::Extension(i)| i.key_id()),
@@ -311,15 +324,22 @@ pub async fn update_combo_target(
     crate::error::run_blocking(move || {
         let updates = parse_combo_target_updates(&body)?;
         let w = s.db_pool().writer();
-        apply_target_db_updates(&w, ComboTargetId(target_id), &updates)?;
+        let target_id = ComboTargetId(target_id);
+        if core_combos::get_target(&w, target_id)?.is_none_or(|t| t.combo_id != ComboId(combo_id)) {
+            return Err(ApiError(CoreError::not_found(
+                "combo target",
+                target_id.0.to_string(),
+            )));
+        }
+        apply_target_db_updates(&w, target_id, &updates)?;
 
         Ok(Json(serde_json::json!({
             "combo_id": combo_id,
-            "id": target_id,
+            "id": target_id.0,
             "priority_order": updates.priority_order,
             "weight": body.get("weight").and_then(serde_json::Value::as_i64),
             "active": updates.active,
-        "reserve": updates.reserve,
+            "reserve": updates.reserve,
             "cooldown_mode": body.get("cooldown_mode"),
             "cooldown_base_secs": body.get("cooldown_base_secs"),
             "description": body.get("description"),

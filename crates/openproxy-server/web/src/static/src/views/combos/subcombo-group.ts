@@ -22,6 +22,7 @@ import {
   cooldownModeOptions,
   PARAM_TOOLTIPS,
 } from "../../handlers/combo-handlers.js";
+import { testSelectedComboTarget } from "./combo-actions.js";
 import { formatTokens } from "./combo-settings-bars.js";
 
 
@@ -226,28 +227,11 @@ async function onTestNestedTarget(
   }
 
   try {
-    const res = await api(`/models/${modelRowId}/test`, { method: "POST" }) as {
-      status: number;
-      elapsed_ms?: number;
-    };
+    const res = await testSelectedComboTarget(subComboId, targetId);
     if (btn) {
-      flashButton(
-        btn,
-        res.status >= 200 && res.status < 300 ? "✓" : `✗ ${res.status || "net"}`,
-        res.status >= 200 && res.status < 300 ? "#a6e3a1" : "#f38ba8",
-      );
+      const ok = res.status >= 200 && res.status < 300;
+      flashButton(btn, res.skipped ? "—" : ok ? "✓" : `✗ ${res.status || "net"}`, ok ? "#a6e3a1" : "#f38ba8");
     }
-    const prev = (state.comboTestResults[subComboId] || []).filter((r) => r.target_id !== targetId);
-    prev.push({
-      target_id: targetId,
-      provider_id: "",
-      model_row_id: modelRowId,
-      status: res.status,
-      elapsed_ms: res.elapsed_ms ?? null,
-      error_msg: null,
-      skipped: false,
-    });
-    state.comboTestResults[subComboId] = prev;
     onUpdate();
   } catch (err: unknown) {
     if (btn) flashButton(btn, "✗", "#f38ba8");

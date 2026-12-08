@@ -28,6 +28,50 @@ fn test_resolve_unary_targets_not_found() {
 }
 
 #[test]
+fn test_unary_combo_respects_selected_accounts_without_fallback() {
+    let (pool, _path) = open_test_pool();
+    {
+        let conn = pool.writer();
+        conn.execute_batch(
+            "INSERT INTO providers (id, name, base_url, auth_type, format) VALUES
+                ('p_select', 'Selection', 'https://example.com', 'bearer', 'openai');
+             INSERT INTO models (id, provider_id, model_id, target_format, active) VALUES
+                (500, 'p_select', 'embedding-x', 'openai', 1);
+             INSERT INTO accounts (id, provider_id, label, health_status, priority, api_key_encrypted) VALUES
+                (10, 'p_select', 'excluded', 'healthy', 1, X'010203'),
+                (20, 'p_select', 'allowed', 'healthy', 2, X'010203');
+             INSERT INTO combos (id, name, strategy) VALUES (100, 'restricted', 'priority');
+             INSERT INTO combo_targets (id, combo_id, provider_id, model_row_id, priority_order, selected_accounts) VALUES
+                (1000, 100, 'p_select', 500, 1, '[20]');",
+        )
+        .unwrap();
+    }
+
+    let resolve = || {
+        let plan = routing::resolve(&pool.reader(), "combo:restricted").unwrap();
+        resolve_unary_targets(
+            &pool,
+            plan,
+            "combo:restricted",
+            EndpointKind::Embedding,
+            None,
+            Instant::now(),
+        )
+    };
+    let resolved = resolve().unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].account_id, Some(AccountId(20)));
+
+    openproxy_db::combos::update_target_selected_accounts(
+        &pool.writer(),
+        ComboTargetId(1000),
+        Some("[]"),
+    )
+    .unwrap();
+    assert!(matches!(resolve(), Err(CoreError::Validation(_))));
+}
+
+#[test]
 fn test_is_target_available_healthy() {
     let (pool, _path) = open_test_pool();
     let cb = CircuitBreakerRegistry::new(&CircuitBreakerConfig::default());
