@@ -249,15 +249,15 @@ pub(crate) async fn authenticate_admin(
 
     let token = extract_bearer_token(headers)?
         .ok_or_else(|| ApiError(CoreError::Auth("missing authorization header".into())))?;
-    // Allowed scopes for admin endpoints: full "manage", read-only "analytics"/
-    // "read", or the customer "chat" scope a checkout-minted key carries. The
+    // Allowed scopes for admin endpoints: full "manage", read-only "analytics",
+    // or the customer "chat" scope a checkout-minted key carries. The
     // endpoint allowlist in `client_allowed` is what actually bounds a
     // non-manage key: it can only read its own plan and its own tenanted
     // usage, never an operator route.
     let key = crate::middleware::auth::verify_key_credentials_any_scope(
         state,
         token,
-        &["manage", "analytics", "read", "chat"],
+        &["manage", "analytics", "chat"],
     )
     .await?;
     Ok(AdminIdentity {
@@ -331,7 +331,7 @@ pub(crate) async fn authenticate_admin_ws(
     })
 }
 
-/// Client-facing allowlist for keys WITHOUT "manage" (analytics/read scopes).
+/// Client-facing allowlist for keys WITHOUT "manage" (analytics scope).
 /// Everything not listed here is operator-only. Method is part of the rule, so
 /// a client key can never mutate anything: plan purchase runs on the public
 /// checkout with the key as Bearer, never through the admin API.
@@ -412,7 +412,7 @@ pub async fn admin_auth_middleware(
         Ok(identity) => {
             // Scope-based endpoint authorization guard (deny by default).
             // "manage" is the operator scope and sees everything. Client keys
-            // (analytics/read) get ONLY the explicit allowlist below: their
+            // (analytics) get ONLY the explicit allowlist below: their
             // own tenanted analytics and their own credits surface. Every
             // other route — keys, config, providers, accounts, backups,
             // ws-ticket, package/order management — stays operator-only, so a

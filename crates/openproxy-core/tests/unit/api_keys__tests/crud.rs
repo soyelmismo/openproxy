@@ -200,13 +200,16 @@ fn update_patches_subset() {
         &conn,
         key.id,
         UpdateParams {
-            scopes: Some(&["manage".to_string(), "read".to_string()]),
+            scopes: Some(&["manage".to_string(), "analytics".to_string()]),
             ..Default::default()
         },
     )
     .expect("update scopes");
     let after = get_by_id(&conn, key.id).expect("get").expect("present");
-    assert_eq!(after.scopes, vec!["manage".to_string(), "read".to_string()]);
+    assert_eq!(
+        after.scopes,
+        vec!["manage".to_string(), "analytics".to_string()]
+    );
 
     update(
         &conn,
@@ -435,4 +438,66 @@ fn zdr_create_read_list_and_update_roundtrip() {
         .expect("get after disable")
         .expect("present");
     assert!(!after_disable.zdr);
+}
+
+#[test]
+fn create_rejects_unknown_and_read_scopes() {
+    let (conn, _p) = fresh_pool();
+    for bad_scopes in [
+        vec!["read".to_string()],
+        vec!["chat".to_string(), "read".to_string()],
+        vec!["admin".to_string()],
+        vec!["write".to_string()],
+    ] {
+        let input = CreateApiKeyInput {
+            label: Some("bad-scope".into()),
+            scopes: bad_scopes,
+            ..Default::default()
+        };
+        let err = create(&conn, input, "admin").expect_err("invalid scope must fail");
+        match err {
+            CoreError::Validation(msg) => {
+                assert!(
+                    msg.contains("unsupported scope"),
+                    "unexpected validation message: {msg}"
+                );
+            }
+            other => panic!("expected CoreError::Validation, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn update_rejects_unknown_and_read_scopes() {
+    let (conn, _p) = fresh_pool();
+    let (key, _) = create(&conn, make_input("valid"), "admin").expect("create");
+
+    for bad_scopes in [
+        vec!["read".to_string()],
+        vec!["manage".to_string(), "read".to_string()],
+        vec!["superuser".to_string()],
+        vec!["metrics".to_string()],
+    ] {
+        let err = update(
+            &conn,
+            key.id,
+            UpdateParams {
+                scopes: Some(&bad_scopes),
+                ..Default::default()
+            },
+        )
+        .expect_err("invalid scope update must fail");
+        match err {
+            CoreError::Validation(msg) => {
+                assert!(
+                    msg.contains("unsupported scope"),
+                    "unexpected validation message: {msg}"
+                );
+            }
+            other => panic!("expected CoreError::Validation, got: {other:?}"),
+        }
+    }
+
+    let persisted = get_by_id(&conn, key.id).expect("get").expect("present");
+    assert_eq!(persisted.scopes, vec!["chat".to_string()]);
 }

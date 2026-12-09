@@ -56,16 +56,32 @@ pub struct ApiKey {
     pub created_by: Option<String>,
 }
 
-/// Input to [`create`]. All fields except `scopes` are optional; an
-/// empty `scopes` vector is rejected by the caller.
+/// Canonical list of valid API key scopes.
+pub const VALID_API_KEY_SCOPES: &[&str] = &["chat", "analytics", "manage"];
+
+/// Validate that `scopes` is non-empty and every entry is in [`VALID_API_KEY_SCOPES`].
+pub fn validate_scopes(scopes: &[String]) -> Result<()> {
+    if scopes.is_empty() {
+        return Err(CoreError::Validation(
+            "scopes must contain at least one entry".into(),
+        ));
+    }
+    for s in scopes {
+        if !VALID_API_KEY_SCOPES.contains(&s.as_str()) {
+            return Err(CoreError::Validation(format!(
+                "unsupported scope '{s}'; valid scopes are: {}",
+                VALID_API_KEY_SCOPES.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Input to [`create`]. All fields except `scopes` are optional; empty or
+/// unknown `scopes` entries are rejected by validation.
 impl Validatable for CreateApiKeyInput {
     fn validate(&self) -> Result<()> {
-        if self.scopes.is_empty() {
-            return Err(CoreError::Validation(
-                "scopes must contain at least one entry".into(),
-            ));
-        }
-        Ok(())
+        validate_scopes(&self.scopes)
     }
 }
 

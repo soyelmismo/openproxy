@@ -61,9 +61,10 @@ describe("keyFormTemplate structure", () => {
     for (const name of FIELD_NAMES) {
       expect(form.querySelectorAll(`[name="${name}"]`).length, name).toBeGreaterThan(0);
     }
-    expect(form.querySelectorAll('input[name="scopes"]')).toHaveLength(4);
+    expect(form.querySelectorAll('input[name="scopes"]')).toHaveLength(3);
     expect([...form.querySelectorAll<HTMLInputElement>('input[name="scopes"]')].map((i) => i.value))
-      .toEqual(["chat", "analytics", "manage", "read"]);
+      .toEqual(["chat", "analytics", "manage"]);
+    expect(form.querySelector('input[name="scopes"][value="read"]')).toBeNull();
     expect([...form.querySelectorAll<HTMLInputElement>('input[name="scopes"]:checked')].map((i) => i.value))
       .toEqual(["chat"]);
 
@@ -162,7 +163,7 @@ describe("keyFormTemplate structure", () => {
     // tier picker (the tier carries access + caps); restrictions owns the two
     // remaining per-key subtractive lists.
     expect(sections[0]?.querySelectorAll('[name="label"], [name="expires_amount"], [name="expires_unit"]')).toHaveLength(3);
-    expect(sections[1]?.querySelectorAll('input[name="scopes"]')).toHaveLength(4);
+    expect(sections[1]?.querySelectorAll('input[name="scopes"]')).toHaveLength(3);
     expect(sections[2]?.querySelectorAll('input[name="zdr"]')).toHaveLength(1);
     expect(sections[3]?.querySelectorAll('select[name="tier_id"]')).toHaveLength(1);
     expect(sections[4]?.querySelectorAll('[name="blacklisted_providers"], [name="blacklisted_models"]')).toHaveLength(2);
@@ -193,7 +194,7 @@ describe("keyFormTemplate structure", () => {
     }
     // Each scope/toggle card label wraps exactly one labelable control.
     const wrapping = [...form.querySelectorAll("label.scope-card")];
-    expect(wrapping).toHaveLength(5);
+    expect(wrapping).toHaveLength(4);
     for (const label of wrapping) {
       expect(label.querySelectorAll("input, select, textarea, button")).toHaveLength(1);
     }
@@ -229,7 +230,7 @@ describe("keyFormTemplate structure", () => {
     for (const note of notes) expect(note.textContent!.trim().length).toBeLessThanOrEqual(20);
     // The full explanation lives in a tooltip, not in a paragraph inside a control.
     const titled = [...form.querySelectorAll("label.scope-card[title]")];
-    expect(titled).toHaveLength(5);
+    expect(titled).toHaveLength(4);
     for (const el of titled) expect(el.getAttribute("title")!.length).toBeGreaterThan(20);
   });
 

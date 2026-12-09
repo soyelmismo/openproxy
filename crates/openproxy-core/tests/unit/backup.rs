@@ -1,6 +1,8 @@
 use super::*;
 use openproxy_db::MasterKey;
-use openproxy_types::backup::{BACKUP_FORMAT_VERSION, BackupBundle, BackupPayload, RestoreOptions};
+use openproxy_types::backup::{
+    BACKUP_FORMAT_VERSION, BackupApiKey, BackupBundle, BackupPayload, RestoreOptions,
+};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 
@@ -394,4 +396,90 @@ fn test_backup_restore_preserves_api_key_zdr() {
         .expect("restored key 2");
     assert!(!k1.zdr);
     assert!(k2.zdr);
+}
+
+#[test]
+fn test_restore_migrates_legacy_read_scope_to_analytics() {
+    let master_key = MasterKey::generate().unwrap();
+    let mut dst_conn = setup_test_db();
+
+    let bundle = BackupBundle {
+        version: BACKUP_FORMAT_VERSION,
+        exported_at: chrono::Utc::now().to_rfc3339(),
+        openproxy_version: "1.0.0".into(),
+        encrypted: false,
+        kdf: None,
+        kdf_salt: None,
+        kdf_iterations: None,
+        nonce: None,
+        ciphertext: None,
+        payload: Some(BackupPayload {
+            api_keys: vec![
+                BackupApiKey {
+                    id: 1,
+                    key_hash: "hash_legacy_read_chat".into(),
+                    key_prefix: Some("op_live_rc_".into()),
+                    label: Some("Legacy Read+Chat".into()),
+                    scopes_json: r#"["read","chat"]"#.into(),
+                    allowed_models_json: None,
+                    allowed_combos_json: None,
+                    is_active: true,
+                    revoked_at: None,
+                    expires_at: None,
+                    created_by: None,
+                    blacklisted_providers_json: None,
+                    allowed_providers_json: None,
+                    blacklisted_models_json: None,
+                    only_whitelisted: false,
+                    zdr: false,
+                    extra_fields: BTreeMap::new(),
+                },
+                BackupApiKey {
+                    id: 2,
+                    key_hash: "hash_legacy_analytics_read".into(),
+                    key_prefix: Some("op_live_ar_".into()),
+                    label: Some("Legacy Analytics+Read".into()),
+                    scopes_json: r#"["analytics","read"]"#.into(),
+                    allowed_models_json: None,
+                    allowed_combos_json: None,
+                    is_active: true,
+                    revoked_at: None,
+                    expires_at: None,
+                    created_by: None,
+                    blacklisted_providers_json: None,
+                    allowed_providers_json: None,
+                    blacklisted_models_json: None,
+                    only_whitelisted: false,
+                    zdr: false,
+                    extra_fields: BTreeMap::new(),
+                },
+            ],
+            ..Default::default()
+        }),
+    };
+
+    let report = restore_backup(
+        &mut dst_conn,
+        &master_key,
+        &bundle,
+        &RestoreOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert!(report.success);
+    assert_eq!(report.api_keys_restored, 2);
+
+    let scopes_1: String = dst_conn
+        .query_row("SELECT scopes_json FROM api_keys WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let scopes_2: String = dst_conn
+        .query_row("SELECT scopes_json FROM api_keys WHERE id = 2", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+
+    assert_eq!(scopes_1, r#"["analytics","chat"]"#);
+    assert_eq!(scopes_2, r#"["analytics"]"#);
 }

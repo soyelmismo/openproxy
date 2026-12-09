@@ -438,12 +438,13 @@ pub fn restore_payload(
 
         let mut api_keys_restored = 0;
         for k in &payload.api_keys {
+            let scopes_json = normalize_restored_scopes_json(&k.scopes_json);
             stmt.execute(params![
                 k.id,
                 k.key_hash,
                 k.key_prefix,
                 k.label,
-                k.scopes_json,
+                scopes_json,
                 k.allowed_models_json,
                 k.allowed_combos_json,
                 k.is_active as i64,
@@ -569,6 +570,27 @@ pub fn restore_payload(
     })();
     let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
     res
+}
+
+fn normalize_restored_scopes_json(raw: &str) -> String {
+    let Ok(scopes) = serde_json::from_str::<Vec<String>>(raw) else {
+        return raw.to_string();
+    };
+    if !scopes.iter().any(|s| s == "read") {
+        return raw.to_string();
+    }
+    let mut normalized: Vec<&str> = Vec::with_capacity(scopes.len());
+    for scope in &scopes {
+        let mapped = if scope == "read" {
+            "analytics"
+        } else {
+            scope.as_str()
+        };
+        if !normalized.contains(&mapped) {
+            normalized.push(mapped);
+        }
+    }
+    serde_json::to_string(&normalized).unwrap_or_else(|_| raw.to_string())
 }
 
 fn existing_proxy_id<'a>(conn: &Connection, proxy_id: Option<&'a str>) -> Option<&'a str> {

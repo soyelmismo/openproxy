@@ -1,7 +1,7 @@
 use super::mapping::row_to_api_key;
 use super::models::{
     ApiKey, CreateApiKeyInput, LAST_USED_THROTTLE_SECS, UpdateParams, UsageSummary,
-    generate_plaintext, hash_key,
+    generate_plaintext, hash_key, validate_scopes,
 };
 use crate::error::{CoreError, Result};
 use crate::ids::ApiKeyId;
@@ -20,11 +20,6 @@ pub fn create(
     created_by: &str,
 ) -> Result<(ApiKey, String)> {
     input.validate()?;
-    if input.scopes.is_empty() {
-        return Err(CoreError::Validation(
-            "scopes must contain at least one entry".into(),
-        ));
-    }
     let plaintext = generate_plaintext();
     let key_hash = hash_key(&plaintext);
     let key_prefix: String = plaintext.chars().take(12).collect();
@@ -381,12 +376,8 @@ fn verify_api_key_exists(conn: &Connection, id: ApiKeyId) -> Result<()> {
 }
 
 pub fn update(conn: &Connection, id: ApiKeyId, params: UpdateParams<'_>) -> Result<()> {
-    if let Some(s) = params.scopes
-        && s.is_empty()
-    {
-        return Err(CoreError::Validation(
-            "scopes must contain at least one entry".into(),
-        ));
+    if let Some(s) = params.scopes {
+        validate_scopes(s)?;
     }
     let scopes_json = params
         .scopes

@@ -251,9 +251,14 @@
   }
 }
 
-/* Wide hosts (modal, maximized tile): the four scopes fit on one row. */
-@container key-form (min-width: 900px) {
-  .key-form .scopes-list { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+/* Wide hosts (modal, maximized tile): the three scopes fit on one row. */
+@container key-form (min-width: 680px) {
+  .key-form .scopes-list { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* Single-option groups (e.g. Privacy) keep full row width across breakpoints. */
+.key-form .scopes-list:has(> :only-child) {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 @container key-form (min-width: 760px) {

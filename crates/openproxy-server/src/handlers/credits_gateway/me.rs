@@ -13,7 +13,7 @@ use openproxy_types::ids::ApiKeyId;
 /// Resolve the key making a `/me` call. Accepts the key's own Bearer token
 /// (the same one used for chat) with any buyer-visible scope: a buyer never
 /// needs an admin session to see their own plan or buy one. The scope list is
-/// aligned with `admin/auth.rs` so `read`/`analytics` client keys work too.
+/// aligned with `admin/auth.rs` so `analytics` client keys work too.
 pub(super) async fn me_key_id(state: &AppState, headers: &HeaderMap) -> Result<ApiKeyId, Response> {
     let Some(token) = crate::middleware::auth::extract_bearer_or_api_key_token(headers) else {
         return Err(gateway_error(
@@ -25,7 +25,7 @@ pub(super) async fn me_key_id(state: &AppState, headers: &HeaderMap) -> Result<A
     match crate::middleware::auth::verify_key_credentials_any_scope(
         state,
         token,
-        &["chat", "manage", "analytics", "read"],
+        &["chat", "manage", "analytics"],
     )
     .await
     {

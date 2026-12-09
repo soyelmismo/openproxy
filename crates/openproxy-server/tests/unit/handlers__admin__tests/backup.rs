@@ -310,15 +310,24 @@ async fn test_backup_endpoints_reject_read_only_scope() {
     let tmp = tempdir();
     let (state, _manage_token) = make_state_with_key(tmp.path()).await;
 
-    // Insert an API key with ONLY "read" scope (not "manage")
-    let read_only_token = format!("sk-read-{}", "y".repeat(40));
+    // Insert an API key with ONLY "analytics" scope (not "manage")
+    let analytics_token = format!("sk-analytics-{}", "y".repeat(40));
+    // Also insert a hypothetical legacy row with ONLY "read" scope
+    let legacy_read_token = format!("sk-read-{}", "z".repeat(40));
     {
         let w = state.db_pool().writer();
-        let key_hash = core_api_keys::hash_key(&read_only_token);
+        let analytics_hash = core_api_keys::hash_key(&analytics_token);
         w.execute(
             "INSERT INTO api_keys (key_hash, key_prefix, label, scopes_json, is_active, created_at) \
-             VALUES (?1, 'sk-read-yyyy', 'Read Only Key', '[\"read\"]', 1, datetime('now'))",
-            rusqlite::params![key_hash],
+             VALUES (?1, 'sk-analytics', 'Analytics Only Key', '[\"analytics\"]', 1, datetime('now'))",
+            rusqlite::params![analytics_hash],
+        )
+        .unwrap();
+        let read_hash = core_api_keys::hash_key(&legacy_read_token);
+        w.execute(
+            "INSERT INTO api_keys (key_hash, key_prefix, label, scopes_json, is_active, created_at) \
+             VALUES (?1, 'sk-read-zzzz', 'Legacy Read Key', '[\"read\"]', 1, datetime('now'))",
+            rusqlite::params![read_hash],
         )
         .unwrap();
     }
@@ -329,28 +338,39 @@ async fn test_backup_endpoints_reject_read_only_scope() {
         ),
     ));
 
-    // 1. Calling export with read-only key must be rejected (403)
+    // 1. Calling export with analytics-only key must be rejected (403)
     let req = Request::builder()
         .method("GET")
         .uri("/admin/api/backup/export")
-        .header("authorization", format!("Bearer {read_only_token}"))
+        .header("authorization", format!("Bearer {analytics_token}"))
         .body(Body::empty())
         .unwrap();
 
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // 2. Calling restore with read-only key must also be rejected (403)
+    // 2. Calling restore with analytics-only key must also be rejected (403)
     let req = Request::builder()
         .method("POST")
         .uri("/admin/api/backup/restore")
-        .header("authorization", format!("Bearer {read_only_token}"))
+        .header("authorization", format!("Bearer {analytics_token}"))
         .header("content-type", "application/json")
         .body(Body::from(r#"{"bundle":{"version":1,"encrypted":false}}"#))
         .unwrap();
 
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. A hypothetical key with only legacy "read" scope is no longer accepted by authenticate_admin
+    let req = Request::builder()
+        .method("GET")
+        .uri("/admin/api/auth/me")
+        .header("authorization", format!("Bearer {legacy_read_token}"))
+        .body(Body::empty())
+        .unwrap();
+
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 /// VULN (audit, fix/security-audit): the restore handler replaced the whole

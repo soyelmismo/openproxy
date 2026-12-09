@@ -262,11 +262,6 @@ export function keyFormTemplate({ mode, key, tiers, quota, wrapper, inline = fal
                   <span class="scope-name">manage</span>
                   <span class="scope-desc">Admin CRUD</span>
                 </label>
-                <label class="scope-card" title="Legacy alias of analytics: read-only usage endpoints (GET only)">
-                  <input type="checkbox" name="scopes" value="read" .checked=${scopes.includes("read")}>
-                  <span class="scope-name">read</span>
-                  <span class="scope-desc">Legacy read-only</span>
-                </label>
               </div>
             </section>
             <section class="key-form-section" aria-labelledby="key-section-privacy">

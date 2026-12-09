@@ -122,7 +122,7 @@ async fn save_bool_toggle(
 ///
 /// `?key_id=` is an OPERATOR override. A non-manage session key can only ever
 /// address its own credits — the query parameter is ignored for it, so a
-/// client (analytics/read) key cannot read someone else's plan.
+/// client (analytics) key cannot read someone else's plan.
 fn target_key(
     identity: Option<&crate::handlers::admin::auth::AdminIdentity>,
     params: &HashMap<String, String>,

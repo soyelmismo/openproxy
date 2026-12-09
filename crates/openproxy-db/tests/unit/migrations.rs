@@ -338,3 +338,85 @@ fn migration_20_changes_antigravity_format_to_gemini() {
         assert_eq!(fmt2, "gemini");
     }
 }
+
+#[test]
+fn migration_000154_consolidates_legacy_read_scope_to_analytics() {
+    const MIGRATION_000154_SQL: &str =
+        include_str!("../../migrations/000154_migrate_legacy_read_scope_to_analytics.sql");
+
+    let dir = tempdir();
+    let path = dir.join("mig154_read_scope.db");
+    let mut conn = Connection::open(&path).expect("open");
+    run(&mut conn).expect("run migrations");
+
+    let cases = [
+        ("k_read_only", r#"["read"]"#, r#"["analytics"]"#),
+        (
+            "k_chat_read",
+            r#"["chat","read"]"#,
+            r#"["chat","analytics"]"#,
+        ),
+        (
+            "k_analytics_read",
+            r#"["analytics","read"]"#,
+            r#"["analytics"]"#,
+        ),
+        (
+            "k_read_analytics_manage",
+            r#"["read","analytics","manage"]"#,
+            r#"["analytics","manage"]"#,
+        ),
+        (
+            "k_chat_manage",
+            r#"["chat","manage"]"#,
+            r#"["chat","manage"]"#,
+        ),
+        ("k_read_dup", r#"["read","read"]"#, r#"["analytics"]"#),
+        ("k_scalar_read", r#""read""#, r#""read""#),
+        (
+            "k_object_read",
+            r#"{"a":"read","b":"chat"}"#,
+            r#"{"a":"read","b":"chat"}"#,
+        ),
+        ("k_invalid_json", "not json", "not json"),
+    ];
+
+    for (key_hash, initial_scopes, _) in cases {
+        conn.execute(
+            "INSERT INTO api_keys (key_hash, label, scopes_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![key_hash, key_hash, initial_scopes],
+        )
+        .expect("insert api_key");
+    }
+
+    conn.execute_batch(MIGRATION_000154_SQL)
+        .expect("apply migration 000154");
+
+    for (key_hash, _, expected_scopes) in cases {
+        let actual: String = conn
+            .query_row(
+                "SELECT scopes_json FROM api_keys WHERE key_hash = ?1",
+                rusqlite::params![key_hash],
+                |r| r.get(0),
+            )
+            .expect("query scopes_json after first run");
+        assert_eq!(actual, expected_scopes, "first run mismatch for {key_hash}");
+    }
+
+    conn.execute_batch(MIGRATION_000154_SQL)
+        .expect("re-apply migration 000154");
+
+    for (key_hash, _, expected_scopes) in cases {
+        let actual: String = conn
+            .query_row(
+                "SELECT scopes_json FROM api_keys WHERE key_hash = ?1",
+                rusqlite::params![key_hash],
+                |r| r.get(0),
+            )
+            .expect("query scopes_json after second run");
+        assert_eq!(
+            actual, expected_scopes,
+            "idempotency mismatch for {key_hash}"
+        );
+    }
+}
