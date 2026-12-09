@@ -65,19 +65,6 @@ struct ErrorBody<'a> {
     message: String,
 }
 
-struct ZeroizeOpenAiRequestGuard {
-    req: openproxy_types::OpenAIRequest,
-    zdr: bool,
-}
-
-impl Drop for ZeroizeOpenAiRequestGuard {
-    fn drop(&mut self) {
-        if self.zdr {
-            openproxy_types::zdr::zeroize_openai_request(&mut self.req);
-        }
-    }
-}
-
 struct ZeroizeJsonGuard {
     value: serde_json::Value,
     zdr: bool,
@@ -103,11 +90,7 @@ pub async fn tokenize(
 ) -> Result<Response, ApiError> {
     let auth_token = auth_ext.map(|axum::Extension(t)| t);
     let is_zdr = auth_token.as_ref().is_some_and(|a| a.is_zdr());
-    let req_guard = ZeroizeOpenAiRequestGuard {
-        req: parsed_req.parsed.as_ref().clone(),
-        zdr: is_zdr,
-    };
-    let req = &req_guard.req;
+    let req = &parsed_req.parsed;
     if req.model.is_empty() {
         return Err(ApiError(CoreError::Validation("model is required".into())));
     }
@@ -159,8 +142,11 @@ pub async fn tokenize(
             let account_id: AccountId = target
                 .account_id
                 .ok_or_else(|| ApiError(CoreError::NoHealthyTargets(0)))?;
-            let access_token =
-                db_accounts::decrypt_access_token(&r, account_id, master_key.as_ref())?;
+            let access_token = zeroize::Zeroizing::new(db_accounts::decrypt_access_token(
+                &r,
+                account_id,
+                master_key.as_ref(),
+            )?);
             Ok::<_, ApiError>((target.provider_id, account_id, model, access_token))
         })
         .await
@@ -196,16 +182,23 @@ pub async fn tokenize(
         zdr: is_zdr,
     };
 
-    let total = openproxy_adapters::adapters::antigravity::count_tokens(
+    let total = openproxy_adapters::adapters::antigravity::count_tokens_with_zdr(
         s.upstream_client(),
-        &access_token,
+        access_token.as_str(),
         &inner_body.value,
+        is_zdr,
     )
     .await
     .map_err(|e| {
-        ApiError(CoreError::UpstreamConnection(format!(
-            "antigravity count_tokens: {e}"
-        )))
+        if is_zdr {
+            ApiError(CoreError::UpstreamConnection(
+                "antigravity count_tokens failed".into(),
+            ))
+        } else {
+            ApiError(CoreError::UpstreamConnection(format!(
+                "antigravity count_tokens: {e}"
+            )))
+        }
     })?;
 
     Ok(Json(TokenizeResponse {

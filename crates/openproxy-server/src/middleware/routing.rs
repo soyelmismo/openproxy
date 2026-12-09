@@ -58,10 +58,10 @@ pub async fn routing_middleware(
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let parsed_chat_req = req
+    let openai_req = req
         .extensions()
         .get::<ParsedChatRequest>()
-        .cloned()
+        .map(|p| Arc::clone(&p.parsed))
         .ok_or_else(|| {
             ApiError(CoreError::Internal(
                 "missing ParsedChatRequest in extensions".into(),
@@ -70,8 +70,6 @@ pub async fn routing_middleware(
 
     let auth_token = req.extensions().get::<ValidatedApiToken>().cloned();
     let api_key_id = auth_token.as_ref().map(|t| t.key_id);
-
-    let openai_req = parsed_chat_req.parsed;
     let worker_state = state.clone();
     let req_headers = req.headers();
     let (plan, has_key_restrictions) = if let Some(pre) =

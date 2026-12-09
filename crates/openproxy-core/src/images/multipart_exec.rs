@@ -37,15 +37,21 @@ pub(crate) async fn dispatch_horde_img2img(
     let base_url = adapter.config().base_url.as_str();
     let upstream_url = format!("{base_url}/generate/async");
 
-    let ProviderAdapterEnum::Horde(horde_adapter) = adapter else {
+    let ProviderAdapterEnum::Horde(_) = adapter else {
         return Err(CoreError::Internal("expected horde adapter".into()));
     };
 
     let source_image = select_horde_source_image(body)
         .ok_or_else(|| CoreError::Validation("missing source image for horde img2img".into()))?;
 
+    fn zeroize_opt_string(opt: &mut Option<String>) {
+        if let Some(s) = opt {
+            openproxy_types::zdr::zeroize_string(s);
+        }
+    }
+
     use base64::Engine as _;
-    let source_image_b64 = crate::unary::ZeroizeOnDrop::new(
+    let source_image_b64 = crate::unary::ZeroizeGuard::new(
         base64::engine::general_purpose::STANDARD.encode(&source_image.bytes),
         zdr,
         openproxy_types::zdr::zeroize_string,
@@ -57,9 +63,9 @@ pub(crate) async fn dispatch_horde_img2img(
         .find(|f| f.name == "mask")
         .map(|f| base64::engine::general_purpose::STANDARD.encode(&f.bytes));
 
-    let source_mask_b64 = crate::unary::ZeroizeOnDrop::new(
+    let source_mask_b64: crate::unary::ZeroizeGuard<Option<String>, fn(&mut Option<String>)> =
         match explicit_mask_b64 {
-            Some(mask) => Some(mask),
+            Some(mask) => crate::unary::ZeroizeGuard::new(Some(mask), zdr, zeroize_opt_string),
             None => {
                 let src_bytes = source_image.bytes.clone();
                 tokio::task::spawn_blocking(move || {
@@ -68,37 +74,35 @@ pub(crate) async fn dispatch_horde_img2img(
                         zdr,
                         crate::unary::zeroize_bytes,
                     );
-                    extract_png_alpha_mask(&src_guard).map(|m| {
+                    let extracted = extract_png_alpha_mask(&src_guard).map(|m| {
                         let m_guard = crate::unary::ZeroizeGuard::new(
                             m,
                             zdr,
                             openproxy_types::zdr::zeroize_vec_u8,
                         );
                         base64::engine::general_purpose::STANDARD.encode(&*m_guard)
-                    })
+                    });
+                    crate::unary::ZeroizeGuard::new(
+                        extracted,
+                        zdr,
+                        zeroize_opt_string as fn(&mut Option<String>),
+                    )
                 })
                 .await
-                .ok()
-                .flatten()
+                .unwrap_or_else(|_| crate::unary::ZeroizeGuard::new(None, zdr, zeroize_opt_string))
             }
-        },
-        zdr,
-        |opt: &mut Option<String>| {
-            if let Some(s) = opt {
-                openproxy_types::zdr::zeroize_string(s);
-            }
-        },
-    );
+        };
 
-    let mut prompt = String::new();
-    let (mut negative_prompt, mut size, mut quality) = (None, None, None);
+    let mut prompt_ref: Option<&str> = None;
+    let mut negative_prompt_ref: Option<&str> = None;
+    let (mut size, mut quality) = (None, None);
     let (mut n, mut seed, mut denoising_strength) = (None, None, None);
     let mut source_processing = None;
 
     for (k, v) in &body.form_fields {
         match k.as_str() {
-            "prompt" => prompt = v.clone(),
-            "negative_prompt" => negative_prompt = Some(v.clone()),
+            "prompt" => prompt_ref = Some(v.as_str()),
+            "negative_prompt" => negative_prompt_ref = Some(v.as_str()),
             "size" => size = Some(v.clone()),
             "quality" => quality = Some(v.clone()),
             "n" => {
@@ -112,6 +116,8 @@ pub(crate) async fn dispatch_horde_img2img(
             _ => {}
         }
     }
+    let prompt = prompt_ref.unwrap_or_default().to_string();
+    let negative_prompt = negative_prompt_ref.map(str::to_string);
 
     let mut post_processing_list = Vec::new();
     for (k, v) in &body.form_fields {
@@ -156,13 +162,14 @@ pub(crate) async fn dispatch_horde_img2img(
         openproxy_types::zdr::zeroize_image_generation_request,
     );
 
-    let payload = horde_adapter.build_horde_payload(
+    let payload = openproxy_adapters::adapters::horde::HordeAdapter::build_horde_payload_borrowed(
         &dummy_req,
         upstream_model_id,
-        Some(source_image_b64.take()?),
-        source_mask_b64.take()?,
+        Some(source_image_b64.as_str()),
+        source_mask_b64.as_deref(),
         source_processing,
         denoising_strength,
+        zdr,
     )?;
     let _payload_guard =
         crate::unary::ZeroizeGuard::new(payload.clone(), zdr, crate::unary::zeroize_bytes);

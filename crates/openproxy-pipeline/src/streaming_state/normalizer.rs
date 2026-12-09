@@ -26,6 +26,12 @@ impl ToolCallAccumulator {
         Self::default()
     }
 
+    pub(crate) fn zeroize_buffers(&mut self) {
+        for (_, mut val) in self.args_by_index.drain() {
+            openproxy_types::zdr::zeroize_string(&mut val);
+        }
+    }
+
     /// Returns the `arguments` value to forward: the new fragment, never
     /// the running total. An upstream that already streams fragments is
     /// forwarded as-is with the running total updated alongside.
@@ -281,6 +287,12 @@ impl ReasoningNormalizer {
 
     pub fn finalize(&mut self) -> Option<String> {
         <Self as StreamingChunkStage>::finalize(self)
+    }
+
+    pub(crate) fn zeroize_buffers(&mut self) {
+        self.think_extractor.zeroize_buffers();
+        self.tool_call_acc.zeroize_buffers();
+        self.inline_tool_extractor.zeroize_buffers();
     }
 }
 

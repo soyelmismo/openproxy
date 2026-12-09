@@ -147,3 +147,45 @@ fn test_zdr_guard_wipes_embedding_request_on_drop() {
         "ZeroizeGuard must wipe EmbeddingRequest on drop when zdr=true"
     );
 }
+
+#[test]
+fn test_finalize_embedding_response_zdr_converts_and_replaces_vectors() {
+    use openproxy_types::embeddings::{
+        EmbeddingInput, EmbeddingObject, EmbeddingUsage, EmbeddingVector,
+    };
+
+    let req_b64 = EmbeddingRequest {
+        model: "text-embedding-3-small".into(),
+        input: EmbeddingInput::Single("sensitive".into()),
+        encoding_format: Some("base64".into()),
+        dimensions: None,
+        user: None,
+    };
+    let resp_floats = EmbeddingResponse {
+        object: "list".into(),
+        data: vec![EmbeddingObject {
+            object: "embedding".into(),
+            embedding: EmbeddingVector::Floats(vec![0.25_f32, -0.5_f32].into_boxed_slice()),
+            index: 0,
+        }]
+        .into_boxed_slice(),
+        model: String::new(),
+        usage: EmbeddingUsage::default(),
+    };
+    let converted_b64 = finalize_embedding_response(resp_floats, &req_b64, true);
+    assert_eq!(converted_b64.model, "text-embedding-3-small");
+    assert!(matches!(
+        converted_b64.data[0].embedding,
+        EmbeddingVector::Base64(_)
+    ));
+
+    let req_float = EmbeddingRequest {
+        encoding_format: Some("float".into()),
+        ..req_b64
+    };
+    let roundtripped = finalize_embedding_response(converted_b64, &req_float, true);
+    match &roundtripped.data[0].embedding {
+        EmbeddingVector::Floats(vals) => assert_eq!(&**vals, &[0.25_f32, -0.5_f32]),
+        other => panic!("expected Floats after ZDR decode, got {other:?}"),
+    }
+}

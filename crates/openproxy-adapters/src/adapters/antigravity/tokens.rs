@@ -21,18 +21,133 @@ pub async fn count_tokens(
     access_token: &str,
     body: &serde_json::Value,
 ) -> std::result::Result<i64, String> {
-    let wrapped = serde_json::json!({ "request": body });
-    let body_bytes = crate::antigravity_headers::oauth_post_json(
-        upstream,
-        COUNT_TOKENS_URL,
-        &wrapped,
-        access_token,
-        crate::upstream::TimeoutProfile::Chat,
-    )
-    .await?;
-    let value: serde_json::Value = serde_json::from_slice(&body_bytes)
-        .map_err(|e| format!("{COUNT_TOKENS_URL} parse: {e}"))?;
-    parse_total_tokens(&value).ok_or_else(|| format!("{COUNT_TOKENS_URL}: missing totalTokens"))
+    count_tokens_with_zdr(upstream, access_token, body, false).await
+}
+
+/// Call `v1internal:countTokens` upstream and return the exact token count.
+///
+/// When `zdr` is `true`, intermediate request/response JSON trees and byte
+/// buffers are zeroized on drop across every exit path (success, error, or
+/// cancellation), and raw upstream error bodies are never echoed in `Err`.
+pub async fn count_tokens_with_zdr(
+    upstream: &std::sync::Arc<crate::upstream::UpstreamClient>,
+    access_token: &str,
+    body: &serde_json::Value,
+    zdr: bool,
+) -> std::result::Result<i64, String> {
+    struct ZdrJsonGuard {
+        value: serde_json::Value,
+        zdr: bool,
+    }
+
+    impl Drop for ZdrJsonGuard {
+        fn drop(&mut self) {
+            if self.zdr {
+                openproxy_types::zdr::zeroize_json_value(&mut self.value);
+            }
+        }
+    }
+
+    struct ZdrVecGuard {
+        buf: Vec<u8>,
+        zdr: bool,
+    }
+
+    impl Drop for ZdrVecGuard {
+        fn drop(&mut self) {
+            if self.zdr {
+                openproxy_types::zdr::zeroize_vec_u8(&mut self.buf);
+            }
+        }
+    }
+
+    struct ZdrBytesGuard {
+        buf: bytes::Bytes,
+        zdr: bool,
+    }
+
+    impl Drop for ZdrBytesGuard {
+        fn drop(&mut self) {
+            if self.zdr {
+                openproxy_types::zdr::zeroize_bytes_if_unique(&mut self.buf);
+            }
+        }
+    }
+
+    let wrapped = ZdrJsonGuard {
+        value: serde_json::json!({ "request": body }),
+        zdr,
+    };
+    let mut serialized = ZdrVecGuard {
+        buf: serde_json::to_vec(&wrapped.value).map_err(|e| {
+            if zdr {
+                format!("{COUNT_TOKENS_URL}: zdr:serialize_error")
+            } else {
+                format!("{COUNT_TOKENS_URL} serialize: {e}")
+            }
+        })?,
+        zdr,
+    };
+    drop(wrapped);
+
+    let mut req =
+        crate::upstream::UpstreamRequest::post_json(COUNT_TOKENS_URL, bytes::Bytes::new());
+    crate::antigravity_headers::insert_bearer(&mut req, access_token).map_err(|e| {
+        if zdr {
+            format!("{COUNT_TOKENS_URL}: zdr:auth_header_error")
+        } else {
+            format!("{COUNT_TOKENS_URL} build bearer header: {e}")
+        }
+    })?;
+    crate::antigravity_headers::inject_antigravity_headers(&mut req.headers, None);
+    req.is_streaming = false;
+    req.body = Some(bytes::Bytes::from(std::mem::take(&mut serialized.buf)));
+    drop(serialized);
+
+    let cancel = crate::upstream::CancellationToken::new();
+    let resp = upstream
+        .call(req, crate::upstream::TimeoutProfile::Chat, cancel)
+        .await
+        .map_err(|e| {
+            if zdr {
+                format!("{COUNT_TOKENS_URL}: zdr:upstream_call_failed")
+            } else {
+                format!("{COUNT_TOKENS_URL} call: {e}")
+            }
+        })?;
+
+    if !resp.status.is_success() {
+        let status = resp.status.as_u16();
+        if zdr {
+            return Err(format!("{COUNT_TOKENS_URL}: zdr:upstream_http_{status}"));
+        }
+        let body_str =
+            String::from_utf8_lossy(&resp.collect().await.unwrap_or_default()).into_owned();
+        return Err(format!("{COUNT_TOKENS_URL} status {status}: {body_str}"));
+    }
+
+    let body_bytes = ZdrBytesGuard {
+        buf: resp.collect_zdr(zdr).await.map_err(|e| {
+            if zdr {
+                format!("{COUNT_TOKENS_URL}: zdr:upstream_collect_failed")
+            } else {
+                format!("{COUNT_TOKENS_URL} collect: {e}")
+            }
+        })?,
+        zdr,
+    };
+    let value = ZdrJsonGuard {
+        value: serde_json::from_slice(&body_bytes.buf).map_err(|e| {
+            if zdr {
+                format!("{COUNT_TOKENS_URL}: zdr:parse_error")
+            } else {
+                format!("{COUNT_TOKENS_URL} parse: {e}")
+            }
+        })?,
+        zdr,
+    };
+    parse_total_tokens(&value.value)
+        .ok_or_else(|| format!("{COUNT_TOKENS_URL}: missing totalTokens"))
 }
 
 /// Call `loadCodeAssist` and extract `projectId` (or `None` when

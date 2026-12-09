@@ -27,7 +27,14 @@ impl UpstreamResponse {
     /// Collect the entire body into a single `Bytes`, honoring the `cancel`
     /// token at every chunk. Prefer `body` directly for large payloads.
     pub async fn collect(self) -> UpstreamResult<Bytes> {
-        self.body.collect_all().await
+        self.collect_zdr(false).await
+    }
+
+    /// Collect the entire body into a single `Bytes`, zeroizing any partially
+    /// accumulated chunks when `zdr` is `true` if the read is cancelled, times
+    /// out, or errors mid-stream.
+    pub async fn collect_zdr(self, zdr: bool) -> UpstreamResult<Bytes> {
+        self.body.collect_all_zdr(zdr).await
     }
 }
 
@@ -212,35 +219,76 @@ impl UpstreamBodyStream {
     /// `Err(Cancel)` on cancel; on chunk-gap or total timeout both report
     /// `Timeout(Body)`, since the caller can disambiguate from the request
     /// start instant against `total_deadline`.
-    pub async fn collect_all(mut self) -> UpstreamResult<Bytes> {
+    pub async fn collect_all(self) -> UpstreamResult<Bytes> {
+        self.collect_all_zdr(false).await
+    }
+
+    /// Collect every chunk into one `Bytes`. When `zdr` is `true`, any chunks
+    /// buffered before an error, timeout, or future cancellation are zeroized
+    /// on drop.
+    pub async fn collect_all_zdr(mut self, zdr: bool) -> UpstreamResult<Bytes> {
+        struct ZdrChunkGuard {
+            chunks: Vec<Bytes>,
+            zdr: bool,
+        }
+
+        impl Drop for ZdrChunkGuard {
+            fn drop(&mut self) {
+                if self.zdr {
+                    for chunk in &mut self.chunks {
+                        openproxy_types::zdr::zeroize_bytes_if_unique(chunk);
+                    }
+                }
+            }
+        }
+
+        struct ZdrBytesMutGuard {
+            buf: BytesMut,
+            zdr: bool,
+        }
+
+        impl Drop for ZdrBytesMutGuard {
+            fn drop(&mut self) {
+                if self.zdr {
+                    openproxy_types::zdr::zeroize_bytes_mut(&mut self.buf);
+                }
+            }
+        }
+
         let cap = NON_STREAMING_BODY_LIMIT_BYTES;
         let Some(first_chunk) = self.next_chunk().await? else {
             return Ok(Bytes::new());
         };
-        if (first_chunk.len() as u64) > cap {
-            return Err(UpstreamError::Http(format!(
-                "upstream body exceeded {cap}-byte collect_all limit"
-            )));
-        }
-        let Some(second_chunk) = self.next_chunk().await? else {
-            return Ok(first_chunk);
+        let mut total_len = first_chunk.len();
+        let mut guard = ZdrChunkGuard {
+            chunks: vec![first_chunk],
+            zdr,
         };
-        let mut total_len = first_chunk
-            .len()
-            .checked_add(second_chunk.len())
-            .ok_or_else(|| {
-                UpstreamError::Http(format!(
-                    "upstream body exceeded {cap}-byte collect_all limit"
-                ))
-            })?;
         if (total_len as u64) > cap {
             return Err(UpstreamError::Http(format!(
                 "upstream body exceeded {cap}-byte collect_all limit"
             )));
         }
-        let mut chunks = vec![first_chunk, second_chunk];
+        let Some(second_chunk) = self.next_chunk().await? else {
+            guard.zdr = false;
+            return Ok(guard.chunks.pop().unwrap_or_default());
+        };
+        let second_len = second_chunk.len();
+        guard.chunks.push(second_chunk);
+        total_len = total_len.checked_add(second_len).ok_or_else(|| {
+            UpstreamError::Http(format!(
+                "upstream body exceeded {cap}-byte collect_all limit"
+            ))
+        })?;
+        if (total_len as u64) > cap {
+            return Err(UpstreamError::Http(format!(
+                "upstream body exceeded {cap}-byte collect_all limit"
+            )));
+        }
         while let Some(chunk) = self.next_chunk().await? {
-            total_len = total_len.checked_add(chunk.len()).ok_or_else(|| {
+            let chunk_len = chunk.len();
+            guard.chunks.push(chunk);
+            total_len = total_len.checked_add(chunk_len).ok_or_else(|| {
                 UpstreamError::Http(format!(
                     "upstream body exceeded {cap}-byte collect_all limit"
                 ))
@@ -250,13 +298,16 @@ impl UpstreamBodyStream {
                     "upstream body exceeded {cap}-byte collect_all limit"
                 )));
             }
-            chunks.push(chunk);
         }
-        let mut buf = BytesMut::with_capacity(total_len);
-        for chunk in chunks {
-            buf.extend_from_slice(&chunk);
+        let mut out = ZdrBytesMutGuard {
+            buf: BytesMut::with_capacity(total_len),
+            zdr,
+        };
+        for chunk in &guard.chunks {
+            out.buf.extend_from_slice(chunk);
         }
-        Ok(buf.freeze())
+        out.zdr = false;
+        Ok(out.buf.split().freeze())
     }
 
     /// Deadline for the next `next_chunk` wait: `total_deadline` alone when

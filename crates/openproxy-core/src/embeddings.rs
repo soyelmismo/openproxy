@@ -97,9 +97,18 @@ fn finalize_embedding_response(
                 if let openproxy_types::embeddings::EmbeddingVector::Floats(ref floats) =
                     obj.embedding
                 {
-                    obj.embedding = openproxy_types::embeddings::EmbeddingVector::Base64(
-                        encode_floats_base64(floats, zdr),
+                    let encoded = encode_floats_base64(floats, zdr);
+                    let mut prev = std::mem::replace(
+                        &mut obj.embedding,
+                        openproxy_types::embeddings::EmbeddingVector::Base64(encoded),
                     );
+                    if zdr
+                        && let openproxy_types::embeddings::EmbeddingVector::Floats(
+                            ref mut old_floats,
+                        ) = prev
+                    {
+                        crate::unary::zeroize_f32_slice(old_floats);
+                    }
                 }
             }
         }
@@ -109,7 +118,16 @@ fn finalize_embedding_response(
                     obj.embedding
                     && let Some(floats) = decode_base64_floats(encoded, zdr)
                 {
-                    obj.embedding = openproxy_types::embeddings::EmbeddingVector::Floats(floats);
+                    let mut prev = std::mem::replace(
+                        &mut obj.embedding,
+                        openproxy_types::embeddings::EmbeddingVector::Floats(floats),
+                    );
+                    if zdr
+                        && let openproxy_types::embeddings::EmbeddingVector::Base64(ref mut old_b64) =
+                            prev
+                    {
+                        openproxy_types::zdr::zeroize_string(old_b64);
+                    }
                 }
             }
         }
@@ -200,11 +218,17 @@ async fn dispatch_single_embedding(
             }
         };
         let dimensions = req.dimensions.unwrap_or(0) as usize;
-        let vectors = openproxy_adapters::embed_engine::execute_embedding(inputs, task, dimensions)
-            .await
-            .map_err(|e| {
+        let vectors = openproxy_adapters::embed_engine::execute_embedding_with_zdr(
+            inputs, task, dimensions, zdr,
+        )
+        .await
+        .map_err(|e| {
+            if zdr {
+                openproxy_types::CoreError::Internal("embed_engine execution error".into())
+            } else {
                 openproxy_types::CoreError::Internal(format!("embed_engine execution error: {e}"))
-            })?;
+            }
+        })?;
 
         crate::guarded_unary_target!(record_success: circuit_breaker, target);
         let data = vectors
@@ -244,13 +268,15 @@ async fn dispatch_single_embedding(
     let upstream_url = adapter.build_embeddings_url(&openproxy_types::ModelId::new(
         target.upstream_model.clone(),
     ));
-    let api_key = crate::unary::resolve_api_key_async(
-        db_pool,
-        master_key,
-        target.account_id,
-        &target.provider,
-    )
-    .await?;
+    let api_key = zeroize::Zeroizing::new(
+        crate::unary::resolve_api_key_async(
+            db_pool,
+            master_key,
+            target.account_id,
+            &target.provider,
+        )
+        .await?,
+    );
 
     let payload = adapter.format_embedding_request(target_format, req, &target.upstream_model)?;
     let response = send_embedding_payload(
@@ -275,7 +301,13 @@ async fn dispatch_single_embedding(
             target.provider,
             sanitized
         );
-        e
+        if zdr {
+            openproxy_types::CoreError::UpstreamConnection(
+                "embedding upstream connection failed".into(),
+            )
+        } else {
+            e
+        }
     })?;
 
     let (raw_body_bytes, status_code) =
@@ -300,7 +332,7 @@ async fn dispatch_single_embedding(
             }
         })?
     } else {
-        let mut raw_val: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|e| {
+        let raw_val: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|e| {
             if zdr {
                 openproxy_types::CoreError::Parse("failed to parse embedding response body".into())
             } else {
@@ -309,11 +341,14 @@ async fn dispatch_single_embedding(
                 ))
             }
         })?;
-        let translated = adapter.translate_embedding_response(raw_val.clone());
+        let translated = adapter.translate_embedding_response(raw_val);
         if zdr {
-            openproxy_types::zdr::zeroize_json_value(&mut raw_val);
+            translated.map_err(|_| {
+                openproxy_types::CoreError::Parse("failed to translate embedding response".into())
+            })?
+        } else {
+            translated.ctx_parse("failed to translate embedding response")?
         }
-        translated.ctx_parse("failed to translate embedding response")?
     };
 
     let parsed_response = finalize_embedding_response(parsed_response, req, zdr);

@@ -392,6 +392,12 @@ impl ThinkStreamExtractor {
         }
     }
 
+    pub(crate) fn zeroize_buffers(&mut self) {
+        openproxy_types::zdr::zeroize_string(&mut self.tag_buffer);
+        self.inside_think = false;
+        self.close_tag = None;
+    }
+
     fn process_fast_path(&self, delta: &str) -> (String, String) {
         if self.inside_think {
             (String::new(), delta.to_string())

@@ -120,7 +120,8 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
                     },
                     "bench_setup",
                 )?;
-                setup_state.cache_api_key(Arc::new(record));
+                setup_state
+                    .cache_api_key_if_epoch(Arc::new(record), setup_state.api_key_cache_epoch());
                 Ok(plaintext)
             })
             .collect()

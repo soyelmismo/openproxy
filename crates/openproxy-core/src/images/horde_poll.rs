@@ -41,6 +41,55 @@ pub(crate) async fn cancel_horde_job(
         .await;
 }
 
+fn zeroize_horde_generation_item(item: &mut openproxy_types::images::HordeGenerationItem) {
+    if let Some(s) = item.img.as_mut() {
+        openproxy_types::zdr::zeroize_string(s);
+    }
+    if let Some(s) = item.worker_id.as_mut() {
+        openproxy_types::zdr::zeroize_string(s);
+    }
+    if let Some(s) = item.worker_name.as_mut() {
+        openproxy_types::zdr::zeroize_string(s);
+    }
+    if let Some(s) = item.model.as_mut() {
+        openproxy_types::zdr::zeroize_string(s);
+    }
+    if let Some(s) = item.state.as_mut() {
+        openproxy_types::zdr::zeroize_string(s);
+    }
+}
+
+fn zeroize_horde_generations(
+    queue: &mut std::collections::VecDeque<openproxy_types::images::HordeGenerationItem>,
+) {
+    for item in queue.iter_mut() {
+        zeroize_horde_generation_item(item);
+    }
+    queue.clear();
+}
+
+fn zeroize_image_data_vec(items: &mut Vec<ImageData>) {
+    for item in items.iter_mut() {
+        if let Some(s) = item.b64_json.as_mut() {
+            openproxy_types::zdr::zeroize_string(s);
+        }
+        if let Some(s) = item.url.as_mut() {
+            openproxy_types::zdr::zeroize_string(s);
+        }
+        if let Some(s) = item.revised_prompt.as_mut() {
+            openproxy_types::zdr::zeroize_string(s);
+        }
+    }
+    items.clear();
+}
+
+fn zeroize_dynamic_image_opt(opt: &mut Option<image::DynamicImage>) {
+    if let Some(img) = opt.take() {
+        let mut raw = img.into_bytes();
+        openproxy_types::zdr::zeroize_vec_u8(&mut raw);
+    }
+}
+
 pub(crate) async fn poll_horde_image_generation(
     upstream_client: &Arc<UpstreamClient>,
     adapter: &ProviderAdapterEnum,
@@ -48,10 +97,23 @@ pub(crate) async fn poll_horde_image_generation(
     initial_body: &[u8],
     ctx: HordePollContext<'_>,
 ) -> Result<ImageGenerationResponse> {
-    let submit_resp: HordeAsyncSubmitResponse =
-        serde_json::from_slice(initial_body).ctx_parse("failed to parse horde submit response")?;
+    let mut submit_resp: HordeAsyncSubmitResponse = if ctx.zdr {
+        serde_json::from_slice(initial_body)
+            .map_err(|_| CoreError::Parse("failed to parse horde submit response".into()))?
+    } else {
+        serde_json::from_slice(initial_body).ctx_parse("failed to parse horde submit response")?
+    };
 
-    let Some(job_id) = submit_resp.id else {
+    let Some(job_id) = submit_resp.id.take() else {
+        if ctx.zdr {
+            if let Some(m) = submit_resp.message.as_mut() {
+                openproxy_types::zdr::zeroize_string(m);
+            }
+            if let Some(e) = submit_resp.error.as_mut() {
+                openproxy_types::zdr::zeroize_string(e);
+            }
+            return Err(CoreError::Validation("horde submission failed".into()));
+        }
         let msg = submit_resp
             .message
             .or(submit_resp.error)
@@ -75,10 +137,14 @@ pub(crate) async fn poll_horde_image_generation(
     let check_url = format!("{base_url}/generate/check/{job_id}");
     let status_url = format!("{base_url}/generate/status/{job_id}");
 
-    let auth_headers = adapter.build_headers(
-        api_key,
-        openproxy_types::TargetFormat::Openai,
-        &openproxy_types::ModelId::new(""),
+    let auth_headers = crate::unary::ZeroizeGuard::new(
+        adapter.build_headers(
+            api_key,
+            openproxy_types::TargetFormat::Openai,
+            &openproxy_types::ModelId::new(""),
+        ),
+        ctx.zdr,
+        crate::unary::zeroize_string_pairs,
     );
 
     // Con targets fallback no-Horde hace failover a los 45s; si no, espera hasta 120s
@@ -93,7 +159,7 @@ pub(crate) async fn poll_horde_image_generation(
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
         let mut req = UpstreamRequest::get(&check_url);
-        for (k, v) in &auth_headers {
+        for (k, v) in auth_headers.iter() {
             if let (Ok(name), Ok(val)) = (
                 http::header::HeaderName::from_bytes(k.as_bytes()),
                 HeaderValue::from_str(v),
@@ -105,20 +171,33 @@ pub(crate) async fn poll_horde_image_generation(
         let resp = upstream_client
             .call(req, TimeoutProfile::Chat, CancellationToken::new())
             .await
-            .map_err(|e| CoreError::UpstreamConnection(format!("horde check error: {e:?}")))?;
+            .map_err(|e| {
+                if ctx.zdr {
+                    CoreError::UpstreamConnection("horde check error".into())
+                } else {
+                    CoreError::UpstreamConnection(format!("horde check error: {e:?}"))
+                }
+            })?;
 
         if resp.status.as_u16() != 200 {
             continue;
         }
 
-        let raw_body = resp
-            .collect()
-            .await
-            .map_err(|e| CoreError::UpstreamConnection(format!("horde check body error: {e:?}")))?;
+        let raw_body = resp.collect_zdr(ctx.zdr).await.map_err(|e| {
+            if ctx.zdr {
+                CoreError::UpstreamConnection("horde check body error".into())
+            } else {
+                CoreError::UpstreamConnection(format!("horde check body error: {e:?}"))
+            }
+        })?;
         let body = crate::unary::ZeroizeGuard::new(raw_body, ctx.zdr, crate::unary::zeroize_bytes);
 
-        let check: HordeCheckResponse =
-            serde_json::from_slice(&body).ctx_parse("horde check parse error")?;
+        let check: HordeCheckResponse = if ctx.zdr {
+            serde_json::from_slice(&body)
+                .map_err(|_| CoreError::Parse("horde check parse error".into()))?
+        } else {
+            serde_json::from_slice(&body).ctx_parse("horde check parse error")?
+        };
 
         openproxy_types::emit_stage_event!(
             request_id: ctx.request_id,
@@ -151,7 +230,7 @@ pub(crate) async fn poll_horde_image_generation(
     }
 
     let mut req = UpstreamRequest::get(&status_url);
-    for (k, v) in &auth_headers {
+    for (k, v) in auth_headers.iter() {
         if let (Ok(name), Ok(val)) = (
             http::header::HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),
@@ -163,18 +242,35 @@ pub(crate) async fn poll_horde_image_generation(
     let resp = upstream_client
         .call(req, TimeoutProfile::Chat, CancellationToken::new())
         .await
-        .map_err(|e| CoreError::UpstreamConnection(format!("horde status error: {e:?}")))?;
+        .map_err(|e| {
+            if ctx.zdr {
+                CoreError::UpstreamConnection("horde status error".into())
+            } else {
+                CoreError::UpstreamConnection(format!("horde status error: {e:?}"))
+            }
+        })?;
 
-    let raw_body = resp
-        .collect()
-        .await
-        .map_err(|e| CoreError::UpstreamConnection(format!("horde status body error: {e:?}")))?;
+    let raw_body = resp.collect_zdr(ctx.zdr).await.map_err(|e| {
+        if ctx.zdr {
+            CoreError::UpstreamConnection("horde status body error".into())
+        } else {
+            CoreError::UpstreamConnection(format!("horde status body error: {e:?}"))
+        }
+    })?;
     let body = crate::unary::ZeroizeGuard::new(raw_body, ctx.zdr, crate::unary::zeroize_bytes);
 
-    let status: HordeStatusResponse =
-        serde_json::from_slice(&body).ctx_parse("horde status parse error")?;
+    let status: HordeStatusResponse = if ctx.zdr {
+        serde_json::from_slice(&body)
+            .map_err(|_| CoreError::Parse("horde status parse error".into()))?
+    } else {
+        serde_json::from_slice(&body).ctx_parse("horde status parse error")?
+    };
 
-    let generations = status.generations.unwrap_or_default();
+    let mut generations = crate::unary::ZeroizeGuard::new(
+        std::collections::VecDeque::from(status.generations.unwrap_or_default()),
+        ctx.zdr,
+        zeroize_horde_generations,
+    );
     if generations.is_empty() {
         cancel_horde_job(upstream_client, base_url, &job_id, &auth_headers).await;
         return Err(CoreError::UpstreamConnection(
@@ -182,97 +278,179 @@ pub(crate) async fn poll_horde_image_generation(
         ));
     }
 
-    let mut data = Vec::with_capacity(generations.len());
+    let mut data = crate::unary::ZeroizeOnDrop::new(
+        Vec::with_capacity(generations.len()),
+        ctx.zdr,
+        zeroize_image_data_vec,
+    );
     let mut detected_format: Option<String> = None;
-    for gen_item in generations {
+    while let Some(mut gen_item) = generations.pop_front() {
         if gen_item.censored == Some(true) || gen_item.state.as_deref() == Some("censored") {
+            let worker_label = if ctx.zdr {
+                None
+            } else {
+                gen_item.worker_name.take()
+            };
+            if ctx.zdr {
+                zeroize_horde_generation_item(&mut gen_item);
+            }
             cancel_horde_job(upstream_client, base_url, &job_id, &auth_headers).await;
-            return Err(CoreError::Validation(format!(
-                "generation censored by worker {}",
-                gen_item.worker_name.as_deref().unwrap_or("unknown")
-            )));
+            let msg = match worker_label {
+                Some(worker) => format!("generation censored by worker {worker}"),
+                None => "generation censored by worker".to_string(),
+            };
+            return Err(CoreError::Validation(msg));
         }
         if gen_item.state.as_deref() == Some("csam") {
+            if ctx.zdr {
+                zeroize_horde_generation_item(&mut gen_item);
+            }
             cancel_horde_job(upstream_client, base_url, &job_id, &auth_headers).await;
             return Err(CoreError::Validation(
                 "generation rejected: content safety violation (csam)".into(),
             ));
         }
 
-        let Some(img) = gen_item.img else {
+        let Some(img) = gen_item.img.take() else {
+            if ctx.zdr {
+                zeroize_horde_generation_item(&mut gen_item);
+            }
             continue;
         };
+        if ctx.zdr {
+            zeroize_horde_generation_item(&mut gen_item);
+        }
 
         if img.starts_with("http://") || img.starts_with("https://") {
             if ctx.response_format == Some("url") {
-                data.push(ImageData {
-                    url: Some(img),
-                    b64_json: None,
-                    revised_prompt: None,
-                });
+                if let Some(items) = data.as_mut() {
+                    items.push(ImageData {
+                        url: Some(img),
+                        b64_json: None,
+                        revised_prompt: None,
+                    });
+                }
             } else {
+                let img_guard = crate::unary::ZeroizeGuard::new(
+                    img,
+                    ctx.zdr,
+                    openproxy_types::zdr::zeroize_string,
+                );
                 // Security (OP-22): the `img` URL is supplied by an AI Horde
                 // WORKER — anyone can register one. Apply the same guards the
                 // server-side image fetch uses: scheme restricted to http(s),
                 // ports restricted to 80/443, and every resolved address must
                 // be public (the generic connector filter blocks private IPs
                 // at dial time, but the port and byte caps are enforced here).
-                validate_horde_image_url(&img).await?;
+                validate_horde_image_url(&img_guard).await?;
                 let dl_bytes = download_horde_image_capped(
                     upstream_client,
-                    &img,
+                    &img_guard,
                     HORDE_IMAGE_FETCH_LIMIT_BYTES,
+                    ctx.zdr,
                 )
                 .await?;
                 let zdr = ctx.zdr;
-                let (b64, _mime, ext) = tokio::task::spawn_blocking(move || {
+                let (b64_guard, _mime, ext) = tokio::task::spawn_blocking(move || {
                     let dl_guard =
                         crate::unary::ZeroizeGuard::new(dl_bytes, zdr, crate::unary::zeroize_bytes);
-                    finalize_horde_image_bytes(&dl_guard, zdr)
+                    finalize_horde_image_bytes(&dl_guard, zdr).map(|(b64, mime, ext)| {
+                        let guard = crate::unary::ZeroizeOnDrop::new(
+                            b64,
+                            zdr,
+                            openproxy_types::zdr::zeroize_string as fn(&mut String),
+                        );
+                        (guard, mime, ext)
+                    })
                 })
                 .await
                 .map_err(|e| {
-                    CoreError::UpstreamConnection(format!("horde image transcode task failed: {e}"))
+                    if ctx.zdr {
+                        CoreError::UpstreamConnection("horde image transcode task failed".into())
+                    } else {
+                        CoreError::UpstreamConnection(format!(
+                            "horde image transcode task failed: {e}"
+                        ))
+                    }
                 })?
                 .map_err(|err| {
-                    tracing::warn!(
-                        request_id = ctx.request_id,
-                        job_id = %job_id,
-                        error = %err,
-                        "horde worker URL returned invalid image bytes"
-                    );
-                    CoreError::UpstreamConnection(format!("horde returned malformed image: {err}"))
+                    if ctx.zdr {
+                        tracing::warn!(
+                            request_id = ctx.request_id,
+                            job_id = %job_id,
+                            "horde worker URL returned invalid image bytes"
+                        );
+                        CoreError::UpstreamConnection("horde returned malformed image".into())
+                    } else {
+                        tracing::warn!(
+                            request_id = ctx.request_id,
+                            job_id = %job_id,
+                            error = %err,
+                            "horde worker URL returned invalid image bytes"
+                        );
+                        CoreError::UpstreamConnection(format!(
+                            "horde returned malformed image: {err}"
+                        ))
+                    }
                 })?;
                 if detected_format.is_none() {
                     detected_format = Some(ext.to_string());
                 }
-                data.push(ImageData {
-                    url: None,
-                    b64_json: Some(b64),
-                    revised_prompt: None,
-                });
+                if let Some(items) = data.as_mut() {
+                    items.push(ImageData {
+                        url: None,
+                        b64_json: Some(b64_guard.take()?),
+                        revised_prompt: None,
+                    });
+                }
             }
         } else {
             let zdr = ctx.zdr;
             let normalized_res = tokio::task::spawn_blocking(move || {
                 let img_guard =
                     crate::unary::ZeroizeGuard::new(img, zdr, openproxy_types::zdr::zeroize_string);
-                normalize_horde_base64_image_with_zdr(&img_guard, zdr)
+                normalize_horde_base64_image_with_zdr(&img_guard, zdr).map(
+                    |(clean_b64, mime, ext)| {
+                        let guard = crate::unary::ZeroizeOnDrop::new(
+                            clean_b64,
+                            zdr,
+                            openproxy_types::zdr::zeroize_string as fn(&mut String),
+                        );
+                        (guard, mime, ext)
+                    },
+                )
             })
             .await
             .map_err(|e| {
-                CoreError::UpstreamConnection(format!("horde image normalize task failed: {e}"))
+                if ctx.zdr {
+                    CoreError::UpstreamConnection("horde image normalize task failed".into())
+                } else {
+                    CoreError::UpstreamConnection(format!("horde image normalize task failed: {e}"))
+                }
             })?;
-            let (clean_b64, mime, ext) = match normalized_res {
+            let (clean_b64_guard, mime, ext) = match normalized_res {
                 Ok(normalized) => normalized,
                 Err(err) => {
-                    tracing::warn!(
-                        request_id = ctx.request_id,
-                        job_id = %job_id,
-                        error = %err,
-                        "horde returned malformed inline base64 image"
-                    );
+                    if ctx.zdr {
+                        tracing::warn!(
+                            request_id = ctx.request_id,
+                            job_id = %job_id,
+                            "horde returned malformed inline base64 image"
+                        );
+                    } else {
+                        tracing::warn!(
+                            request_id = ctx.request_id,
+                            job_id = %job_id,
+                            error = %err,
+                            "horde returned malformed inline base64 image"
+                        );
+                    }
                     cancel_horde_job(upstream_client, base_url, &job_id, &auth_headers).await;
+                    if ctx.zdr {
+                        return Err(CoreError::UpstreamConnection(
+                            "horde returned malformed base64 image".into(),
+                        ));
+                    }
                     return Err(CoreError::UpstreamConnection(format!(
                         "horde returned malformed base64 image: {err}"
                     )));
@@ -282,22 +460,28 @@ pub(crate) async fn poll_horde_image_generation(
                 detected_format = Some(ext.to_string());
             }
             if ctx.response_format == Some("url") {
-                data.push(ImageData {
-                    url: Some(format!("data:{mime};base64,{clean_b64}")),
-                    b64_json: None,
-                    revised_prompt: None,
-                });
-            } else {
-                data.push(ImageData {
+                let data_url = clean_b64_guard
+                    .as_ref()
+                    .map(|clean| format!("data:{mime};base64,{clean}"));
+                drop(clean_b64_guard);
+                if let (Some(items), Some(url)) = (data.as_mut(), data_url) {
+                    items.push(ImageData {
+                        url: Some(url),
+                        b64_json: None,
+                        revised_prompt: None,
+                    });
+                }
+            } else if let Some(items) = data.as_mut() {
+                items.push(ImageData {
                     url: None,
-                    b64_json: Some(clean_b64),
+                    b64_json: Some(clean_b64_guard.take()?),
                     revised_prompt: None,
                 });
             }
         }
     }
 
-    if data.is_empty() {
+    if data.as_ref().is_none_or(Vec::is_empty) {
         cancel_horde_job(upstream_client, base_url, &job_id, &auth_headers).await;
         return Err(CoreError::UpstreamConnection(
             "horde returned no valid images".into(),
@@ -310,7 +494,7 @@ pub(crate) async fn poll_horde_image_generation(
 
     Ok(ImageGenerationResponse {
         created,
-        data: data.into_boxed_slice(),
+        data: data.take()?.into_boxed_slice(),
         usage: None,
         background: None,
         output_format: detected_format,
@@ -337,13 +521,37 @@ fn detect_horde_image_format(bytes: &[u8]) -> (&'static str, &'static str) {
     }
 }
 
-fn transcode_webp_to_png(webp_bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
-    let img = image::load_from_memory_with_format(webp_bytes, image::ImageFormat::WebP)
-        .map_err(|e| format!("failed to decode webp image: {e}"))?;
-    let mut out = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut out, image::ImageFormat::Png)
-        .map_err(|e| format!("failed to encode png image: {e}"))?;
-    Ok(out.into_inner())
+fn transcode_webp_to_png(webp_bytes: &[u8], zdr: bool) -> std::result::Result<Vec<u8>, String> {
+    let img =
+        image::load_from_memory_with_format(webp_bytes, image::ImageFormat::WebP).map_err(|e| {
+            if zdr {
+                "failed to decode webp image".to_string()
+            } else {
+                format!("failed to decode webp image: {e}")
+            }
+        })?;
+    let img_guard = crate::unary::ZeroizeGuard::new(Some(img), zdr, zeroize_dynamic_image_opt);
+    let mut out = crate::unary::ZeroizeOnDrop::new(
+        std::io::Cursor::new(Vec::new()),
+        zdr,
+        |cursor: &mut std::io::Cursor<Vec<u8>>| {
+            openproxy_types::zdr::zeroize_vec_u8(cursor.get_mut());
+        },
+    );
+    if let (Some(img_ref), Some(cursor_mut)) = (img_guard.as_ref(), out.as_mut()) {
+        img_ref
+            .write_to(cursor_mut, image::ImageFormat::Png)
+            .map_err(|e| {
+                if zdr {
+                    "failed to encode png image".to_string()
+                } else {
+                    format!("failed to encode png image: {e}")
+                }
+            })?;
+    }
+    out.take()
+        .map(std::io::Cursor::into_inner)
+        .map_err(|_| "failed to finalize png buffer".to_string())
 }
 
 fn finalize_horde_image_bytes(
@@ -357,7 +565,7 @@ fn finalize_horde_image_bytes(
     }
     if is_webp_bytes(decoded) {
         let png_bytes = crate::unary::ZeroizeGuard::new(
-            transcode_webp_to_png(decoded)?,
+            transcode_webp_to_png(decoded, zdr)?,
             zdr,
             openproxy_types::zdr::zeroize_vec_u8,
         );
@@ -488,6 +696,7 @@ async fn download_horde_image_capped(
     upstream_client: &Arc<openproxy_adapters::UpstreamClient>,
     url: &str,
     limit_bytes: usize,
+    zdr: bool,
 ) -> Result<bytes::Bytes> {
     let mut req = UpstreamRequest::get(url);
     req.is_streaming = false;
@@ -503,7 +712,13 @@ async fn download_horde_image_capped(
     let mut resp = upstream_client
         .call(req, profile, CancellationToken::new())
         .await
-        .map_err(|e| CoreError::UpstreamConnection(format!("download image error: {e:?}")))?;
+        .map_err(|e| {
+            if zdr {
+                CoreError::UpstreamConnection("download image error".into())
+            } else {
+                CoreError::UpstreamConnection(format!("download image error: {e:?}"))
+            }
+        })?;
 
     if !resp.status.is_success() {
         return Err(CoreError::UpstreamConnection(format!(
@@ -512,24 +727,41 @@ async fn download_horde_image_capped(
         )));
     }
 
-    let mut buf = bytes::BytesMut::new();
+    let mut buf = crate::unary::ZeroizeOnDrop::new(
+        bytes::BytesMut::new(),
+        zdr,
+        openproxy_types::zdr::zeroize_bytes_mut,
+    );
     loop {
-        let Some(chunk) = resp.body.next_chunk().await.map_err(|e| {
-            CoreError::UpstreamConnection(format!("download image body error: {e:?}"))
+        let Some(mut chunk) = resp.body.next_chunk().await.map_err(|e| {
+            if zdr {
+                CoreError::UpstreamConnection("download image body error".into())
+            } else {
+                CoreError::UpstreamConnection(format!("download image body error: {e:?}"))
+            }
         })?
         else {
             break;
         };
-        if buf.len() + chunk.len() > limit_bytes {
+        let current_len = buf.as_ref().map_or(0, bytes::BytesMut::len);
+        if current_len + chunk.len() > limit_bytes {
+            if zdr {
+                crate::unary::zeroize_bytes(&mut chunk);
+            }
             return Err(CoreError::Validation(format!(
                 "worker image exceeds the {} MiB fetch limit",
                 limit_bytes / (1024 * 1024)
             )));
         }
-        buf.extend_from_slice(&chunk);
+        if let Some(buf_mut) = buf.as_mut() {
+            buf_mut.extend_from_slice(&chunk);
+        }
+        if zdr {
+            crate::unary::zeroize_bytes(&mut chunk);
+        }
         resp.body.note_content_chunk();
     }
-    Ok(buf.freeze())
+    Ok(buf.take()?.freeze())
 }
 
 #[cfg(test)]

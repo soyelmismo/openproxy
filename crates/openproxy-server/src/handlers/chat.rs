@@ -132,7 +132,7 @@ pub async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
     cancel_watch: Option<axum::Extension<crate::disconnect::CancelWatch>>,
-    axum::Extension(parsed_req): axum::Extension<ParsedChatRequest>,
+    axum::Extension(mut parsed_req): axum::Extension<ParsedChatRequest>,
     crate::extractors::ValidatedToken(auth_token): crate::extractors::ValidatedToken,
     axum::Extension(resolved_route): axum::Extension<crate::middleware::routing::ResolvedRoute>,
 ) -> Result<axum::response::Response, ApiError> {
@@ -142,7 +142,7 @@ pub async fn chat_completions(
         cancel_watch,
         auth_token,
         resolved_route,
-        parsed_req.bytes,
+        parsed_req.take_bytes(),
     );
 
     if prepared.req.openai_request.stream {

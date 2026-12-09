@@ -39,7 +39,7 @@ pub(crate) struct HordeGenerationParams {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct HordeGenerationPayload {
+pub(crate) struct HordeGenerationPayload<'a> {
     pub(crate) prompt: String,
     pub(crate) params: HordeGenerationParams,
     pub(crate) models: Vec<String>,
@@ -51,11 +51,21 @@ pub(crate) struct HordeGenerationPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) workers: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) source_image: Option<String>,
+    pub(crate) source_image: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) source_mask: Option<String>,
+    pub(crate) source_mask: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source_processing: Option<String>,
+    #[serde(skip)]
+    pub(crate) zdr: bool,
+}
+
+impl Drop for HordeGenerationPayload<'_> {
+    fn drop(&mut self) {
+        if self.zdr {
+            openproxy_types::zdr::zeroize_string(&mut self.prompt);
+        }
+    }
 }
 
 /// AI Horde tipa `params.seed` como string. Enviarlo como número devuelve
@@ -154,13 +164,44 @@ pub fn build_horde_payload(
     source_processing: Option<&str>,
     denoising_strength: Option<f32>,
 ) -> Result<Bytes> {
+    build_horde_payload_borrowed(
+        req,
+        upstream_model_id,
+        source_image_b64.as_deref(),
+        source_mask_b64.as_deref(),
+        source_processing,
+        denoising_strength,
+        false,
+    )
+}
+
+/// Builds a serialized AI Horde generation payload borrowing `source_image_b64`
+/// and `source_mask_b64` directly so callers keep their `ZeroizeOnDrop` guards
+/// armed. When `zdr` is `true`, intermediate prompt strings are zeroized on
+/// drop.
+pub fn build_horde_payload_borrowed(
+    req: &ImageGenerationRequest,
+    upstream_model_id: &str,
+    source_image_b64: Option<&str>,
+    source_mask_b64: Option<&str>,
+    source_processing: Option<&str>,
+    denoising_strength: Option<f32>,
+    zdr: bool,
+) -> Result<Bytes> {
     let (width, height) = parse_dimensions(req.size.as_deref(), req.aspect_ratio.as_deref());
-    let parsed = parse_prompt_directives(&req.prompt);
+    let mut parsed = parse_prompt_directives(&req.prompt);
     let prompt = assemble_final_prompt(
         &parsed.clean_prompt,
         req.negative_prompt.as_deref(),
         &parsed.negative_prompts,
     );
+    if zdr {
+        openproxy_types::zdr::zeroize_string(&mut parsed.clean_prompt);
+        for neg in &mut parsed.negative_prompts {
+            openproxy_types::zdr::zeroize_string(neg);
+        }
+        parsed.negative_prompts.clear();
+    }
 
     let is_img2img = source_image_b64.is_some();
     let post_processing = assemble_post_processing(
@@ -207,6 +248,7 @@ pub fn build_horde_payload(
         source_image: source_image_b64,
         source_mask: source_mask_b64,
         source_processing,
+        zdr,
     };
 
     let vec = serde_json::to_vec(&payload).ctx_parse("failed to serialize horde request")?;

@@ -9,7 +9,7 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use openproxy_core::systemone::execute_system_one;
+use openproxy_core::systemone::execute_system_one_with_zdr;
 use openproxy_types::{CoreError, ids::RequestId, systemone::SystemOneRequest};
 
 use crate::{error::ApiError, state::AppState};
@@ -41,12 +41,13 @@ pub async fn handle_system_one(
     .await?;
 
     let response = with_unary_deps!(state, |deps| {
-        execute_system_one(
+        execute_system_one_with_zdr(
             deps,
             req,
             api_key_id,
             state.is_recording() && !is_zdr,
             request_id,
+            is_zdr,
         )
     });
 

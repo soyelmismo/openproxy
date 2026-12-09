@@ -150,11 +150,20 @@ pub(super) async fn resolve_system_prefix_for_target(
             Some(prefixes[0].system_text.clone())
         }
         Err(e) => {
-            tracing::warn!(
-                target_id = target_id.0,
-                error = %e,
-                "system prefix decision router failed; defaulting to first prefix"
-            );
+            if ctx.req.zdr {
+                let sanitized = openproxy_types::zdr::zdr_sanitized_error_summary(&e);
+                tracing::warn!(
+                    target_id = target_id.0,
+                    error = %sanitized,
+                    "system prefix decision router failed; defaulting to first prefix"
+                );
+            } else {
+                tracing::warn!(
+                    target_id = target_id.0,
+                    error = %e,
+                    "system prefix decision router failed; defaulting to first prefix"
+                );
+            }
             Some(prefixes[0].system_text.clone())
         }
     }
@@ -163,9 +172,18 @@ pub(super) async fn resolve_system_prefix_for_target(
 /// Add the configured context without rewriting the original request, which
 /// is shared by all attempts. A separate system message is the fallback, not
 /// a mutation of a user turn, tool result or assistant reply.
+#[cfg(test)]
 pub(super) fn with_system_prefix<'a>(
     messages: &'a [OpenAIMessage],
     prefix: Option<&str>,
+) -> Cow<'a, [OpenAIMessage]> {
+    with_system_prefix_zdr(messages, prefix, false)
+}
+
+pub(super) fn with_system_prefix_zdr<'a>(
+    messages: &'a [OpenAIMessage],
+    prefix: Option<&str>,
+    zdr: bool,
 ) -> Cow<'a, [OpenAIMessage]> {
     let Some(prefix) = prefix else {
         return Cow::Borrowed(messages);
@@ -177,7 +195,13 @@ pub(super) fn with_system_prefix<'a>(
         .filter(|m| matches!(m.role.as_str(), "system" | "developer"))
     {
         match &mut message.content {
-            Some(Value::String(text)) => *text = prepend_context(prefix, text),
+            Some(Value::String(text)) => {
+                let new_text = prepend_context(prefix, text);
+                let mut old = std::mem::replace(text, new_text);
+                if zdr {
+                    openproxy_types::zdr::zeroize_string(&mut old);
+                }
+            }
             Some(Value::Array(parts)) => {
                 if let Some(part) = parts.first_mut().filter(|part| {
                     matches!(
@@ -186,7 +210,11 @@ pub(super) fn with_system_prefix<'a>(
                     )
                 }) && let Some(text) = part.get("text").and_then(Value::as_str)
                 {
-                    part["text"] = Value::String(prepend_context(prefix, text));
+                    let new_text = prepend_context(prefix, text);
+                    let mut old = std::mem::replace(&mut part["text"], Value::String(new_text));
+                    if zdr {
+                        openproxy_types::zdr::zeroize_json_value(&mut old);
+                    }
                 } else {
                     parts.insert(0, json!({"type": "text", "text": format!("{prefix}\n\n")}));
                 }
@@ -258,27 +286,34 @@ pub(crate) fn prepare_messages_for_formatting(
             for msg in &mut msgs {
                 if let Some(serde_json::Value::Array(parts)) = &msg.content {
                     let canonical = crate::formatting::media::canonical_media_parts(parts);
-                    msg.content = Some(if canonical.is_empty() {
+                    let new_content = Some(if canonical.is_empty() {
                         serde_json::Value::String(msg.extract_text())
                     } else {
                         serde_json::Value::Array(canonical)
                     });
+                    let old_content = std::mem::replace(&mut msg.content, new_content);
+                    if ctx.req.zdr
+                        && let Some(mut old) = old_content
+                    {
+                        openproxy_types::zdr::zeroize_json_value(&mut old);
+                    }
                 }
             }
         }
 
         if pii_enabled {
             let engine = crate::pii::PiiEngine::from_config(&ctx.pipeline.config.pii_config);
-            let mut session =
-                crate::pii::PiiSession::new(ctx.pipeline.config.pii_config.pii_reversible);
-            let redacted = engine.redact_messages(&msgs, &mut session);
+            let reversible = ctx.pipeline.config.pii_config.pii_reversible;
+            let mut guard = ctx.req.pii_session.lock();
+            let session = guard.get_or_insert_with(|| crate::pii::PiiSession::new(reversible));
+            let redacted = engine.redact_messages(&msgs, session);
+            drop(guard);
             if ctx.req.zdr {
                 for msg in &mut msgs {
                     openproxy_types::zdr::zeroize_openai_message(msg);
                 }
             }
             msgs = redacted;
-            *ctx.req.pii_session.lock() = Some(session);
         }
 
         if compression_needed {

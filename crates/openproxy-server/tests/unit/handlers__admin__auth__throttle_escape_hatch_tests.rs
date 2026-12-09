@@ -43,7 +43,7 @@ async fn blocked_ip_with_cached_valid_key_passes_throttle() {
     )
     .expect("fetch key")
     .expect("key present");
-    state.cache_api_key(std::sync::Arc::new(key));
+    state.cache_api_key_if_epoch(std::sync::Arc::new(key), state.api_key_cache_epoch());
 
     // Not blocked yet: everything passes.
     assert!(admin_throttle_allows(&state, &HeaderMap::new(), ip));

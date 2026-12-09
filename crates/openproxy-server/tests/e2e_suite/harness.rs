@@ -546,7 +546,10 @@ impl TestHarness {
                 "e2e_setup",
             )
             .expect("create admin api key");
-        app_state.cache_api_key(Arc::new(admin_key_record.clone()));
+        app_state.cache_api_key_if_epoch(
+            Arc::new(admin_key_record.clone()),
+            app_state.api_key_cache_epoch(),
+        );
 
         let (client_key_record, client_key_plaintext) = app_state
             .services()
@@ -567,7 +570,10 @@ impl TestHarness {
                 "e2e_setup",
             )
             .expect("create client api key");
-        app_state.cache_api_key(Arc::new(client_key_record.clone()));
+        app_state.cache_api_key_if_epoch(
+            Arc::new(client_key_record.clone()),
+            app_state.api_key_cache_epoch(),
+        );
 
         let router = build_router(app_state.clone());
         Self {

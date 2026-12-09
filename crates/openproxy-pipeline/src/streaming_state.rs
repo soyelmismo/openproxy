@@ -148,6 +148,7 @@ pub(crate) struct StreamingState {
     /// real streams survived. `None` for failed attempts and unary requests.
     pub max_chunk_gap_ms: Option<u64>,
     pub avg_chunk_gap_ms: Option<u64>,
+    pub zdr: bool,
 }
 
 pub(crate) struct StreamContext<'a> {
@@ -176,7 +177,12 @@ pub(crate) enum ChunkResult {
 }
 
 impl StreamingState {
+    #[cfg(test)]
     pub fn new(needs_accumulator: bool) -> Self {
+        Self::new_with_zdr(needs_accumulator, false)
+    }
+
+    pub fn new_with_zdr(needs_accumulator: bool, zdr: bool) -> Self {
         Self {
             sse_parser: SseParser::new(crate::sse::MAX_SSE_LINE_BYTES),
             usage: None,
@@ -204,6 +210,64 @@ impl StreamingState {
             reasoning_progress: reasoning_progress::ReasoningProgress::default(),
             max_chunk_gap_ms: None,
             avg_chunk_gap_ms: None,
+            zdr,
+        }
+    }
+
+    pub(crate) fn zeroize_buffers(&mut self) {
+        for mut b in self.pre_token_buf.drain(..) {
+            let _ = openproxy_types::zdr::zeroize_bytes_if_unique(&mut b);
+        }
+        self.sse_parser.zeroize_buffer();
+        self.normalizer.zeroize_buffers();
+        for (_, mut acc) in self.tool_use_acc.drain() {
+            openproxy_types::zdr::zeroize_string(&mut acc.id);
+            openproxy_types::zdr::zeroize_string(&mut acc.name);
+            openproxy_types::zdr::zeroize_string(&mut acc.arguments);
+        }
+        if let Some(ref mut sig) = self.gemini_thought_signature {
+            openproxy_types::zdr::zeroize_string(sig);
+        }
+        self.gemini_thought_signature = None;
+        if let Some(ref mut id) = self.upstream_message_id {
+            openproxy_types::zdr::zeroize_string(id);
+        }
+        self.upstream_message_id = None;
+        if let Some(ref mut ev) = self.current_event_type {
+            openproxy_types::zdr::zeroize_string(ev);
+        }
+        self.current_event_type = None;
+        if let Some(ref mut fs) = self.format_state {
+            match fs.as_mut() {
+                FormatStreamState::Devin(s) => {
+                    for (mut id, _) in s.tool_index_by_id.drain() {
+                        openproxy_types::zdr::zeroize_string(&mut id);
+                    }
+                }
+                FormatStreamState::Kiro(s) => {
+                    for (mut id, _) in s.tool_index_by_id.drain() {
+                        openproxy_types::zdr::zeroize_string(&mut id);
+                    }
+                }
+                FormatStreamState::Responses(s) => {
+                    for v in &mut s.tool_calls {
+                        openproxy_types::zdr::zeroize_json_value(v);
+                    }
+                    s.tool_calls.clear();
+                }
+                FormatStreamState::CommandCode(s) => {
+                    for id in &mut s.tool_call_ids {
+                        openproxy_types::zdr::zeroize_string(id);
+                    }
+                    s.tool_call_ids.clear();
+                    if let Some(ref mut r) = s.last_finish_step_reason {
+                        openproxy_types::zdr::zeroize_string(r);
+                    }
+                }
+            }
+        }
+        if let Some(ref mut restore) = self.tool_name_restore {
+            openproxy_types::zdr::zeroize_hashmap_strings(restore);
         }
     }
 
@@ -383,6 +447,14 @@ impl StreamingState {
             chunk_id: ctx.chunk_id,
             created: ctx.created,
             model_name: ctx.model_name,
+        }
+    }
+}
+
+impl Drop for StreamingState {
+    fn drop(&mut self) {
+        if self.zdr {
+            self.zeroize_buffers();
         }
     }
 }

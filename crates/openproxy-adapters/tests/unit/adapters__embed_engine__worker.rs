@@ -10,6 +10,7 @@ fn request_rejects_empty_and_oversized_batches() {
             inputs: vec![],
             task: EmbedTask::Query,
             dimensions: 0,
+            zdr: false,
         })
         .is_err()
     );
@@ -23,6 +24,7 @@ fn request_rejects_empty_and_oversized_batches() {
             inputs: many,
             task: EmbedTask::Query,
             dimensions: 0,
+            zdr: false,
         })
         .is_err()
     );
@@ -37,6 +39,7 @@ fn request_rejects_oversized_text() {
             }],
             task: EmbedTask::Document,
             dimensions: 0,
+            zdr: false,
         })
         .is_err()
     );
@@ -53,6 +56,7 @@ fn request_rejects_image_buffer_size_mismatch() {
             }],
             task: EmbedTask::Document,
             dimensions: 0,
+            zdr: false,
         })
         .is_err()
     );
@@ -69,6 +73,7 @@ fn request_rejects_extreme_image_side_dimensions() {
             }],
             task: EmbedTask::Document,
             dimensions: 0,
+            zdr: false,
         })
         .is_err()
     );
@@ -83,6 +88,7 @@ fn request_rejects_oversize_audio() {
             }],
             task: EmbedTask::Document,
             dimensions: 0,
+            zdr: false,
         })
         .is_err()
     );

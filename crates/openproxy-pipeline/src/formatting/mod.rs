@@ -222,6 +222,14 @@ pub fn strip_provider_configured_params_from_body(
     body: bytes::Bytes,
     extra_headers: &[(String, String)],
 ) -> Result<bytes::Bytes, CoreError> {
+    strip_provider_configured_params_from_body_zdr(body, extra_headers, false)
+}
+
+pub fn strip_provider_configured_params_from_body_zdr(
+    body: bytes::Bytes,
+    extra_headers: &[(String, String)],
+    zdr: bool,
+) -> Result<bytes::Bytes, CoreError> {
     let has_strip_config = extra_headers.iter().any(|(k, _)| {
         k.eq_ignore_ascii_case("x-openproxy-strip-params")
             || k.eq_ignore_ascii_case("x-strip-params")
@@ -229,15 +237,18 @@ pub fn strip_provider_configured_params_from_body(
     if !has_strip_config {
         return Ok(body);
     }
-    openproxy_adapters::adapters::traits::patch_json_request_body(body, |obj| {
+    crate::zdr_guard::patch_json_request_body_zdr(body, zdr, |obj| {
         for (k, v) in extra_headers {
             if k.eq_ignore_ascii_case("x-openproxy-strip-params")
                 || k.eq_ignore_ascii_case("x-strip-params")
             {
                 for param in v.split(',') {
                     let clean = param.trim();
-                    if !clean.is_empty() {
-                        obj.remove(clean);
+                    if !clean.is_empty()
+                        && let Some(mut removed) = obj.remove(clean)
+                        && zdr
+                    {
+                        openproxy_types::zdr::zeroize_json_value(&mut removed);
                     }
                 }
             }

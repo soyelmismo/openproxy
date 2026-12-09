@@ -18,6 +18,13 @@ impl PipelineStage for DispatchStage {
         ctx: &mut PipelineContext,
         _next: PipelineNext<'_>,
     ) -> Result<PipelineResult, CoreError> {
+        let zdr = ctx.req.zdr;
+        // Take `ctx.body_bytes` into an RAII ZDR guard immediately so every early
+        // return or `.await` cancellation below wipes the payload under ZDR.
+        let body_bytes_guard = ctx
+            .body_bytes
+            .take()
+            .map(|b| crate::zdr_guard::ZdrBytesGuard::new(b, zdr));
         let current = ctx.current_target.as_mut().ok_or_else(|| {
             CoreError::Internal("missing current_target in pipeline context".into())
         })?;
@@ -70,9 +77,7 @@ impl PipelineStage for DispatchStage {
             let err = CoreError::Internal("missing prepared Z.ai route".into());
             return fail_stage!(ctx, target, &err, Some(model));
         }
-        let mut body_bytes = ctx
-            .body_bytes
-            .take()
+        let body_bytes = body_bytes_guard
             .ok_or_else(|| CoreError::Internal("missing body_bytes in pipeline context".into()))?;
         let resolved_timeouts = ctx.resolved_timeouts.ok_or_else(|| {
             CoreError::Internal("missing resolved_timeouts in pipeline context".into())
@@ -107,7 +112,7 @@ impl PipelineStage for DispatchStage {
             raw_url,
             effective_key,
             zai_route: zai_route.as_ref(),
-            body_bytes: body_bytes.clone(),
+            body_bytes: body_bytes.clone_bytes(),
             resolved_timeouts: &resolved_timeouts,
             started,
             attempt,
@@ -120,9 +125,7 @@ impl PipelineStage for DispatchStage {
         {
             Ok(res) => res,
             Err(error) => {
-                if ctx.req.zdr {
-                    openproxy_types::zdr::zeroize_bytes_if_unique(&mut body_bytes);
-                }
+                drop(body_bytes);
                 return fail_stage!(ctx, target, &error, Some(model));
             }
         };
@@ -168,7 +171,7 @@ impl PipelineStage for DispatchStage {
                 raw_url: prepared.route.url.clone(),
                 effective_key: prepared.route.credential.as_str(),
                 zai_route: Some(prepared),
-                body_bytes,
+                body_bytes: body_bytes.take(),
                 resolved_timeouts: &resolved_timeouts,
                 started,
                 attempt,
@@ -182,8 +185,8 @@ impl PipelineStage for DispatchStage {
                 Ok(res) => res,
                 Err(error) => return fail_stage!(ctx, target, &error, Some(model)),
             };
-        } else if ctx.req.zdr {
-            openproxy_types::zdr::zeroize_bytes_if_unique(&mut body_bytes);
+        } else {
+            drop(body_bytes);
         }
 
         if let Some(prepared) = zai_route.as_mut()
@@ -247,12 +250,16 @@ struct TargetDispatchArgs<'a> {
 }
 
 async fn finalize_and_dispatch(args: TargetDispatchArgs<'_>) -> Result<PipelineResult, CoreError> {
+    let zdr = args.req.zdr;
+    let body_bytes = crate::zdr_guard::ZdrBytesGuard::new(args.body_bytes, zdr);
     let target = &args.current.target;
     let model = &args.current.model;
     let url = stream_request_url(args.raw_url, args.is_streaming);
-    let mut headers =
+    let mut headers = crate::zdr_guard::ZdrHeadersGuard::new(
         args.adapter
-            .build_headers(args.effective_key, args.target_format, &model.model_id);
+            .build_headers(args.effective_key, args.target_format, &model.model_id),
+        zdr,
+    );
     let codex_ws = args
         .current
         .custom_meta
@@ -274,7 +281,11 @@ async fn finalize_and_dispatch(args: TargetDispatchArgs<'_>) -> Result<PipelineR
             trace_id: args.trace_id.clone(),
             stage: "connecting",
             elapsed_ms: args.started.elapsed().as_millis() as u64,
-            session_hash: crate::session_affinity::SessionAffinityRegistry::extract_session_hash(args.req),
+            session_hash: if zdr {
+                None
+            } else {
+                crate::session_affinity::SessionAffinityRegistry::extract_session_hash(args.req)
+            },
             api_key_id: args.req.api_key_id,
         );
     }
@@ -282,35 +293,41 @@ async fn finalize_and_dispatch(args: TargetDispatchArgs<'_>) -> Result<PipelineR
     // Finalize only after formatting, wrapping, parameter stripping and
     // header propagation. Signatures and body-derived headers must describe
     // the exact bytes sent to the upstream, independently of the schema.
-    let body_bytes = args
-        .adapter
-        .finalize_request(
-            args.body_bytes,
-            &mut headers,
-            args.target_format,
-            &model.model_id,
-            args.current,
-        )
-        .and_then(|body| {
-            if let Some(prepared) = args.zai_route {
-                prepared.route.finalize(body, &mut headers)
-            } else {
-                Ok(body)
-            }
-        })?;
+    let body_bytes = crate::zdr_guard::ZdrBytesGuard::new(
+        args.adapter
+            .finalize_request(
+                body_bytes.take(),
+                &mut headers,
+                args.target_format,
+                &model.model_id,
+                args.current,
+            )
+            .and_then(|body| {
+                let body = crate::zdr_guard::ZdrBytesGuard::new(body, zdr);
+                if let Some(prepared) = args.zai_route {
+                    prepared.route.finalize(body.take(), &mut headers)
+                } else {
+                    Ok(body.take())
+                }
+            })?,
+        zdr,
+    );
 
     // If an explicit client profile is active (and provider isn't already the native one),
     // apply the client profile's finalization rules (e.g. CCH signature, billing headers).
     let body_bytes = if let Some(profile) = args.current.client_profile()
         && args.adapter.id().as_str() != "claude-code"
     {
-        crate::stages::profile_cloaking::finalize_profile_request(
-            body_bytes,
-            &mut headers,
-            profile,
-            args.target_format,
-            args.current,
-        )?
+        crate::zdr_guard::ZdrBytesGuard::new(
+            crate::stages::profile_cloaking::finalize_profile_request(
+                body_bytes.take(),
+                &mut headers,
+                profile,
+                args.target_format,
+                args.current,
+            )?,
+            zdr,
+        )
     } else {
         body_bytes
     };
@@ -340,7 +357,7 @@ async fn finalize_and_dispatch(args: TargetDispatchArgs<'_>) -> Result<PipelineR
                 target_format: args.target_format,
                 url: &url,
                 headers: &headers,
-                body_bytes,
+                body_bytes: body_bytes.take(),
                 resolved_timeouts: args.resolved_timeouts,
                 started: args.started,
                 attempt: args.attempt,

@@ -245,3 +245,78 @@ fn zdr_zeroize_parsed_image_multipart_body_wipes_fields_and_files() {
     assert!(body.files[0].file_name.is_empty());
     assert!(body.files[0].bytes.is_empty());
 }
+
+#[test]
+fn zdr_zeroize_system_one_request_and_response_wipes_fields() {
+    use openproxy_types::systemone::{
+        SystemOneAnswer, SystemOneQuestion, SystemOneQuestionType, SystemOneRequest,
+        SystemOneResponse,
+    };
+    use std::collections::BTreeMap;
+
+    let mut questions = BTreeMap::new();
+    questions.insert(
+        "secret_q".to_string(),
+        SystemOneQuestion {
+            question_type: SystemOneQuestionType::Choice,
+            instructions: "Classify confidential ticket".to_string(),
+            criteria: Some(serde_json::json!({"a": "secret criterion"})),
+            options: Some(vec!["opt_a".to_string(), "opt_b".to_string()]),
+        },
+    );
+    let mut req = SystemOneRequest {
+        state: serde_json::json!({"ticket": "private user payload"}),
+        model: Some("jev-latest".to_string()),
+        questions,
+    };
+    crate::systemone::zeroize_system_one_request(&mut req);
+    assert_eq!(req.state, serde_json::json!({}));
+    assert!(req.model.as_deref().is_none_or(str::is_empty));
+    assert!(req.questions.is_empty());
+
+    let mut answers = BTreeMap::new();
+    let mut legend = BTreeMap::new();
+    legend.insert("k".to_string(), "secret_legend".to_string());
+    let mut probs = BTreeMap::new();
+    probs.insert("opt_a".to_string(), 0.99);
+    answers.insert(
+        "secret_q".to_string(),
+        SystemOneAnswer {
+            question_type: SystemOneQuestionType::Choice,
+            choice: Some("opt_a".to_string()),
+            score: None,
+            noul: None,
+            confidence: Some(0.99),
+            probabilities: Some(probs),
+            legend: Some(legend),
+            response: Some("private rationale".to_string()),
+        },
+    );
+    let mut resp = SystemOneResponse {
+        model: Some("jev-latest".to_string()),
+        answers,
+        usage: None,
+    };
+    crate::systemone::zeroize_system_one_response(&mut resp);
+    assert!(resp.model.as_deref().is_none_or(str::is_empty));
+    assert!(resp.answers.is_empty());
+}
+
+#[test]
+fn zdr_zeroize_f32_slice_and_on_drop_as_mut() {
+    let mut vec = vec![1.25_f32, -3.5_f32, 42.0_f32];
+    crate::unary::zeroize_f32_slice(&mut vec);
+    assert_eq!(vec, vec![0.0_f32, 0.0_f32, 0.0_f32]);
+
+    let mut guard = crate::unary::ZeroizeOnDrop::new(vec!["a".to_string()], true, |items| {
+        for s in items.iter_mut() {
+            openproxy_types::zdr::zeroize_string(s);
+        }
+        items.clear();
+    });
+    if let Some(v) = guard.as_mut() {
+        v.push("b".to_string());
+    }
+    let taken = guard.take().expect("take disarms guard");
+    assert_eq!(taken, vec!["a".to_string(), "b".to_string()]);
+}

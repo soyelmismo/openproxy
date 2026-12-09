@@ -31,7 +31,7 @@ impl UpstreamDispatcher {
             remaining = std::cmp::min(remaining, std::time::Duration::from_secs(5));
         }
 
-        match tokio::time::timeout(remaining, response.collect()).await {
+        match tokio::time::timeout(remaining, response.collect_zdr(params.req.zdr)).await {
             Ok(Ok(b)) => Ok(b),
             Ok(Err(UpstreamError::Cancel)) => {
                 tracing::warn!(
@@ -44,12 +44,20 @@ impl UpstreamDispatcher {
                 // El watchdog de rotación cancela el intento antes de emitir
                 // nada: se propaga su razón en vez de asumir desconexión del
                 // cliente, que penalizaría la salud del upstream con un 499.
-                let reason = params
-                    .req
-                    .client_disconnected
-                    .borrow()
-                    .unwrap_or(openproxy_types::CancelReason::ClientDisconnected);
-                let err = CoreError::Cancelled(reason);
+                let client_reason = *params.req.client_disconnected.borrow();
+                let err = if client_reason.is_none()
+                    && params
+                        .req
+                        .race_cancel
+                        .as_ref()
+                        .is_some_and(|c| c.is_cancelled())
+                {
+                    CoreError::RaceLost
+                } else {
+                    CoreError::Cancelled(
+                        client_reason.unwrap_or(openproxy_types::CancelReason::ClientDisconnected),
+                    )
+                };
                 Err(Box::new(
                     self.record_and_fail(
                         params.req.clone(),
@@ -85,7 +93,7 @@ impl UpstreamDispatcher {
                     .await,
                 ))
             }
-            other => {
+            Ok(Err(e)) => {
                 self.check_and_trigger_proxy_rotation(
                     &params.target.provider_id,
                     params.target.account_id,
@@ -98,23 +106,59 @@ impl UpstreamDispatcher {
                     None,
                 )
                 .await;
-                let err = match other {
-                    Ok(Err(e)) => CoreError::UpstreamConnection(format!("read upstream body: {e}")),
-                    Err(_elapsed) => {
-                        let elapsed = params.started.elapsed().as_millis() as u64;
-                        tracing::warn!(
-                            combo_id = params.combo.id.0,
-                            target_id = params.target.id.0,
-                            provider = %params.target.provider_id,
-                            elapsed_ms = elapsed,
-                            "non-streaming body read exceeded total_ms; aborting attempt"
-                        );
-                        CoreError::UpstreamTimeout {
-                            phase: "total (config: total_ms)".to_string(),
-                            ms: elapsed,
-                        }
-                    }
-                    Ok(Ok(_)) => unreachable!(),
+                let msg = if params.req.zdr {
+                    format!(
+                        "read upstream body: {}",
+                        crate::zdr_guard::sanitize_upstream_error_kind(&e)
+                    )
+                } else {
+                    format!("read upstream body: {e}")
+                };
+                let err = CoreError::UpstreamConnection(msg);
+                Err(Box::new(
+                    self.record_and_fail(
+                        params.req.clone(),
+                        params.combo,
+                        params.target,
+                        dctx.fail_ctx_code(
+                            &err,
+                            Some(connect_and_send_ms),
+                            Some(ttft_ms),
+                            err.http_status(),
+                        ),
+                    )
+                    .await,
+                ))
+            }
+            Err(_elapsed) => {
+                // Non-2xx error body reads are capped at 5s; on timeout return an empty
+                // body so the caller preserves the real HTTP status code and Retry-After.
+                if !(200..300).contains(&status_code) {
+                    return Ok(bytes::Bytes::new());
+                }
+                self.check_and_trigger_proxy_rotation(
+                    &params.target.provider_id,
+                    params.target.account_id,
+                    params
+                        .req
+                        .proxy_override
+                        .as_ref()
+                        .map(|(pid, _)| pid.as_str()),
+                    super::super::rotation::ProxyRotationTrigger::ConnectError,
+                    None,
+                )
+                .await;
+                let elapsed = params.started.elapsed().as_millis() as u64;
+                tracing::warn!(
+                    combo_id = params.combo.id.0,
+                    target_id = params.target.id.0,
+                    provider = %params.target.provider_id,
+                    elapsed_ms = elapsed,
+                    "non-streaming body read exceeded total_ms; aborting attempt"
+                );
+                let err = CoreError::UpstreamTimeout {
+                    phase: "total (config: total_ms)".to_string(),
+                    ms: elapsed,
                 };
                 Err(Box::new(
                     self.record_and_fail(
@@ -140,13 +184,33 @@ impl UpstreamDispatcher {
         &self,
         params: DispatchParams<'_>,
         dctx: &DispatchContext<'_>,
-        args: NonStreamingSuccessArgs,
+        mut args: NonStreamingSuccessArgs,
     ) -> PipelineResult {
         let total_ms_now = params.started.elapsed().as_millis() as u64;
+        let resp_guard =
+            crate::zdr_guard::ZdrOpenAIResponseGuard::new(args.openai_response, params.req.zdr);
 
-        self.record_claude_message_thread(&params.req, params.target, &args.openai_response.id);
+        if let Some(resp) = resp_guard.as_ref() {
+            self.record_claude_message_thread(&params.req, params.target, &resp.id);
+        }
 
         let effective_recording = self.tracker.is_recording() && !params.req.zdr;
+        let response_body_json = if effective_recording {
+            args.response_body_raw.take()
+        } else {
+            if let Some(ref mut raw) = args.response_body_raw {
+                openproxy_types::zdr::zeroize_json_value(raw);
+            }
+            None
+        };
+        let response_headers = if effective_recording {
+            args.response_headers.take()
+        } else {
+            if let Some(ref mut hdrs) = args.response_headers {
+                openproxy_types::zdr::zeroize_btreemap_strings(hdrs);
+            }
+            None
+        };
         let request_headers_btm = if effective_recording {
             Some(crate::redact::redact_btreemap_sensitive(
                 params
@@ -177,17 +241,9 @@ impl UpstreamDispatcher {
                 usage_fill: args.usage_fill,
                 primary_usage: args.recorded_usage.as_ref(),
                 fallback_usage: None,
-                response_body_json: if effective_recording {
-                    args.response_body_raw
-                } else {
-                    None
-                },
+                response_body_json,
                 request_headers: request_headers_btm,
-                response_headers: if effective_recording {
-                    args.response_headers
-                } else {
-                    None
-                },
+                response_headers,
                 is_streaming: false,
                 stream_complete: true,
                 client_response: is_client_response,
@@ -198,7 +254,7 @@ impl UpstreamDispatcher {
         PipelineResult {
             status_code: args.status_code,
             error: None,
-            final_response: Some(args.openai_response),
+            final_response: resp_guard.take(),
             attempts: params.attempt,
             usage_tuple,
         }

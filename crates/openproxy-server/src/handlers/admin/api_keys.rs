@@ -186,6 +186,7 @@ pub async fn create_api_key(
     // creating: a malformed quota must not leave a half-provisioned key.
     #[cfg(feature = "payments")]
     let quota_request = parse_quota_field(&body)?;
+    let cache_epoch = s.api_key_cache_epoch();
     let (key, plaintext) = s
         .db_pool()
         .spawn_write(move |w| core_api_keys::create(w, input, "admin"))
@@ -197,7 +198,7 @@ pub async fn create_api_key(
             .spawn_write(move |w| openproxy_core::api_key_quotas::upsert(w, key_id, &caps))
             .await?;
     }
-    s.cache_api_key(Arc::new(key.clone()));
+    s.cache_api_key_if_epoch(Arc::new(key.clone()), cache_epoch);
     super::auth::audit_secret_read(
         &identity,
         "api_key_created",

@@ -492,7 +492,8 @@ pub async fn build_world(cfg: &Config, upstream_url: &str) -> anyhow::Result<Wor
                     },
                     "bench_setup",
                 )?;
-                keys_state.cache_api_key(Arc::new(record));
+                keys_state
+                    .cache_api_key_if_epoch(Arc::new(record), keys_state.api_key_cache_epoch());
                 Ok(plaintext)
             })
             .collect()

@@ -21,8 +21,8 @@ pub mod preprocess;
 mod types;
 mod worker;
 pub use lifecycle::{
-    execute_embedding, execute_text_embedding, init, is_available, is_enabled, shutdown,
-    spawn_init_background,
+    execute_embedding, execute_embedding_with_zdr, execute_text_embedding, init, is_available,
+    is_enabled, shutdown, spawn_init_background,
 };
 pub use worker::run_worker;
 
@@ -33,7 +33,9 @@ pub use paths::{
     resolve_tokenizer_path, resolve_vision_path,
 };
 pub use preprocess::{AudioSettings, ImageSettings};
-pub(crate) use types::{EmbedConfig, Settings, build_request, split_rows};
+#[cfg(test)]
+pub(crate) use types::build_request;
+pub(crate) use types::{EmbedConfig, Settings, split_rows};
 pub use types::{EmbedInput, EmbedRequest, EmbedResponse, EmbedTask};
 
 #[repr(C)]

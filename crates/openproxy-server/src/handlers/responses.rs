@@ -30,7 +30,7 @@ pub async fn responses_completions(
     headers: HeaderMap,
     cancel_watch: Option<axum::Extension<CancelWatch>>,
     ValidatedToken(auth_token): ValidatedToken,
-    axum::Extension(parsed_req): axum::Extension<ParsedChatRequest>,
+    axum::Extension(mut parsed_req): axum::Extension<ParsedChatRequest>,
     axum::Extension(resolved_route): axum::Extension<ResolvedRoute>,
 ) -> Result<axum::response::Response, ApiError> {
     let (pipeline, prepared) = super::chat::prepare_chat_pipeline(
@@ -39,7 +39,7 @@ pub async fn responses_completions(
         cancel_watch,
         auth_token,
         resolved_route,
-        parsed_req.bytes,
+        parsed_req.take_bytes(),
     );
 
     if prepared.req.openai_request.stream {

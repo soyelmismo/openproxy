@@ -255,18 +255,22 @@ impl PipelineRunner {
         pipeline: Pipeline,
         req: PipelineRequest,
         done_tx: oneshot::Sender<()>,
-        mut stream_rx: mpsc::Receiver<Bytes>,
+        stream_rx: mpsc::Receiver<Bytes>,
         target_format: TargetFormat,
     ) -> Result<PrefixedReceiverStream, ApiError> {
         if let Some(sink) = req.stream_sink.as_ref() {
             sink.set_client_format(target_format);
         }
+        let zdr = req.zdr;
         let error_sink = req.stream_sink.clone();
         let (pre_stream_err_tx, mut pre_stream_err_rx) =
             oneshot::channel::<openproxy_types::CoreError>();
 
         tokio::spawn(async move {
-            let result = pipeline.run(req).await;
+            let mut result = pipeline.run(req).await;
+            if zdr && let Some(ref mut resp) = result.final_response {
+                openproxy_types::zdr::zeroize_openai_response(resp);
+            }
             if let Some(err) = result.error {
                 // If the handler is still waiting for the first real token, hand the
                 // structured error back so it can return the true HTTP status code.
@@ -283,17 +287,20 @@ impl PipelineRunner {
         });
 
         const MAX_PRE_TOKEN_BUFFERED_CHUNKS: usize = 16;
-        let mut pending: std::collections::VecDeque<Bytes> = std::collections::VecDeque::new();
+        let mut guard = PreCommitStreamGuard::new(stream_rx, zdr);
 
         loop {
             tokio::select! {
                 biased;
-                maybe_chunk = stream_rx.recv() => {
+                maybe_chunk = guard.recv() => {
                     match maybe_chunk {
-                        Some(chunk) => {
+                        Some(mut chunk) => {
                             // Drop pure SSE keepalive comments before commit so they never
                             // fill the buffer or commit HTTP 200 prematurely.
                             if openproxy_pipeline::sse::sse_chunk_is_comment_only(&chunk) {
+                                if zdr {
+                                    openproxy_types::zdr::zeroize_bytes_if_unique(&mut chunk);
+                                }
                                 continue;
                             }
                             let is_token = openproxy_pipeline::sse::sse_chunk_has_meaningful_token_for_format(
@@ -301,7 +308,7 @@ impl PipelineRunner {
                                 target_format,
                             );
                             if is_token {
-                                pending.push_back(chunk);
+                                guard.pending.push_back(chunk);
                                 // Atomically close the pre-stream error channel and rescue any
                                 // error already queued before the worker observes channel closure.
                                 pre_stream_err_rx.close();
@@ -309,17 +316,10 @@ impl PipelineRunner {
                                     .try_recv()
                                     .ok()
                                     .map(|err| ApiError(err).to_sse_error_frame(target_format));
-                                return Ok(PrefixedReceiverStream {
-                                    prefix: pending,
-                                    rest: ReceiverStream::new(stream_rx),
-                                    trailing,
-                                });
+                                return Ok(guard.into_stream(trailing));
                             }
                             // Non-token metadata/role chunk: bound memory without committing 200.
-                            if pending.len() >= MAX_PRE_TOKEN_BUFFERED_CHUNKS {
-                                pending.pop_front();
-                            }
-                            pending.push_back(chunk);
+                            guard.push_bounded(chunk, MAX_PRE_TOKEN_BUFFERED_CHUNKS, true);
                         }
                         None => {
                             // Pipeline closed the sink before any meaningful token arrived.
@@ -341,8 +341,11 @@ impl PipelineRunner {
                     // Drain any chunks already queued in the FIFO before deciding whether
                     // a meaningful token was produced prior to the error.
                     let mut saw_token = false;
-                    while let Ok(chunk) = stream_rx.try_recv() {
+                    while let Some(mut chunk) = guard.try_recv() {
                         if !saw_token && openproxy_pipeline::sse::sse_chunk_is_comment_only(&chunk) {
+                            if zdr {
+                                openproxy_types::zdr::zeroize_bytes_if_unique(&mut chunk);
+                            }
                             continue;
                         }
                         if openproxy_pipeline::sse::sse_chunk_has_meaningful_token_for_format(
@@ -351,30 +354,19 @@ impl PipelineRunner {
                         ) {
                             saw_token = true;
                         }
-                        if !saw_token && pending.len() >= MAX_PRE_TOKEN_BUFFERED_CHUNKS {
-                            pending.pop_front();
-                        }
-                        pending.push_back(chunk);
+                        guard.push_bounded(chunk, MAX_PRE_TOKEN_BUFFERED_CHUNKS, !saw_token);
                     }
                     match err_res {
                         Ok(err) => {
                             if saw_token {
                                 let frame = ApiError(err).to_sse_error_frame(target_format);
-                                return Ok(PrefixedReceiverStream {
-                                    prefix: pending,
-                                    rest: ReceiverStream::new(stream_rx),
-                                    trailing: Some(frame),
-                                });
+                                return Ok(guard.into_stream(Some(frame)));
                             }
                             return Err(ApiError(err));
                         }
                         Err(_) => {
                             if saw_token {
-                                return Ok(PrefixedReceiverStream {
-                                    prefix: pending,
-                                    rest: ReceiverStream::new(stream_rx),
-                                    trailing: None,
-                                });
+                                return Ok(guard.into_stream(None));
                             }
                             return Err(ApiError(openproxy_types::CoreError::upstream(
                                 502,
@@ -390,12 +382,123 @@ impl PipelineRunner {
     }
 }
 
+struct PreCommitStreamGuard {
+    pending: std::collections::VecDeque<Bytes>,
+    stream_rx: Option<mpsc::Receiver<Bytes>>,
+    zdr: bool,
+}
+
+impl PreCommitStreamGuard {
+    fn new(stream_rx: mpsc::Receiver<Bytes>, zdr: bool) -> Self {
+        Self {
+            pending: std::collections::VecDeque::new(),
+            stream_rx: Some(stream_rx),
+            zdr,
+        }
+    }
+
+    async fn recv(&mut self) -> Option<Bytes> {
+        match self.stream_rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => None,
+        }
+    }
+
+    fn try_recv(&mut self) -> Option<Bytes> {
+        self.stream_rx.as_mut().and_then(|rx| rx.try_recv().ok())
+    }
+
+    fn push_bounded(&mut self, chunk: Bytes, max_chunks: usize, allow_evict: bool) {
+        if allow_evict
+            && self.pending.len() >= max_chunks
+            && let Some(mut evicted) = self.pending.pop_front()
+            && self.zdr
+        {
+            openproxy_types::zdr::zeroize_bytes_if_unique(&mut evicted);
+        }
+        self.pending.push_back(chunk);
+    }
+
+    fn into_stream(mut self, trailing: Option<Bytes>) -> PrefixedReceiverStream {
+        let prefix = std::mem::take(&mut self.pending);
+        let zdr = self.zdr;
+        self.zdr = false;
+        let rest = match self.stream_rx.take() {
+            Some(rx) => ReceiverStream::new(rx),
+            None => {
+                let (_tx, empty_rx) = mpsc::channel(1);
+                ReceiverStream::new(empty_rx)
+            }
+        };
+        PrefixedReceiverStream {
+            prefix,
+            rest,
+            trailing,
+            zdr,
+        }
+    }
+}
+
+impl Drop for PreCommitStreamGuard {
+    fn drop(&mut self) {
+        if self.zdr {
+            for chunk in &mut self.pending {
+                openproxy_types::zdr::zeroize_bytes_if_unique(chunk);
+            }
+            self.pending.clear();
+            if let Some(mut rx) = self.stream_rx.take() {
+                rx.close();
+                while let Ok(mut chunk) = rx.try_recv() {
+                    openproxy_types::zdr::zeroize_bytes_if_unique(&mut chunk);
+                }
+            }
+        }
+    }
+}
+
 /// Stream that replays buffered pre-commit SSE frames in FIFO order, then yields
 /// live frames from [`ReceiverStream`], and optionally emits a trailing frame.
 pub struct PrefixedReceiverStream {
     prefix: std::collections::VecDeque<Bytes>,
     rest: ReceiverStream<Bytes>,
     trailing: Option<Bytes>,
+    zdr: bool,
+}
+
+impl PrefixedReceiverStream {
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(
+        prefix: std::collections::VecDeque<Bytes>,
+        rest: mpsc::Receiver<Bytes>,
+        trailing: Option<Bytes>,
+        zdr: bool,
+    ) -> Self {
+        Self {
+            prefix,
+            rest: ReceiverStream::new(rest),
+            trailing,
+            zdr,
+        }
+    }
+}
+
+impl Drop for PrefixedReceiverStream {
+    fn drop(&mut self) {
+        if self.zdr {
+            for chunk in &mut self.prefix {
+                openproxy_types::zdr::zeroize_bytes_if_unique(chunk);
+            }
+            self.prefix.clear();
+            if let Some(mut trailing) = self.trailing.take() {
+                openproxy_types::zdr::zeroize_bytes_if_unique(&mut trailing);
+            }
+            let rx = self.rest.as_mut();
+            rx.close();
+            while let Ok(mut chunk) = rx.try_recv() {
+                openproxy_types::zdr::zeroize_bytes_if_unique(&mut chunk);
+            }
+        }
+    }
 }
 
 impl futures::stream::Stream for PrefixedReceiverStream {

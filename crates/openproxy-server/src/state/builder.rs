@@ -142,7 +142,7 @@ impl AppState {
         let session_affinity = Arc::new(openproxy_pipeline::SessionAffinityRegistry::new());
         let message_threads = Arc::new(openproxy_pipeline::MessageThreadRegistry::new());
         let api_key_cache = Arc::new(dashmap::DashMap::new());
-        let api_key_cache_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let api_key_cache_epoch = Arc::new(parking_lot::RwLock::new(0));
         let read_flights = Arc::new(super::read_flights::ReadFlights::default());
         let ws_tickets = Arc::new(super::WsTicketStore::new());
         let admin_limiter = Arc::new(crate::handlers::admin::auth::AdminAuthLimiter::new());

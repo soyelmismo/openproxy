@@ -555,15 +555,22 @@ pub(crate) async fn execute_system_one_decision(
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let timeout_error =
         |_| CoreError::Internal(format!("systemone decision timed out after {timeout_ms}ms"));
+    let zdr = ctx.req.zdr;
     if let Some(execute) = adapter.local_system_one_executor() {
         let mut req_clone = req.clone();
         req_clone.model = Some(upstream_model.clone());
         let res = tokio::time::timeout_at(
             deadline,
             tokio::task::spawn_blocking(move || {
-                let response = execute(&req_clone)?;
-                response.validate_answers(&req_clone)?;
-                Ok::<_, CoreError>(response)
+                let exec_res = (|| {
+                    let response = execute(&req_clone)?;
+                    response.validate_answers(&req_clone)?;
+                    Ok::<_, CoreError>(response)
+                })();
+                if zdr {
+                    openproxy_types::zdr::zeroize_json_value(&mut req_clone.state);
+                }
+                exec_res
             }),
         )
         .await
@@ -578,10 +585,15 @@ pub(crate) async fn execute_system_one_decision(
                     .and_then(|key| resp.answers.remove(key)));
             }
             Ok(Err(e)) => {
-                tracing::warn!(error = %e, "Local decision inference failed, falling back to configured HTTP adapter")
+                if zdr {
+                    let sanitized = openproxy_types::zdr::zdr_sanitized_error_summary(&e);
+                    tracing::warn!(error = %sanitized, "Local decision inference failed, falling back to configured HTTP adapter");
+                } else {
+                    tracing::warn!(error = %e, "Local decision inference failed, falling back to configured HTTP adapter");
+                }
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Local decision worker join error, falling back to configured HTTP adapter")
+                tracing::warn!(error = %e, "Local decision worker join error, falling back to configured HTTP adapter");
             }
         }
     }
@@ -597,22 +609,30 @@ pub(crate) async fn execute_system_one_decision(
         })
         .await?;
     let prepared = adapter.prepare_system_one_request(req, &upstream_model)?;
-    let headers = adapter.build_headers(
-        &api_key,
-        openproxy_types::TargetFormat::SystemOne,
-        &openproxy_types::ModelId::new(upstream_model),
+    let headers = crate::zdr_guard::ZdrHeadersGuard::new(
+        adapter.build_headers(
+            &api_key,
+            openproxy_types::TargetFormat::SystemOne,
+            &openproxy_types::ModelId::new(upstream_model),
+        ),
+        zdr,
     );
     let mut upstream_req = UpstreamRequest::post_json(&url, prepared.body);
     upstream_req.allow_loopback = adapter.config().allow_loopback;
-    for (key, value) in headers {
+    for (key, value) in headers.iter() {
         if let (Ok(name), Ok(value)) = (
             http::header::HeaderName::from_bytes(key.as_bytes()),
-            http::header::HeaderValue::from_str(&value),
+            http::header::HeaderValue::from_str(value),
         ) {
             upstream_req.headers.insert(name, value);
         }
     }
+    drop(headers);
 
+    let req_body_guard = upstream_req
+        .body
+        .as_ref()
+        .map(|b| crate::zdr_guard::ZdrBytesGuard::new(b.clone(), zdr));
     let cancel = openproxy_adapters::upstream::CancellationToken::new();
     let mut parsed = tokio::time::timeout_at(deadline, async {
         let resp = ctx
@@ -625,7 +645,17 @@ pub(crate) async fn execute_system_one_decision(
                 cancel,
             )
             .await
-            .map_err(|e| CoreError::UpstreamConnection(format!("{url}: {e:?}")))?;
+            .map_err(|e| {
+                let msg = if zdr {
+                    format!(
+                        "{url}: {}",
+                        crate::zdr_guard::sanitize_upstream_error_kind(&e)
+                    )
+                } else {
+                    format!("{url}: {e:?}")
+                };
+                CoreError::UpstreamConnection(msg)
+            })?;
 
         if resp.status != 200 {
             return Err(CoreError::Internal(format!(
@@ -633,20 +663,33 @@ pub(crate) async fn execute_system_one_decision(
                 resp.status
             )));
         }
-        let body = resp
-            .body
-            .collect_all()
-            .await
-            .map_err(|e| CoreError::UpstreamConnection(format!("{url}: {e:?}")))?;
-        let json = serde_json::from_slice(&body)
+        let body = crate::zdr_guard::ZdrBytesGuard::new(
+            resp.body.collect_all_zdr(zdr).await.map_err(|e| {
+                let msg = if zdr {
+                    format!(
+                        "{url}: {}",
+                        crate::zdr_guard::sanitize_upstream_error_kind(&e)
+                    )
+                } else {
+                    format!("{url}: {e:?}")
+                };
+                CoreError::UpstreamConnection(msg)
+            })?,
+            zdr,
+        );
+        let json: serde_json::Value = serde_json::from_slice(body.as_bytes())
             .map_err(|e| CoreError::Parse(format!("systemone response: {e}")))?;
-        let mut parsed: SystemOneResponse = adapter.translate_system_one_response(json)?;
+        drop(body);
+        let json_guard = crate::zdr_guard::ZdrJsonGuard::new(json, zdr);
+        let mut parsed: SystemOneResponse =
+            adapter.translate_system_one_response(json_guard.take())?;
         prepared.response_context.restore(&mut parsed)?;
         parsed.validate_answers(req)?;
         Ok::<_, CoreError>(parsed)
     })
     .await
     .map_err(timeout_error)??;
+    drop(req_body_guard);
 
     Ok(req
         .questions

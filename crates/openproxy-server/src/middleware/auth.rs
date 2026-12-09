@@ -19,6 +19,53 @@ pub(crate) use super::auth_sanitization::{
 pub struct ParsedChatRequest {
     pub parsed: Arc<openproxy_types::OpenAIRequest>,
     pub bytes: bytes::Bytes,
+    pub zdr: bool,
+}
+
+impl ParsedChatRequest {
+    /// Take ownership of the raw request bytes without leaving a duplicate handle.
+    pub fn take_bytes(&mut self) -> bytes::Bytes {
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+impl Drop for ParsedChatRequest {
+    fn drop(&mut self) {
+        if self.zdr {
+            let prev = std::mem::replace(
+                &mut self.parsed,
+                Arc::new(openproxy_types::OpenAIRequest::default()),
+            );
+            if let Some(mut owned) = Arc::into_inner(prev) {
+                openproxy_types::zdr::zeroize_openai_request(&mut owned);
+            }
+            openproxy_types::zdr::zeroize_bytes_if_unique(&mut self.bytes);
+        }
+    }
+}
+
+struct ZdrOpenAIRequestGuard {
+    req: openproxy_types::OpenAIRequest,
+    zdr: bool,
+}
+
+impl ZdrOpenAIRequestGuard {
+    fn new(req: openproxy_types::OpenAIRequest, zdr: bool) -> Self {
+        Self { req, zdr }
+    }
+
+    fn into_inner(mut self) -> openproxy_types::OpenAIRequest {
+        self.zdr = false;
+        std::mem::take(&mut self.req)
+    }
+}
+
+impl Drop for ZdrOpenAIRequestGuard {
+    fn drop(&mut self) {
+        if self.zdr {
+            openproxy_types::zdr::zeroize_openai_request(&mut self.req);
+        }
+    }
 }
 
 /// Result of a successful chat authentication — the key id plus any
@@ -477,7 +524,7 @@ pub async fn auth_middleware(
             Err(resp) => return Ok(*resp),
         };
 
-    let mut parsed: openproxy_types::OpenAIRequest = if is_responses {
+    let parsed: openproxy_types::OpenAIRequest = if is_responses {
         let mut responses_req: openproxy_types::ResponsesRequest =
             match serde_json::from_slice(&bytes) {
                 Ok(r) => r,
@@ -511,9 +558,10 @@ pub async fn auth_middleware(
                     if is_zdr {
                         openproxy_types::zdr::zeroize_bytes_if_unique(&mut bytes);
                     }
-                    return Err(ApiError(CoreError::Validation(format!(
-                        "Invalid Anthropic Request: {e}"
-                    ))));
+                    return Err(crate::error::client_body_parse_error(
+                        "Invalid Anthropic request",
+                        &e,
+                    ));
                 }
             };
         openproxy_pipeline::translation::anthropic_request_to_openai(anthropic_req)
@@ -532,51 +580,61 @@ pub async fn auth_middleware(
         };
 
         if req.messages.is_empty()
-            && let Some(input_val) = req.extra.remove("input")
-            && let Ok(input_items) = serde_json::from_value::<
-                Vec<openproxy_types::ResponsesInputItem>,
-            >(input_val.clone())
-            .or_else(|_| {
-                serde_json::from_value::<String>(input_val).map(|s| {
-                    vec![openproxy_types::ResponsesInputItem::Message {
-                        role: "user".to_string(),
-                        content: openproxy_types::ResponsesContent::Plain(s),
-                    }]
-                })
-            })
+            && let Some(mut input_val) = req.extra.remove("input")
         {
-            let max_output = req
-                .extra
-                .remove("max_output_tokens")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32);
-            let mut synthetic_req = openproxy_types::ResponsesRequest {
-                model: req.model.clone(),
-                instructions: None,
-                input: input_items,
-                tools: req.tools.clone(),
-                tool_choice: req.tool_choice.clone(),
-                stream: req.stream,
-                max_output_tokens: max_output,
-                temperature: req.temperature,
-                top_p: req.top_p,
-                previous_response_id: None,
-                extra: req.extra.clone(),
-            };
-            req = translate_responses_to_openai(&synthetic_req);
+            let parsed_items =
+                <Vec<openproxy_types::ResponsesInputItem> as serde::Deserialize>::deserialize(
+                    &input_val,
+                )
+                .ok()
+                .or_else(|| {
+                    input_val.as_str().map(|s| {
+                        vec![openproxy_types::ResponsesInputItem::Message {
+                            role: "user".to_string(),
+                            content: openproxy_types::ResponsesContent::Plain(s.to_owned()),
+                        }]
+                    })
+                });
             if is_zdr {
-                openproxy_types::zdr::zeroize_responses_request(&mut synthetic_req);
+                openproxy_types::zdr::zeroize_json_value(&mut input_val);
+            }
+            if let Some(input_items) = parsed_items {
+                let max_output = req
+                    .extra
+                    .remove("max_output_tokens")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32);
+                let mut synthetic_req = openproxy_types::ResponsesRequest {
+                    model: req.model.clone(),
+                    instructions: None,
+                    input: input_items,
+                    tools: req.tools.clone(),
+                    tool_choice: req.tool_choice.clone(),
+                    stream: req.stream,
+                    max_output_tokens: max_output,
+                    temperature: req.temperature,
+                    top_p: req.top_p,
+                    previous_response_id: None,
+                    extra: req.extra.clone(),
+                };
+                let translated = translate_responses_to_openai(&synthetic_req);
+                if is_zdr {
+                    openproxy_types::zdr::zeroize_responses_request(&mut synthetic_req);
+                    openproxy_types::zdr::zeroize_openai_request(&mut req);
+                }
+                req = translated;
             }
         }
         req.tools = normalize_responses_tools(req.tools);
         req
     };
 
-    sanitize_tool_calls(&mut parsed.messages);
-    for msg in &mut parsed.messages {
+    let mut parsed = ZdrOpenAIRequestGuard::new(parsed, is_zdr);
+    sanitize_tool_calls(&mut parsed.req.messages);
+    for msg in &mut parsed.req.messages {
         msg.sanitize_name();
     }
-    inject_deepseek_reasoning_if_needed(&mut parsed);
+    inject_deepseek_reasoning_if_needed(&mut parsed.req);
 
     // Security (audit H-9): redact PII from the sidecar identity fields
     // (`user`, Anthropic `metadata.user_id`) before the request is frozen
@@ -585,7 +643,7 @@ pub async fn auth_middleware(
     let pii_sidecar_changed = if let Some(engine) = state.pii_engine() {
         let pii_cfg = state.pii_config_arc();
         super::auth_sanitization::redact_pii_sidecar_fields_with_engine(
-            &mut parsed,
+            &mut parsed.req,
             &engine,
             pii_cfg.pii_reversible,
         )
@@ -595,7 +653,7 @@ pub async fn auth_middleware(
     let effective_recording = state.is_recording() && !is_zdr;
     let bytes = if effective_recording {
         if pii_sidecar_changed {
-            serde_json::to_vec(&parsed)
+            serde_json::to_vec(&parsed.req)
                 .map(bytes::Bytes::from)
                 .map_err(|e| {
                     // Internal failure (serializing our own redacted struct), not a
@@ -614,11 +672,11 @@ pub async fn auth_middleware(
         bytes::Bytes::new()
     };
 
-    if parsed.model.is_empty() && parts.uri.path().starts_with("/v1/images") {
-        parsed.model = "dall-e-2".to_string();
+    if parsed.req.model.is_empty() && parts.uri.path().starts_with("/v1/images") {
+        parsed.req.model = "dall-e-2".to_string();
     }
 
-    let requested_model = &parsed.model;
+    let requested_model = parsed.req.model.clone();
     let mut pre_resolved_plan = None;
     if let Some(token) = &auth_result {
         if !token
@@ -635,13 +693,13 @@ pub async fn auth_middleware(
         // A combo that passed the key's combo allowlist (`is_combo_allowed`)
         // is authorized as a combo: the model-name gate does not apply to it.
         pre_resolved_plan =
-            verify_combo_authorization(&state, Some(token), requested_model, true).await?;
+            verify_combo_authorization(&state, Some(token), &requested_model, true).await?;
         let combo_allowed = matches!(
             pre_resolved_plan,
             Some(openproxy_core::routing::RoutingPlan::Combo { combo_id, .. })
                 if combo_id.0 != openproxy_core::routing::SYNTHETIC_COMBO_ID
         );
-        if !combo_allowed && !token.is_model_allowed(requested_model, None) {
+        if !combo_allowed && !token.is_model_allowed(&requested_model, None) {
             return Err(ApiError(CoreError::Auth(format!(
                 "model '{requested_model}' not allowed or blacklisted for this key"
             ))));
@@ -652,7 +710,7 @@ pub async fn auth_middleware(
         parts
             .extensions
             .insert(super::routing::PreResolvedRoutingPlan {
-                model: requested_model.to_string(),
+                model: requested_model,
                 legacy_combo_name: None,
                 provider_override: None,
                 account_override: None,
@@ -661,8 +719,9 @@ pub async fn auth_middleware(
     }
 
     parts.extensions.insert(ParsedChatRequest {
-        parsed: Arc::new(parsed),
+        parsed: Arc::new(parsed.into_inner()),
         bytes,
+        zdr: is_zdr,
     });
     if let Some(res) = auth_result {
         parts.extensions.insert(res);

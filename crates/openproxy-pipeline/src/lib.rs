@@ -62,6 +62,7 @@ pub mod timeouts;
 pub mod translation;
 pub mod usage_tracker;
 pub mod worker;
+pub(crate) mod zdr_guard;
 
 #[cfg(test)]
 #[path = "../tests/unit/error_masking_tests.rs"]

@@ -32,7 +32,9 @@ pub use multipart::{
 };
 mod usage;
 pub(crate) mod zdr_guard;
-pub(crate) use zdr_guard::{ZeroizeGuard, ZeroizeOnDrop, zeroize_bytes, zeroize_string_pairs};
+pub(crate) use zdr_guard::{
+    ZeroizeGuard, ZeroizeOnDrop, zeroize_bytes, zeroize_f32_slice, zeroize_string_pairs,
+};
 
 pub use budget::{BudgetQuote, HostLocal, UnaryCharge};
 pub use credit::UnaryCreditLease;
@@ -479,8 +481,12 @@ pub async fn collect_unary_response(
     zdr: bool,
 ) -> Result<(Bytes, u16)> {
     let status_code = response.status.as_u16();
-    let mut body_bytes = response.collect().await.map_err(|e| {
-        let err = CoreError::UpstreamConnection(format!("read body: {e:?}"));
+    let mut body_bytes = response.collect_zdr(zdr).await.map_err(|e| {
+        let err = if zdr {
+            CoreError::UpstreamConnection("failed to read upstream response body".into())
+        } else {
+            CoreError::UpstreamConnection(format!("read body: {e:?}"))
+        };
         crate::guarded_unary_target!(record_failure: circuit_breaker, target);
         let sanitized = if zdr {
             openproxy_types::zdr::zdr_sanitized_error_summary(&err)

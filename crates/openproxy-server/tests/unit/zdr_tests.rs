@@ -45,7 +45,7 @@ async fn make_state_with_admin_key() -> (AppState, String) {
         let mut config = AppConfig::default();
         config.server.allow_anonymous = false;
         let state = AppState::for_test(config, db_pool, master_key, adapters);
-        state.cache_api_key(Arc::new(admin_key));
+        state.cache_api_key_if_epoch(Arc::new(admin_key), state.api_key_cache_epoch());
         (state, admin_plaintext)
     })
     .await
@@ -231,4 +231,114 @@ async fn admin_api_keys_create_and_patch_zdr_and_reject_invalid_type() {
         .shutdown_usage_worker()
         .await
         .expect("shutdown usage worker");
+}
+
+#[tokio::test]
+async fn api_key_cache_epoch_rejects_stale_insert_after_invalidation() {
+    let (state, _admin_token) = make_state_with_admin_key().await;
+
+    let (mut key, _plaintext) = {
+        let pool = Arc::clone(state.db_pool());
+        tokio::task::spawn_blocking(move || {
+            let w = pool.writer();
+            openproxy_core::api_keys::create(
+                &w,
+                CreateApiKeyInput {
+                    label: Some("zdr-epoch-test".into()),
+                    scopes: vec!["chat".into()],
+                    zdr: false,
+                    ..Default::default()
+                },
+                "zdr_test",
+            )
+            .expect("create key")
+        })
+        .await
+        .expect("join create key")
+    };
+    let hash = key.key_hash.clone();
+
+    // Capture epoch before invalidation (simulating an in-flight DB read with stale zdr=false).
+    let stale_epoch = state.api_key_cache_epoch();
+    state.invalidate_api_key_cache(None);
+
+    // Stale insert must be dropped because the epoch advanced.
+    state.cache_api_key_if_epoch(Arc::new(key.clone()), stale_epoch);
+    assert!(
+        state.get_cached_api_key(&hash).is_none(),
+        "stale key with zdr=false must not be cached after epoch invalidation"
+    );
+
+    // Fresh insert with updated zdr=true and current epoch must succeed.
+    key.zdr = true;
+    let fresh_epoch = state.api_key_cache_epoch();
+    state.cache_api_key_if_epoch(Arc::new(key), fresh_epoch);
+    let cached = state
+        .get_cached_api_key(&hash)
+        .expect("fresh key should be cached");
+    assert!(cached.zdr, "cached key must reflect zdr=true");
+
+    state
+        .shutdown_usage_worker()
+        .await
+        .expect("shutdown usage worker");
+}
+
+#[test]
+fn parsed_chat_request_drop_releases_and_take_bytes_clears_under_zdr() {
+    use crate::middleware::auth::ParsedChatRequest;
+
+    let req: OpenAIRequest = serde_json::from_value(json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "top-secret-zdr-prompt"}]
+    }))
+    .expect("valid OpenAIRequest");
+    let arc_req = Arc::new(req);
+    let weak = Arc::downgrade(&arc_req);
+
+    let mut parsed = ParsedChatRequest {
+        parsed: arc_req,
+        bytes: Bytes::from(b"{\"secret\":\"payload\"}".to_vec()),
+        zdr: true,
+    };
+    let taken = parsed.take_bytes();
+    assert_eq!(taken.as_ref(), b"{\"secret\":\"payload\"}");
+    assert!(parsed.bytes.is_empty());
+
+    // Dropping the unique ParsedChatRequest under ZDR must release the Arc cleanly.
+    drop(parsed);
+    assert!(
+        weak.upgrade().is_none(),
+        "unique OpenAIRequest Arc must be dropped and zeroized on ParsedChatRequest::drop"
+    );
+}
+
+#[test]
+fn prefixed_receiver_stream_drop_drains_and_closes_under_zdr() {
+    use std::collections::VecDeque;
+    use tokio::sync::mpsc;
+
+    use crate::services::pipeline_runner::PrefixedReceiverStream;
+
+    let (tx, rx) = mpsc::channel::<Bytes>(8);
+    tx.try_send(Bytes::from(b"chunk-one-secret".to_vec()))
+        .expect("send chunk 1");
+    tx.try_send(Bytes::from(b"chunk-two-secret".to_vec()))
+        .expect("send chunk 2");
+
+    let mut prefix = VecDeque::new();
+    prefix.push_back(Bytes::from(b"prefix-secret".to_vec()));
+    let trailing = Bytes::from(b"trailing-secret".to_vec());
+
+    let stream = PrefixedReceiverStream::from_parts_for_test(prefix, rx, Some(trailing), true);
+    drop(stream);
+
+    assert!(
+        tx.is_closed(),
+        "receiver channel must be closed and drained on ZDR drop"
+    );
+    assert!(
+        tx.try_send(Bytes::from_static(b"after-drop")).is_err(),
+        "sending after ZDR stream drop must fail"
+    );
 }

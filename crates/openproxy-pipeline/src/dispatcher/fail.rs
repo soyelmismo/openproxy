@@ -308,7 +308,7 @@ impl UpstreamDispatcher {
         let Non2xxResponseArgs {
             status_code,
             retry_after_header,
-            body_str,
+            mut body_str,
             req,
             combo,
             target,
@@ -355,24 +355,41 @@ impl UpstreamDispatcher {
         // Classify the upstream answer once. The same verdict drives both the
         // body rewrite and the error construction below, so the two can never
         // disagree about whether this was a depletion.
-        let zai_depletion = target.provider_id.as_str() == "zai"
-            && openproxy_adapters::adapters::zai::is_zcode_entitlement_exhaustion(
-                &CoreError::upstream_error(
-                    status_code,
-                    "zai",
-                    dctx.model.model_id.as_str(),
-                    &body_str,
-                    false,
-                ),
+        let zai_depletion = if target.provider_id.as_str() == "zai" {
+            let mut probe = CoreError::upstream_error(
+                status_code,
+                "zai",
+                dctx.model.model_id.as_str(),
+                &body_str,
+                false,
             );
-        let body_str = if target.provider_id.as_str() == "zai" {
+            let depleted =
+                openproxy_adapters::adapters::zai::is_zcode_entitlement_exhaustion(&probe);
+            if req.zdr
+                && let CoreError::UpstreamError { ref mut body, .. } = probe
+            {
+                openproxy_types::zdr::zeroize_string(body);
+            }
+            depleted
+        } else {
+            false
+        };
+        let mut body_str = if target.provider_id.as_str() == "zai" {
+            let logged_body = if req.zdr {
+                "<redacted:zdr>"
+            } else {
+                body_str.as_str()
+            };
             tracing::warn!(
                 status_code,
                 account_id = ?target.account_id,
-                upstream_body = %body_str,
+                upstream_body = %logged_body,
                 "Z.ai upstream non-2xx raw response"
             );
             if zai_depletion {
+                if req.zdr {
+                    openproxy_types::zdr::zeroize_string(&mut body_str);
+                }
                 r#"{"error":{"code":"entitlement_exhausted","message":"Z.ai selected quota is exhausted or expired"}}"#.to_owned()
             } else {
                 // Never assert anything about the paid fallback here. The
@@ -381,16 +398,24 @@ impl UpstreamDispatcher {
                 // exactly the errors a reader needs to understand: the ones
                 // that did *not* look like depletion. Name the route that
                 // answered and let its body speak.
-                format!(
+                let rewritten = format!(
                     "Z.ai upstream rejected the selected route (HTTP {status_code}); upstream: {body_str}"
-                )
+                );
+                if req.zdr {
+                    openproxy_types::zdr::zeroize_string(&mut body_str);
+                }
+                rewritten
             }
         } else if let Some(ref purl) = dctx.proxy_url {
             let redacted = openproxy_types::redaction::redact_secrets(purl);
             if body_str.contains(&redacted) {
                 body_str
             } else {
-                format!("{body_str} (via proxy {redacted})")
+                let rewritten = format!("{body_str} (via proxy {redacted})");
+                if req.zdr {
+                    openproxy_types::zdr::zeroize_string(&mut body_str);
+                }
+                rewritten
             }
         } else {
             body_str
@@ -433,6 +458,9 @@ impl UpstreamDispatcher {
                     "RESOURCE_EXHAUSTED",
                 );
             }
+            if req.zdr {
+                openproxy_types::zdr::zeroize_string(&mut body_str);
+            }
             CoreError::RateLimited {
                 provider: target.provider_id.to_string(),
                 retry_after_ms: retry_ms,
@@ -440,11 +468,16 @@ impl UpstreamDispatcher {
             }
         } else {
             if status_code == 400 && body_str.contains("2013") {
+                let logged_body = if req.zdr {
+                    "<redacted:zdr>"
+                } else {
+                    body_str.as_str()
+                };
                 tracing::warn!(
                     status_code = status_code,
                     provider = %target.provider_id,
                     model = %dctx.model.model_id.as_str(),
-                    error_body = %body_str,
+                    error_body = %logged_body,
                     openai_request_messages_count = req.openai_request.messages.len(),
                     openai_request_tools_count = req.openai_request.tools.as_ref().map_or(0, std::vec::Vec::len),
                     "MiniMax 2013 error: tool_call/tool_result mismatch."

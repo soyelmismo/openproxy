@@ -62,10 +62,14 @@ pub(crate) async fn collect_and_parse_image_response(
     let target = attempt.target;
     let zdr = attempt.zdr;
     let status_code = response.status.as_u16();
-    let raw_body_bytes = match response.collect().await {
+    let raw_body_bytes = match response.collect_zdr(zdr).await {
         Ok(b) => b,
         Err(e) => {
-            let err = CoreError::UpstreamConnection(format!("read body: {e:?}"));
+            let err = if zdr {
+                CoreError::UpstreamConnection("failed to read image response body".into())
+            } else {
+                CoreError::UpstreamConnection(format!("read body: {e:?}"))
+            };
             crate::guarded_unary_target!(record_failure: attempt.circuit_breaker, target);
             let sanitized = if zdr {
                 openproxy_types::zdr::zdr_sanitized_error_summary(&err)
@@ -153,62 +157,95 @@ pub(crate) async fn collect_and_parse_image_response(
         ));
     }
 
-    let parsed_response: ImageGenerationResponse =
-        if target.provider.as_str() == "horde" || status_code == 202 {
-            let request_id_str = attempt.request_id.to_string();
-            let poll_ctx = HordePollContext {
-                request_id: &request_id_str,
-                trace_id: attempt.trace_id,
-                started: attempt.started,
-                response_format: horde.response_format,
-                has_alternatives: horde.has_alternatives,
-                zdr,
-            };
-            match poll_horde_image_generation(
-                horde.upstream_client,
-                horde.adapter,
-                horde.api_key,
-                &body_bytes,
-                poll_ctx,
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(e) => {
-                    let err = CoreError::UpstreamConnection(format!(
+    let parsed_response: ImageGenerationResponse = if target.provider.as_str() == "horde" {
+        let request_id_str = attempt.request_id.to_string();
+        let poll_ctx = HordePollContext {
+            request_id: &request_id_str,
+            trace_id: attempt.trace_id,
+            started: attempt.started,
+            response_format: horde.response_format,
+            has_alternatives: horde.has_alternatives,
+            zdr,
+        };
+        match poll_horde_image_generation(
+            horde.upstream_client,
+            horde.adapter,
+            horde.api_key,
+            &body_bytes,
+            poll_ctx,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                let err = if zdr {
+                    CoreError::UpstreamConnection(format!(
+                        "{} polling failed",
+                        attempt.horde_err_prefix
+                    ))
+                } else {
+                    CoreError::UpstreamConnection(format!(
                         "{} error: {e}",
                         attempt.horde_err_prefix
-                    ));
-                    crate::guarded_unary_target!(record_failure: attempt.circuit_breaker, target);
-                    let sanitized = if zdr {
-                        openproxy_types::zdr::zdr_sanitized_error_summary(&err)
-                    } else {
-                        openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"))
-                    };
-                    openproxy_types::emit_stage_event!(
-                        request_id: attempt.request_id,
-                        trace_id: attempt.trace_id,
-                        stage: "failed",
-                        elapsed_ms: attempt.started.elapsed().as_millis() as u64,
-                        provider_id: target.provider.as_str(),
-                        upstream_model_id: target.upstream_model.clone(),
-                        status_code: 504,
-                        error: sanitized.clone(),
-                        endpoint_kind: EndpointKind::Image,
-                    );
-                    tracing::warn!("{} polling failed: {sanitized}", attempt.horde_err_prefix);
-                    return Err(err);
-                }
+                    ))
+                };
+                crate::guarded_unary_target!(record_failure: attempt.circuit_breaker, target);
+                let sanitized = if zdr {
+                    openproxy_types::zdr::zdr_sanitized_error_summary(&err)
+                } else {
+                    openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"))
+                };
+                openproxy_types::emit_stage_event!(
+                    request_id: attempt.request_id,
+                    trace_id: attempt.trace_id,
+                    stage: "failed",
+                    elapsed_ms: attempt.started.elapsed().as_millis() as u64,
+                    provider_id: target.provider.as_str(),
+                    upstream_model_id: target.upstream_model.clone(),
+                    status_code: 504,
+                    error: sanitized.clone(),
+                    endpoint_kind: EndpointKind::Image,
+                );
+                tracing::warn!("{} polling failed: {sanitized}", attempt.horde_err_prefix);
+                return Err(err);
             }
-        } else {
-            serde_json::from_slice(&body_bytes).map_err(|e| {
-                if zdr {
+        }
+    } else {
+        match serde_json::from_slice(&body_bytes) {
+            Ok(res) => res,
+            Err(e) => {
+                let err = if zdr {
                     CoreError::Parse("failed to parse image response".into())
                 } else {
                     CoreError::Parse(format!("failed to parse image response: {e}"))
-                }
-            })?
-        };
+                };
+                crate::guarded_unary_target!(record_failure: attempt.circuit_breaker, target);
+                let sanitized = if zdr {
+                    openproxy_types::zdr::zdr_sanitized_error_summary(&err)
+                } else {
+                    openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"))
+                };
+                openproxy_types::emit_stage_event!(
+                    request_id: attempt.request_id,
+                    trace_id: attempt.trace_id,
+                    stage: "failed",
+                    elapsed_ms: attempt.started.elapsed().as_millis() as u64,
+                    provider_id: target.provider.as_str(),
+                    upstream_model_id: target.upstream_model.clone(),
+                    status_code: status_code,
+                    error: sanitized.clone(),
+                    endpoint_kind: EndpointKind::Image,
+                );
+                tracing::warn!(
+                    "{} response parse failed: provider={}, error={}",
+                    attempt.log_prefix,
+                    target.provider,
+                    sanitized
+                );
+                return Err(err);
+            }
+        }
+    };
 
     crate::guarded_unary_target!(record_success: attempt.circuit_breaker, target);
 
@@ -284,7 +321,7 @@ pub(crate) struct ImageTargetExecConfig<'a> {
 
 pub(crate) struct ImageDispatchTarget<'a> {
     pub(crate) adapter: &'a ProviderAdapterEnum,
-    pub(crate) api_key: String,
+    pub(crate) api_key: zeroize::Zeroizing<String>,
     pub(crate) target: UnaryTarget,
     pub(crate) effective_upstream_model: String,
 }
@@ -366,7 +403,7 @@ where
         )
         .await
         {
-            Ok(k) => k,
+            Ok(k) => zeroize::Zeroizing::new(k),
             Err(e) => {
                 runner.record_error(e);
                 continue;
@@ -408,7 +445,15 @@ where
                     target.provider,
                     sanitized
                 );
-                runner.record_error(e);
+                let recorded_err = if cfg.zdr {
+                    CoreError::UpstreamConnection(format!(
+                        "{} failed (connection error)",
+                        cfg.log_prefix
+                    ))
+                } else {
+                    e
+                };
+                runner.record_error(recorded_err);
                 continue;
             }
         };

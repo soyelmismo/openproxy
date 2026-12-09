@@ -26,6 +26,52 @@ pub use crate::unary::{
 
 pub type SystemOneUsageArgs<'a> = UnaryUsageArgs<'a>;
 
+pub(crate) fn zeroize_system_one_request(req: &mut SystemOneRequest) {
+    openproxy_types::zdr::zeroize_json_value(&mut req.state);
+    if let Some(model) = req.model.as_mut() {
+        openproxy_types::zdr::zeroize_string(model);
+    }
+    for (mut key, mut question) in std::mem::take(&mut req.questions) {
+        openproxy_types::zdr::zeroize_string(&mut key);
+        openproxy_types::zdr::zeroize_string(&mut question.instructions);
+        if let Some(criteria) = question.criteria.as_mut() {
+            openproxy_types::zdr::zeroize_json_value(criteria);
+        }
+        if let Some(options) = question.options.as_mut() {
+            for option in options.iter_mut() {
+                openproxy_types::zdr::zeroize_string(option);
+            }
+            options.clear();
+        }
+    }
+}
+
+pub(crate) fn zeroize_system_one_response(resp: &mut SystemOneResponse) {
+    use zeroize::Zeroize as _;
+
+    if let Some(model) = resp.model.as_mut() {
+        openproxy_types::zdr::zeroize_string(model);
+    }
+    for (mut key, mut answer) in std::mem::take(&mut resp.answers) {
+        openproxy_types::zdr::zeroize_string(&mut key);
+        if let Some(choice) = answer.choice.as_mut() {
+            openproxy_types::zdr::zeroize_string(choice);
+        }
+        if let Some(response) = answer.response.as_mut() {
+            openproxy_types::zdr::zeroize_string(response);
+        }
+        if let Some(legend) = answer.legend.as_mut() {
+            openproxy_types::zdr::zeroize_btreemap_strings(legend);
+        }
+        if let Some(probabilities) = answer.probabilities.as_mut() {
+            for (mut pk, mut pv) in std::mem::take(probabilities) {
+                openproxy_types::zdr::zeroize_string(&mut pk);
+                pv.zeroize();
+            }
+        }
+    }
+}
+
 pub fn resolve_system_one_targets(
     db_pool: &DbPool,
     routing_plan: RoutingPlan,
@@ -48,6 +94,7 @@ struct SystemOneDispatchCtx<'a> {
     upstream_client: &'a Arc<UpstreamClient>,
     circuit_breaker: &'a CircuitBreakerRegistry,
     master_key: &'a MasterKey,
+    zdr: bool,
 }
 
 async fn dispatch_single_system_one(
@@ -63,30 +110,69 @@ async fn dispatch_single_system_one(
         upstream_client,
         circuit_breaker,
         master_key,
+        zdr,
     } = *ctx;
     if let Some(execute) = local_executor {
         let mut req_clone = req.clone();
         req_clone.model = Some(target.upstream_model.clone());
-        let parsed_response = tokio::task::spawn_blocking(move || execute(&req_clone))
-            .await
-            .map_err(|e| {
+        let parsed_guard = tokio::task::spawn_blocking(move || {
+            let req_guard =
+                crate::unary::ZeroizeGuard::new(req_clone, zdr, zeroize_system_one_request);
+            execute(&req_guard).map(|resp| {
+                crate::unary::ZeroizeOnDrop::new(resp, zdr, zeroize_system_one_response)
+            })
+        })
+        .await
+        .map_err(|e| {
+            if zdr {
+                CoreError::Internal("local SystemOne worker join error".into())
+            } else {
                 CoreError::Internal(format!("local SystemOne worker join error: {e}"))
-            })??;
+            }
+        })?
+        .map_err(|e| {
+            if zdr {
+                CoreError::Internal(openproxy_types::zdr::zdr_sanitized_error_summary(&e))
+            } else {
+                e
+            }
+        })?;
 
-        parsed_response.validate_answers(req)?;
+        if let Some(parsed_ref) = parsed_guard.as_ref() {
+            parsed_ref.validate_answers(req).map_err(|e| {
+                if zdr {
+                    CoreError::Parse("systemone response validation failed".into())
+                } else {
+                    e
+                }
+            })?;
+        }
+        let parsed_response = parsed_guard.take()?;
         crate::guarded_unary_target!(record_success: circuit_breaker, target);
         return Ok((parsed_response, 200));
     }
 
-    let prepared = adapter.prepare_system_one_request(req, &target.upstream_model)?;
+    let prepared = adapter
+        .prepare_system_one_request(req, &target.upstream_model)
+        .map_err(|e| {
+            if zdr {
+                CoreError::Parse("failed to prepare SystemOne request".into())
+            } else {
+                e
+            }
+        })?;
+    let _payload_guard =
+        crate::unary::ZeroizeGuard::new(prepared.body.clone(), zdr, crate::unary::zeroize_bytes);
     let upstream_url = adapter.build_system_one_url();
-    let api_key = crate::unary::resolve_api_key_async(
-        db_pool,
-        master_key,
-        target.account_id,
-        &target.provider,
-    )
-    .await?;
+    let api_key = zeroize::Zeroizing::new(
+        crate::unary::resolve_api_key_async(
+            db_pool,
+            master_key,
+            target.account_id,
+            &target.provider,
+        )
+        .await?,
+    );
 
     let response = crate::unary::call_unary_upstream(
         upstream_client,
@@ -100,31 +186,73 @@ async fn dispatch_single_system_one(
     .await
     .map_err(|e| {
         crate::guarded_unary_target!(record_failure: circuit_breaker, target);
+        let sanitized = if zdr {
+            openproxy_types::zdr::zdr_sanitized_error_summary(&e)
+        } else {
+            openproxy_types::redaction::sanitize_error_message(&format!("{e:?}"))
+        };
         tracing::warn!(
-            "SystemOne target failed (connection error): provider={}, error={:?}",
+            "SystemOne target failed (connection error): provider={}, error={}",
             target.provider,
-            e
+            sanitized
         );
-        e
+        if zdr {
+            CoreError::UpstreamConnection("SystemOne upstream connection failed".into())
+        } else {
+            e
+        }
     })?;
 
     let http_status = response.status.as_u16();
     *upstream_error_status = (http_status >= 400).then_some(http_status);
-    let (body_bytes, status_code) =
-        crate::unary::collect_unary_response(response, circuit_breaker, target, "SystemOne", false)
+    let (raw_body_bytes, status_code) =
+        crate::unary::collect_unary_response(response, circuit_breaker, target, "SystemOne", zdr)
             .await?;
+    let body_bytes =
+        crate::unary::ZeroizeGuard::new(raw_body_bytes, zdr, crate::unary::zeroize_bytes);
 
     let parsed_response = serde_json::from_slice(&body_bytes)
-        .map_err(|e| CoreError::Parse(format!("systemone response: {e}")))
-        .and_then(|json| adapter.translate_system_one_response(json))
-        .and_then(|mut parsed| {
-            prepared.response_context.restore(&mut parsed)?;
-            parsed.validate_answers(req)?;
-            Ok(parsed)
+        .map_err(|e| {
+            if zdr {
+                CoreError::Parse("systemone response parse failed".into())
+            } else {
+                CoreError::Parse(format!("systemone response: {e}"))
+            }
+        })
+        .and_then(|json| {
+            adapter.translate_system_one_response(json).map_err(|e| {
+                if zdr {
+                    CoreError::Parse("systemone response translate failed".into())
+                } else {
+                    e
+                }
+            })
+        })
+        .and_then(|parsed| {
+            let mut parsed_guard =
+                crate::unary::ZeroizeOnDrop::new(parsed, zdr, zeroize_system_one_response);
+            if let Some(parsed_mut) = parsed_guard.as_mut() {
+                prepared.response_context.restore(parsed_mut)?;
+                parsed_mut.validate_answers(req)?;
+            }
+            parsed_guard.take()
         })
         .inspect_err(|e| {
             crate::guarded_unary_target!(record_failure: circuit_breaker, target);
-            tracing::warn!(provider = %target.provider, error = %e, "Invalid SystemOne upstream response");
+            if zdr {
+                let summary = openproxy_types::zdr::zdr_sanitized_error_summary(e);
+                tracing::warn!(
+                    provider = %target.provider,
+                    error = %summary,
+                    "Invalid SystemOne upstream response"
+                );
+            } else {
+                tracing::warn!(
+                    provider = %target.provider,
+                    error = %e,
+                    "Invalid SystemOne upstream response"
+                );
+            }
         })
         .map_err(|_| {
             CoreError::upstream_error(
@@ -147,6 +275,19 @@ pub async fn execute_system_one(
     recording: bool,
     request_id: RequestId,
 ) -> Result<SystemOneResponse> {
+    execute_system_one_with_zdr(deps, req, api_key_id, recording, request_id, false).await
+}
+
+pub async fn execute_system_one_with_zdr(
+    deps: crate::unary::UnaryDeps<'_>,
+    req: SystemOneRequest,
+    api_key_id: Option<ApiKeyId>,
+    recording: bool,
+    request_id: RequestId,
+    zdr: bool,
+) -> Result<SystemOneResponse> {
+    let effective_recording = recording && !zdr;
+    let req = crate::unary::ZeroizeGuard::new(req, zdr, zeroize_system_one_request);
     let crate::unary::UnaryDeps {
         db_pool,
         adapters,
@@ -242,6 +383,7 @@ pub async fn execute_system_one(
             upstream_client,
             circuit_breaker,
             master_key,
+            zdr,
         };
         match dispatch_single_system_one(
             &dispatch_ctx,
@@ -254,13 +396,26 @@ pub async fn execute_system_one(
         .await
         {
             Ok((parsed_response, status_code)) => {
-                let (input_tokens, output_tokens) =
-                    parsed_response.usage.as_ref().map_or((None, None), |u| {
+                let resp_guard = crate::unary::ZeroizeOnDrop::new(
+                    parsed_response,
+                    zdr,
+                    zeroize_system_one_response,
+                );
+                let (input_tokens, output_tokens) = resp_guard
+                    .as_ref()
+                    .and_then(|r| r.usage.as_ref())
+                    .map_or((None, None), |u| {
                         (Some(u.input_tokens as u32), Some(u.output_tokens as u32))
                     });
 
-                let (request_body, response_body) =
-                    crate::unary::serialize_recorded_bodies(recording, &req, &parsed_response);
+                let (request_body, response_body) = match resp_guard.as_ref() {
+                    Some(resp_ref) => crate::unary::serialize_recorded_bodies(
+                        effective_recording,
+                        &*req,
+                        resp_ref,
+                    ),
+                    None => (None, None),
+                };
 
                 let mut args = usage_args(status_code, true).with_json(request_body, response_body);
                 if input_tokens.is_some() || output_tokens.is_some() {
@@ -276,7 +431,7 @@ pub async fn execute_system_one(
                 emit("completed", Some(status_code), None);
 
                 tracing::info!("SystemOne request succeeded after {attempt} attempts");
-                return Ok(parsed_response);
+                return resp_guard.take();
             }
             Err(e) => {
                 let status = upstream_error_status.unwrap_or_else(|| e.http_status());
@@ -287,7 +442,22 @@ pub async fn execute_system_one(
                 args.error_msg = Some(label.to_owned());
                 if let Err(error) = record_unary_usage_async(db_pool, &args).await {
                     // Observability failures must not prevent fallback to an eligible target.
-                    tracing::error!(%request_id, %trace_id, %error, "Failed to persist SystemOne attempt");
+                    if zdr {
+                        let summary = openproxy_types::zdr::zdr_sanitized_error_summary(&error);
+                        tracing::error!(
+                            %request_id,
+                            %trace_id,
+                            error = %summary,
+                            "Failed to persist SystemOne attempt"
+                        );
+                    } else {
+                        tracing::error!(
+                            %request_id,
+                            %trace_id,
+                            %error,
+                            "Failed to persist SystemOne attempt"
+                        );
+                    }
                 }
                 last_error = Some(e);
             }

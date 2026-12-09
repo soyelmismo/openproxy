@@ -21,7 +21,7 @@ pub use quota::{
 pub use sanitizer::PromptSanitizer;
 pub use tokens::{
     COUNT_TOKENS_URL, LOAD_CODE_ASSIST_URL, ONBOARD_USER_URL, SENTINEL_SIGNATURE, count_tokens,
-    load_code_assist, onboard_user, parse_total_tokens,
+    count_tokens_with_zdr, load_code_assist, onboard_user, parse_total_tokens,
 };
 pub(crate) use wire::{
     adjust_claude_thinking_config, generate_stable_antigravity_session_id,

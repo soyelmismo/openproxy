@@ -1,6 +1,7 @@
 use axum::{extract::State, http::HeaderMap, response::IntoResponse};
 use bytes::BufMut;
-use openproxy_pipeline::translation::{OpenAIToAnthropicSseStream, openai_response_to_anthropic};
+use openproxy_pipeline::translation::OpenAIToAnthropicSseStream;
+use openproxy_pipeline::translation::anthropic::openai_response_to_anthropic_ref;
 use openproxy_types::TargetFormat;
 
 use crate::{
@@ -15,7 +16,7 @@ pub async fn anthropic_messages(
     State(state): State<AppState>,
     headers: HeaderMap,
     cancel_watch: Option<axum::Extension<CancelWatch>>,
-    axum::Extension(parsed_req): axum::Extension<ParsedChatRequest>,
+    axum::Extension(mut parsed_req): axum::Extension<ParsedChatRequest>,
     crate::extractors::ValidatedToken(auth_token): crate::extractors::ValidatedToken,
     axum::Extension(resolved_route): axum::Extension<crate::middleware::routing::ResolvedRoute>,
 ) -> Result<axum::response::Response, ApiError> {
@@ -25,7 +26,7 @@ pub async fn anthropic_messages(
         cancel_watch,
         auth_token,
         resolved_route,
-        parsed_req.bytes,
+        parsed_req.take_bytes(),
     );
 
     if prepared.req.openai_request.stream {
@@ -46,40 +47,42 @@ pub async fn anthropic_messages(
             "anthropic_messages",
         )
         .await?;
-        let mut body_value = match final_response {
-            Some(resp) => {
-                let mut anthropic_resp = openai_response_to_anthropic(resp);
-                let val = serde_json::to_value(&anthropic_resp).unwrap_or_else(|e| {
-                    let err = ApiError(openproxy_types::CoreError::Internal(e.to_string()));
-                    serde_json::json!({"error": {"message": err.sanitized_message()}})
-                });
-                if is_zdr {
-                    zeroize_anthropic_response(&mut anthropic_resp);
-                }
-                val
-            }
-            None => serde_json::json!({"error": {"message": "no response"}}),
+        let Some(mut resp) = final_response else {
+            return Err(ApiError(openproxy_types::CoreError::upstream(
+                502,
+                "anthropic_messages",
+                "",
+                "no response from pipeline",
+            )));
         };
+
+        let mut anthropic_resp = openai_response_to_anthropic_ref(&resp);
         if is_zdr {
-            let mut buf = bytes::BytesMut::with_capacity(1024).writer();
-            let serialize_res = serde_json::to_writer(&mut buf, &body_value);
-            openproxy_types::zdr::zeroize_json_value(&mut body_value);
-            return match serialize_res {
-                Ok(()) => Ok((
-                    [(axum::http::header::CONTENT_TYPE, "application/json")],
-                    buf.into_inner().freeze(),
-                )
-                    .into_response()),
-                Err(e) => {
-                    let err = ApiError(openproxy_types::CoreError::Internal(e.to_string()));
-                    Ok(axum::Json(
-                        serde_json::json!({"error": {"message": err.sanitized_message()}}),
-                    )
-                    .into_response())
-                }
-            };
+            openproxy_types::zdr::zeroize_openai_response(&mut resp);
         }
-        Ok(axum::Json(body_value).into_response())
+
+        let mut buf = bytes::BytesMut::with_capacity(1024).writer();
+        let serialize_res = serde_json::to_writer(&mut buf, &anthropic_resp);
+        if is_zdr {
+            zeroize_anthropic_response(&mut anthropic_resp);
+        }
+
+        match serialize_res {
+            Ok(()) => Ok((
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                buf.into_inner().freeze(),
+            )
+                .into_response()),
+            Err(e) => {
+                let mut inner = buf.into_inner();
+                if is_zdr {
+                    openproxy_types::zdr::zeroize_bytes_mut(&mut inner);
+                }
+                Err(ApiError(openproxy_types::CoreError::Internal(format!(
+                    "serialize anthropic response: {e}"
+                ))))
+            }
+        }
     }
 }
 

@@ -29,14 +29,30 @@ pub(super) async fn try_initial_race(
         return Some(race_outcome);
     }
 
-    tracing::warn!(
-        combo_id = combo.id.0,
-        race_size = race_n,
-        total_targets = to_run.len(),
-        failed_targets_count = race_outcome.failed_targets.len(),
-        last_error = ?race_outcome.result.error,
-        "race exhausted all lanes; falling through to sequential targets"
-    );
+    if ctx.req.zdr {
+        let sanitized = race_outcome
+            .result
+            .error
+            .as_ref()
+            .map(openproxy_types::zdr::zdr_sanitized_error_summary);
+        tracing::warn!(
+            combo_id = combo.id.0,
+            race_size = race_n,
+            total_targets = to_run.len(),
+            failed_targets_count = race_outcome.failed_targets.len(),
+            last_error = ?sanitized,
+            "race exhausted all lanes; falling through to sequential targets"
+        );
+    } else {
+        tracing::warn!(
+            combo_id = combo.id.0,
+            race_size = race_n,
+            total_targets = to_run.len(),
+            failed_targets_count = race_outcome.failed_targets.len(),
+            last_error = ?race_outcome.result.error,
+            "race exhausted all lanes; falling through to sequential targets"
+        );
+    }
     Some(race_outcome)
 }
 

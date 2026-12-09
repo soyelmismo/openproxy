@@ -439,8 +439,8 @@ fn prefix_discount_is_client_only_and_keeps_raw_usage_for_recording() {
         false,
     );
 
-    let raw = state.usage.expect("raw upstream usage");
-    let client = state.client_usage.expect("client-facing usage");
+    let raw = state.usage.clone().expect("raw upstream usage");
+    let client = state.client_usage.clone().expect("client-facing usage");
     assert_eq!(
         raw.prompt_tokens, 5_000,
         "the recorded value must stay the raw upstream observation"
@@ -541,7 +541,7 @@ fn stream_presence_merges_across_frames_and_keeps_raw_usage() {
         state.usage_presence, complete,
         "the explicit zero adds the completion flag without clearing the others"
     );
-    let raw = state.usage.expect("raw usage");
+    let raw = state.usage.clone().expect("raw usage");
     assert_eq!(raw.prompt_tokens, 17);
     assert_eq!(raw.completion_tokens, 0);
     assert_eq!(raw.total_tokens, 17);

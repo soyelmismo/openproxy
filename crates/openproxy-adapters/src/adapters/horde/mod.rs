@@ -100,6 +100,26 @@ impl HordeAdapter {
         )
     }
 
+    pub fn build_horde_payload_borrowed(
+        req: &ImageGenerationRequest,
+        upstream_model_id: &str,
+        source_image_b64: Option<&str>,
+        source_mask_b64: Option<&str>,
+        source_processing: Option<&str>,
+        denoising_strength: Option<f32>,
+        zdr: bool,
+    ) -> Result<Bytes> {
+        generation::build_horde_payload_borrowed(
+            req,
+            upstream_model_id,
+            source_image_b64,
+            source_mask_b64,
+            source_processing,
+            denoising_strength,
+            zdr,
+        )
+    }
+
     pub fn is_vision_model(model_name: &str) -> bool {
         interrogate::is_vision_model(model_name)
     }

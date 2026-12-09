@@ -25,7 +25,7 @@ pub use images::{
 pub mod embeddings;
 pub use embeddings::execute_embeddings;
 pub mod systemone;
-pub use systemone::execute_system_one;
+pub use systemone::{execute_system_one, execute_system_one_with_zdr};
 pub mod unary;
 
 // Payments/credits subsystem. OFF in the public build: the whole money

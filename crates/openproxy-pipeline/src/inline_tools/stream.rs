@@ -43,6 +43,13 @@ impl InlineToolStreamExtractor {
         Self::default()
     }
 
+    pub(crate) fn zeroize_buffers(&mut self) {
+        openproxy_types::zdr::zeroize_string(&mut self.tool_buffer);
+        openproxy_types::zdr::zeroize_string(&mut self.partial_tag_buffer);
+        self.inside_tool_call = false;
+        self.expected_close_tag = None;
+    }
+
     fn build_tool_calls_value(&mut self, calls: Vec<ParsedToolCall>) -> Vec<Value> {
         let tc_array: Vec<Value> = calls
             .into_iter()

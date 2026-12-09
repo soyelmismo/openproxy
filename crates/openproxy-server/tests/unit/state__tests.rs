@@ -260,7 +260,7 @@ async fn test_api_key_cache_evicts_oldest_at_capacity() {
     let total = (AppState::MAX_API_KEY_CACHE_ENTRIES + OVERFLOW) as i64;
     for i in 0..total {
         let key = Arc::new(dummy_key(i, &format!("key_hash_{i}")));
-        state.cache_api_key(key);
+        state.cache_api_key_if_epoch(key, state.api_key_cache_epoch());
         assert!(
             state.api_key_cache.len() <= AppState::MAX_API_KEY_CACHE_ENTRIES,
             "api_key_cache capacity exceeded at {i}: len is {}",
@@ -294,7 +294,7 @@ async fn test_api_key_cache_eviction_order_expired_first_oldest_next() {
     // Fill to capacity (5,000 keys)
     for i in 0..AppState::MAX_API_KEY_CACHE_ENTRIES {
         let key = Arc::new(dummy_key(i as i64, &format!("key_hash_{i}")));
-        state.cache_api_key(key);
+        state.cache_api_key_if_epoch(key, state.api_key_cache_epoch());
     }
     assert_eq!(
         state.api_key_cache.len(),
@@ -309,7 +309,7 @@ async fn test_api_key_cache_eviction_order_expired_first_oldest_next() {
 
     // Insert key_hash_5000: the capacity check prunes first…
     let new_key = Arc::new(dummy_key(5000, "key_hash_5000"));
-    state.cache_api_key(new_key);
+    state.cache_api_key_if_epoch(new_key, state.api_key_cache_epoch());
 
     assert_eq!(
         state.api_key_cache.len(),
@@ -330,7 +330,7 @@ async fn test_api_key_cache_eviction_order_expired_first_oldest_next() {
 
     // key_hash_5001 with nothing expired: the oldest key is evicted.
     let next_key = Arc::new(dummy_key(5001, "key_hash_5001"));
-    state.cache_api_key(next_key);
+    state.cache_api_key_if_epoch(next_key, state.api_key_cache_epoch());
 
     assert_eq!(
         state.api_key_cache.len(),
@@ -357,12 +357,12 @@ async fn test_api_key_cache_refresh_prevents_eviction() {
     // Fill to capacity (5,000 keys)
     for i in 0..AppState::MAX_API_KEY_CACHE_ENTRIES {
         let key = Arc::new(dummy_key(i as i64, &format!("key_hash_{i}")));
-        state.cache_api_key(key);
+        state.cache_api_key_if_epoch(key, state.api_key_cache_epoch());
     }
 
     // Refresh key_hash_0: expiration renewed to now + 60s.
     let refreshed_key = Arc::new(dummy_key(0, "key_hash_0"));
-    state.cache_api_key(refreshed_key);
+    state.cache_api_key_if_epoch(refreshed_key, state.api_key_cache_epoch());
 
     // Capacity remains exactly 5000 (duplicate update does not inflate)
     assert_eq!(
@@ -372,7 +372,7 @@ async fn test_api_key_cache_refresh_prevents_eviction() {
 
     // key_hash_5000 now: key_hash_0 was refreshed, so the oldest is key_hash_1.
     let new_key = Arc::new(dummy_key(5000, "key_hash_5000"));
-    state.cache_api_key(new_key);
+    state.cache_api_key_if_epoch(new_key, state.api_key_cache_epoch());
 
     assert_eq!(
         state.api_key_cache.len(),

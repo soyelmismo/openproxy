@@ -100,7 +100,7 @@ pub struct AppStateInner {
     supervisor: Arc<crate::background::BackgroundSupervisor>,
     api_key_cache:
         Arc<dashmap::DashMap<String, (Arc<openproxy_core::api_keys::ApiKey>, std::time::Instant)>>,
-    api_key_cache_epoch: Arc<std::sync::atomic::AtomicU64>,
+    api_key_cache_epoch: Arc<parking_lot::RwLock<u64>>,
     ws_tickets: Arc<WsTicketStore>,
     admin_limiter: Arc<crate::handlers::admin::auth::AdminAuthLimiter>,
     public_auth_limiter: Arc<crate::middleware::auth_throttle::AuthFailureLimiter>,
@@ -206,7 +206,7 @@ impl AppState {
 
     /// Insert or refresh a validated API key in the in-memory cache (60s TTL).
     /// Bounded to 5,000 entries: expired keys are pruned first, then oldest-first.
-    pub fn cache_api_key(&self, key: Arc<openproxy_core::api_keys::ApiKey>) {
+    fn insert_api_key_cache_entry(&self, key: Arc<openproxy_core::api_keys::ApiKey>) {
         if !self.api_key_cache.contains_key(&key.key_hash)
             && self.api_key_cache.len() >= Self::MAX_API_KEY_CACHE_ENTRIES
         {
@@ -232,34 +232,33 @@ impl AppState {
 
     /// Current generation counter for `api_key_cache` invalidations.
     pub fn api_key_cache_epoch(&self) -> u64 {
-        self.api_key_cache_epoch
-            .load(std::sync::atomic::Ordering::Acquire)
+        *self.api_key_cache_epoch.read()
     }
 
     /// Insert or refresh a cached API key only if no invalidation occurred since `expected_epoch`.
+    /// Holds the shared epoch read lock across the check and map insert so a concurrent
+    /// `invalidate_api_key_cache` (which acquires the write lock) cannot interleave.
     pub fn cache_api_key_if_epoch(
         &self,
         key: Arc<openproxy_core::api_keys::ApiKey>,
         expected_epoch: u64,
     ) {
-        if self
-            .api_key_cache_epoch
-            .load(std::sync::atomic::Ordering::Acquire)
-            == expected_epoch
-        {
-            self.cache_api_key(key);
+        let epoch = self.api_key_cache_epoch.read();
+        if *epoch == expected_epoch {
+            self.insert_api_key_cache_entry(key);
         }
     }
 
     /// Invalidate one or all cached API keys upon mutations (create/update/revoke/delete).
+    /// Acquires the exclusive epoch write lock to serialize against in-flight cache inserts.
     pub fn invalidate_api_key_cache(&self, key_hash: Option<&str>) {
+        let mut epoch = self.api_key_cache_epoch.write();
+        *epoch = epoch.wrapping_add(1);
         if let Some(hash) = key_hash {
             self.api_key_cache.remove(hash);
         } else {
             self.api_key_cache.clear();
         }
-        self.api_key_cache_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Prune expired entries from the API key in-memory cache.

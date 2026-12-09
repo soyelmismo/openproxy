@@ -75,6 +75,10 @@ impl<T, F: FnMut(&mut T)> ZeroizeOnDrop<T, F> {
         self.inner.as_ref()
     }
 
+    pub(crate) fn as_mut(&mut self) -> Option<&mut T> {
+        self.inner.as_mut()
+    }
+
     pub(crate) fn take(mut self) -> Result<T> {
         self.inner
             .take()
@@ -104,4 +108,10 @@ pub(crate) fn zeroize_string_pairs(pairs: &mut Vec<(String, String)>) {
 /// Zeroize a `Bytes` buffer in place if uniquely owned.
 pub(crate) fn zeroize_bytes(buf: &mut bytes::Bytes) {
     let _ = openproxy_types::zdr::zeroize_bytes_if_unique(buf);
+}
+
+/// Zeroize an `f32` slice in place (e.g. embedding vectors or audio samples).
+pub(crate) fn zeroize_f32_slice(slice: &mut [f32]) {
+    use zeroize::Zeroize as _;
+    slice.zeroize();
 }

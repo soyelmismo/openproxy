@@ -53,6 +53,37 @@ pub struct EmbedRequest {
     /// Truncate to this many dimensions (Matryoshka). 0 or absent = full.
     #[serde(default)]
     pub dimensions: usize,
+    /// When true, `Drop` wipes all user inputs in place before deallocation.
+    #[serde(skip)]
+    pub(crate) zdr: bool,
+}
+
+pub(crate) fn zeroize_f32_vec(values: &mut Vec<f32>) {
+    for v in values.iter_mut() {
+        // SAFETY: volatile write on valid mutable f32 reference prevents dead-store elimination.
+        unsafe { std::ptr::write_volatile(v, 0.0_f32) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    values.clear();
+}
+
+pub(crate) fn zeroize_embed_inputs(inputs: &mut Vec<EmbedInput>) {
+    for item in inputs.iter_mut() {
+        match item {
+            EmbedInput::Text { text } => openproxy_types::zdr::zeroize_string(text),
+            EmbedInput::Image { rgb, .. } => openproxy_types::zdr::zeroize_vec_u8(rgb),
+            EmbedInput::Audio { samples } => zeroize_f32_vec(samples),
+        }
+    }
+    inputs.clear();
+}
+
+impl Drop for EmbedRequest {
+    fn drop(&mut self) {
+        if self.zdr {
+            zeroize_embed_inputs(&mut self.inputs);
+        }
+    }
 }
 
 /// IPC response: flat row-major embeddings plus the active dimension.
@@ -72,15 +103,27 @@ pub(crate) struct Settings {
 }
 
 /// Build an IPC request.
+#[cfg(test)]
 pub(crate) fn build_request(
     inputs: Vec<EmbedInput>,
     task: EmbedTask,
     dimensions: usize,
 ) -> EmbedRequest {
+    build_request_with_zdr(inputs, task, dimensions, false)
+}
+
+/// Build an IPC request with explicit ZDR hygiene on `Drop`.
+pub(crate) fn build_request_with_zdr(
+    inputs: Vec<EmbedInput>,
+    task: EmbedTask,
+    dimensions: usize,
+    zdr: bool,
+) -> EmbedRequest {
     EmbedRequest {
         inputs,
         task,
         dimensions,
+        zdr,
     }
 }
 

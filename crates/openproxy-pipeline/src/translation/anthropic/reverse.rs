@@ -457,30 +457,33 @@ fn build_anthropic_content_from_openai_choice(
     content
 }
 
-fn extract_openai_usage(usage_opt: Option<OpenAIUsage>) -> (u32, u32, Option<u32>) {
-    let usage = usage_opt.unwrap_or(OpenAIUsage {
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        total_tokens: 0,
-        prompt_tokens_details: None,
-    });
-    let cached = usage.prompt_tokens_details.and_then(|d| d.cached_tokens);
-    (usage.prompt_tokens, usage.completion_tokens, cached)
+fn extract_openai_usage(usage_opt: Option<&OpenAIUsage>) -> (u32, u32, Option<u32>) {
+    match usage_opt {
+        Some(usage) => {
+            let cached = usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens);
+            (usage.prompt_tokens, usage.completion_tokens, cached)
+        }
+        None => (0, 0, None),
+    }
 }
 
-pub fn openai_response_to_anthropic(resp: OpenAIResponse) -> AnthropicResponse {
+pub fn openai_response_to_anthropic_ref(resp: &OpenAIResponse) -> AnthropicResponse {
     let first_choice = resp.choices.first();
     let content = first_choice.map_or_else(Vec::new, build_anthropic_content_from_openai_choice);
     let finish_reason = first_choice.and_then(|c| c.finish_reason.as_deref());
     let anthropic_stop = map_openai_finish_reason_to_anthropic(finish_reason);
-    let (input_tokens, output_tokens, cache_read_input_tokens) = extract_openai_usage(resp.usage);
+    let (input_tokens, output_tokens, cache_read_input_tokens) =
+        extract_openai_usage(resp.usage.as_ref());
 
     AnthropicResponse {
-        id: resp.id,
+        id: resp.id.clone(),
         response_type: "message".to_string(),
         role: "assistant".to_string(),
         content,
-        model: resp.model,
+        model: resp.model.clone(),
         stop_reason: anthropic_stop,
         usage: AnthropicUsage {
             input_tokens,
@@ -489,4 +492,8 @@ pub fn openai_response_to_anthropic(resp: OpenAIResponse) -> AnthropicResponse {
             cache_read_input_tokens,
         },
     }
+}
+
+pub fn openai_response_to_anthropic(resp: OpenAIResponse) -> AnthropicResponse {
+    openai_response_to_anthropic_ref(&resp)
 }

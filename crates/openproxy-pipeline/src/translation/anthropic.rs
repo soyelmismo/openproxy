@@ -18,4 +18,6 @@ pub use identity::{
 };
 pub use request::openai_to_anthropic;
 pub use response::{anthropic_to_openai, map_finish_reason};
-pub use reverse::{anthropic_request_to_openai, openai_response_to_anthropic};
+pub use reverse::{
+    anthropic_request_to_openai, openai_response_to_anthropic, openai_response_to_anthropic_ref,
+};

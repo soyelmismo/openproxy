@@ -17,6 +17,11 @@ impl SseParser {
         }
     }
 
+    pub(crate) fn zeroize_buffer(&mut self) {
+        let _ = openproxy_types::zdr::zeroize_bytes_if_unique(&mut self.buffer);
+        self.scanned = 0;
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Result<()> {
         self.push_bytes(bytes::Bytes::copy_from_slice(chunk))
     }

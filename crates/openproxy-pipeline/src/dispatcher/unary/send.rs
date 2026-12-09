@@ -31,34 +31,24 @@ fn synthetic_usage_presence(
     }
 }
 
-struct ZdrBytesGuard {
-    bytes: bytes::Bytes,
-    zdr: bool,
-}
-
-impl Drop for ZdrBytesGuard {
-    fn drop(&mut self) {
-        if self.zdr {
-            let _ = openproxy_types::zdr::zeroize_bytes_if_unique(&mut self.bytes);
-        }
-    }
-}
+use crate::zdr_guard::{
+    ZdrBytesGuard, ZdrCowStrGuard, ZdrJsonGuard, ZdrOpenAIResponseGuard, ZdrStringGuard,
+    ZdrUpstreamRequestGuard,
+};
 
 impl UpstreamDispatcher {
     pub(crate) async fn dispatch_upstream_non_streaming(
         &self,
         params: DispatchParams<'_>,
         dctx: DispatchContext<'_>,
-        mut upstream_request: UpstreamRequest,
+        upstream_request: UpstreamRequest,
     ) -> PipelineResult {
+        let zdr = params.req.zdr;
+        let upstream_request = ZdrUpstreamRequestGuard::new(upstream_request, zdr);
         let send_start = Instant::now();
         let reason = *params.req.client_disconnected.borrow();
         if let Some(reason) = reason {
-            if params.req.zdr
-                && let Some(ref mut body) = upstream_request.body
-            {
-                let _ = openproxy_types::zdr::zeroize_bytes_if_unique(body);
-            }
+            drop(upstream_request);
             let elapsed = send_start.elapsed().as_millis() as u64;
             tracing::warn!(
                 combo_id = params.combo.id.0,
@@ -83,17 +73,30 @@ impl UpstreamDispatcher {
         }
 
         let cancel_token = super::super::build_request_cancel_token(&params.req);
+        let req_body_guard = upstream_request.body_guard();
+        let Some(raw_upstream_request) = upstream_request.take() else {
+            let err = CoreError::Internal("zdr upstream request guard already consumed".into());
+            return self
+                .record_and_fail(
+                    params.req,
+                    params.combo,
+                    params.target,
+                    dctx.fail_ctx_code(&err, None, None, err.http_status()),
+                )
+                .await;
+        };
         let result = self
             .config
             .upstream_client
             .call(
-                upstream_request,
+                raw_upstream_request,
                 openproxy_adapters::upstream::TimeoutProfile::Custom(
                     params.resolved_timeouts.as_resolved(),
                 ),
                 cancel_token,
             )
             .await;
+        drop(req_body_guard);
         let connect_and_send_ms = send_start.elapsed().as_millis() as u64;
 
         let response = match result {
@@ -113,7 +116,13 @@ impl UpstreamDispatcher {
         };
 
         let status_code = response.status.as_u16();
-        let effective_recording = self.is_recording() && !params.req.zdr;
+        let retry_after_header = response
+            .headers
+            .get("retry-after")
+            .or_else(|| response.headers.get("Retry-After"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let effective_recording = self.is_recording() && !zdr;
         let response_headers = effective_recording.then(|| {
             // Security (OP-17): upstream responses can carry credentials back
             // (`set-cookie` from the provider, `proxy-authorization`, ...).
@@ -148,39 +157,34 @@ impl UpstreamDispatcher {
             );
         }
 
-        let body_bytes = ZdrBytesGuard {
-            bytes: match self
-                .collect_non_streaming_body(
-                    response,
-                    status_code,
-                    &params,
-                    &dctx,
-                    connect_and_send_ms,
-                    ttft_ms,
-                )
-                .await
-            {
-                Ok(b) => b,
-                Err(fail_res) => return *fail_res,
-            },
-            zdr: params.req.zdr,
+        let collected_bytes = match self
+            .collect_non_streaming_body(
+                response,
+                status_code,
+                &params,
+                &dctx,
+                connect_and_send_ms,
+                ttft_ms,
+            )
+            .await
+        {
+            Ok(b) => b,
+            Err(fail_res) => return *fail_res,
         };
+        let body_bytes = ZdrBytesGuard::new(collected_bytes, zdr);
 
         if !(200..300).contains(&status_code) {
-            let retry_after_header = response_headers
-                .as_ref()
-                .and_then(|h: &std::collections::BTreeMap<String, String>| {
-                    h.get("retry-after").or_else(|| h.get("Retry-After"))
-                })
-                .map(String::as_str);
-            let body_str = String::from_utf8_lossy(&body_bytes.bytes).to_string();
+            let body_str = ZdrStringGuard::new(
+                String::from_utf8_lossy(body_bytes.as_bytes()).into_owned(),
+                zdr,
+            );
             drop(body_bytes);
             return self
                 .handle_non_2xx_response(
                     Non2xxResponseArgs {
                         status_code,
-                        retry_after_header,
-                        body_str,
+                        retry_after_header: retry_after_header.as_deref(),
+                        body_str: body_str.take(),
                         req: params.req,
                         combo: params.combo,
                         target: params.target,
@@ -192,11 +196,11 @@ impl UpstreamDispatcher {
                 .await;
         }
 
-        let (mut response_body_raw, mut openai_response, usage_presence) =
+        let (response_body_raw, parsed_openai_response, usage_presence) =
             match parse_unary_upstream_body(
                 params.target.provider_id.as_str(),
                 params.target_format,
-                &body_bytes.bytes,
+                body_bytes.as_bytes(),
                 &params.req,
             ) {
                 Ok(parsed) => parsed,
@@ -219,23 +223,28 @@ impl UpstreamDispatcher {
             };
         drop(body_bytes);
 
-        if params.req.zdr {
-            openproxy_types::zdr::zeroize_json_value(&mut response_body_raw);
+        let response_body_raw = ZdrJsonGuard::new(response_body_raw, zdr);
+        let mut openai_response = ZdrOpenAIResponseGuard::new(parsed_openai_response, zdr);
+
+        if let Some(resp) = openai_response.as_mut() {
+            for choice in &mut resp.choices {
+                if let Some(mut removed) = choice.message.extra.remove("raw_response_body")
+                    && zdr
+                {
+                    openproxy_types::zdr::zeroize_json_value(&mut removed);
+                }
+            }
+
+            // The Claude Code adapter renames tool names for the upstream; map them
+            // back so the client sees the names it declared.
+            if params.target.provider_id.as_str() == "claude-code"
+                && let Some(map) = crate::claude_tool_names::build_restore_map(&params.req)
+            {
+                crate::claude_tool_names::restore_response_tool_names(resp, &map);
+            }
         }
 
-        for choice in &mut openai_response.choices {
-            choice.message.extra.remove("raw_response_body");
-        }
-
-        // The Claude Code adapter renames tool names for the upstream; map them
-        // back so the client sees the names it declared.
-        if params.target.provider_id.as_str() == "claude-code"
-            && let Some(map) = crate::claude_tool_names::build_restore_map(&params.req)
-        {
-            crate::claude_tool_names::restore_response_tool_names(&mut openai_response, &map);
-        }
-
-        if is_empty_response(&openai_response) {
+        if openai_response.as_ref().is_none_or(is_empty_response) {
             let err = CoreError::UpstreamConnection(
                 "upstream returned 200 but response is empty (content=null, finish_reason=null, no tool_calls, no reasoning) — treating as error for retry".to_string(),
             );
@@ -249,72 +258,73 @@ impl UpstreamDispatcher {
                 .await;
         }
 
-        if self.config.pii_config.pii_enabled
-            && self.config.pii_config.pii_reversible
-            && let Some(ref session) = *params.req.pii_session.lock()
-        {
-            session.restore_openai_response(&mut openai_response);
-        }
+        let (usage_fill, recorded_usage) = if let Some(resp) = openai_response.as_mut() {
+            if self.config.pii_config.pii_enabled
+                && self.config.pii_config.pii_reversible
+                && let Some(ref session) = *params.req.pii_session.lock()
+            {
+                session.restore_openai_response(resp);
+            }
 
-        // Guarantee robust BPE token estimation if upstream omitted usage.
-        // Presence is tracked per field from the raw upstream body so an
-        // explicit zero is preserved as observed rather than re-estimated.
-        // No dispatcher rail proves it forwards the request body byte-for-byte:
-        // the OpenAI formatter normalizes messages and tool schemas and then
-        // calls the provider adapter, which may rewrite the payload. The pinned
-        // Qwen template therefore stays an offline reference and every
-        // production rail keeps the clearly-estimated heuristic.
-        let prompt_rail = openproxy_compression::token_estimate::PromptRail::Translated;
-        let usage_fill = ensure_usage_populated(
-            &mut openai_response,
-            &params.req.openai_request,
-            Some(params.model.model_id.as_str()),
-            usage_presence,
-            prompt_rail,
-        );
-        // Snapshot before the client-only prefix discount: the usage tracker
-        // must never persist a value read back from the adjusted client wire.
-        let recorded_usage = openai_response.usage.clone();
-
-        // If a system prefix was injected dynamically into this target, discount its tokens
-        // from usage.prompt_tokens so the downstream client observes exact, untampered billing.
-        if usage_presence.prompt
-            && let Some(prefix) = params.req.active_system_prefix.as_deref()
-            && let Some(usage) = openai_response.usage.as_mut()
-        {
-            let tokens = crate::dispatcher::translation::injected_prefix_tokens(
-                prefix,
+            // Guarantee robust BPE token estimation if upstream omitted usage.
+            // Presence is tracked per field from the raw upstream body so an
+            // explicit zero is preserved as observed rather than re-estimated.
+            let prompt_rail = openproxy_compression::token_estimate::PromptRail::Translated;
+            let usage_fill = ensure_usage_populated(
+                resp,
+                &params.req.openai_request,
                 Some(params.model.model_id.as_str()),
+                usage_presence,
+                prompt_rail,
             );
-            crate::dispatcher::translation::discount_client_prefix(usage, tokens);
-        }
+            // Snapshot before the client-only prefix discount: the usage tracker
+            // must never persist a value read back from the adjusted client wire.
+            let recorded_usage = resp.usage.clone();
 
-        if params.combo.sanitize_response.unwrap_or(false) {
-            let model_override = params
-                .combo
-                .real_model_id
-                .as_deref()
-                .unwrap_or(&params.req.openai_request.model);
-            let purge_reasoning = params.combo.purge_reasoning.unwrap_or(false);
-            crate::response_sanitizer::sanitize_unary_response(
-                &mut openai_response,
-                model_override,
-                purge_reasoning,
-            );
-        }
+            // If a system prefix was injected dynamically into this target, discount its tokens
+            // from usage.prompt_tokens so the downstream client observes exact, untampered billing.
+            if usage_presence.prompt
+                && let Some(prefix) = params.req.active_system_prefix.as_deref()
+                && let Some(usage) = resp.usage.as_mut()
+            {
+                let tokens = crate::dispatcher::translation::injected_prefix_tokens(
+                    prefix,
+                    Some(params.model.model_id.as_str()),
+                );
+                crate::dispatcher::translation::discount_client_prefix(usage, tokens);
+            }
+
+            if params.combo.sanitize_response.unwrap_or(false) {
+                let model_override = params
+                    .combo
+                    .real_model_id
+                    .as_deref()
+                    .unwrap_or(&params.req.openai_request.model);
+                let purge_reasoning = params.combo.purge_reasoning.unwrap_or(false);
+                crate::response_sanitizer::sanitize_unary_response(
+                    resp,
+                    model_override,
+                    purge_reasoning,
+                );
+            }
+            (usage_fill, recorded_usage)
+        } else {
+            (crate::dispatcher::translation::UsageFill::default(), None)
+        };
 
         let recorded_response_body = if effective_recording {
-            Some(
+            let raw_val = response_body_raw.take();
+            openai_response.as_ref().map(|resp| {
                 if self.config.pii_config.pii_enabled && !self.config.pii_config.pii_redact_logs {
-                    serde_json::to_value(&openai_response)
-                        .unwrap_or_else(|_| response_body_raw.clone())
+                    serde_json::to_value(resp).unwrap_or_else(|_| raw_val.clone())
                 } else if !self.config.pii_config.pii_enabled {
-                    serde_json::to_value(&openai_response).unwrap_or(response_body_raw)
+                    serde_json::to_value(resp).unwrap_or(raw_val)
                 } else {
-                    response_body_raw
-                },
-            )
+                    raw_val
+                }
+            })
         } else {
+            drop(response_body_raw);
             None
         };
 
@@ -327,8 +337,10 @@ impl UpstreamDispatcher {
         let rotation_timeout = openproxy_types::CancelReason::WatchdogTimeout;
         let sink_failure = if rotation_enabled && reason == Some(rotation_timeout) {
             Some((CoreError::Cancelled(rotation_timeout), 504))
-        } else if let Some(sink) = params.req.stream_sink.as_ref() {
-            match emit_unary_response_to_stream_sink(sink, &openai_response).await {
+        } else if let Some(sink) = params.req.stream_sink.as_ref()
+            && let Some(resp) = openai_response.as_ref()
+        {
+            match emit_unary_response_to_stream_sink(sink, resp).await {
                 Ok(()) => None,
                 Err(sink_err) => Some(map_unary_sink_error(
                     sink_err,
@@ -349,6 +361,18 @@ impl UpstreamDispatcher {
                 .await;
         }
 
+        let Some(final_openai_response) = openai_response.take() else {
+            let err = CoreError::Internal("zdr response guard already consumed".into());
+            return self
+                .record_and_fail(
+                    params.req,
+                    params.combo,
+                    params.target,
+                    dctx.fail_ctx_code(&err, Some(connect_and_send_ms), Some(ttft_ms), 500),
+                )
+                .await;
+        };
+
         self.record_non_streaming_success(
             params,
             &dctx,
@@ -358,7 +382,7 @@ impl UpstreamDispatcher {
                 ttft_ms,
                 response_headers,
                 response_body_raw: recorded_response_body,
-                openai_response,
+                openai_response: final_openai_response,
                 recorded_usage,
                 usage_fill,
             },
@@ -432,20 +456,32 @@ fn parse_unary_upstream_body(
 
     if let Some(resp) = folded {
         let presence = synthetic_usage_presence(&resp);
-        let raw = serde_json::to_value(&resp).unwrap_or_default();
+        let raw = if req.zdr {
+            serde_json::Value::Null
+        } else {
+            serde_json::to_value(&resp).unwrap_or_default()
+        };
         return Ok((raw, resp, presence));
     }
 
     match serde_json::from_slice::<serde_json::Value>(body_bytes) {
         Ok(raw) => {
+            let raw_guard = ZdrJsonGuard::new(raw, req.zdr);
+            let raw_ref = raw_guard.as_ref().unwrap_or(&serde_json::Value::Null);
             let (resp, presence) =
-                translate_non_streaming_body_with_presence(target_format, &raw, req)?;
+                translate_non_streaming_body_with_presence(target_format, raw_ref, req)?;
             let think_extracted = extract_think_from_response(resp);
             let resp = extract_inline_tools_from_response(think_extracted);
-            Ok((raw, resp, presence))
+            let out_raw = if req.zdr {
+                serde_json::Value::Null
+            } else {
+                raw_guard.take()
+            };
+            Ok((out_raw, resp, presence))
         }
         Err(e) => {
-            let body_str = String::from_utf8_lossy(body_bytes);
+            let body_guard = ZdrCowStrGuard::new(String::from_utf8_lossy(body_bytes), req.zdr);
+            let body_str = body_guard.as_str();
             if target_format == openproxy_types::TargetFormat::CommandCodeGo
                 || body_str.starts_with("data:")
                 || body_str.starts_with("event:")
@@ -456,10 +492,14 @@ fn parse_unary_upstream_body(
                 let (resp, presence) =
                     crate::sse::parse_sse_stream_to_openai_response_with_presence(
                         target_format,
-                        &body_str,
+                        body_str,
                         model,
                     )?;
-                let raw = serde_json::to_value(&resp).unwrap_or_default();
+                let raw = if req.zdr {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::to_value(&resp).unwrap_or_default()
+                };
                 let think_extracted = extract_think_from_response(resp);
                 Ok((
                     raw,

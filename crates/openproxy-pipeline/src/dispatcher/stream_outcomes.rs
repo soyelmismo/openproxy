@@ -53,6 +53,11 @@ impl UpstreamDispatcher {
             .acc
             .as_ref()
             .and_then(|a| a.extract_upstream_error_from_raw())?;
+        let logged_message = if fctx.req.zdr {
+            "<redacted:zdr>"
+        } else {
+            message.as_str()
+        };
         tracing::warn!(
             combo_id = fctx.combo.id.0,
             target_id = fctx.target.id.0,
@@ -60,7 +65,7 @@ impl UpstreamDispatcher {
             model = %fctx.model.model_id.as_str(),
             elapsed_ms = ?elapsed_ms,
             inline_error_code = code,
-            inline_error_message = %message,
+            inline_error_message = %logged_message,
             "{reason_label} (code={code})",
         );
         let class = crate::error_classification::classify_upstream_error(code, &message);
@@ -232,11 +237,17 @@ impl UpstreamDispatcher {
             .and_then(|v| v.to_str().ok());
         let body_str = match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            args.response.body.collect_all(),
+            args.response.body.collect_all_zdr(args.req.zdr),
         )
         .await
         {
-            Ok(Ok(b)) => String::from_utf8_lossy(&b).to_string(),
+            Ok(Ok(mut b)) => {
+                let s = String::from_utf8_lossy(&b).to_string();
+                if args.req.zdr {
+                    let _ = openproxy_types::zdr::zeroize_bytes_if_unique(&mut b);
+                }
+                s
+            }
             _ => String::new(),
         };
         self.handle_non_2xx_response(
@@ -262,16 +273,16 @@ impl UpstreamDispatcher {
         &self,
         params: StreamDispatchParams<'_>,
         dctx: &DispatchContext<'_>,
-        args: StreamingSuccessArgs<'_>,
+        mut args: StreamingSuccessArgs<'_>,
     ) -> PipelineResult {
         let done_sent = args.state.done_sent();
-        let usage = args.state.usage;
+        let usage = args.state.usage.take();
         let usage_presence = args.state.usage_presence;
         let light_counter = args.state.light_counter;
-        let acc = args.state.acc;
+        let acc = args.state.acc.take();
         let ttft_ms = args.state.ttft_ms;
-        let stop_reason = args.state.stop_reason;
-        let chunk_gap_telemetry = (args.state.max_chunk_gap_ms, args.state.avg_chunk_gap_ms);
+        let stop_reason = args.state.stop_reason.take();
+        let chunk_gap_telemetry = (args.state.avg_chunk_gap_ms, args.state.max_chunk_gap_ms);
         let total_ms = params.started.elapsed().as_millis() as u64;
 
         let is_discard = matches!(
@@ -317,13 +328,14 @@ impl UpstreamDispatcher {
             session.restore_json_value(val);
         }
 
-        let mut final_response: Option<openproxy_types::OpenAIResponse> = if matches!(
+        let mut final_response_guard: Option<crate::zdr_guard::ZdrOpenAIResponseGuard> = if matches!(
             params.req.stream_sink.as_ref(),
             Some(crate::race_sink::StreamSink::Discard)
         ) {
             response_body_json
                 .as_ref()
                 .and_then(|v| serde::Deserialize::deserialize(v).ok())
+                .map(|resp| crate::zdr_guard::ZdrOpenAIResponseGuard::new(resp, params.req.zdr))
         } else {
             None
         };
@@ -335,9 +347,13 @@ impl UpstreamDispatcher {
         // for the pinned template.
         let prompt_rail = openproxy_compression::token_estimate::PromptRail::Translated;
         let mut recording_usage = usage.clone();
-        if let Some(resp) = final_response.as_mut() {
+        if let Some(resp) = final_response_guard.as_mut().and_then(|g| g.as_mut()) {
             for choice in &mut resp.choices {
-                choice.message.extra.remove("raw_response_body");
+                if let Some(mut removed) = choice.message.extra.remove("raw_response_body")
+                    && params.req.zdr
+                {
+                    openproxy_types::zdr::zeroize_json_value(&mut removed);
+                }
             }
             usage_fill = crate::dispatcher::unary::ensure_usage_populated(
                 resp,
@@ -429,7 +445,7 @@ impl UpstreamDispatcher {
         // When upstream never reported the prompt, the value here is an
         // estimate over the original request (which did not include the
         // prefix): subtracting would invent a discount that was never billed.
-        if let Some(resp) = final_response.as_mut()
+        if let Some(resp) = final_response_guard.as_mut().and_then(|g| g.as_mut())
             && usage_presence.prompt
             && let Some(prefix) = params.req.active_system_prefix.as_deref()
             && let Some(usage) = resp.usage.as_mut()
@@ -512,7 +528,8 @@ impl UpstreamDispatcher {
         PipelineResult {
             status_code: args.status_code,
             error: None,
-            final_response,
+            final_response: final_response_guard
+                .and_then(crate::zdr_guard::ZdrOpenAIResponseGuard::take),
             attempts: params.attempt,
             usage_tuple,
         }

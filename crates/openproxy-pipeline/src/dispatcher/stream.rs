@@ -31,16 +31,28 @@ impl UpstreamDispatcher {
             trace_id,
             upstream_request,
         } = params;
+        let zdr = req.zdr;
+        let upstream_request =
+            crate::zdr_guard::ZdrUpstreamRequestGuard::new(upstream_request, zdr);
+        let req_proxy_url = upstream_request.as_ref().and_then(|r| r.proxy.clone());
+        let req_proxy_status = upstream_request
+            .as_ref()
+            .and_then(|r| r.proxy_status.clone());
+        let request_body_len = upstream_request
+            .as_ref()
+            .and_then(|r| r.body.as_ref())
+            .map_or(0, bytes::Bytes::len);
         let dctx = DispatchContext {
             attempt,
             race_size,
             started,
             model,
-            proxy_url: upstream_request.proxy.clone(),
-            proxy_status: upstream_request.proxy_status.clone(),
+            proxy_url: req_proxy_url.clone(),
+            proxy_status: req_proxy_status.clone(),
         };
 
         let Some(sink) = req.stream_sink.as_ref() else {
+            drop(upstream_request);
             return self
                 .record_and_fail(
                     req,
@@ -63,24 +75,35 @@ impl UpstreamDispatcher {
             .check_preflight_stream_disconnect(&req, combo, target, &dctx, send_start)
             .await
         {
+            drop(upstream_request);
             return fail_res;
         }
 
         let cancel_token = super::build_request_cancel_token(&req);
-        let req_proxy_url = upstream_request.proxy.clone();
-        let req_proxy_status = upstream_request.proxy_status.clone();
-        let request_body_len = upstream_request.body.as_ref().map_or(0, bytes::Bytes::len);
+        let req_body_guard = upstream_request.body_guard();
+        let Some(raw_upstream_request) = upstream_request.take() else {
+            let err = CoreError::Internal("zdr upstream request guard already consumed".into());
+            return self
+                .record_and_fail(
+                    req,
+                    combo,
+                    target,
+                    dctx.fail_ctx_code(&err, None, None, err.http_status()),
+                )
+                .await;
+        };
         let result = self
             .config
             .upstream_client
             .call(
-                upstream_request,
+                raw_upstream_request,
                 openproxy_adapters::upstream::TimeoutProfile::Custom(
                     resolved_timeouts.as_resolved(),
                 ),
                 cancel_token,
             )
             .await;
+        drop(req_body_guard);
         let connect_and_send_ms = send_start.elapsed().as_millis() as u64;
 
         let response = match result {
@@ -130,7 +153,7 @@ impl UpstreamDispatcher {
         let mut stream = response.body;
         let needs_accumulator = (self.tracker.is_recording() && !req.zdr)
             || matches!(sink, crate::race_sink::StreamSink::Discard);
-        let mut state = StreamingState::new(needs_accumulator);
+        let mut state = StreamingState::new_with_zdr(needs_accumulator, zdr);
         if self.config.pii_config.pii_enabled
             && self.config.pii_config.pii_reversible
             && let Some(ref session) = *req.pii_session.lock()
@@ -258,16 +281,108 @@ impl UpstreamDispatcher {
                 .await;
         }
 
+        if !state.done_sent()
+            && req
+                .race_cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.is_cancelled())
+        {
+            return self
+                .fail_stream_with_error(
+                    CoreError::RaceLost,
+                    StreamFailureContext {
+                        proxy_url: req_proxy_url,
+                        proxy_status: req_proxy_status,
+                        req,
+                        combo,
+                        target,
+                        attempt,
+                        race_size,
+                        started,
+                        model,
+                        connect_ms: connect_and_send_ms,
+                        ttft_ms: state.ttft_ms,
+                        trace_id,
+                        acc: state.acc.as_mut(),
+                        chunk_id: &chunk_id,
+                        created,
+                        model_name,
+                    },
+                    None,
+                )
+                .await;
+        }
+
         // Flush any buffered normalizer/PII residuals through the same meaningful-token
         // gate before deciding whether the attempt emitted any real client tokens.
         if !state.done_sent() {
-            if let Some(residual_json) = state.normalizer.finalize() {
+            if let Some(mut residual_json) = state.normalizer.finalize() {
                 let sse_bytes = crate::sse::build_sse_frame(&residual_json);
-                let _ = state.send_gated(sink, sse_bytes).await;
+                if zdr {
+                    openproxy_types::zdr::zeroize_string(&mut residual_json);
+                }
+                let sse_guard = crate::zdr_guard::ZdrBytesGuard::new(sse_bytes.clone(), zdr);
+                let send_res = state.send_gated(sink, sse_bytes).await;
+                drop(sse_guard);
+                if let Err(e) = send_res {
+                    return self
+                        .fail_on_sink_send_error(
+                            e,
+                            StreamFailureContext {
+                                proxy_url: req_proxy_url,
+                                proxy_status: req_proxy_status,
+                                req,
+                                combo,
+                                target,
+                                attempt,
+                                race_size,
+                                started,
+                                model,
+                                connect_ms: connect_and_send_ms,
+                                ttft_ms: state.ttft_ms,
+                                trace_id,
+                                acc: state.acc.as_mut(),
+                                chunk_id: &chunk_id,
+                                created,
+                                model_name,
+                            },
+                        )
+                        .await;
+                }
             }
-            if let Some(residual_json) = state.pii_stage.as_mut().and_then(|s| s.finalize()) {
+            if let Some(mut residual_json) = state.pii_stage.as_mut().and_then(|s| s.finalize()) {
                 let sse_bytes = crate::sse::build_sse_frame(&residual_json);
-                let _ = state.send_gated(sink, sse_bytes).await;
+                if zdr {
+                    openproxy_types::zdr::zeroize_string(&mut residual_json);
+                }
+                let sse_guard = crate::zdr_guard::ZdrBytesGuard::new(sse_bytes.clone(), zdr);
+                let send_res = state.send_gated(sink, sse_bytes).await;
+                drop(sse_guard);
+                if let Err(e) = send_res {
+                    return self
+                        .fail_on_sink_send_error(
+                            e,
+                            StreamFailureContext {
+                                proxy_url: req_proxy_url,
+                                proxy_status: req_proxy_status,
+                                req,
+                                combo,
+                                target,
+                                attempt,
+                                race_size,
+                                started,
+                                model,
+                                connect_ms: connect_and_send_ms,
+                                ttft_ms: state.ttft_ms,
+                                trace_id,
+                                acc: state.acc.as_mut(),
+                                chunk_id: &chunk_id,
+                                created,
+                                model_name,
+                            },
+                        )
+                        .await;
+                }
             }
         }
 
@@ -279,11 +394,17 @@ impl UpstreamDispatcher {
         };
         let is_empty_stream = no_client_tokens || (acc_empty && state.stop_reason.is_none());
         if is_empty_stream {
-            state.pre_token_buf.clear();
+            if zdr {
+                for mut b in state.pre_token_buf.drain(..) {
+                    let _ = openproxy_types::zdr::zeroize_bytes_if_unique(&mut b);
+                }
+            } else {
+                state.pre_token_buf.clear();
+            }
             let err = CoreError::UpstreamConnection(
                 "streaming response was empty (no content, no reasoning, no tool_calls) — treating as error for retry".to_string(),
             );
-            let mut acc = state.acc;
+            let mut acc = state.acc.take();
             if let Some(a) = acc.as_mut() {
                 a.mark_partial();
             }

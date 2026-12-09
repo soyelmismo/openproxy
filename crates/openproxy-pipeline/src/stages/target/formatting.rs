@@ -8,7 +8,7 @@ use crate::{FailureContext, PipelineResult};
 use openproxy_types::{TargetFormat, error::CoreError};
 
 use super::prefix::{
-    prepare_messages_for_formatting, resolve_system_prefix_for_target, with_system_prefix,
+    prepare_messages_for_formatting, resolve_system_prefix_for_target, with_system_prefix_zdr,
 };
 
 #[derive(Clone, Copy)]
@@ -65,6 +65,10 @@ impl PipelineStage for FormattingStage {
         // Resolve and inject system prefix for this target if configured
         // (Supports inheritance: if this target was flattened from a parent sub-combo target,
         // it checks its own prefixes first; if empty, inherits the parent target's prefixes).
+        let zdr = ctx.req.zdr;
+        if zdr && let Some(ref mut prev_prefix) = ctx.req.active_system_prefix {
+            openproxy_types::zdr::zeroize_string(prev_prefix);
+        }
         ctx.req.active_system_prefix = if current.target.id.0 > 0 {
             resolve_system_prefix_for_target(
                 ctx,
@@ -84,7 +88,8 @@ impl PipelineStage for FormattingStage {
         } else {
             ctx.req.active_system_prefix.as_deref()
         };
-        let messages = with_system_prefix(prepare_messages_for_formatting(ctx), message_prefix);
+        let messages =
+            with_system_prefix_zdr(prepare_messages_for_formatting(ctx), message_prefix, zdr);
 
         let policy = crate::policy::EffectiveTargetPolicy::resolve(
             ctx.combo.as_ref(),
@@ -124,7 +129,7 @@ impl PipelineStage for FormattingStage {
         let body_bytes = match formatted
             .and_then(|body| {
                 if let Some(thread_obj) = synthetic_thread_header.as_ref() {
-                    openproxy_adapters::adapters::traits::patch_json_request_body(body, |obj| {
+                    crate::zdr_guard::patch_json_request_body_zdr(body, zdr, |obj| {
                         obj.insert("thread".to_string(), thread_obj.clone());
                     })
                 } else {
@@ -154,14 +159,15 @@ impl PipelineStage for FormattingStage {
                 if target_format == openproxy_types::TargetFormat::Devin {
                     return Ok(body);
                 }
-                crate::formatting::strip_provider_configured_params_from_body(
+                crate::formatting::strip_provider_configured_params_from_body_zdr(
                     body,
                     &adapter.config().extra_headers,
+                    zdr,
                 )
             })
-            .and_then(|body| enforce_stream_body(body, target_format, stream))
+            .and_then(|body| enforce_stream_body_zdr(body, target_format, stream, zdr))
         {
-            Ok(b) => b,
+            Ok(b) => crate::zdr_guard::ZdrBytesGuard::new(b, zdr),
             Err(e) => return fail_stage!(ctx, &current.target, &e, Some(&current.model)),
         };
 
@@ -183,12 +189,16 @@ impl PipelineStage for FormattingStage {
             )
             .await
         {
+            drop(body_bytes);
             return fail_stage!(ctx, &current.target, &error, Some(&current.model));
         }
 
+        if zdr && let Some(ref mut prev_body) = ctx.body_bytes {
+            let _ = openproxy_types::zdr::zeroize_bytes_if_unique(prev_body);
+        }
         ctx.zai_route = zai_route;
         ctx.target_format = Some(target_format);
-        ctx.body_bytes = Some(body_bytes);
+        ctx.body_bytes = Some(body_bytes.take());
         ctx.is_streaming = Some(stream);
         next.execute(ctx).await
     }
@@ -202,10 +212,20 @@ pub(super) fn resolve_upstream_streaming(model: Option<bool>, provider: Option<b
 
 /// Provider wrappers and parameter stripping cannot silently override transport
 /// policy. Apply it before request finalization/signing, in the native dialect.
+#[cfg(test)]
 pub(super) fn enforce_stream_body(
     body: bytes::Bytes,
     format: openproxy_types::TargetFormat,
     stream: bool,
+) -> Result<bytes::Bytes, CoreError> {
+    enforce_stream_body_zdr(body, format, stream, false)
+}
+
+pub(super) fn enforce_stream_body_zdr(
+    body: bytes::Bytes,
+    format: openproxy_types::TargetFormat,
+    stream: bool,
+    zdr: bool,
 ) -> Result<bytes::Bytes, CoreError> {
     use openproxy_types::TargetFormat;
     use serde_json::{Map, Value};
@@ -219,7 +239,7 @@ pub(super) fn enforce_stream_body(
     if stream_body_already_conforms(&body, format, stream) {
         return Ok(body);
     }
-    openproxy_adapters::adapters::traits::patch_json_request_body(body, |obj| {
+    crate::zdr_guard::patch_json_request_body_zdr(body, zdr, |obj| {
         if format == TargetFormat::CommandCodeGo {
             if let Some(params) = obj.get_mut("params").and_then(Value::as_object_mut) {
                 params.insert("stream".into(), Value::Bool(stream));
@@ -227,7 +247,11 @@ pub(super) fn enforce_stream_body(
         } else {
             obj.insert("stream".into(), Value::Bool(stream));
             if !stream {
-                obj.remove("stream_options");
+                if let Some(mut removed) = obj.remove("stream_options")
+                    && zdr
+                {
+                    openproxy_types::zdr::zeroize_json_value(&mut removed);
+                }
             } else if format == TargetFormat::Openai
                 && obj.get("messages").is_some_and(Value::is_array)
             {
@@ -237,7 +261,13 @@ pub(super) fn enforce_stream_body(
                 // but its wrapper emits a native AWS request without messages.
                 let mut options = match obj.remove("stream_options") {
                     Some(Value::Object(options)) => options,
-                    _ => Map::new(),
+                    Some(mut other) => {
+                        if zdr {
+                            openproxy_types::zdr::zeroize_json_value(&mut other);
+                        }
+                        Map::new()
+                    }
+                    None => Map::new(),
                 };
                 options.insert("include_usage".into(), Value::Bool(true));
                 obj.insert("stream_options".into(), Value::Object(options));

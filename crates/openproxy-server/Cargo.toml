@@ -83,6 +83,7 @@ http-body = { workspace = true }
 http-body-util = { workspace = true }
 bytes = { workspace = true }
 parking_lot = { workspace = true }
+zeroize = { workspace = true }
 # Embeds the dashboard SPA's dist/ bundle into the binary so the
 # server ships as a single self-contained executable that serves
 # both the API (/v1/*, /admin/api/*) and the dashboard SPA
