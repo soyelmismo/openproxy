@@ -47,6 +47,26 @@ pub struct UsageRecordBuilder<'a> {
     pub(crate) is_proxy_rotated: bool,
     pub(crate) redact_logs: bool,
     pub(crate) usage_estimated: (bool, bool),
+    /// Real content/reasoning/tool-call character count delivered to a non-Discard
+    /// client sink (`StreamingState::delivered_completion_chars()`), not raw SSE framing.
+    pub(crate) delivered_response_bytes: usize,
+}
+
+/// Deterministic, ZDR-safe fallback estimation of completion tokens from
+/// delivered response bytes (~4 bytes per token, capped by `max_output_tokens`
+/// when present and positive). Returns `None` when `delivered_bytes == 0`.
+pub fn estimate_completion_tokens_from_bytes(
+    delivered_bytes: usize,
+    max_output_tokens: Option<u32>,
+) -> Option<u32> {
+    if delivered_bytes == 0 {
+        return None;
+    }
+    let raw = delivered_bytes.div_ceil(4).min(u32::MAX as usize) as u32;
+    match max_output_tokens {
+        Some(cap) if cap > 0 => Some(raw.min(cap)),
+        _ => Some(raw),
+    }
 }
 
 impl<'a> UsageRecordBuilder<'a> {
@@ -89,11 +109,19 @@ impl<'a> UsageRecordBuilder<'a> {
             is_proxy_rotated: false,
             redact_logs: true,
             usage_estimated: (false, false),
+            delivered_response_bytes: 0,
         }
     }
 
     pub fn usage_estimated(mut self, estimated: (bool, bool)) -> Self {
         self.usage_estimated = estimated;
+        self
+    }
+
+    /// Sets the real content/reasoning/tool-call character count delivered to a
+    /// non-Discard client sink (never raw SSE JSON envelope bytes).
+    pub fn delivered_response_bytes(mut self, bytes: usize) -> Self {
+        self.delivered_response_bytes = bytes;
         self
     }
 
@@ -262,27 +290,47 @@ impl<'a> UsageRecordBuilder<'a> {
             // `Some(0)` is an explicit upstream observation, not absence.
             Some(t) => (Some(t), self.usage_estimated.1),
             None => {
-                let Some(ref body) = self.response_body_json else {
-                    return (None, false);
-                };
-                let model = self
-                    .model
-                    .map(|m| m.model_id.as_str())
-                    .or(Some(self.req.openai_request.model.as_str()));
-                let est =
-                    openproxy_compression::token_estimate::estimate_completion_tokens_from_body(
-                        body, model,
-                    );
-                if est > 0 {
-                    tracing::debug!(
-                        request_id = %self.req.request_id,
-                        estimated_completion_tokens = est,
-                        "upstream did not report usage; estimated completion tokens from response body"
-                    );
-                    (Some(est), true)
-                } else {
-                    (None, false)
+                if let Some(ref body) = self.response_body_json {
+                    let model = self
+                        .model
+                        .map(|m| m.model_id.as_str())
+                        .or(Some(self.req.openai_request.model.as_str()));
+                    let est =
+                        openproxy_compression::token_estimate::estimate_completion_tokens_from_body(
+                            body, model,
+                        );
+                    if est > 0 {
+                        tracing::debug!(
+                            request_id = %self.req.request_id,
+                            estimated_completion_tokens = est,
+                            "upstream did not report usage; estimated completion tokens from response body"
+                        );
+                        return (Some(est), true);
+                    }
                 }
+                if self.delivered_response_bytes > 0 {
+                    let max_output_tokens = self
+                        .req
+                        .openai_request
+                        .extra
+                        .get("max_completion_tokens")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .or(self.req.openai_request.max_tokens);
+                    if let Some(est) = estimate_completion_tokens_from_bytes(
+                        self.delivered_response_bytes,
+                        max_output_tokens,
+                    ) {
+                        tracing::debug!(
+                            request_id = %self.req.request_id,
+                            delivered_response_bytes = self.delivered_response_bytes,
+                            estimated_completion_tokens = est,
+                            "upstream did not report usage; estimated completion tokens from delivered response bytes"
+                        );
+                        return (Some(est), true);
+                    }
+                }
+                (None, false)
             }
         }
     }

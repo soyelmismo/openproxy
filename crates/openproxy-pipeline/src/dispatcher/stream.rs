@@ -259,6 +259,7 @@ impl UpstreamDispatcher {
                 provider = %target.provider_id,
                 "client cancelled during SSE stream; aborting attempt"
             );
+            let delivered_response_bytes = state.delivered_completion_chars();
             return self
                 .fail_stream_client_disconnected(StreamFailureContext {
                     proxy_url: req_proxy_url,
@@ -277,6 +278,7 @@ impl UpstreamDispatcher {
                     chunk_id: &chunk_id,
                     created,
                     model_name,
+                    delivered_response_bytes,
                 })
                 .await;
         }
@@ -287,6 +289,7 @@ impl UpstreamDispatcher {
                 .as_ref()
                 .is_some_and(|cancel| cancel.is_cancelled())
         {
+            let delivered_response_bytes = state.delivered_completion_chars();
             return self
                 .fail_stream_with_error(
                     CoreError::RaceLost,
@@ -307,6 +310,7 @@ impl UpstreamDispatcher {
                         chunk_id: &chunk_id,
                         created,
                         model_name,
+                        delivered_response_bytes,
                     },
                     None,
                 )
@@ -325,6 +329,7 @@ impl UpstreamDispatcher {
                 let send_res = state.send_gated(sink, sse_bytes).await;
                 drop(sse_guard);
                 if let Err(e) = send_res {
+                    let delivered_response_bytes = state.delivered_completion_chars();
                     return self
                         .fail_on_sink_send_error(
                             e,
@@ -345,6 +350,7 @@ impl UpstreamDispatcher {
                                 chunk_id: &chunk_id,
                                 created,
                                 model_name,
+                                delivered_response_bytes,
                             },
                         )
                         .await;
@@ -359,6 +365,7 @@ impl UpstreamDispatcher {
                 let send_res = state.send_gated(sink, sse_bytes).await;
                 drop(sse_guard);
                 if let Err(e) = send_res {
+                    let delivered_response_bytes = state.delivered_completion_chars();
                     return self
                         .fail_on_sink_send_error(
                             e,
@@ -379,6 +386,7 @@ impl UpstreamDispatcher {
                                 chunk_id: &chunk_id,
                                 created,
                                 model_name,
+                                delivered_response_bytes,
                             },
                         )
                         .await;
@@ -419,6 +427,7 @@ impl UpstreamDispatcher {
                     chunk_id: Some(&chunk_id),
                     created,
                     model_name,
+                    delivered_response_bytes: state.delivered_completion_chars(),
                 })
                 .await;
         }

@@ -143,6 +143,7 @@ impl ChunkProcessor<'_> {
         err: &CoreError,
         status_code: u16,
     ) -> crate::streaming::ChunkEvent {
+        let delivered_response_bytes = self.state.delivered_completion_chars();
         let acc_ref = self.state.acc.as_mut().map(|a| {
             a.mark_partial();
             &*a
@@ -170,6 +171,7 @@ impl ChunkProcessor<'_> {
                     chunk_id: Some(ctx.chunk_id),
                     created: ctx.created,
                     model_name: ctx.model_name,
+                    delivered_response_bytes,
                 })
                 .await,
         ))

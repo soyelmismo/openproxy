@@ -210,6 +210,7 @@ pub struct PartialFailureParams<'a> {
     pub chunk_id: Option<&'a str>,
     pub created: u64,
     pub model_name: &'a str,
+    pub delivered_response_bytes: usize,
 }
 
 #[derive(Clone)]

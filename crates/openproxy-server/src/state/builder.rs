@@ -120,6 +120,15 @@ impl AppState {
                 args.max_concurrent_global,
             ),
         );
+        let inflight_byte_budget_max = args
+            .config
+            .server
+            .request_max_body_bytes
+            .saturating_mul(8)
+            .max(256 * 1024 * 1024);
+        let inflight_byte_budget = Arc::new(openproxy_core::rate_limit::InFlightByteBudget::new(
+            inflight_byte_budget_max,
+        ));
         #[cfg(feature = "payments")]
         let checkout_admission = Arc::new(
             crate::handlers::credits_gateway::CheckoutAdmission::from_config(
@@ -194,6 +203,7 @@ impl AppState {
             adapters: args.adapters,
             rate_limiter,
             inflight_limiter,
+            inflight_byte_budget,
             #[cfg(feature = "payments")]
             checkout_admission,
             upstream_client,

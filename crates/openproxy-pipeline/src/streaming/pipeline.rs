@@ -1,8 +1,54 @@
-use crate::sse::SseParser;
+use std::future::Future;
+use std::time::Duration;
+
+use crate::sse::{SseDataOrDone, SseParser, parse_sse_data_or_done};
 use crate::streaming::{ChunkEvent, ChunkInterceptor};
 use crate::streaming_state::{ChunkResult, StreamContext};
 use openproxy_adapters::upstream::{UpstreamBodyStream, UpstreamError, UpstreamPhase};
 use openproxy_types::error::CoreError;
+
+const ERROR_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DispatchMode {
+    Normal,
+    ErrorDrain,
+}
+
+trait PipelineStep {
+    async fn step(
+        &mut self,
+        ctx: &StreamContext<'_>,
+        event: ChunkEvent,
+    ) -> Result<ChunkEvent, CoreError>;
+
+    async fn flush_step(
+        &mut self,
+        ctx: &StreamContext<'_>,
+    ) -> Result<Option<ChunkEvent>, CoreError>;
+}
+
+struct InterceptorStep<'a, P> {
+    processor: &'a mut P,
+    stream: &'a mut UpstreamBodyStream,
+}
+
+impl<P: ChunkInterceptor> PipelineStep for InterceptorStep<'_, P> {
+    async fn step(
+        &mut self,
+        ctx: &StreamContext<'_>,
+        event: ChunkEvent,
+    ) -> Result<ChunkEvent, CoreError> {
+        self.processor.process_chunk(ctx, self.stream, event).await
+    }
+
+    async fn flush_step(
+        &mut self,
+        ctx: &StreamContext<'_>,
+    ) -> Result<Option<ChunkEvent>, CoreError> {
+        self.processor.flush(ctx, self.stream).await
+    }
+}
 
 pub(crate) async fn run_pipeline(
     ctx: &StreamContext<'_>,
@@ -31,7 +77,18 @@ pub(crate) async fn run_pipeline(
             Ok(Some(b)) => b,
             Ok(None) => break,
             Err(e) => match map_upstream_stream_error(e, ctx) {
-                Some(err) => return Err(err),
+                Some(err) => {
+                    return finalize_error_with_drain(
+                        err,
+                        drain_complete_sse_and_flush_best_effort(
+                            ctx,
+                            stream,
+                            &mut sse_parser,
+                            processor,
+                        ),
+                    )
+                    .await;
+                }
                 None => break,
             },
         };
@@ -39,18 +96,32 @@ pub(crate) async fn run_pipeline(
         if let Some(deframer) = devin_deframer.as_mut() {
             deframer.push(&bytes);
             loop {
-                let frame = deframer
-                    .next_frame()
-                    .map_err(|e| CoreError::UpstreamConnection(format!("devin frame: {e}")))?;
+                let frame = match deframer.next_frame() {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        return finalize_error_with_drain(
+                            CoreError::UpstreamConnection(format!("devin frame: {e}")),
+                            flush_interceptor_best_effort(ctx, stream, processor),
+                        )
+                        .await;
+                    }
+                };
                 let Some(frame) = frame else { break };
                 devin_saw_eos |= frame.is_end_stream();
                 let mut event_bytes = Vec::with_capacity(frame.payload.len() + 1);
                 event_bytes.push(frame.flag);
                 event_bytes.extend_from_slice(&frame.payload);
                 let event = ChunkEvent::Data(bytes::Bytes::from(event_bytes));
-                if let Some(res) = process_and_dispatch_event(ctx, stream, processor, event).await?
-                {
-                    return Ok(res);
+                match process_and_dispatch_event(ctx, stream, processor, event).await {
+                    Ok(Some(res)) => return Ok(res),
+                    Ok(None) => {}
+                    Err(err) => {
+                        return finalize_error_with_drain(
+                            err,
+                            flush_interceptor_best_effort(ctx, stream, processor),
+                        )
+                        .await;
+                    }
                 }
             }
             continue;
@@ -59,9 +130,16 @@ pub(crate) async fn run_pipeline(
         if let Some(deframer) = kiro_deframer.as_mut() {
             deframer.push(&bytes);
             loop {
-                let frame = deframer
-                    .next_frame()
-                    .map_err(|e| CoreError::UpstreamConnection(format!("kiro frame: {e}")))?;
+                let frame = match deframer.next_frame() {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        return finalize_error_with_drain(
+                            CoreError::UpstreamConnection(format!("kiro frame: {e}")),
+                            flush_interceptor_best_effort(ctx, stream, processor),
+                        )
+                        .await;
+                    }
+                };
                 let Some(frame) = frame else { break };
                 let event_type_str = match &frame.event_type {
                     openproxy_adapters::adapters::kiro::KiroEventType::AssistantResponse => {
@@ -82,52 +160,228 @@ pub(crate) async fn run_pipeline(
                 event_bytes.push(0);
                 event_bytes.extend_from_slice(&frame.payload);
                 let event = ChunkEvent::Data(bytes::Bytes::from(event_bytes));
-                if let Some(res) = process_and_dispatch_event(ctx, stream, processor, event).await?
-                {
-                    return Ok(res);
+                match process_and_dispatch_event(ctx, stream, processor, event).await {
+                    Ok(Some(res)) => return Ok(res),
+                    Ok(None) => {}
+                    Err(err) => {
+                        return finalize_error_with_drain(
+                            err,
+                            flush_interceptor_best_effort(ctx, stream, processor),
+                        )
+                        .await;
+                    }
                 }
             }
             continue;
         }
 
-        sse_parser.push_bytes(bytes)?;
+        if let Err(err) = sse_parser.push_bytes(bytes) {
+            return finalize_error_with_drain(
+                err,
+                drain_complete_sse_and_flush_best_effort(ctx, stream, &mut sse_parser, processor),
+            )
+            .await;
+        }
 
-        loop {
-            let next = if ctx.target_format == openproxy_types::TargetFormat::Openai {
-                sse_parser.next_openai_frame()
-            } else {
-                sse_parser.next_line()
-            };
-            let Some(line_bytes) = next else { break };
-            let event = ChunkEvent::Data(line_bytes);
-            if let Some(res) = process_and_dispatch_event(ctx, stream, processor, event).await? {
-                return Ok(res);
+        match drain_sse_parser(ctx, stream, &mut sse_parser, processor, false).await {
+            Ok(Some(res)) => return Ok(res),
+            Ok(None) => {}
+            Err(err) => {
+                return finalize_error_with_drain(
+                    err,
+                    flush_interceptor_best_effort(ctx, stream, processor),
+                )
+                .await;
             }
         }
     }
 
     if let Some(deframer) = devin_deframer.as_ref() {
         if deframer.has_partial() {
-            return Err(CoreError::UpstreamConnection(
-                "devin stream truncated mid-frame".to_string(),
-            ));
+            return finalize_error_with_drain(
+                CoreError::UpstreamConnection("devin stream truncated mid-frame".to_string()),
+                flush_interceptor_best_effort(ctx, stream, processor),
+            )
+            .await;
         }
         if !devin_saw_eos {
-            return Err(CoreError::UpstreamConnection(
-                "devin stream terminated before EOS trailer".to_string(),
-            ));
+            return finalize_error_with_drain(
+                CoreError::UpstreamConnection(
+                    "devin stream terminated before EOS trailer".to_string(),
+                ),
+                flush_interceptor_best_effort(ctx, stream, processor),
+            )
+            .await;
         }
     }
 
-    if !sse_parser.is_empty() {
-        let bytes = sse_parser.remaining_bytes();
-        let event = ChunkEvent::Data(bytes.to_vec().into());
-        if let Some(res) = process_and_dispatch_event(ctx, stream, processor, event).await? {
-            return Ok(res);
+    if let Some(res) = match drain_sse_parser(ctx, stream, &mut sse_parser, processor, true).await {
+        Ok(res) => res,
+        Err(err) => {
+            return finalize_error_with_drain(
+                err,
+                flush_interceptor_best_effort(ctx, stream, processor),
+            )
+            .await;
         }
+    } {
+        return Ok(res);
+    }
+
+    if let Some(res) = flush_interceptor(ctx, stream, processor).await? {
+        return Ok(res);
     }
 
     Ok(ChunkResult::Break)
+}
+
+async fn finalize_error_with_drain<F: Future<Output = ()>>(
+    primary_err: CoreError,
+    drain_and_flush: F,
+) -> Result<ChunkResult, CoreError> {
+    let _ = tokio::time::timeout(ERROR_DRAIN_TIMEOUT, drain_and_flush).await;
+    Err(primary_err)
+}
+
+fn next_sse_frame(sse_parser: &mut SseParser, is_openai: bool) -> Option<bytes::Bytes> {
+    if is_openai {
+        sse_parser.next_openai_frame()
+    } else {
+        sse_parser.next_line()
+    }
+}
+
+fn take_trailing_sse_frame(sse_parser: &mut SseParser) -> Option<bytes::Bytes> {
+    if sse_parser.is_empty() {
+        None
+    } else {
+        let bytes = sse_parser.remaining_bytes();
+        Some(bytes.to_vec().into())
+    }
+}
+
+fn is_sse_done_frame(frame: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(frame) else {
+        return false;
+    };
+    text.lines()
+        .any(|line| matches!(parse_sse_data_or_done(line.trim_end()), SseDataOrDone::Done))
+}
+
+async fn drain_sse_parser(
+    ctx: &StreamContext<'_>,
+    stream: &mut UpstreamBodyStream,
+    sse_parser: &mut SseParser,
+    processor: &mut impl ChunkInterceptor,
+    include_trailing: bool,
+) -> Result<Option<ChunkResult>, CoreError> {
+    let mut step = InterceptorStep { processor, stream };
+    drain_sse_parser_with_mode(
+        ctx,
+        sse_parser,
+        &mut step,
+        include_trailing,
+        DispatchMode::Normal,
+    )
+    .await
+}
+
+async fn drain_sse_parser_with_mode(
+    ctx: &StreamContext<'_>,
+    sse_parser: &mut SseParser,
+    step: &mut impl PipelineStep,
+    include_trailing: bool,
+    mode: DispatchMode,
+) -> Result<Option<ChunkResult>, CoreError> {
+    let is_openai = ctx.target_format == openproxy_types::TargetFormat::Openai;
+    while let Some(line_bytes) = next_sse_frame(sse_parser, is_openai) {
+        if mode == DispatchMode::ErrorDrain && is_sse_done_frame(&line_bytes) {
+            return Ok(Some(ChunkResult::Break));
+        }
+        if let Some(res) =
+            process_and_dispatch_event_with_mode(ctx, step, ChunkEvent::Data(line_bytes), mode)
+                .await?
+        {
+            return Ok(Some(res));
+        }
+    }
+    if include_trailing
+        && let Some(trailing) = take_trailing_sse_frame(sse_parser)
+        && let Some(res) =
+            process_and_dispatch_event_with_mode(ctx, step, ChunkEvent::Data(trailing), mode)
+                .await?
+    {
+        return Ok(Some(res));
+    }
+    Ok(None)
+}
+
+async fn flush_interceptor(
+    ctx: &StreamContext<'_>,
+    stream: &mut UpstreamBodyStream,
+    processor: &mut impl ChunkInterceptor,
+) -> Result<Option<ChunkResult>, CoreError> {
+    let mut step = InterceptorStep { processor, stream };
+    flush_interceptor_with_mode(ctx, &mut step, DispatchMode::Normal).await
+}
+
+async fn flush_interceptor_with_mode(
+    ctx: &StreamContext<'_>,
+    step: &mut impl PipelineStep,
+    mode: DispatchMode,
+) -> Result<Option<ChunkResult>, CoreError> {
+    if is_aborted(ctx, mode) {
+        return Ok(Some(ChunkResult::Break));
+    }
+    let Some(event) = step.flush_step(ctx).await? else {
+        return Ok(None);
+    };
+    if is_aborted(ctx, mode) {
+        return Ok(Some(ChunkResult::Break));
+    }
+    handle_event_dispatch(event, ctx, mode).await
+}
+
+async fn flush_interceptor_best_effort(
+    ctx: &StreamContext<'_>,
+    stream: &mut UpstreamBodyStream,
+    processor: &mut impl ChunkInterceptor,
+) {
+    let mut step = InterceptorStep { processor, stream };
+    flush_interceptor_best_effort_step(ctx, &mut step).await;
+}
+
+async fn flush_interceptor_best_effort_step(ctx: &StreamContext<'_>, step: &mut impl PipelineStep) {
+    if should_skip_error_drain(ctx) {
+        return;
+    }
+    let _ = flush_interceptor_with_mode(ctx, step, DispatchMode::ErrorDrain).await;
+}
+
+async fn drain_complete_sse_and_flush_best_effort(
+    ctx: &StreamContext<'_>,
+    stream: &mut UpstreamBodyStream,
+    sse_parser: &mut SseParser,
+    processor: &mut impl ChunkInterceptor,
+) {
+    let mut step = InterceptorStep { processor, stream };
+    drain_complete_sse_and_flush_best_effort_step(ctx, sse_parser, &mut step).await;
+}
+
+async fn drain_complete_sse_and_flush_best_effort_step(
+    ctx: &StreamContext<'_>,
+    sse_parser: &mut SseParser,
+    step: &mut impl PipelineStep,
+) {
+    if should_skip_error_drain(ctx) {
+        return;
+    }
+    if let Ok(None) =
+        drain_sse_parser_with_mode(ctx, sse_parser, step, false, DispatchMode::ErrorDrain).await
+        && !should_skip_error_drain(ctx)
+    {
+        let _ = flush_interceptor_with_mode(ctx, step, DispatchMode::ErrorDrain).await;
+    }
 }
 
 fn is_race_cancelled(ctx: &StreamContext<'_>) -> bool {
@@ -135,6 +389,21 @@ fn is_race_cancelled(ctx: &StreamContext<'_>) -> bool {
         .race_cancel
         .as_ref()
         .is_some_and(openproxy_adapters::CancellationToken::is_cancelled)
+}
+
+fn is_client_disconnected(ctx: &StreamContext<'_>) -> bool {
+    ctx.req.client_disconnected.borrow().is_some()
+}
+
+fn should_skip_error_drain(ctx: &StreamContext<'_>) -> bool {
+    is_race_cancelled(ctx) || is_client_disconnected(ctx)
+}
+
+fn is_aborted(ctx: &StreamContext<'_>, mode: DispatchMode) -> bool {
+    match mode {
+        DispatchMode::Normal => is_race_cancelled(ctx),
+        DispatchMode::ErrorDrain => should_skip_error_drain(ctx),
+    }
 }
 
 fn map_upstream_stream_error(e: UpstreamError, ctx: &StreamContext<'_>) -> Option<CoreError> {
@@ -169,13 +438,21 @@ fn map_upstream_stream_error(e: UpstreamError, ctx: &StreamContext<'_>) -> Optio
 async fn handle_event_dispatch(
     event: ChunkEvent,
     ctx: &StreamContext<'_>,
+    mode: DispatchMode,
 ) -> Result<Option<ChunkResult>, CoreError> {
     match event {
         ChunkEvent::Data(bytes) => {
-            if let Err(crate::race_sink::StreamSinkError::Lost) = ctx.sink.send(bytes).await {
-                return Err(CoreError::UpstreamConnection("sink lost".to_string()));
+            if mode == DispatchMode::ErrorDrain && is_sse_done_frame(&bytes) {
+                return Ok(Some(ChunkResult::Break));
             }
-            Ok(None)
+            match ctx.sink.send(bytes).await {
+                Ok(()) => Ok(None),
+                Err(crate::race_sink::StreamSinkError::Lost) => {
+                    Err(CoreError::UpstreamConnection("sink lost".to_string()))
+                }
+                Err(_) if mode == DispatchMode::ErrorDrain => Ok(Some(ChunkResult::Break)),
+                Err(_) => Ok(None),
+            }
         }
         ChunkEvent::Skip => Ok(None),
         ChunkEvent::Done => Ok(Some(ChunkResult::Break)),
@@ -189,12 +466,26 @@ async fn process_and_dispatch_event(
     processor: &mut impl ChunkInterceptor,
     event: ChunkEvent,
 ) -> Result<Option<ChunkResult>, CoreError> {
-    if is_race_cancelled(ctx) {
-        return Ok(Some(ChunkResult::Break));
-    }
-    let processed = processor.process_chunk(ctx, stream, event).await?;
-    if is_race_cancelled(ctx) {
-        return Ok(Some(ChunkResult::Break));
-    }
-    handle_event_dispatch(processed, ctx).await
+    let mut step = InterceptorStep { processor, stream };
+    process_and_dispatch_event_with_mode(ctx, &mut step, event, DispatchMode::Normal).await
 }
+
+async fn process_and_dispatch_event_with_mode(
+    ctx: &StreamContext<'_>,
+    step: &mut impl PipelineStep,
+    event: ChunkEvent,
+    mode: DispatchMode,
+) -> Result<Option<ChunkResult>, CoreError> {
+    if is_aborted(ctx, mode) {
+        return Ok(Some(ChunkResult::Break));
+    }
+    let processed = step.step(ctx, event).await?;
+    if is_aborted(ctx, mode) {
+        return Ok(Some(ChunkResult::Break));
+    }
+    handle_event_dispatch(processed, ctx, mode).await
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/streaming__pipeline.rs"]
+mod tests;

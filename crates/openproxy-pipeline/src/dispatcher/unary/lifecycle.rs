@@ -248,6 +248,7 @@ impl UpstreamDispatcher {
                 stream_complete: true,
                 client_response: is_client_response,
                 stop_reason: None,
+                delivered_response_bytes: 0,
             })
             .await;
 

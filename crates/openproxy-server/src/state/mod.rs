@@ -63,6 +63,7 @@ pub struct AppStateInner {
     adapters: Arc<RwLock<Arc<Vec<adapters::ProviderAdapterEnum>>>>,
     rate_limiter: Arc<dyn openproxy_core::rate_limit::RateLimiter>,
     inflight_limiter: Arc<openproxy_core::rate_limit::InFlightLimiter>,
+    inflight_byte_budget: Arc<openproxy_core::rate_limit::InFlightByteBudget>,
     /// Per-IP admission control for the checkout surface (payments only):
     /// strict budget on order creation, poll budget on status/reveal/ack.
     /// Root fix for the jitter-space exhaustion DoS.
@@ -313,6 +314,11 @@ impl AppState {
     /// Per-key concurrent-request limiter (OP-03).
     pub fn inflight_limiter(&self) -> &openproxy_core::rate_limit::InFlightLimiter {
         self.inflight_limiter.as_ref()
+    }
+
+    /// Proxy-wide shared budget of estimated in-flight request bytes.
+    pub fn inflight_byte_budget(&self) -> &openproxy_core::rate_limit::InFlightByteBudget {
+        self.inflight_byte_budget.as_ref()
     }
 
     /// Live per-key concurrency cap.

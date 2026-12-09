@@ -148,6 +148,7 @@ pub(crate) struct StreamingState {
     /// real streams survived. `None` for failed attempts and unary requests.
     pub max_chunk_gap_ms: Option<u64>,
     pub avg_chunk_gap_ms: Option<u64>,
+    pub(crate) delivered_to_client_bytes: usize,
     pub zdr: bool,
 }
 
@@ -210,6 +211,7 @@ impl StreamingState {
             reasoning_progress: reasoning_progress::ReasoningProgress::default(),
             max_chunk_gap_ms: None,
             avg_chunk_gap_ms: None,
+            delivered_to_client_bytes: 0,
             zdr,
         }
     }
@@ -364,9 +366,13 @@ impl StreamingState {
             state: self,
             dispatcher,
         };
-        let pipeline_result =
-            crate::streaming::pipeline::run_pipeline(ctx, stream, sse_parser, &mut processor)
-                .await?;
+        let pipeline_result = Box::pin(crate::streaming::pipeline::run_pipeline(
+            ctx,
+            stream,
+            sse_parser,
+            &mut processor,
+        ))
+        .await?;
         // The stream ended without a timeout error (the `?` above propagates
         // failures): every gap it carried was survived, so the telemetry is a
         // valid sample for the learned idle-chunk budget. Failed streams and
@@ -395,6 +401,19 @@ impl StreamingState {
         Ok(ChunkResult::Break)
     }
 
+    /// Real content/reasoning/tool-call character count delivered to a non-Discard
+    /// client sink (100% ZDR-safe: integer counter only, never stores payload text).
+    /// Returns `0` when no meaningful token reached a real client sink, avoiding
+    /// SSE JSON framing inflation and ensuring `StreamSink::Discard` attempts never
+    /// estimate or bill output tokens.
+    pub(crate) fn delivered_completion_chars(&self) -> usize {
+        if self.meaningful_token_sent() && self.delivered_to_client_bytes > 0 {
+            self.light_counter.completion_chars
+        } else {
+            0
+        }
+    }
+
     /// Sends an SSE chunk to `sink`, buffering non-token frames per attempt until
     /// the first meaningful token for `sink.client_format()` arrives.
     pub(crate) async fn send_gated(
@@ -406,6 +425,7 @@ impl StreamingState {
         if chunk.is_empty() {
             return Ok(());
         }
+        let is_client_sink = !matches!(sink, StreamSink::Discard);
         if !self.meaningful_token_sent() {
             if crate::sse::sse_chunk_is_comment_only(&chunk) {
                 return Ok(());
@@ -420,16 +440,27 @@ impl StreamingState {
             }
             self.set_meaningful_token_sent();
             while let Some(buffered) = self.pre_token_buf.pop_front() {
+                let len = buffered.len();
                 sink.send(buffered).await?;
+                if is_client_sink {
+                    self.delivered_to_client_bytes =
+                        self.delivered_to_client_bytes.saturating_add(len);
+                }
             }
         }
-        sink.send(chunk).await
+        let len = chunk.len();
+        sink.send(chunk).await?;
+        if is_client_sink {
+            self.delivered_to_client_bytes = self.delivered_to_client_bytes.saturating_add(len);
+        }
+        Ok(())
     }
 
     pub(crate) fn make_failure_context<'c>(
         &'c mut self,
         ctx: &'c StreamContext<'_>,
     ) -> crate::dispatcher::StreamFailureContext<'c> {
+        let delivered_response_bytes = self.delivered_completion_chars();
         crate::dispatcher::StreamFailureContext {
             proxy_url: ctx.proxy_url.clone(),
             proxy_status: ctx.proxy_status.clone(),
@@ -447,6 +478,7 @@ impl StreamingState {
             chunk_id: ctx.chunk_id,
             created: ctx.created,
             model_name: ctx.model_name,
+            delivered_response_bytes,
         }
     }
 }

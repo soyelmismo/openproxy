@@ -112,6 +112,17 @@ pub(crate) trait ChunkInterceptor: Send + Sync {
         stream: &mut openproxy_adapters::upstream::UpstreamBodyStream,
         event: ChunkEvent,
     ) -> Result<ChunkEvent, CoreError>;
+
+    /// Optional ordered drain/flush hook called before the pipeline exits on
+    /// EOF, truncation, or error so buffered frames or closing state are not
+    /// lost to a premature drop.
+    async fn flush(
+        &mut self,
+        _ctx: &StreamContext<'_>,
+        _stream: &mut openproxy_adapters::upstream::UpstreamBodyStream,
+    ) -> Result<Option<ChunkEvent>, CoreError> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

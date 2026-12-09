@@ -146,6 +146,147 @@ fn normalize_family(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+fn parse_ascii_u16(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc: u16 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u16::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn strip_valid_dash_date(s: &str) -> Option<&str> {
+    strip_fixed_suffix(s, 11, |suffix| {
+        let b = suffix.as_bytes();
+        if b.len() != 11 || b[0] != b'-' || b[5] != b'-' || b[8] != b'-' {
+            return false;
+        }
+        let (Some(year), Some(month), Some(day)) = (
+            parse_ascii_u16(&b[1..5]),
+            parse_ascii_u16(&b[6..8]),
+            parse_ascii_u16(&b[9..11]),
+        ) else {
+            return false;
+        };
+        (1900..=2099).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
+    })
+}
+
+fn strip_valid_yyyymmdd(s: &str) -> Option<&str> {
+    strip_fixed_suffix(s, 9, |suffix| {
+        let b = suffix.as_bytes();
+        if b.len() != 9 || b[0] != b'-' {
+            return false;
+        }
+        let (Some(year), Some(month), Some(day)) = (
+            parse_ascii_u16(&b[1..5]),
+            parse_ascii_u16(&b[5..7]),
+            parse_ascii_u16(&b[7..9]),
+        ) else {
+            return false;
+        };
+        (1900..=2099).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
+    })
+}
+
+fn strip_valid_yyyymm(s: &str) -> Option<&str> {
+    strip_fixed_suffix(s, 7, |suffix| {
+        let b = suffix.as_bytes();
+        if b.len() != 7 || b[0] != b'-' {
+            return false;
+        }
+        let (Some(year), Some(month)) = (parse_ascii_u16(&b[1..5]), parse_ascii_u16(&b[5..7]))
+        else {
+            return false;
+        };
+        (1900..=2099).contains(&year) && (1..=12).contains(&month)
+    })
+}
+
+fn strip_valid_4digit_snapshot(s: &str) -> Option<&str> {
+    strip_fixed_suffix(s, 5, |suffix| {
+        let b = suffix.as_bytes();
+        if b.len() != 5 || b[0] != b'-' {
+            return false;
+        }
+        let (Some(first), Some(second)) = (parse_ascii_u16(&b[1..3]), parse_ascii_u16(&b[3..5]))
+        else {
+            return false;
+        };
+        let is_mmdd = (1..=12).contains(&first) && (1..=31).contains(&second);
+        let is_yymm = (20..=39).contains(&first) && (1..=12).contains(&second);
+        is_mmdd || is_yymm
+    })
+}
+
+fn strip_valid_3digit_revision(s: &str) -> Option<&str> {
+    strip_fixed_suffix(s, 4, |suffix| {
+        let b = suffix.as_bytes();
+        if b.len() != 4 || b[0] != b'-' || b[1] != b'0' {
+            return false;
+        }
+        parse_ascii_u16(&b[1..4]).is_some_and(|rev| (1..=99).contains(&rev))
+    })
+}
+
+fn strip_snapshot_suffix(s: &str) -> &str {
+    strip_valid_dash_date(s)
+        .or_else(|| strip_valid_yyyymmdd(s))
+        .or_else(|| strip_valid_yyyymm(s))
+        .or_else(|| strip_valid_4digit_snapshot(s))
+        .or_else(|| strip_valid_3digit_revision(s))
+        .or_else(|| s.strip_suffix("-latest").filter(|rem| !rem.is_empty()))
+        .unwrap_or(s)
+}
+
+fn is_combo_alias(s: &str) -> bool {
+    s.get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("combo:"))
+}
+
+fn normalize_target_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_combo_alias(trimmed) {
+        return None;
+    }
+    let after_slash = trimmed.rsplit_once('/').map_or(trimmed, |(_, rest)| rest);
+    if after_slash.is_empty() || is_combo_alias(after_slash) {
+        return None;
+    }
+    let mut lower = after_slash.to_ascii_lowercase();
+    let stripped_len = strip_snapshot_suffix(&lower).len();
+    lower.truncate(stripped_len);
+    (!lower.is_empty()).then_some(lower)
+}
+
+/// Strict equality check between an upstream-reported `model` identifier and
+/// the resolved `target.model` identifier.
+///
+/// This helper is **EXCLUSIVELY** for validating the `model` field returned by
+/// an upstream provider against the resolved `target.model` (never against a
+/// `combo:*` alias).
+///
+/// Normalization trims surrounding whitespace, lowercases ASCII characters,
+/// removes any vendor prefix up to and including the last `/`, and strips a
+/// single trailing snapshot suffix (`-YYYY-MM-DD`, `-YYYYMMDD`, `-YYYYMM`,
+/// `-MMDD`, `-NNN`, or `-latest`). Both normalized forms must be non-empty and
+/// match exactly.
+#[must_use]
+pub fn model_id_matches_target(reported: &str, expected: &str) -> bool {
+    let (Some(norm_reported), Some(norm_expected)) = (
+        normalize_target_model_id(reported),
+        normalize_target_model_id(expected),
+    ) else {
+        return false;
+    };
+    norm_reported == norm_expected
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/model_normalize.rs"]
 mod tests;

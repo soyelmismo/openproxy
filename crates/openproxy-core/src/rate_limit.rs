@@ -341,6 +341,102 @@ impl InFlightLimiter {
     }
 }
 
+/// Proxy-wide shared budget bounding the total estimated bytes of in-flight
+/// requests across all concurrent clients.
+#[derive(Debug)]
+pub struct InFlightByteBudget {
+    current: Arc<AtomicUsize>,
+    max_bytes: usize,
+}
+
+/// RAII reservation against an [`InFlightByteBudget`]. Releases its reserved
+/// bytes automatically on drop (including early returns, stream disconnects,
+/// or task panics).
+#[derive(Debug)]
+#[must_use = "dropping the guard immediately releases the reserved byte budget"]
+pub struct InFlightByteGuard {
+    current: Arc<AtomicUsize>,
+    reserved: usize,
+}
+
+impl InFlightByteGuard {
+    /// Number of bytes held by this reservation.
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved
+    }
+}
+
+impl Drop for InFlightByteGuard {
+    fn drop(&mut self) {
+        if self.reserved == 0 {
+            return;
+        }
+        let _ = self
+            .current
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                debug_assert!(
+                    cur >= self.reserved,
+                    "InFlightByteGuard underflow: cur={cur} < reserved={}",
+                    self.reserved
+                );
+                Some(cur.saturating_sub(self.reserved))
+            });
+    }
+}
+
+impl InFlightByteBudget {
+    /// Construct a new in-flight byte budget capped at `max_bytes`.
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            current: Arc::new(AtomicUsize::new(0)),
+            max_bytes,
+        }
+    }
+
+    /// Atomically reserve `bytes` from the shared budget.
+    ///
+    /// Returns `Some(InFlightByteGuard)` when `current + bytes <= max_bytes`
+    /// without integer overflow, or `None` when the reservation would exceed
+    /// the budget or overflow `usize`. A zero-byte reservation always succeeds.
+    pub fn try_reserve(&self, bytes: usize) -> Option<InFlightByteGuard> {
+        if bytes == 0 {
+            return Some(InFlightByteGuard {
+                current: Arc::clone(&self.current),
+                reserved: 0,
+            });
+        }
+        let mut cur = self.current.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > self.max_bytes {
+                return None;
+            }
+            match self
+                .current
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Some(InFlightByteGuard {
+                        current: Arc::clone(&self.current),
+                        reserved: bytes,
+                    });
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Bytes currently reserved across all active guards.
+    pub fn current_bytes(&self) -> usize {
+        self.current.load(Ordering::Acquire)
+    }
+
+    /// Maximum bytes allowed concurrently in flight.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/rate_limit.rs"]
 mod tests;

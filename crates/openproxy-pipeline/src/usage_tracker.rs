@@ -217,6 +217,7 @@ impl UsageTracker {
             chunk_id,
             created,
             model_name,
+            delivered_response_bytes,
         } = params;
         let FailureContext {
             attempt,
@@ -273,6 +274,7 @@ impl UsageTracker {
             .is_streaming(is_streaming)
             .stream_complete(stream_complete)
             .client_response(false)
+            .delivered_response_bytes(delivered_response_bytes)
             .record()
             .await
         {
@@ -420,7 +422,7 @@ pub(crate) async fn mask_provider_error_if_enabled(
 
 pub(crate) mod record;
 
-pub use record::UsageRecordBuilder;
+pub use record::{UsageRecordBuilder, estimate_completion_tokens_from_bytes};
 
 #[cfg(test)]
 #[path = "../tests/unit/usage_tracker_tests.rs"]

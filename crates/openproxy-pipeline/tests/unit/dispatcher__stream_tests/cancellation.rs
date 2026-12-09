@@ -29,6 +29,7 @@ async fn fail_stream_client_disconnected_normalizes_to_cancelled_499_with_partia
         chunk_id: "chunk-1",
         created: 1234567,
         model_name: "g-2.5",
+        delivered_response_bytes: 0,
     };
 
     let res = dispatcher.fail_stream_client_disconnected(fctx).await;
@@ -77,6 +78,7 @@ async fn fail_on_sink_send_error_normalizes_to_cancelled_499() {
         chunk_id: "chunk-1",
         created: 1234567,
         model_name: "g-2.5",
+        delivered_response_bytes: 0,
     };
 
     let res = dispatcher
@@ -122,6 +124,7 @@ async fn fail_stream_prioritizes_inline_upstream_error_over_disconnect() {
         chunk_id: "chunk-1",
         created: 1234567,
         model_name: "g-2.5",
+        delivered_response_bytes: 0,
     };
 
     let res = dispatcher.fail_stream_client_disconnected(fctx).await;
@@ -166,6 +169,7 @@ async fn fail_on_sink_send_error_prioritizes_inline_upstream_error_over_closed_s
         chunk_id: "chunk-1",
         created: 1234567,
         model_name: "g-2.5",
+        delivered_response_bytes: 0,
     };
 
     let res = dispatcher

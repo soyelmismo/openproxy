@@ -63,6 +63,7 @@ impl UpstreamDispatcher {
                 chunk_id: None,
                 created: 0,
                 model_name: "",
+                delivered_response_bytes: 0,
             })
             .await
     }

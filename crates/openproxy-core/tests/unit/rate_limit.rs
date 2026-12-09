@@ -295,3 +295,118 @@ fn concurrent_burst_sliding_window_and_inflight_enforce_exact_caps() {
         "InFlightLimiter must release permits once guards are dropped"
     );
 }
+
+#[test]
+fn inflight_byte_budget_reserves_enforces_ceiling_and_releases_on_drop() {
+    let budget = InFlightByteBudget::new(1024);
+    assert_eq!(budget.max_bytes(), 1024);
+    assert_eq!(budget.current_bytes(), 0);
+
+    let g0 = budget.try_reserve(0).expect("0-byte reservation succeeds");
+    assert_eq!(g0.reserved_bytes(), 0);
+    assert_eq!(budget.current_bytes(), 0);
+
+    let g1 = budget.try_reserve(600).expect("first 600 bytes");
+    assert_eq!(g1.reserved_bytes(), 600);
+    assert_eq!(budget.current_bytes(), 600);
+
+    let g2 = budget.try_reserve(424).expect("remaining 424 bytes");
+    assert_eq!(budget.current_bytes(), 1024);
+
+    assert!(
+        budget.try_reserve(1).is_none(),
+        "reservation exceeding max_bytes must fail"
+    );
+    assert!(
+        budget.try_reserve(0).is_some(),
+        "0-byte reservation succeeds even at ceiling"
+    );
+
+    drop(g1);
+    assert_eq!(budget.current_bytes(), 424);
+
+    let g3 = budget
+        .try_reserve(600)
+        .expect("freed 600 bytes available again");
+    assert_eq!(budget.current_bytes(), 1024);
+
+    drop(g0);
+    drop(g2);
+    drop(g3);
+    assert_eq!(budget.current_bytes(), 0);
+}
+
+#[test]
+fn inflight_byte_budget_releases_on_panic_unwind() {
+    let budget = InFlightByteBudget::new(1024);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = budget.try_reserve(512).expect("reserve before panic");
+        assert_eq!(budget.current_bytes(), 512);
+        panic!("simulated handler panic");
+    }));
+    assert!(panicked.is_err(), "closure must have panicked");
+    assert_eq!(
+        budget.current_bytes(),
+        0,
+        "guard Drop must release reserved bytes during unwind"
+    );
+    let _after = budget
+        .try_reserve(1024)
+        .expect("full budget available after panic unwind");
+}
+
+#[test]
+fn inflight_byte_budget_rejects_usize_max_overflow() {
+    let huge = InFlightByteBudget::new(usize::MAX);
+    let g1 = huge.try_reserve(100).expect("initial 100 bytes");
+    assert!(
+        huge.try_reserve(usize::MAX).is_none(),
+        "usize::MAX must fail checked_add without wrapping"
+    );
+    assert!(
+        huge.try_reserve(usize::MAX - 50).is_none(),
+        "near-usize::MAX must fail checked_add without wrapping"
+    );
+    assert_eq!(huge.current_bytes(), 100);
+    drop(g1);
+    assert_eq!(huge.current_bytes(), 0);
+
+    let small = InFlightByteBudget::new(1024);
+    assert!(small.try_reserve(usize::MAX).is_none());
+    assert_eq!(small.current_bytes(), 0);
+}
+
+#[test]
+fn inflight_byte_budget_concurrent_threads_never_oversubscribe() {
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 16;
+    const CHUNK: usize = 1024;
+    const CAP_CHUNKS: usize = 4;
+
+    let budget = Arc::new(InFlightByteBudget::new(CHUNK * CAP_CHUNKS));
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        let budget = Arc::clone(&budget);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            budget.try_reserve(CHUNK)
+        }));
+    }
+    let guards: Vec<_> = handles
+        .into_iter()
+        .filter_map(|h| h.join().unwrap())
+        .collect();
+    assert_eq!(
+        guards.len(),
+        CAP_CHUNKS,
+        "concurrent callers must never exceed max_bytes"
+    );
+    assert_eq!(budget.current_bytes(), CHUNK * CAP_CHUNKS);
+    assert!(budget.try_reserve(1).is_none());
+
+    drop(guards);
+    assert_eq!(budget.current_bytes(), 0);
+}

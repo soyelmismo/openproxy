@@ -1,8 +1,40 @@
-use super::auth::ValidatedApiToken;
+use super::auth::{ParsedChatRequest, ValidatedApiToken};
 use crate::{error::ApiError, state::AppState};
 use axum::extract::State;
 use openproxy_core::rate_limit::RateLimitKey;
 use openproxy_types::CoreError;
+
+const DEFAULT_CHUNKED_BODY_ESTIMATE_BYTES: usize = 256 * 1024;
+
+/// Estimate the incoming request body size in bytes for shared in-flight byte
+/// admission control, capped at `max_body_bytes` so a spoofed `Content-Length`
+/// cannot starve the global budget instead of failing with `413`.
+fn estimate_request_body_bytes(req: &axum::extract::Request, max_body_bytes: usize) -> usize {
+    if let Some(parsed) = req.extensions().get::<ParsedChatRequest>() {
+        return parsed.bytes.len().min(max_body_bytes);
+    }
+
+    let max_content_length = req
+        .headers()
+        .get_all(axum::http::header::CONTENT_LENGTH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .max();
+
+    if let Some(len) = max_content_length.filter(|&n| n > 0) {
+        return len.min(max_body_bytes);
+    }
+
+    if matches!(
+        *req.method(),
+        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
+    ) {
+        DEFAULT_CHUNKED_BODY_ESTIMATE_BYTES.min(max_body_bytes)
+    } else {
+        0
+    }
+}
 
 /// Response body wrapper that holds one in-flight slot until the body has
 /// fully finished streaming.
@@ -91,7 +123,18 @@ pub async fn rate_limit_middleware(
         }));
     };
 
+    let est_bytes = estimate_request_body_bytes(&req, state.config().server.request_max_body_bytes);
+    let Some(byte_guard) = state.inflight_byte_budget().try_reserve(est_bytes) else {
+        return Err(ApiError(CoreError::RateLimited {
+            provider: "inflight_byte_budget".into(),
+            retry_after_ms: 1_000,
+            is_proxy_rotated: false,
+        }));
+    };
+
     let resp = next.run(req).await;
+    drop(byte_guard);
+
     let (parts, body) = resp.into_parts();
     Ok(axum::response::Response::from_parts(
         parts,

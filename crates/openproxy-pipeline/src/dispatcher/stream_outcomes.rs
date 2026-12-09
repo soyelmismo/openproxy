@@ -40,6 +40,7 @@ impl UpstreamDispatcher {
             chunk_id: Some(fctx.chunk_id),
             created: fctx.created,
             model_name: fctx.model_name,
+            delivered_response_bytes: fctx.delivered_response_bytes,
         })
         .await
     }
@@ -522,6 +523,7 @@ impl UpstreamDispatcher {
                 stream_complete: done_sent,
                 client_response: is_client_response,
                 stop_reason: effective_stop_reason,
+                delivered_response_bytes: args.state.delivered_completion_chars(),
             })
             .await;
 
@@ -593,7 +595,8 @@ impl UpstreamDispatcher {
         .stream_complete(args.stream_complete)
         .client_response(args.client_response)
         .usage_estimated(args.usage_fill.estimated)
-        .stop_reason(args.stop_reason);
+        .stop_reason(args.stop_reason)
+        .delivered_response_bytes(args.delivered_response_bytes);
 
         if let Some((avg_gap, max_gap)) = args.chunk_gap_ms {
             builder = builder.chunk_gap_ms_opt(avg_gap, max_gap);
@@ -633,4 +636,5 @@ pub(super) struct SuccessUsageRecordArgs<'a> {
     pub stream_complete: bool,
     pub client_response: bool,
     pub stop_reason: Option<String>,
+    pub delivered_response_bytes: usize,
 }

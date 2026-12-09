@@ -113,7 +113,9 @@ pub use quota::{
 };
 pub use responses::{ReasoningItem, ResponsesContent, ResponsesInputItem, ResponsesRequest};
 pub mod model_normalize;
-pub use model_normalize::{candidate_normalized_forms, normalize_model_id};
+pub use model_normalize::{
+    candidate_normalized_forms, model_id_matches_target, normalize_model_id,
+};
 
 pub mod selection_registry;
 pub use selection_registry::SelectionRegistry;

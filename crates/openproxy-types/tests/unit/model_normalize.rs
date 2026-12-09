@@ -179,3 +179,130 @@ fn test_normalize_model_id_colons_and_suffixes() {
     );
     assert_eq!(normalize_model_id("provider/model-v2:free"), "model");
 }
+
+#[test]
+fn model_id_matches_target_accepts_vendor_prefixes_and_snapshots() {
+    const MATCHES: &[(&str, &str)] = &[
+        // Exact & vendor prefixes
+        ("gpt-4o-mini", "gpt-4o-mini"),
+        ("openai/gpt-4o-mini", "gpt-4o-mini"),
+        ("gpt-4o-mini", "openai/gpt-4o-mini"),
+        ("vendor/sub/gpt-4o-mini", "openai/gpt-4o-mini"),
+        // -YYYY-MM-DD
+        ("openai/gpt-4o-mini-2024-07-18", "gpt-4o-mini"),
+        ("gpt-4o-2024-08-06", "gpt-4o-2024-11-20"),
+        // -YYYYMMDD
+        ("anthropic/claude-sonnet-4-20250514", "claude-sonnet-4"),
+        ("claude-3-5-sonnet-20241022", "anthropic/claude-3-5-sonnet"),
+        // -YYYYMM
+        ("mistral/mistral-large-202505", "mistral-large"),
+        // -MMDD
+        ("mistral/mistral-large-2407", "mistral-large"),
+        // -NNN (3-digit numeric revision)
+        ("gemini-2.5-pro-002", "gemini-2.5-pro"),
+        ("google/gemini-2.5-pro-001", "gemini-2.5-pro-002"),
+        // -latest
+        ("foo-latest", "foo"),
+        ("google/gemini-pro-latest", "gemini-pro"),
+        // Case-insensitivity & surrounding whitespace
+        ("  OpenAI/GPT-4o-Mini-2024-07-18  ", "gpt-4o-mini"),
+        ("ANTHROPIC/Claude-Sonnet-4-20250514", "  claude-sonnet-4 "),
+        ("Foo-LATEST", "foo"),
+    ];
+
+    for &(reported, expected) in MATCHES {
+        assert!(
+            model_id_matches_target(reported, expected),
+            "expected match for reported={reported:?} expected={expected:?}"
+        );
+    }
+}
+
+#[test]
+fn model_id_matches_target_rejects_mismatches_and_false_prefixes() {
+    const MISMATCHES: &[(&str, &str)] = &[
+        ("gpt-4o-mini", "gpt-4o"),
+        ("gpt-4o", "gpt-4o-mini"),
+        ("org/open-model-large", "org/open-model"),
+        ("org/open-model", "org/open-model-large"),
+        ("claude-sonnet-4", "claude-opus-4"),
+        // Non-ASCII-digit or non-snapshot suffixes are not stripped
+        ("model-2024-07-1a", "model"),
+        ("model-00a", "model"),
+        ("model-12345", "model"),
+        ("model-12", "model"),
+        // Empty / whitespace / trailing-slash inputs
+        ("", ""),
+        ("   ", "   "),
+        ("", "gpt-4o"),
+        ("gpt-4o", ""),
+        ("openai/", "openai/"),
+        ("openai/", "gpt-4o"),
+        ("gpt-4o", "openai/"),
+    ];
+
+    for &(reported, expected) in MISMATCHES {
+        assert!(
+            !model_id_matches_target(reported, expected),
+            "expected mismatch for reported={reported:?} expected={expected:?}"
+        );
+    }
+}
+
+#[test]
+fn model_id_matches_target_rejects_invalid_date_ranges_and_non_revision_numbers() {
+    const REJECTED: &[(&str, &str)] = &[
+        // Out-of-range dates (-YYYY-MM-DD, -YYYYMMDD, -YYYYMM)
+        ("model-2024-99-99", "model"),
+        ("model-2024-00-15", "model"),
+        ("model-2024-13-01", "model"),
+        ("model-2024-07-00", "model"),
+        ("model-2024-07-32", "model"),
+        ("model-1899-12-31", "model"),
+        ("model-2100-01-01", "model"),
+        ("model-20249999", "model"),
+        ("model-18991231", "model"),
+        ("model-202413", "model"),
+        ("model-202400", "model"),
+        // Invalid 4-digit suffixes (context/size numbers or zeros must not be stripped)
+        ("model-0000", "model"),
+        ("model-9999", "model"),
+        ("model-4096", "model-8192"),
+        ("model-4096", "model"),
+        ("model-8192", "model"),
+        // Invalid 3-digit suffixes (must be 001..=099; 000/256/512 must not be stripped)
+        ("model-000", "model"),
+        ("model-256", "model-512"),
+        ("model-256", "model"),
+        ("model-512", "model"),
+        ("model-100", "model"),
+    ];
+
+    for &(reported, expected) in REJECTED {
+        assert!(
+            !model_id_matches_target(reported, expected),
+            "expected mismatch for reported={reported:?} expected={expected:?}"
+        );
+    }
+}
+
+#[test]
+fn model_id_matches_target_rejects_combo_aliases() {
+    const COMBO_CASES: &[(&str, &str)] = &[
+        ("combo:foo", "combo:foo"),
+        ("COMBO:foo", "combo:foo"),
+        ("  combo:foo  ", "combo:foo"),
+        ("openai/combo:foo", "combo:foo"),
+        ("openai/combo:foo", "openai/combo:foo"),
+        ("openai/COMBO:bar", "bar"),
+        ("combo:foo", "foo"),
+        ("foo", "combo:foo"),
+    ];
+
+    for &(reported, expected) in COMBO_CASES {
+        assert!(
+            !model_id_matches_target(reported, expected),
+            "combo alias must never match: reported={reported:?} expected={expected:?}"
+        );
+    }
+}

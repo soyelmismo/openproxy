@@ -410,3 +410,117 @@ async fn usage_worker_surfaces_persistence_failures_at_shutdown() {
     assert!(worker.shutdown().await.is_err());
     assert_eq!(pending_jobs(&tracker).await.len(), 1);
 }
+
+#[test]
+fn estimate_completion_tokens_from_bytes_handles_zero_uncapped_and_capped() {
+    assert_eq!(estimate_completion_tokens_from_bytes(0, None), None);
+    assert_eq!(estimate_completion_tokens_from_bytes(0, Some(100)), None);
+    assert_eq!(estimate_completion_tokens_from_bytes(1, None), Some(1));
+    assert_eq!(estimate_completion_tokens_from_bytes(4, None), Some(1));
+    assert_eq!(estimate_completion_tokens_from_bytes(5, None), Some(2));
+    assert_eq!(estimate_completion_tokens_from_bytes(400, None), Some(100));
+    assert_eq!(
+        estimate_completion_tokens_from_bytes(400, Some(64)),
+        Some(64)
+    );
+    assert_eq!(
+        estimate_completion_tokens_from_bytes(400, Some(0)),
+        Some(100)
+    );
+}
+
+#[test]
+fn compute_completion_tokens_falls_back_to_delivered_bytes_under_zdr() {
+    let tracker = make_test_tracker();
+    let (combo, target) = make_test_combo_and_target();
+
+    // ZDR without response_body_json: delivered_bytes == 0 -> (None, false)
+    let (_tx0, rx0) = tokio::sync::watch::channel(None);
+    let mut req0 = test_pipeline_request("gpt-4o", vec![], rx0);
+    req0.zdr = true;
+    let b0 = UsageRecordBuilder::new(&tracker, req0, &combo, &target).delivered_response_bytes(0);
+    assert_eq!(b0.compute_completion_tokens(), (None, false));
+
+    // ZDR without response_body_json: delivered_bytes > 0 uncapped
+    let (_tx1, rx1) = tokio::sync::watch::channel(None);
+    let mut req1 = test_pipeline_request("gpt-4o", vec![], rx1);
+    req1.zdr = true;
+    let b1 = UsageRecordBuilder::new(&tracker, req1, &combo, &target).delivered_response_bytes(200);
+    assert_eq!(b1.compute_completion_tokens(), (Some(50), true));
+
+    // Capped by max_tokens
+    let (_tx2, rx2) = tokio::sync::watch::channel(None);
+    let mut req2 = test_pipeline_request("gpt-4o", vec![], rx2);
+    req2.zdr = true;
+    std::sync::Arc::make_mut(&mut req2.openai_request).max_tokens = Some(25);
+    let b2 = UsageRecordBuilder::new(&tracker, req2, &combo, &target).delivered_response_bytes(200);
+    assert_eq!(b2.compute_completion_tokens(), (Some(25), true));
+
+    // Capped by max_completion_tokens (takes precedence over max_tokens)
+    let (_tx3, rx3) = tokio::sync::watch::channel(None);
+    let mut req3 = test_pipeline_request("gpt-4o", vec![], rx3);
+    req3.zdr = true;
+    {
+        let inner = std::sync::Arc::make_mut(&mut req3.openai_request);
+        inner.max_tokens = Some(40);
+        inner
+            .extra
+            .insert("max_completion_tokens".to_string(), serde_json::json!(15));
+    }
+    let b3 = UsageRecordBuilder::new(&tracker, req3, &combo, &target).delivered_response_bytes(200);
+    assert_eq!(b3.compute_completion_tokens(), (Some(15), true));
+
+    // Explicit Some(0) from upstream always takes priority over delivered_response_bytes
+    let (_tx4, rx4) = tokio::sync::watch::channel(None);
+    let mut req4 = test_pipeline_request("gpt-4o", vec![], rx4);
+    req4.zdr = true;
+    let b4 = UsageRecordBuilder::new(&tracker, req4, &combo, &target)
+        .completion_tokens_opt(Some(0))
+        .delivered_response_bytes(400);
+    assert_eq!(b4.compute_completion_tokens(), (Some(0), false));
+}
+
+#[tokio::test]
+async fn streaming_state_discard_sink_never_counts_delivered_completion_chars() {
+    let mut state = crate::streaming_state::StreamingState::new_with_zdr(false, true);
+    let payload = r#"{"id":"chatcmpl-discard","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4o","choices":[{"index":0,"delta":{"content":"hello world from discard"},"finish_reason":null}]}"#;
+    state.light_counter.record_chunk(payload, true);
+    let sse_frame = bytes::Bytes::from(format!("data: {payload}\n\n"));
+
+    state
+        .send_gated(&crate::race_sink::StreamSink::Discard, sse_frame)
+        .await
+        .unwrap();
+
+    assert_eq!(state.delivered_to_client_bytes, 0);
+    assert_eq!(state.delivered_completion_chars(), 0);
+}
+
+#[tokio::test]
+async fn streaming_state_zdr_estimates_from_content_chars_not_sse_framing() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let sink = crate::race_sink::StreamSink::direct(tx);
+    let mut state = crate::streaming_state::StreamingState::new_with_zdr(false, true);
+
+    // Large SSE JSON envelope (~190 bytes), but only 2 bytes of actual content ("hi").
+    let payload = r#"{"id":"chatcmpl-1234567890abcdef","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4o-2024-08-06","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#;
+    state.light_counter.record_chunk(payload, true);
+    let sse_frame = bytes::Bytes::from(format!("data: {payload}\n\n"));
+    assert!(sse_frame.len() > 150);
+
+    state.send_gated(&sink, sse_frame).await.unwrap();
+    let _received = rx.recv().await.unwrap();
+
+    assert_eq!(state.delivered_completion_chars(), 2);
+
+    let tracker = make_test_tracker();
+    let (combo, target) = make_test_combo_and_target();
+    let (_dtx, drx) = tokio::sync::watch::channel(None);
+    let mut req = test_pipeline_request("gpt-4o", vec![], drx);
+    req.zdr = true;
+    let builder = UsageRecordBuilder::new(&tracker, req, &combo, &target)
+        .delivered_response_bytes(state.delivered_completion_chars());
+
+    // 2 content chars -> ceil(2/4) = 1 token (not ~48 tokens from raw SSE framing).
+    assert_eq!(builder.compute_completion_tokens(), (Some(1), true));
+}

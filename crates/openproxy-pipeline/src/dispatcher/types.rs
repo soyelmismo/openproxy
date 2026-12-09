@@ -68,6 +68,7 @@ pub(crate) struct StreamFailureContext<'a> {
     pub(crate) model_name: &'a str,
     pub(crate) proxy_url: Option<String>,
     pub(crate) proxy_status: Option<String>,
+    pub(crate) delivered_response_bytes: usize,
 }
 
 /// 13 campos para evitar `too_many_arguments`.

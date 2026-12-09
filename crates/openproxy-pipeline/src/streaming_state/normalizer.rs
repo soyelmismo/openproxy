@@ -6,11 +6,23 @@ use serde_json::{Map, Value};
 /// Prevents unbounded memory growth from malicious or buggy upstream.
 const MAX_TOOL_CALL_ARGS_BYTES: usize = 1_048_576; // 1 MiB
 const MAX_TOOL_CALL_INDICES: usize = 256;
+/// Fixed per-fragment accounting overhead to neutralize 1-byte micro-chunk
+/// attacks that exhaust CPU/allocation overhead before hitting raw byte caps.
+pub(crate) const CHUNK_OVERHEAD_BYTES: usize = 64;
+
+#[derive(Default)]
+struct AccumulatedToolArgs {
+    buf: String,
+    fragment_overhead: usize,
+}
 
 #[derive(Default)]
 pub struct ToolCallAccumulator {
-    /// Map of tool_call index → running total of arguments seen so far.
-    args_by_index: std::collections::HashMap<u64, String>,
+    /// Map of tool_call index → accumulated arguments and per-fragment overhead.
+    args_by_index: std::collections::HashMap<u64, AccumulatedToolArgs>,
+    /// Aggregate accounted bytes (`buf.len() + fragment_overhead`) across all
+    /// active indices, capped globally at `MAX_TOOL_CALL_ARGS_BYTES`.
+    total_accounted_bytes: usize,
 }
 
 fn extract_argument_fragment<'a>(prev: &str, arguments: &'a str) -> &'a str {
@@ -26,28 +38,60 @@ impl ToolCallAccumulator {
         Self::default()
     }
 
+    /// Removes and returns the accumulated arguments for `index`, subtracting its
+    /// accounted bytes from the global stream total.
+    pub fn take(&mut self, index: u64) -> Option<String> {
+        self.args_by_index.remove(&index).map(|entry| {
+            let accounted = entry.buf.len().saturating_add(entry.fragment_overhead);
+            self.total_accounted_bytes = self.total_accounted_bytes.saturating_sub(accounted);
+            entry.buf
+        })
+    }
+
+    /// Clears all accumulated arguments and resets tracked fragment overhead.
+    pub fn clear(&mut self) {
+        self.args_by_index.clear();
+        self.total_accounted_bytes = 0;
+    }
+
     pub(crate) fn zeroize_buffers(&mut self) {
-        for (_, mut val) in self.args_by_index.drain() {
-            openproxy_types::zdr::zeroize_string(&mut val);
+        for (_, mut entry) in self.args_by_index.drain() {
+            openproxy_types::zdr::zeroize_string(&mut entry.buf);
+            entry.fragment_overhead = 0;
         }
+        self.total_accounted_bytes = 0;
     }
 
     /// Returns the `arguments` value to forward: the new fragment, never
     /// the running total. An upstream that already streams fragments is
     /// forwarded as-is with the running total updated alongside.
     pub fn process<'a>(&mut self, index: u64, arguments: &'a str) -> &'a str {
+        if arguments.is_empty() {
+            return "";
+        }
         if !self.args_by_index.contains_key(&index)
             && self.args_by_index.len() >= MAX_TOOL_CALL_INDICES
         {
             return "";
         }
-        let prev = self.args_by_index.entry(index).or_default();
-        let fragment = extract_argument_fragment(prev, arguments);
-
-        if prev.len() + fragment.len() > MAX_TOOL_CALL_ARGS_BYTES {
+        let fragment = match self.args_by_index.get(&index) {
+            Some(entry) => extract_argument_fragment(&entry.buf, arguments),
+            None => arguments,
+        };
+        if fragment.is_empty() {
             return "";
         }
-        prev.push_str(fragment);
+
+        let added_cost = fragment.len().saturating_add(CHUNK_OVERHEAD_BYTES);
+        let new_total = self.total_accounted_bytes.saturating_add(added_cost);
+        if new_total > MAX_TOOL_CALL_ARGS_BYTES {
+            return "";
+        }
+
+        let entry = self.args_by_index.entry(index).or_default();
+        entry.buf.push_str(fragment);
+        entry.fragment_overhead = entry.fragment_overhead.saturating_add(CHUNK_OVERHEAD_BYTES);
+        self.total_accounted_bytes = new_total;
         fragment
     }
 }
@@ -369,3 +413,7 @@ impl StreamingChunkStage for ReasoningNormalizer {
         serde_json::to_string(&chunk).ok()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/streaming_state__normalizer.rs"]
+mod tests;
