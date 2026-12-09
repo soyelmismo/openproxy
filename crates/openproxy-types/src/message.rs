@@ -134,14 +134,22 @@ pub fn extract_content_text_cow(content: &Option<serde_json::Value>) -> std::bor
     match content {
         Some(Value::String(s)) => std::borrow::Cow::Borrowed(s.as_str()),
         Some(Value::Array(parts)) => match parts.as_slice() {
-            [] => std::borrow::Cow::Borrowed(""),
+            [] => Cow::Borrowed(""),
             [single] => extract_content_part_text_cow(single),
             many => {
-                let mut out = String::new();
+                let mut out = Cow::Borrowed("");
                 for part in many {
-                    out.push_str(&extract_content_part_text_cow(part));
+                    let chunk = extract_content_part_text_cow(part);
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if out.is_empty() {
+                        out = chunk;
+                    } else {
+                        out.to_mut().push_str(&chunk);
+                    }
                 }
-                std::borrow::Cow::Owned(out)
+                out
             }
         },
         Some(Value::Null) | None => std::borrow::Cow::Borrowed(""),
@@ -361,18 +369,107 @@ fn deserialize_optional_name<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    match Option::<Value>::deserialize(deserializer)? {
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
+    struct OptionalNameVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptionalNameVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional name string, number, or ignored JSON value")
+        }
+
+        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let trimmed = v.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+
+        fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let trimmed = v.trim();
             if trimmed.is_empty() {
                 Ok(None)
+            } else if trimmed.len() == v.len() {
+                Ok(Some(v))
             } else {
                 Ok(Some(trimmed.to_string()))
             }
         }
-        Some(Value::Number(n)) => Ok(Some(n.to_string())),
-        _ => Ok(None),
+
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(serde_json::Number::from_f64(v).map(|n| n.to_string()))
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> std::result::Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
     }
+
+    deserializer.deserialize_any(OptionalNameVisitor)
 }
 
 /// Sanitizes a message `name` field to conform to OpenAI API validation:
@@ -415,19 +512,63 @@ fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Option<Vec<Strin
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum StringOrVec {
-        String(String),
-        Vec(Vec<String>),
+    struct StringOrVecVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for StringOrVecVisitor {
+        type Value = Option<Vec<String>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string, a list of strings, or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(vec![v.to_string()]))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(vec![v]))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut list = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+            while let Some(elem) = seq.next_element::<String>()? {
+                list.push(elem);
+            }
+            Ok(Some(list))
+        }
     }
 
-    Option::<StringOrVec>::deserialize(deserializer).map(|opt| {
-        opt.map(|val| match val {
-            StringOrVec::String(s) => vec![s],
-            StringOrVec::Vec(v) => v,
-        })
-    })
+    deserializer.deserialize_option(StringOrVecVisitor)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

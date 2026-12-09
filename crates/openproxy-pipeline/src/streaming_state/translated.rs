@@ -54,14 +54,17 @@ pub(super) fn parse_translated_sse_line(
             {
                 state.upstream_message_id = Some(mid.to_string());
             }
-            crate::sse::translate_anthropic_sse_event(
+            let mut tool_call_index_counter = state.tool_call_index_counter;
+            let res = crate::sse::translate_anthropic_sse_event(
                 &payload,
                 chunk_id,
                 created,
                 model_name,
-                &mut state.tool_use_acc,
-                &mut state.tool_call_index_counter,
-            )
+                state.tool_use_acc_mut(),
+                &mut tool_call_index_counter,
+            );
+            state.tool_call_index_counter = tool_call_index_counter;
+            res
         }
         openproxy_types::TargetFormat::SystemOne => Ok(None),
         // Devin frames bypass `parse_translated_sse_line`: the binary deframer
@@ -188,7 +191,7 @@ impl ChunkProcessor<'_> {
             _ => &json_str,
         };
 
-        if let Some(a) = self.state.acc.as_mut() {
+        if let Some(a) = self.state.acc.as_deref_mut() {
             a.append_openai_raw(normalized_json);
         } else {
             self.state
@@ -251,7 +254,7 @@ impl ChunkProcessor<'_> {
         );
         // Map cloaked tool names back before the chunk is serialized, so the
         // accumulator and the client both see the names the client declared.
-        if let Some(map) = self.state.tool_name_restore.as_ref() {
+        if let Some(map) = self.state.tool_name_restore.as_deref().map(|m| &m.0) {
             crate::claude_tool_names::restore_chunk_tool_names(&mut chunk.payload, map);
         }
         let delta_reasoning = chunk.delta_reasoning.take();
@@ -271,7 +274,7 @@ impl ChunkProcessor<'_> {
             _ => &json_str,
         };
 
-        if let Some(a) = self.state.acc.as_mut() {
+        if let Some(a) = self.state.acc.as_deref_mut() {
             if let Some(dr) = &delta_reasoning
                 && !dr.is_empty()
             {

@@ -61,15 +61,16 @@ pub(crate) fn map_usage_row(row: &Row<'_>) -> rusqlite::Result<RecentUsageRow> {
     let completion_tokens = completion_tokens.and_then(|v| u32::try_from(v).ok());
     let race_total_u8 = u8::try_from(race_total).ok();
     let race_attempts_u8 = u8::try_from(race_attempts).ok();
-    let flags = pack_usage_flags(&UsageFlagBits {
-        race_lost: race_lost != 0,
-        is_streaming: is_streaming != 0,
-        stream_complete: stream_complete != 0,
-        client_response: client_response != 0,
-        prompt_tokens_estimated: prompt_tokens_estimated != 0,
-        completion_tokens_estimated: completion_tokens_estimated != 0,
-        is_proxy_rotated: is_proxy_rotated != 0,
-    });
+    let flags = pack_usage_flags(
+        UsageFlagBits::empty()
+            .with_race_lost(race_lost != 0)
+            .with_is_streaming(is_streaming != 0)
+            .with_stream_complete(stream_complete != 0)
+            .with_client_response(client_response != 0)
+            .with_prompt_estimated(prompt_tokens_estimated != 0)
+            .with_completion_estimated(completion_tokens_estimated != 0)
+            .with_proxy_rotated(is_proxy_rotated != 0),
+    );
     let cached_tokens = cached_tokens.and_then(|v| u32::try_from(v).ok());
     Ok(RecentUsageRow {
         id: UsageId(id),

@@ -1,5 +1,5 @@
 use openproxy_types::OpenAIUsage;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
 pub(crate) struct StreamToolCall {
@@ -152,4 +152,176 @@ impl ResponsesUsageProbe {
             prompt_tokens_details: details,
         }
     }
+}
+
+#[derive(Serialize)]
+pub(super) struct ReasoningDeltaEvent<'a> {
+    pub(super) r#type: &'static str,
+    pub(super) output_index: u32,
+    pub(super) delta: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct TextDeltaEvent<'a> {
+    pub(super) r#type: &'static str,
+    pub(super) output_index: u32,
+    pub(super) content_index: u32,
+    pub(super) delta: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct ToolArgsDeltaEvent<'a> {
+    pub(super) r#type: &'static str,
+    pub(super) output_index: u32,
+    pub(super) call_id: &'a str,
+    pub(super) delta: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct ToolArgsDoneEvent<'a> {
+    pub(super) r#type: &'static str,
+    pub(super) output_index: u32,
+    pub(super) call_id: &'a str,
+    pub(super) arguments: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct TextContentPart<'a> {
+    pub(super) r#type: &'static str,
+    pub(super) text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+pub(super) enum OutputItem<'a> {
+    #[serde(rename = "reasoning")]
+    Reasoning {
+        id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<[(); 0]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<[TextContentPart<'a>; 1]>,
+    },
+    #[serde(rename = "message")]
+    Message {
+        id: &'a str,
+        status: &'static str,
+        role: &'static str,
+        content: &'a [TextContentPart<'a>],
+    },
+    #[serde(rename = "function_call")]
+    FunctionCall {
+        id: &'a str,
+        status: &'static str,
+        call_id: &'a str,
+        name: &'a str,
+        arguments: &'a str,
+    },
+}
+
+impl<'a> OutputItem<'a> {
+    pub(super) fn reasoning_added(id: &'a str) -> Self {
+        Self::Reasoning {
+            id,
+            summary: None,
+            content: None,
+        }
+    }
+
+    pub(super) fn reasoning_done(id: &'a str, text: &'a str) -> Self {
+        Self::Reasoning {
+            id,
+            summary: Some([]),
+            content: Some([TextContentPart {
+                r#type: "reasoning_text",
+                text,
+            }]),
+        }
+    }
+
+    pub(super) fn message(
+        id: &'a str,
+        status: &'static str,
+        content: &'a [TextContentPart<'a>],
+    ) -> Self {
+        Self::Message {
+            id,
+            status,
+            role: "assistant",
+            content,
+        }
+    }
+
+    pub(super) fn function_call(
+        call_id: &'a str,
+        name: &'a str,
+        arguments: &'a str,
+        status: &'static str,
+    ) -> Self {
+        Self::FunctionCall {
+            id: call_id,
+            status,
+            call_id,
+            name,
+            arguments,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct OutputItemEvent<'a> {
+    pub(super) r#type: &'static str,
+    pub(super) output_index: u32,
+    pub(super) item: OutputItem<'a>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ResponseEvent<R> {
+    pub(super) r#type: &'static str,
+    pub(super) response: R,
+}
+
+#[derive(Serialize)]
+pub(super) struct InputTokensDetails {
+    pub(super) cached_tokens: u32,
+}
+
+#[derive(Serialize)]
+pub(super) struct OutputTokensDetails {
+    pub(super) reasoning_tokens: u32,
+}
+
+#[derive(Serialize)]
+pub(super) struct ResponsesUsageBody {
+    pub(super) input_tokens: u32,
+    pub(super) output_tokens: u32,
+    pub(super) total_tokens: u32,
+    pub(super) prompt_tokens: u32,
+    pub(super) completion_tokens: u32,
+    pub(super) input_tokens_details: InputTokensDetails,
+    pub(super) output_tokens_details: OutputTokensDetails,
+}
+
+#[derive(Serialize)]
+pub(super) struct ResponseBody<'a> {
+    pub(super) id: &'a str,
+    pub(super) object: &'static str,
+    pub(super) status: &'static str,
+    pub(super) model: &'a str,
+    pub(super) output: &'a [OutputItem<'a>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) usage: Option<ResponsesUsageBody>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ResponseErrorBody<'a> {
+    pub(super) code: &'a str,
+    pub(super) message: &'a str,
+}
+
+#[derive(Serialize)]
+pub(super) struct ResponseFailedBody<'a> {
+    pub(super) id: &'a str,
+    pub(super) status: &'static str,
+    pub(super) error: ResponseErrorBody<'a>,
 }

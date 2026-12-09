@@ -113,7 +113,7 @@ fn streaming_state_zeroize_buffers_clears_all_sensitive_fields() {
     state.gemini_thought_signature = Some("secret-thought-sig".to_string());
     state.upstream_message_id = Some("msg_secret_123".to_string());
     state.current_event_type = Some("content_block_delta".to_string());
-    state.tool_use_acc.insert(
+    state.tool_use_acc_mut().insert(
         0,
         AnthropicToolUseAccumulator {
             index: 0,
@@ -136,7 +136,7 @@ fn streaming_state_zeroize_buffers_clears_all_sensitive_fields() {
     assert!(state.gemini_thought_signature.is_none());
     assert!(state.upstream_message_id.is_none());
     assert!(state.current_event_type.is_none());
-    assert!(state.tool_use_acc.is_empty());
+    assert!(state.tool_use_acc.is_none());
     if let Some(FormatStreamState::Responses(rs)) = state.format_state.as_deref() {
         assert!(rs.tool_calls.is_empty());
     } else {

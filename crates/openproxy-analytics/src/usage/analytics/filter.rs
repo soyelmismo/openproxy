@@ -1,7 +1,5 @@
 //! Filter and WHERE-clause builder for usage queries.
 
-use std::borrow::Cow;
-
 use openproxy_types::ids::{AccountId, ApiKeyId, ComboId, ProviderId};
 use rusqlite::{Row, ToSql};
 use serde::{Deserialize, Serialize};
@@ -103,24 +101,24 @@ impl UsageFilter {
 }
 
 /// Unboxed SQL bind parameter used by [`BuiltWhere`].
-#[derive(Debug, Clone)]
-pub(crate) enum SqlParam {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SqlParam<'a> {
     I64(i64),
-    Text(Cow<'static, str>),
+    Text(&'a str),
 }
 
-impl ToSql for SqlParam {
+impl ToSql for SqlParam<'_> {
     fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
         match self {
             Self::I64(v) => v.to_sql(),
-            Self::Text(s) => s.as_ref().to_sql(),
+            Self::Text(s) => s.to_sql(),
         }
     }
 }
 
-pub(crate) struct BuiltWhere {
+pub(crate) struct BuiltWhere<'a> {
     pub(crate) sql: String,
-    pub(crate) params: Vec<SqlParam>,
+    pub(crate) params: Vec<SqlParam<'a>>,
 }
 
 fn write_placeholders(sql: &mut String, count: usize) {
@@ -132,11 +130,45 @@ fn write_placeholders(sql: &mut String, count: usize) {
     }
 }
 
-fn push_date_filters(
-    from: Option<&str>,
-    to: Option<&str>,
-    clauses: &mut Vec<String>,
-    params: &mut Vec<SqlParam>,
+#[inline]
+fn push_clause_prefix(sql: &mut String) {
+    if sql.is_empty() {
+        sql.push_str("WHERE ");
+    } else {
+        sql.push_str(" AND ");
+    }
+}
+
+fn push_in_clause<'a>(
+    sql: &mut String,
+    params: &mut Vec<SqlParam<'a>>,
+    prefix: &str,
+    col: &str,
+    negated: bool,
+    values: &'a [String],
+) {
+    if values.is_empty() {
+        return;
+    }
+    sql.push_str(prefix);
+    sql.push_str(col);
+    if negated {
+        sql.push_str(" NOT IN (");
+    } else {
+        sql.push_str(" IN (");
+    }
+    write_placeholders(sql, values.len());
+    sql.push(')');
+    for v in values {
+        params.push(SqlParam::Text(v.as_str()));
+    }
+}
+
+fn push_date_filters<'a>(
+    from: Option<&'a str>,
+    to: Option<&'a str>,
+    sql: &mut String,
+    params: &mut Vec<SqlParam<'a>>,
 ) {
     if let Some(from) = from {
         // Qualified with the table name: public-scope queries LEFT JOIN
@@ -144,48 +176,72 @@ fn push_date_filters(
         // `usage.created_at` stays valid for the joinless queries.
         // The bound is normalized on the parameter side because callers pass
         // RFC-3339 strings while rows store SQLite's `YYYY-MM-DD HH:MM:SS`.
-        clauses.push("usage.created_at >= datetime(?)".into());
-        params.push(SqlParam::Text(Cow::Owned(from.to_owned())));
+        push_clause_prefix(sql);
+        sql.push_str("usage.created_at >= datetime(?)");
+        params.push(SqlParam::Text(from));
     }
     if let Some(to) = to {
-        clauses.push("usage.created_at < datetime(?)".into());
-        params.push(SqlParam::Text(Cow::Owned(to.to_owned())));
+        push_clause_prefix(sql);
+        sql.push_str("usage.created_at < datetime(?)");
+        params.push(SqlParam::Text(to));
     }
 }
 
-fn push_entity_filters(f: &UsageFilter, clauses: &mut Vec<String>, params: &mut Vec<SqlParam>) {
+fn push_entity_filters<'a>(f: &'a UsageFilter, sql: &mut String, params: &mut Vec<SqlParam<'a>>) {
     if let Some(scope) = &f.scope_public {
-        push_public_entity_filters(f, scope, clauses, params);
+        push_public_entity_filters(f, scope, sql, params);
         return;
     }
     if let Some(pid) = &f.provider_id {
-        clauses.push("provider_id = ?".into());
-        params.push(SqlParam::Text(Cow::Owned(pid.0.clone())));
+        push_clause_prefix(sql);
+        sql.push_str("provider_id = ?");
+        params.push(SqlParam::Text(pid.0.as_str()));
     }
     if let Some(mid) = &f.model_id {
-        clauses.push("upstream_model_id = ?".into());
-        params.push(SqlParam::Text(Cow::Owned(mid.to_owned())));
+        push_clause_prefix(sql);
+        sql.push_str("upstream_model_id = ?");
+        params.push(SqlParam::Text(mid.as_str()));
     }
     if let Some(aid) = f.account_id {
-        clauses.push("account_id = ?".into());
+        push_clause_prefix(sql);
+        sql.push_str("account_id = ?");
         params.push(SqlParam::I64(aid.0));
     }
     if let Some(cid) = f.combo_id {
-        clauses.push("combo_id = ?".into());
+        push_clause_prefix(sql);
+        sql.push_str("combo_id = ?");
         params.push(SqlParam::I64(cid.0));
     }
     if let Some(kid) = f.api_key_id {
-        clauses.push("api_key_id = ?".into());
+        push_clause_prefix(sql);
+        sql.push_str("api_key_id = ?");
         params.push(SqlParam::I64(kid.0));
     }
     if let Some(kind) = f.key_kind {
         // Subquery instead of a join: every aggregate query stays untouched and
         // SQLite resolves the key set once.
-        clauses.push("api_key_id IN (SELECT id FROM api_keys WHERE kind = ?)".into());
-        params.push(SqlParam::Text(Cow::Borrowed(kind.as_str())));
+        push_clause_prefix(sql);
+        sql.push_str("api_key_id IN (SELECT id FROM api_keys WHERE kind = ?)");
+        params.push(SqlParam::Text(kind.as_str()));
     }
-    push_not_in(clauses, params, "upstream_model_id", &f.exclude_models);
-    push_not_in(clauses, params, "provider_id", &f.exclude_providers);
+    let prefix = if sql.is_empty() { "WHERE " } else { " AND " };
+    push_in_clause(
+        sql,
+        params,
+        prefix,
+        "upstream_model_id",
+        true,
+        &f.exclude_models,
+    );
+    let prefix = if sql.is_empty() { "WHERE " } else { " AND " };
+    push_in_clause(
+        sql,
+        params,
+        prefix,
+        "provider_id",
+        true,
+        &f.exclude_providers,
+    );
 }
 
 /// Sandbox clause for non-manage keys. Rows are visible only when:
@@ -199,112 +255,79 @@ fn push_entity_filters(f: &UsageFilter, clauses: &mut Vec<String>, params: &mut 
 /// `provider_id` and `account_id` (internal upstream entities) are
 /// deliberately not filterable: the projection never exposes them, so
 /// probing them via filters must not reveal row counts.
-fn push_public_entity_filters(
-    f: &UsageFilter,
-    scope: &PublicScope,
-    clauses: &mut Vec<String>,
-    params: &mut Vec<SqlParam>,
+fn push_public_entity_filters<'a>(
+    f: &'a UsageFilter,
+    scope: &'a PublicScope,
+    sql: &mut String,
+    params: &mut Vec<SqlParam<'a>>,
 ) {
     if let Some(cid) = f.combo_id {
-        clauses.push("combo_id = ?".into());
+        push_clause_prefix(sql);
+        sql.push_str("combo_id = ?");
         params.push(SqlParam::I64(cid.0));
     }
     if let Some(kid) = f.api_key_id {
-        clauses.push("api_key_id = ?".into());
+        push_clause_prefix(sql);
+        sql.push_str("api_key_id = ?");
         params.push(SqlParam::I64(kid.0));
     }
     if let Some(mid) = &f.model_id {
         // Map the public model filter to its two possible origins: a combo
         // alias or a direct catalog entry. Provider is never matched.
-        clauses.push(
+        push_clause_prefix(sql);
+        sql.push_str(
             "(combo_id IN (SELECT c.id FROM combos c WHERE c.name = ?) \
              OR (model_row_id IS NOT NULL AND model_row_id IN \
-             (SELECT m.id FROM models m WHERE m.model_id = ?)))"
-                .into(),
+             (SELECT m.id FROM models m WHERE m.model_id = ?)))",
         );
-        params.push(SqlParam::Text(Cow::Owned(mid.clone())));
-        params.push(SqlParam::Text(Cow::Owned(mid.clone())));
+        params.push(SqlParam::Text(mid.as_str()));
+        params.push(SqlParam::Text(mid.as_str()));
     }
-    push_public_visibility(scope, clauses, params);
+    push_public_visibility(scope, sql, params);
 }
 
-fn push_in_list(sql: &mut String, params: &mut Vec<SqlParam>, col: &str, values: &[String]) {
-    if values.is_empty() {
-        return;
-    }
-    sql.push_str(" AND ");
-    sql.push_str(col);
-    sql.push_str(" IN (");
-    write_placeholders(sql, values.len());
-    sql.push(')');
-    for v in values {
-        params.push(SqlParam::Text(Cow::Owned(v.clone())));
-    }
-}
-
-fn push_public_visibility(
-    scope: &PublicScope,
-    clauses: &mut Vec<String>,
-    params: &mut Vec<SqlParam>,
+fn push_public_visibility<'a>(
+    scope: &'a PublicScope,
+    sql: &mut String,
+    params: &mut Vec<SqlParam<'a>>,
 ) {
     let excluded = &scope.excluded_public;
 
+    push_clause_prefix(sql);
     // Branch 1: combo rows. Alias = combos.name; hide the excluded toggles.
-    let mut combo_sub = String::from(
-        "(combo_id IS NOT NULL AND combo_id > 0 AND combo_id IN \
+    sql.push_str(
+        "((combo_id IS NOT NULL AND combo_id > 0 AND combo_id IN \
          (SELECT c.id FROM combos c WHERE 1=1",
     );
-    push_in_list(&mut combo_sub, params, "c.name NOT", excluded);
-    combo_sub.push_str("))");
+    push_in_clause(sql, params, " AND ", "c.name", true, excluded);
+    sql.push_str(")) OR ");
 
     // Branch 2: direct catalog rows. Alias = models.model_id, restricted to
     // the key's whitelists; excluded toggles apply to the catalog name too.
-    let mut direct_sub = String::from(
+    sql.push_str(
         "((combo_id IS NULL OR combo_id <= 0) AND model_row_id IS NOT NULL \
          AND model_row_id IN (SELECT m.id FROM models m WHERE 1=1",
     );
-    push_in_list(&mut direct_sub, params, "m.model_id NOT", excluded);
+    push_in_clause(sql, params, " AND ", "m.model_id", true, excluded);
     if let Some(providers) = &scope.allowed_providers {
         if providers.is_empty() {
-            direct_sub.push_str(" AND 1=0");
+            sql.push_str(" AND 1=0");
         } else {
-            push_in_list(&mut direct_sub, params, "m.provider_id", providers);
+            push_in_clause(sql, params, " AND ", "m.provider_id", false, providers);
         }
     }
     if let Some(models) = &scope.allowed_models {
         if models.is_empty() {
-            direct_sub.push_str(" AND 1=0");
+            sql.push_str(" AND 1=0");
         } else {
-            push_in_list(&mut direct_sub, params, "m.model_id", models);
+            push_in_clause(sql, params, " AND ", "m.model_id", false, models);
         }
     }
-    direct_sub.push_str("))");
-
-    clauses.push(format!("({combo_sub} OR {direct_sub})"));
+    sql.push_str(")))");
 }
 
-fn push_not_in(
-    clauses: &mut Vec<String>,
-    params: &mut Vec<SqlParam>,
-    col: &str,
-    values: &[String],
-) {
-    if values.is_empty() {
-        return;
-    }
-    let mut clause = String::with_capacity(col.len() + 10 + values.len() * 3);
-    clause.push_str(col);
-    clause.push_str(" NOT IN (");
-    write_placeholders(&mut clause, values.len());
-    clause.push(')');
-    clauses.push(clause);
-    for v in values {
-        params.push(SqlParam::Text(Cow::Owned(v.clone())));
-    }
-}
-
-impl BuiltWhere {
-    pub(crate) fn from_filter(f: &UsageFilter) -> Self {
+impl<'a> BuiltWhere<'a> {
+    pub(crate) fn from_filter(f: &'a UsageFilter) -> Self {
         if f.is_empty() {
             return Self {
                 sql: String::new(),
@@ -312,21 +335,12 @@ impl BuiltWhere {
             };
         }
 
-        let mut clauses: Vec<String> = Vec::new();
-        let mut params: Vec<SqlParam> = Vec::new();
+        let mut sql = String::new();
+        let mut params: Vec<SqlParam<'a>> = Vec::new();
 
-        push_date_filters(
-            f.from.as_deref(),
-            f.to.as_deref(),
-            &mut clauses,
-            &mut params,
-        );
-        push_entity_filters(f, &mut clauses, &mut params);
+        push_date_filters(f.from.as_deref(), f.to.as_deref(), &mut sql, &mut params);
+        push_entity_filters(f, &mut sql, &mut params);
 
-        let joined = clauses.join(" AND ");
-        let mut sql = String::with_capacity(joined.len() + 7);
-        sql.push_str("WHERE ");
-        sql.push_str(&joined);
         Self { sql, params }
     }
 
@@ -416,7 +430,7 @@ pub(crate) fn parse_opt_json<T: serde::de::DeserializeOwned>(
 pub(crate) fn query_filtered_rows<T, F>(
     conn: &rusqlite::Connection,
     sql: &str,
-    params: &[SqlParam],
+    params: &[SqlParam<'_>],
     query_name: &'static str,
     mapper: F,
 ) -> openproxy_types::Result<Vec<T>>
@@ -441,45 +455,68 @@ impl std::fmt::Display for SimpleErr {
 }
 impl std::error::Error for SimpleErr {}
 
-pub(crate) struct UsageFlagBits {
-    pub(crate) race_lost: bool,
-    pub(crate) is_streaming: bool,
-    pub(crate) stream_complete: bool,
-    pub(crate) client_response: bool,
-    pub(crate) prompt_tokens_estimated: bool,
-    pub(crate) completion_tokens_estimated: bool,
-    pub(crate) is_proxy_rotated: bool,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct UsageFlagBits(u8);
+
+impl UsageFlagBits {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    const fn with_flag(self, enabled: bool, mask: u8) -> Self {
+        Self((self.0 & !mask) | (0u8.wrapping_sub(enabled as u8) & mask))
+    }
+
+    #[inline]
+    pub(crate) const fn with_race_lost(self, enabled: bool) -> Self {
+        self.with_flag(enabled, openproxy_types::usage::USAGE_FLAG_RACE_LOST)
+    }
+
+    #[inline]
+    pub(crate) const fn with_is_streaming(self, enabled: bool) -> Self {
+        self.with_flag(enabled, openproxy_types::usage::USAGE_FLAG_IS_STREAMING)
+    }
+
+    #[inline]
+    pub(crate) const fn with_stream_complete(self, enabled: bool) -> Self {
+        self.with_flag(enabled, openproxy_types::usage::USAGE_FLAG_STREAM_COMPLETE)
+    }
+
+    #[inline]
+    pub(crate) const fn with_client_response(self, enabled: bool) -> Self {
+        self.with_flag(enabled, openproxy_types::usage::USAGE_FLAG_CLIENT_RESPONSE)
+    }
+
+    #[inline]
+    pub(crate) const fn with_prompt_estimated(self, enabled: bool) -> Self {
+        self.with_flag(enabled, openproxy_types::usage::USAGE_FLAG_PROMPT_ESTIMATED)
+    }
+
+    #[inline]
+    pub(crate) const fn with_completion_estimated(self, enabled: bool) -> Self {
+        self.with_flag(
+            enabled,
+            openproxy_types::usage::USAGE_FLAG_COMPLETION_ESTIMATED,
+        )
+    }
+
+    #[inline]
+    pub(crate) const fn with_proxy_rotated(self, enabled: bool) -> Self {
+        self.with_flag(enabled, openproxy_types::usage::USAGE_FLAG_PROXY_ROTATED)
+    }
+
+    #[inline]
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
 }
 
-pub(crate) fn pack_usage_flags(bits: &UsageFlagBits) -> u8 {
-    use openproxy_types::usage::{
-        USAGE_FLAG_CLIENT_RESPONSE, USAGE_FLAG_COMPLETION_ESTIMATED, USAGE_FLAG_IS_STREAMING,
-        USAGE_FLAG_PROMPT_ESTIMATED, USAGE_FLAG_PROXY_ROTATED, USAGE_FLAG_RACE_LOST,
-        USAGE_FLAG_STREAM_COMPLETE,
-    };
-    let mut flags = 0u8;
-    if bits.race_lost {
-        flags |= USAGE_FLAG_RACE_LOST;
-    }
-    if bits.is_streaming {
-        flags |= USAGE_FLAG_IS_STREAMING;
-    }
-    if bits.stream_complete {
-        flags |= USAGE_FLAG_STREAM_COMPLETE;
-    }
-    if bits.client_response {
-        flags |= USAGE_FLAG_CLIENT_RESPONSE;
-    }
-    if bits.prompt_tokens_estimated {
-        flags |= USAGE_FLAG_PROMPT_ESTIMATED;
-    }
-    if bits.completion_tokens_estimated {
-        flags |= USAGE_FLAG_COMPLETION_ESTIMATED;
-    }
-    if bits.is_proxy_rotated {
-        flags |= USAGE_FLAG_PROXY_ROTATED;
-    }
-    flags
+#[inline]
+pub(crate) const fn pack_usage_flags(bits: UsageFlagBits) -> u8 {
+    bits.bits()
 }
 
 #[cfg(test)]

@@ -21,11 +21,49 @@ use crate::{PipelineRequest, PipelineResult};
 use openproxy_types::combos::{Combo, ComboTarget};
 use openproxy_types::error::CoreError;
 use openproxy_types::models::Model;
+use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 const FLAG_DONE_SENT: u8 = 1 << 0;
 const FLAG_MEANINGFUL_TOKEN_SENT: u8 = 1 << 1;
 const FLAG_REASONING_FIRST_LOGGED: u8 = 1 << 2;
+const FLAG_ZDR: u8 = 1 << 3;
+
+static FINDER_CONTENT: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"\"content\""));
+static FINDER_REASONING_CONTENT: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"\"reasoning_content\""));
+static FINDER_ARGUMENTS: LazyLock<memchr::memmem::Finder<'static>> =
+    LazyLock::new(|| memchr::memmem::Finder::new(b"\"arguments\""));
+
+macro_rules! format_state_accessor {
+    ($fn_name:ident, $variant:ident, $ty:ty) => {
+        pub(crate) fn $fn_name(&mut self) -> &mut $ty {
+            fn ensure(state: &mut FormatStreamState) -> &mut $ty {
+                match state {
+                    FormatStreamState::$variant(s) => s,
+                    other => {
+                        *other = FormatStreamState::$variant(Default::default());
+                        ensure(other)
+                    }
+                }
+            }
+            let state = self
+                .format_state
+                .get_or_insert_with(|| Box::new(FormatStreamState::$variant(Default::default())));
+            ensure(state.as_mut())
+        }
+    };
+}
+
+#[inline]
+fn zeroize_and_clear_opt_string(opt: &mut Option<String>) {
+    if let Some(ref mut s) = *opt {
+        openproxy_types::zdr::zeroize_string(s);
+    }
+    *opt = None;
+}
 
 /// Lightweight stream accounting used on the hot non-recording, non-Discard
 /// path when no full `ResponseAccumulator` is allocated.
@@ -59,14 +97,15 @@ impl StreamLightCounter {
 fn estimate_delta_text_bytes(payload: &str) -> usize {
     let bytes = payload.as_bytes();
     let mut total = 0usize;
-    for needle in [
-        b"\"content\"".as_slice(),
-        b"\"reasoning_content\"".as_slice(),
-        b"\"arguments\"".as_slice(),
+    for finder in [
+        &*FINDER_CONTENT,
+        &*FINDER_REASONING_CONTENT,
+        &*FINDER_ARGUMENTS,
     ] {
+        let needle_len = finder.needle().len();
         let mut pos = 0usize;
-        while let Some(rel) = memchr::memmem::find(&bytes[pos..], needle) {
-            let mut i = pos + rel + needle.len();
+        while let Some(rel) = finder.find(&bytes[pos..]) {
+            let mut i = pos + rel + needle_len;
             pos = i;
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
@@ -112,6 +151,13 @@ pub(crate) enum FormatStreamState {
     CommandCode(crate::sse::CommandCodeSseState),
 }
 
+/// Boxed cold-path wrapper to keep `HashMap` (48 B) out of `StreamingState`.
+#[derive(Default)]
+pub(crate) struct ToolUseAccMap(pub(crate) HashMap<u32, AnthropicToolUseAccumulator>);
+
+/// Boxed cold-path wrapper to keep `HashMap` (48 B) out of `StreamingState`.
+pub(crate) struct ToolNameRestoreMap(pub(crate) HashMap<String, String>);
+
 pub(crate) struct StreamingState {
     pub sse_parser: SseParser,
     /// Raw upstream usage, exactly as observed (including explicit zeros).
@@ -128,17 +174,17 @@ pub(crate) struct StreamingState {
     pub ttft_ms: Option<u64>,
     pub stop_reason: Option<String>,
     pub normalizer: ReasoningNormalizer,
-    pub tool_use_acc: std::collections::HashMap<u32, AnthropicToolUseAccumulator>,
+    pub(crate) tool_use_acc: Option<Box<ToolUseAccMap>>,
     pub tool_call_index_counter: u32,
     pub gemini_thought_signature: Option<String>,
     pub current_event_type: Option<String>,
     flags: u8,
     pub light_counter: StreamLightCounter,
     pub pre_token_buf: std::collections::VecDeque<bytes::Bytes>,
-    pub acc: Option<ResponseAccumulator>,
+    pub acc: Option<Box<ResponseAccumulator>>,
     pub format_state: Option<Box<FormatStreamState>>,
-    pub pii_stage: Option<crate::pii::PiiRestorationStage>,
-    pub tool_name_restore: Option<std::collections::HashMap<String, String>>,
+    pub pii_stage: Option<Box<crate::pii::PiiRestorationStage>>,
+    pub(crate) tool_name_restore: Option<Box<ToolNameRestoreMap>>,
     /// Contadores metadata-only de razonamiento (hidden thinking). No
     /// alteran streaming: solo observan.
     pub reasoning_progress: reasoning_progress::ReasoningProgress,
@@ -149,7 +195,6 @@ pub(crate) struct StreamingState {
     pub max_chunk_gap_ms: Option<u64>,
     pub avg_chunk_gap_ms: Option<u64>,
     pub(crate) delivered_to_client_bytes: usize,
-    pub zdr: bool,
 }
 
 pub(crate) struct StreamContext<'a> {
@@ -193,18 +238,14 @@ impl StreamingState {
             ttft_ms: None,
             stop_reason: None,
             normalizer: ReasoningNormalizer::new(),
-            tool_use_acc: std::collections::HashMap::new(),
+            tool_use_acc: None,
             tool_call_index_counter: 0,
             gemini_thought_signature: None,
             current_event_type: None,
-            flags: 0,
+            flags: if zdr { FLAG_ZDR } else { 0 },
             light_counter: StreamLightCounter::default(),
             pre_token_buf: std::collections::VecDeque::new(),
-            acc: if needs_accumulator {
-                Some(ResponseAccumulator::new())
-            } else {
-                None
-            },
+            acc: needs_accumulator.then(|| Box::new(ResponseAccumulator::new())),
             format_state: None,
             pii_stage: None,
             tool_name_restore: None,
@@ -212,8 +253,14 @@ impl StreamingState {
             max_chunk_gap_ms: None,
             avg_chunk_gap_ms: None,
             delivered_to_client_bytes: 0,
-            zdr,
         }
+    }
+
+    pub(crate) fn tool_use_acc_mut(&mut self) -> &mut HashMap<u32, AnthropicToolUseAccumulator> {
+        &mut self
+            .tool_use_acc
+            .get_or_insert_with(|| Box::new(ToolUseAccMap::default()))
+            .0
     }
 
     pub(crate) fn zeroize_buffers(&mut self) {
@@ -222,23 +269,17 @@ impl StreamingState {
         }
         self.sse_parser.zeroize_buffer();
         self.normalizer.zeroize_buffers();
-        for (_, mut acc) in self.tool_use_acc.drain() {
-            openproxy_types::zdr::zeroize_string(&mut acc.id);
-            openproxy_types::zdr::zeroize_string(&mut acc.name);
-            openproxy_types::zdr::zeroize_string(&mut acc.arguments);
+        if let Some(ref mut map) = self.tool_use_acc {
+            for (_, mut acc) in map.0.drain() {
+                openproxy_types::zdr::zeroize_string(&mut acc.id);
+                openproxy_types::zdr::zeroize_string(&mut acc.name);
+                openproxy_types::zdr::zeroize_string(&mut acc.arguments);
+            }
         }
-        if let Some(ref mut sig) = self.gemini_thought_signature {
-            openproxy_types::zdr::zeroize_string(sig);
-        }
-        self.gemini_thought_signature = None;
-        if let Some(ref mut id) = self.upstream_message_id {
-            openproxy_types::zdr::zeroize_string(id);
-        }
-        self.upstream_message_id = None;
-        if let Some(ref mut ev) = self.current_event_type {
-            openproxy_types::zdr::zeroize_string(ev);
-        }
-        self.current_event_type = None;
+        self.tool_use_acc = None;
+        zeroize_and_clear_opt_string(&mut self.gemini_thought_signature);
+        zeroize_and_clear_opt_string(&mut self.upstream_message_id);
+        zeroize_and_clear_opt_string(&mut self.current_event_type);
         if let Some(ref mut fs) = self.format_state {
             match fs.as_mut() {
                 FormatStreamState::Devin(s) => {
@@ -262,13 +303,11 @@ impl StreamingState {
                         openproxy_types::zdr::zeroize_string(id);
                     }
                     s.tool_call_ids.clear();
-                    if let Some(ref mut r) = s.last_finish_step_reason {
-                        openproxy_types::zdr::zeroize_string(r);
-                    }
+                    zeroize_and_clear_opt_string(&mut s.last_finish_step_reason);
                 }
             }
         }
-        if let Some(ref mut restore) = self.tool_name_restore {
+        if let Some(restore) = self.tool_name_restore.as_deref_mut().map(|m| &mut m.0) {
             openproxy_types::zdr::zeroize_hashmap_strings(restore);
         }
     }
@@ -303,57 +342,19 @@ impl StreamingState {
         self.flags |= FLAG_REASONING_FIRST_LOGGED;
     }
 
-    pub(crate) fn devin_mut(&mut self) -> &mut crate::sse::devin::DevinStreamState {
-        let state = self
-            .format_state
-            .get_or_insert_with(|| Box::new(FormatStreamState::Devin(Default::default())));
-        if !matches!(state.as_ref(), FormatStreamState::Devin(_)) {
-            **state = FormatStreamState::Devin(Default::default());
-        }
-        match state.as_mut() {
-            FormatStreamState::Devin(s) => s,
-            _ => unreachable!(),
-        }
+    #[inline]
+    pub(crate) fn is_zdr(&self) -> bool {
+        self.flags & FLAG_ZDR != 0
     }
 
-    pub(crate) fn kiro_mut(&mut self) -> &mut crate::sse::kiro::KiroStreamState {
-        let state = self
-            .format_state
-            .get_or_insert_with(|| Box::new(FormatStreamState::Kiro(Default::default())));
-        if !matches!(state.as_ref(), FormatStreamState::Kiro(_)) {
-            **state = FormatStreamState::Kiro(Default::default());
-        }
-        match state.as_mut() {
-            FormatStreamState::Kiro(s) => s,
-            _ => unreachable!(),
-        }
-    }
-
-    pub(crate) fn responses_sse_mut(&mut self) -> &mut crate::sse::ResponsesSseState {
-        let state = self
-            .format_state
-            .get_or_insert_with(|| Box::new(FormatStreamState::Responses(Default::default())));
-        if !matches!(state.as_ref(), FormatStreamState::Responses(_)) {
-            **state = FormatStreamState::Responses(Default::default());
-        }
-        match state.as_mut() {
-            FormatStreamState::Responses(s) => s,
-            _ => unreachable!(),
-        }
-    }
-
-    pub(crate) fn commandcode_sse_mut(&mut self) -> &mut crate::sse::CommandCodeSseState {
-        let state = self
-            .format_state
-            .get_or_insert_with(|| Box::new(FormatStreamState::CommandCode(Default::default())));
-        if !matches!(state.as_ref(), FormatStreamState::CommandCode(_)) {
-            **state = FormatStreamState::CommandCode(Default::default());
-        }
-        match state.as_mut() {
-            FormatStreamState::CommandCode(s) => s,
-            _ => unreachable!(),
-        }
-    }
+    format_state_accessor!(devin_mut, Devin, crate::sse::devin::DevinStreamState);
+    format_state_accessor!(kiro_mut, Kiro, crate::sse::kiro::KiroStreamState);
+    format_state_accessor!(responses_sse_mut, Responses, crate::sse::ResponsesSseState);
+    format_state_accessor!(
+        commandcode_sse_mut,
+        CommandCode,
+        crate::sse::CommandCodeSseState
+    );
 
     pub(crate) async fn run_stream_loop(
         &mut self,
@@ -432,8 +433,11 @@ impl StreamingState {
             }
             if !crate::sse::sse_chunk_has_meaningful_token_for_format(&chunk, sink.client_format())
             {
-                if self.pre_token_buf.len() >= MAX_PRE_TOKEN_BUFFERED {
-                    self.pre_token_buf.pop_front();
+                if self.pre_token_buf.len() >= MAX_PRE_TOKEN_BUFFERED
+                    && let Some(mut evicted) = self.pre_token_buf.pop_front()
+                    && self.is_zdr()
+                {
+                    let _ = openproxy_types::zdr::zeroize_bytes_if_unique(&mut evicted);
                 }
                 self.pre_token_buf.push_back(chunk);
                 return Ok(());
@@ -474,7 +478,7 @@ impl StreamingState {
             connect_ms: ctx.connect_and_send_ms,
             ttft_ms: self.ttft_ms,
             trace_id: ctx.trace_id.to_string(),
-            acc: self.acc.as_mut(),
+            acc: self.acc.as_deref_mut(),
             chunk_id: ctx.chunk_id,
             created: ctx.created,
             model_name: ctx.model_name,
@@ -485,7 +489,7 @@ impl StreamingState {
 
 impl Drop for StreamingState {
     fn drop(&mut self) {
-        if self.zdr {
+        if self.is_zdr() {
             self.zeroize_buffers();
         }
     }

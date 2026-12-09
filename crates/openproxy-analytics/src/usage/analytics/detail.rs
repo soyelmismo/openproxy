@@ -263,15 +263,16 @@ impl<'de> Deserialize<'de> for UsageDetailRow {
         D: serde::Deserializer<'de>,
     {
         let shadow = UsageDetailRowDeserialize::deserialize(deserializer)?;
-        let flags = pack_usage_flags(&UsageFlagBits {
-            race_lost: shadow.race_lost,
-            is_streaming: shadow.is_streaming,
-            stream_complete: shadow.stream_complete,
-            client_response: shadow.client_response,
-            prompt_tokens_estimated: shadow.prompt_tokens_estimated,
-            completion_tokens_estimated: shadow.completion_tokens_estimated,
-            is_proxy_rotated: shadow.is_proxy_rotated,
-        });
+        let flags = pack_usage_flags(
+            UsageFlagBits::empty()
+                .with_race_lost(shadow.race_lost)
+                .with_is_streaming(shadow.is_streaming)
+                .with_stream_complete(shadow.stream_complete)
+                .with_client_response(shadow.client_response)
+                .with_prompt_estimated(shadow.prompt_tokens_estimated)
+                .with_completion_estimated(shadow.completion_tokens_estimated)
+                .with_proxy_rotated(shadow.is_proxy_rotated),
+        );
         Ok(UsageDetailRow {
             id: shadow.id,
             request_id: shadow.request_id,
@@ -365,15 +366,16 @@ fn row_to_usage_detail(row: &Row<'_>) -> rusqlite::Result<UsageDetailRow> {
     let credits_debited: i64 = row.get(43)?;
     let cost_usd: Option<f64> = row.get(44)?;
 
-    let flags = pack_usage_flags(&UsageFlagBits {
-        race_lost: race_lost != 0,
-        is_streaming: is_streaming != 0,
-        stream_complete: stream_complete != 0,
-        client_response: client_response != 0,
-        prompt_tokens_estimated: prompt_tokens_estimated != 0,
-        completion_tokens_estimated: completion_tokens_estimated != 0,
-        is_proxy_rotated: is_proxy_rotated != 0,
-    });
+    let flags = pack_usage_flags(
+        UsageFlagBits::empty()
+            .with_race_lost(race_lost != 0)
+            .with_is_streaming(is_streaming != 0)
+            .with_stream_complete(stream_complete != 0)
+            .with_client_response(client_response != 0)
+            .with_prompt_estimated(prompt_tokens_estimated != 0)
+            .with_completion_estimated(completion_tokens_estimated != 0)
+            .with_proxy_rotated(is_proxy_rotated != 0),
+    );
 
     Ok(UsageDetailRow {
         id: UsageId(id),

@@ -128,16 +128,18 @@ fn test_anthropic_multi_event_stream_with_comments_and_empty_lines() {
         if let Some(payload) = payload_opt {
             chunk_counter += 1;
             let chunk_id = format!("chunk-{chunk_counter}");
-            if let Some(chunk) = crate::sse::translate_anthropic_sse_event(
+            let mut idx_counter = state.tool_call_index_counter;
+            let translated = crate::sse::translate_anthropic_sse_event(
                 &payload,
                 &chunk_id,
                 1000,
                 "claude-3",
-                &mut state.tool_use_acc,
-                &mut state.tool_call_index_counter,
+                state.tool_use_acc_mut(),
+                &mut idx_counter,
             )
-            .expect("translation must succeed")
-            {
+            .expect("translation must succeed");
+            state.tool_call_index_counter = idx_counter;
+            if let Some(chunk) = translated {
                 collected_chunks.push(chunk);
             }
         }
@@ -335,7 +337,7 @@ async fn test_finish_chat_stream_flushes_pii_prior_to_terminal_done() {
     let mut pii = crate::pii::PiiRestorationStage::from_mapping(mapping);
     let partial_chunk = r#"{"choices":[{"delta":{"content":"prefix [EMAIL_"}}]}"#;
     pii.process_chunk(partial_chunk);
-    state.pii_stage = Some(pii);
+    state.pii_stage = Some(Box::new(pii));
 
     let mut processor = super::processor::ChunkProcessor {
         state: &mut state,
@@ -603,7 +605,7 @@ async fn test_fail_stream_with_partial_marks_accumulator_partial() {
     let harness = TestStreamHarness::new(&sink);
     let ctx = harness.context(&sink);
     let mut state = super::StreamingState::new(true);
-    if let Some(acc) = state.acc.as_mut() {
+    if let Some(acc) = state.acc.as_deref_mut() {
         acc.append_openai_raw(r#"{"choices":[{"delta":{"content":"partial output"}}]}"#);
     }
 
@@ -626,7 +628,7 @@ async fn test_fail_stream_with_partial_marks_accumulator_partial() {
         processor
             .state
             .acc
-            .as_ref()
+            .as_deref()
             .expect("accumulator present")
             .is_partial(),
         "fail_stream_with_partial must mark accumulator partial"
@@ -687,7 +689,9 @@ async fn test_flush_normalizer_residual_passes_unclosed_think_through_pii_and_sa
 
     let mut mapping = std::collections::HashMap::new();
     mapping.insert("</thin".to_string(), "RESTORED_RESIDUAL".to_string());
-    state.pii_stage = Some(crate::pii::PiiRestorationStage::from_mapping(mapping));
+    state.pii_stage = Some(Box::new(crate::pii::PiiRestorationStage::from_mapping(
+        mapping,
+    )));
 
     let mut processor = super::processor::ChunkProcessor {
         state: &mut state,

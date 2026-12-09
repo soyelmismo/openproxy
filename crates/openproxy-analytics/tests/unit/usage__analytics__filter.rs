@@ -95,7 +95,8 @@ fn date_bounds_keep_column_bare_for_index_use() {
     // handlers send RFC-3339 bounds, so the parameter side must stay
     // wrapped in datetime(). Wrapping the column instead defeats
     // idx_usage_created(_provider) and full-scans 700k+ rows per query.
-    let w = BuiltWhere::from_filter(&range_filter());
+    let range = range_filter();
+    let w = BuiltWhere::from_filter(&range);
     assert!(w.sql.contains("created_at >= datetime(?)"));
     assert!(w.sql.contains("created_at < datetime(?)"));
     assert!(
@@ -107,17 +108,19 @@ fn date_bounds_keep_column_bare_for_index_use() {
 
 #[test]
 fn from_only_and_to_only_bounds_each_emit_one_clause() {
-    let from_only = BuiltWhere::from_filter(&UsageFilter {
+    let from_filter = UsageFilter {
         from: Some("2026-06-15T00:00:00Z".to_string()),
         ..Default::default()
-    });
+    };
+    let from_only = BuiltWhere::from_filter(&from_filter);
     assert_eq!(from_only.sql, "WHERE usage.created_at >= datetime(?)");
     assert_eq!(from_only.params.len(), 1);
 
-    let to_only = BuiltWhere::from_filter(&UsageFilter {
+    let to_filter = UsageFilter {
         to: Some("2026-06-16T00:00:00Z".to_string()),
         ..Default::default()
-    });
+    };
+    let to_only = BuiltWhere::from_filter(&to_filter);
     assert_eq!(to_only.sql, "WHERE usage.created_at < datetime(?)");
     assert_eq!(to_only.params.len(), 1);
 }

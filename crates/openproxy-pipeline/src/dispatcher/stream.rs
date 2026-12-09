@@ -8,10 +8,71 @@ use super::types::{
     StreamingSuccessArgs,
 };
 use crate::PipelineResult;
+use crate::race_sink::{StreamSink, StreamSinkError};
 use crate::streaming_state::StreamingState;
 use openproxy_adapters::upstream::UpstreamRequest;
 use openproxy_types::error::CoreError;
 use std::time::Instant;
+
+struct StreamFailMeta<'a> {
+    combo: &'a openproxy_types::combos::Combo,
+    target: &'a openproxy_types::combos::ComboTarget,
+    model: &'a openproxy_types::Model,
+    model_name: &'a str,
+    chunk_id: &'a str,
+    created: u64,
+    connect_ms: u64,
+}
+
+impl<'a> StreamFailMeta<'a> {
+    fn build<'s>(
+        &self,
+        req: crate::PipelineRequest,
+        dctx: DispatchContext<'_>,
+        trace_id: String,
+        state: &'s mut StreamingState,
+    ) -> StreamFailureContext<'s>
+    where
+        'a: 's,
+    {
+        let delivered_response_bytes = state.delivered_completion_chars();
+        StreamFailureContext {
+            proxy_url: dctx.proxy_url,
+            proxy_status: dctx.proxy_status,
+            req,
+            combo: self.combo,
+            target: self.target,
+            attempt: dctx.attempt,
+            race_size: dctx.race_size,
+            started: dctx.started,
+            model: self.model,
+            connect_ms: self.connect_ms,
+            ttft_ms: state.ttft_ms,
+            trace_id,
+            acc: state.acc.as_deref_mut(),
+            chunk_id: self.chunk_id,
+            created: self.created,
+            model_name: self.model_name,
+            delivered_response_bytes,
+        }
+    }
+}
+
+async fn flush_residual_frame(
+    state: &mut StreamingState,
+    sink: &StreamSink,
+    mut residual_json: String,
+    zdr: bool,
+) -> Result<(), StreamSinkError> {
+    let sse_bytes = crate::sse::build_sse_frame(&residual_json);
+    if zdr {
+        openproxy_types::zdr::zeroize_string(&mut residual_json);
+    }
+    let sse_guard = crate::zdr_guard::ZdrBytesGuard::new(sse_bytes.clone(), zdr);
+    let send_res = state.send_gated(sink, sse_bytes).await;
+    drop(sse_guard);
+    send_res
+}
 
 impl UpstreamDispatcher {
     pub(super) async fn dispatch_upstream_streaming(
@@ -34,10 +95,6 @@ impl UpstreamDispatcher {
         let zdr = req.zdr;
         let upstream_request =
             crate::zdr_guard::ZdrUpstreamRequestGuard::new(upstream_request, zdr);
-        let req_proxy_url = upstream_request.as_ref().and_then(|r| r.proxy.clone());
-        let req_proxy_status = upstream_request
-            .as_ref()
-            .and_then(|r| r.proxy_status.clone());
         let request_body_len = upstream_request
             .as_ref()
             .and_then(|r| r.body.as_ref())
@@ -47,8 +104,10 @@ impl UpstreamDispatcher {
             race_size,
             started,
             model,
-            proxy_url: req_proxy_url.clone(),
-            proxy_status: req_proxy_status.clone(),
+            proxy_url: upstream_request.as_ref().and_then(|r| r.proxy.clone()),
+            proxy_status: upstream_request
+                .as_ref()
+                .and_then(|r| r.proxy_status.clone()),
         };
 
         let Some(sink) = req.stream_sink.as_ref() else {
@@ -132,12 +191,24 @@ impl UpstreamDispatcher {
                 .await;
         }
 
-        let mut chunk_id = String::with_capacity(48);
-        use std::fmt::Write;
-        let _ = write!(&mut chunk_id, "chatcmpl-{}", uuid::Uuid::new_v4());
+        let mut chunk_id_buf = [0u8; 45];
+        chunk_id_buf[..9].copy_from_slice(b"chatcmpl-");
+        let _ = uuid::Uuid::new_v4()
+            .hyphenated()
+            .encode_lower(&mut chunk_id_buf[9..]);
+        let chunk_id = std::str::from_utf8(&chunk_id_buf).unwrap_or("chatcmpl-fallback");
 
         let created = chrono::Utc::now().timestamp() as u64;
         let model_name = model.model_id.as_str();
+        let fail_meta = StreamFailMeta {
+            combo,
+            target,
+            model,
+            model_name,
+            chunk_id,
+            created,
+            connect_ms: connect_and_send_ms,
+        };
 
         openproxy_types::emit_stage_event!(
             request_id: req.request_id,
@@ -145,24 +216,27 @@ impl UpstreamDispatcher {
             stage: "waiting_ttft",
             elapsed_ms: started.elapsed().as_millis() as u64,
             api_key_id: req.api_key_id,
-            session_hash: crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&req),
+            session_hash: (!zdr)
+                .then(|| crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&req))
+                .flatten(),
             connect_ms: connect_and_send_ms,
             status_code: status_code,
         );
 
         let mut stream = response.body;
-        let needs_accumulator = (self.tracker.is_recording() && !req.zdr)
-            || matches!(sink, crate::race_sink::StreamSink::Discard);
+        let needs_accumulator =
+            (self.tracker.is_recording() && !req.zdr) || matches!(sink, StreamSink::Discard);
         let mut state = StreamingState::new_with_zdr(needs_accumulator, zdr);
         if self.config.pii_config.pii_enabled
             && self.config.pii_config.pii_reversible
             && let Some(ref session) = *req.pii_session.lock()
             && !session.is_empty()
         {
-            state.pii_stage = Some(crate::pii::PiiRestorationStage::new(session));
+            state.pii_stage = Some(Box::new(crate::pii::PiiRestorationStage::new(session)));
         }
         if target.provider_id.as_str() == "claude-code" {
-            state.tool_name_restore = crate::claude_tool_names::build_restore_map(&req);
+            state.tool_name_restore = crate::claude_tool_names::build_restore_map(&req)
+                .map(|m| Box::new(crate::streaming_state::ToolNameRestoreMap(m)));
         }
 
         // Prepaid streaming: commit the conservative quote and the delivery
@@ -210,7 +284,7 @@ impl UpstreamDispatcher {
                 target_format,
                 sink,
                 trace_id: &trace_id,
-                chunk_id: &chunk_id,
+                chunk_id,
                 model_name,
                 started,
                 attempt,
@@ -259,27 +333,8 @@ impl UpstreamDispatcher {
                 provider = %target.provider_id,
                 "client cancelled during SSE stream; aborting attempt"
             );
-            let delivered_response_bytes = state.delivered_completion_chars();
             return self
-                .fail_stream_client_disconnected(StreamFailureContext {
-                    proxy_url: req_proxy_url,
-                    proxy_status: req_proxy_status,
-                    req,
-                    combo,
-                    target,
-                    attempt,
-                    race_size,
-                    started,
-                    model,
-                    connect_ms: connect_and_send_ms,
-                    ttft_ms: state.ttft_ms,
-                    trace_id,
-                    acc: state.acc.as_mut(),
-                    chunk_id: &chunk_id,
-                    created,
-                    model_name,
-                    delivered_response_bytes,
-                })
+                .fail_stream_client_disconnected(fail_meta.build(req, dctx, trace_id, &mut state))
                 .await;
         }
 
@@ -289,29 +344,10 @@ impl UpstreamDispatcher {
                 .as_ref()
                 .is_some_and(|cancel| cancel.is_cancelled())
         {
-            let delivered_response_bytes = state.delivered_completion_chars();
             return self
                 .fail_stream_with_error(
                     CoreError::RaceLost,
-                    StreamFailureContext {
-                        proxy_url: req_proxy_url,
-                        proxy_status: req_proxy_status,
-                        req,
-                        combo,
-                        target,
-                        attempt,
-                        race_size,
-                        started,
-                        model,
-                        connect_ms: connect_and_send_ms,
-                        ttft_ms: state.ttft_ms,
-                        trace_id,
-                        acc: state.acc.as_mut(),
-                        chunk_id: &chunk_id,
-                        created,
-                        model_name,
-                        delivered_response_bytes,
-                    },
+                    fail_meta.build(req, dctx, trace_id, &mut state),
                     None,
                 )
                 .await;
@@ -320,82 +356,27 @@ impl UpstreamDispatcher {
         // Flush any buffered normalizer/PII residuals through the same meaningful-token
         // gate before deciding whether the attempt emitted any real client tokens.
         if !state.done_sent() {
-            if let Some(mut residual_json) = state.normalizer.finalize() {
-                let sse_bytes = crate::sse::build_sse_frame(&residual_json);
-                if zdr {
-                    openproxy_types::zdr::zeroize_string(&mut residual_json);
-                }
-                let sse_guard = crate::zdr_guard::ZdrBytesGuard::new(sse_bytes.clone(), zdr);
-                let send_res = state.send_gated(sink, sse_bytes).await;
-                drop(sse_guard);
-                if let Err(e) = send_res {
-                    let delivered_response_bytes = state.delivered_completion_chars();
+            for phase in 0..2u8 {
+                let residual_json = if phase == 0 {
+                    state.normalizer.finalize()
+                } else {
+                    state.pii_stage.as_mut().and_then(|s| s.finalize())
+                };
+                if let Some(residual_json) = residual_json
+                    && let Err(e) = flush_residual_frame(&mut state, sink, residual_json, zdr).await
+                {
                     return self
                         .fail_on_sink_send_error(
                             e,
-                            StreamFailureContext {
-                                proxy_url: req_proxy_url,
-                                proxy_status: req_proxy_status,
-                                req,
-                                combo,
-                                target,
-                                attempt,
-                                race_size,
-                                started,
-                                model,
-                                connect_ms: connect_and_send_ms,
-                                ttft_ms: state.ttft_ms,
-                                trace_id,
-                                acc: state.acc.as_mut(),
-                                chunk_id: &chunk_id,
-                                created,
-                                model_name,
-                                delivered_response_bytes,
-                            },
-                        )
-                        .await;
-                }
-            }
-            if let Some(mut residual_json) = state.pii_stage.as_mut().and_then(|s| s.finalize()) {
-                let sse_bytes = crate::sse::build_sse_frame(&residual_json);
-                if zdr {
-                    openproxy_types::zdr::zeroize_string(&mut residual_json);
-                }
-                let sse_guard = crate::zdr_guard::ZdrBytesGuard::new(sse_bytes.clone(), zdr);
-                let send_res = state.send_gated(sink, sse_bytes).await;
-                drop(sse_guard);
-                if let Err(e) = send_res {
-                    let delivered_response_bytes = state.delivered_completion_chars();
-                    return self
-                        .fail_on_sink_send_error(
-                            e,
-                            StreamFailureContext {
-                                proxy_url: req_proxy_url,
-                                proxy_status: req_proxy_status,
-                                req,
-                                combo,
-                                target,
-                                attempt,
-                                race_size,
-                                started,
-                                model,
-                                connect_ms: connect_and_send_ms,
-                                ttft_ms: state.ttft_ms,
-                                trace_id,
-                                acc: state.acc.as_mut(),
-                                chunk_id: &chunk_id,
-                                created,
-                                model_name,
-                                delivered_response_bytes,
-                            },
+                            fail_meta.build(req, dctx, trace_id, &mut state),
                         )
                         .await;
                 }
             }
         }
 
-        let no_client_tokens = !matches!(sink, crate::race_sink::StreamSink::Discard)
-            && !state.meaningful_token_sent();
+        let no_client_tokens =
+            !matches!(sink, StreamSink::Discard) && !state.meaningful_token_sent();
         let acc_empty = match state.acc.as_ref() {
             Some(a) => a.is_empty(),
             None => !state.light_counter.has_content,
@@ -423,8 +404,8 @@ impl UpstreamDispatcher {
                     target,
                     ctx: dctx.fail_ctx_code(&err, Some(connect_and_send_ms), None, 502),
                     trace_id,
-                    acc: acc.as_ref(),
-                    chunk_id: Some(&chunk_id),
+                    acc: acc.as_deref(),
+                    chunk_id: Some(chunk_id),
                     created,
                     model_name,
                     delivered_response_bytes: state.delivered_completion_chars(),
@@ -463,12 +444,12 @@ impl UpstreamDispatcher {
                 attempt,
                 race_size,
                 trace_id,
-                upstream_request: UpstreamRequest::post_json(String::new(), bytes::Bytes::new()),
+                upstream_request: UpstreamRequest::get(String::new()),
             },
             &dctx,
             StreamingSuccessArgs {
                 state,
-                chunk_id: &chunk_id,
+                chunk_id,
                 created,
                 model_name,
                 connect_and_send_ms,

@@ -13,6 +13,11 @@
 
 mod types;
 pub use types::*;
+use types::{
+    InputTokensDetails, OutputItem, OutputItemEvent, OutputTokensDetails, ReasoningDeltaEvent,
+    ResponseBody, ResponseErrorBody, ResponseEvent, ResponseFailedBody, ResponsesUsageBody,
+    TextContentPart, TextDeltaEvent, ToolArgsDeltaEvent, ToolArgsDoneEvent,
+};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/translation__responses_sse__tests.rs"]
@@ -23,52 +28,76 @@ use bytes::{Bytes, BytesMut};
 use futures_util::stream::Stream;
 use openproxy_types::OpenAIUsage;
 use serde::Serialize;
-use serde_json::json;
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 const MAX_SCRATCH_CAP: usize = 16_384;
+const MAX_ACCUM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TOOL_ARGS_BYTES: usize = 1024 * 1024;
 
-#[derive(Serialize)]
-struct ReasoningDeltaEvent<'a> {
-    r#type: &'static str,
-    output_index: usize,
-    delta: &'a str,
+const FLAG_STARTED: u8 = 1 << 0;
+const FLAG_COMPLETED: u8 = 1 << 1;
+const FLAG_REASONING_DONE: u8 = 1 << 2;
+const FLAG_TEXT_DONE: u8 = 1 << 3;
+
+#[inline]
+fn encode_output_index(idx: u32) -> Option<NonZeroU32> {
+    NonZeroU32::new(idx.saturating_add(1))
 }
 
-#[derive(Serialize)]
-struct TextDeltaEvent<'a> {
-    r#type: &'static str,
-    output_index: usize,
-    content_index: u32,
-    delta: &'a str,
+#[inline]
+fn decode_output_index(encoded: Option<NonZeroU32>) -> Option<u32> {
+    encoded.map(|v| v.get() - 1)
 }
 
-#[derive(Serialize)]
-struct ToolArgsDeltaEvent<'a> {
-    r#type: &'static str,
-    output_index: usize,
-    call_id: &'a str,
-    delta: &'a str,
+fn flush_scratch_into(scratch: &mut BytesMut, out_queue: &mut VecDeque<Bytes>) {
+    out_queue.push_back(scratch.split().freeze());
+    if scratch.capacity() > MAX_SCRATCH_CAP {
+        *scratch = BytesMut::new();
+    }
+}
+
+fn emit_event_into<T: Serialize + ?Sized>(
+    scratch: &mut BytesMut,
+    out_queue: &mut VecDeque<Bytes>,
+    event_name: &str,
+    payload: &T,
+) {
+    scratch.clear();
+    append_sse_event(scratch, event_name, payload);
+    flush_scratch_into(scratch, out_queue);
+}
+
+fn emit_output_item_into(
+    scratch: &mut BytesMut,
+    out_queue: &mut VecDeque<Bytes>,
+    event_name: &'static str,
+    output_index: u32,
+    item: OutputItem<'_>,
+) {
+    let event = OutputItemEvent {
+        r#type: event_name,
+        output_index,
+        item,
+    };
+    emit_event_into(scratch, out_queue, event_name, &event);
 }
 
 pub struct OpenAIToResponsesSseStream<S> {
     inner: S,
     response_id: String,
     model: String,
-    has_started: bool,
-    has_completed: bool,
-    reasoning_output_index: Option<usize>,
-    reasoning_done: bool,
+    flags: u8,
+    reasoning_output_index: Option<NonZeroU32>,
+    text_output_index: Option<NonZeroU32>,
+    next_output_index: u32,
     accumulated_reasoning: String,
     reasoning_id: String,
-    text_output_index: Option<usize>,
-    text_done: bool,
     accumulated_text: String,
     message_id: String,
     tool_calls: Vec<StreamToolCall>,
-    next_output_index: usize,
     usage: Option<OpenAIUsage>,
     parser: SseParser,
     scratch: BytesMut,
@@ -83,18 +112,15 @@ impl<S> OpenAIToResponsesSseStream<S> {
             inner,
             response_id,
             model,
-            has_started: false,
-            has_completed: false,
+            flags: 0,
             reasoning_output_index: None,
-            reasoning_done: false,
+            text_output_index: None,
+            next_output_index: 0,
             accumulated_reasoning: String::new(),
             reasoning_id,
-            text_output_index: None,
-            text_done: false,
             accumulated_text: String::new(),
             message_id,
             tool_calls: Vec::new(),
-            next_output_index: 0,
             usage: None,
             parser: SseParser::new(MAX_SSE_LINE_BYTES),
             scratch: BytesMut::new(),
@@ -102,111 +128,117 @@ impl<S> OpenAIToResponsesSseStream<S> {
         }
     }
 
+    #[inline]
+    fn has_flag(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+
+    #[inline]
+    fn set_flag(&mut self, flag: u8) {
+        self.flags |= flag;
+    }
+
+    fn flush_scratch(&mut self) {
+        flush_scratch_into(&mut self.scratch, &mut self.out_queue);
+    }
+
     fn emit_event<T: Serialize + ?Sized>(&mut self, event_name: &str, payload: &T) {
-        self.scratch.clear();
-        append_sse_event(&mut self.scratch, event_name, payload);
-        self.out_queue.push_back(self.scratch.split().freeze());
-        if self.scratch.capacity() > MAX_SCRATCH_CAP {
-            self.scratch = BytesMut::new();
-        }
+        emit_event_into(&mut self.scratch, &mut self.out_queue, event_name, payload);
     }
 
     fn ensure_started(&mut self) {
-        if self.has_started {
+        if self.has_flag(FLAG_STARTED) {
             return;
         }
-        self.has_started = true;
-        let start_event = json!({
-            "type": "response.created",
-            "response": {
-                "id": self.response_id,
-                "object": "response",
-                "status": "in_progress",
-                "model": self.model,
-                "output": []
-            }
-        });
-        self.emit_event("response.created", &start_event);
+        self.set_flag(FLAG_STARTED);
+        let start_event = ResponseEvent {
+            r#type: "response.created",
+            response: ResponseBody {
+                id: &self.response_id,
+                object: "response",
+                status: "in_progress",
+                model: &self.model,
+                output: &[],
+                usage: None,
+            },
+        };
+        emit_event_into(
+            &mut self.scratch,
+            &mut self.out_queue,
+            "response.created",
+            &start_event,
+        );
     }
 
     fn close_reasoning(&mut self) {
-        if let Some(r_idx) = self.reasoning_output_index
-            && !self.reasoning_done
+        if let Some(r_idx) = decode_output_index(self.reasoning_output_index)
+            && !self.has_flag(FLAG_REASONING_DONE)
         {
-            let done_event = json!({
-                "type": "response.output_item.done",
-                "output_index": r_idx,
-                "item": {
-                    "id": self.reasoning_id,
-                    "type": "reasoning",
-                    "summary": [],
-                    "content": [{
-                        "type": "reasoning_text",
-                        "text": self.accumulated_reasoning,
-                    }]
-                }
-            });
-            self.emit_event("response.output_item.done", &done_event);
-            self.reasoning_done = true;
+            emit_output_item_into(
+                &mut self.scratch,
+                &mut self.out_queue,
+                "response.output_item.done",
+                r_idx,
+                OutputItem::reasoning_done(&self.reasoning_id, &self.accumulated_reasoning),
+            );
+            self.set_flag(FLAG_REASONING_DONE);
         }
     }
 
     fn close_text(&mut self) {
-        if let Some(t_idx) = self.text_output_index
-            && !self.text_done
+        if let Some(t_idx) = decode_output_index(self.text_output_index)
+            && !self.has_flag(FLAG_TEXT_DONE)
         {
-            let done_event = json!({
-                "type": "response.output_item.done",
-                "output_index": t_idx,
-                "item": {
-                    "id": self.message_id,
-                    "type": "message",
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [{
-                        "type": "output_text",
-                        "text": self.accumulated_text,
-                    }]
-                }
-            });
-            self.emit_event("response.output_item.done", &done_event);
-            self.text_done = true;
+            let content = [TextContentPart {
+                r#type: "output_text",
+                text: &self.accumulated_text,
+            }];
+            emit_output_item_into(
+                &mut self.scratch,
+                &mut self.out_queue,
+                "response.output_item.done",
+                t_idx,
+                OutputItem::message(&self.message_id, "completed", &content),
+            );
+            self.set_flag(FLAG_TEXT_DONE);
         }
     }
 
     fn close_tool_calls(&mut self) {
         for tc in &mut self.tool_calls {
             if !tc.done_emitted {
-                let mut b = BytesMut::with_capacity(256);
-                let args_done = json!({
-                    "type": "response.function_call_arguments.done",
-                    "output_index": tc.output_index,
-                    "call_id": tc.call_id,
-                    "arguments": tc.arguments,
-                });
-                append_sse_event(&mut b, "response.function_call_arguments.done", &args_done);
-
-                let item_done = json!({
-                    "type": "response.output_item.done",
-                    "output_index": tc.output_index,
-                    "item": {
-                        "id": tc.call_id,
-                        "type": "function_call",
-                        "status": "completed",
-                        "call_id": tc.call_id,
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                    }
-                });
-                append_sse_event(&mut b, "response.output_item.done", &item_done);
-                self.out_queue.push_back(b.freeze());
+                let out_idx = tc.output_index as u32;
+                self.scratch.clear();
+                let args_done = ToolArgsDoneEvent {
+                    r#type: "response.function_call_arguments.done",
+                    output_index: out_idx,
+                    call_id: &tc.call_id,
+                    arguments: &tc.arguments,
+                };
+                append_sse_event(
+                    &mut self.scratch,
+                    "response.function_call_arguments.done",
+                    &args_done,
+                );
+                let item_done = OutputItemEvent {
+                    r#type: "response.output_item.done",
+                    output_index: out_idx,
+                    item: OutputItem::function_call(
+                        &tc.call_id,
+                        &tc.name,
+                        &tc.arguments,
+                        "completed",
+                    ),
+                };
+                append_sse_event(&mut self.scratch, "response.output_item.done", &item_done);
+                flush_scratch_into(&mut self.scratch, &mut self.out_queue);
                 tc.done_emitted = true;
             }
         }
     }
 
     fn finish(&mut self) {
-        if self.has_completed {
+        if self.has_flag(FLAG_COMPLETED) {
             return;
         }
         self.ensure_started();
@@ -218,75 +250,58 @@ impl<S> OpenAIToResponsesSseStream<S> {
             && self.text_output_index.is_none()
             && self.tool_calls.is_empty()
         {
-            let mut b = BytesMut::with_capacity(256);
-            let add_event = json!({
-                "type": "response.output_item.added",
-                "output_index": 0,
-                "item": {
-                    "id": self.message_id,
-                    "type": "message",
-                    "status": "in_progress",
-                    "role": "assistant",
-                    "content": []
-                }
-            });
-            append_sse_event(&mut b, "response.output_item.added", &add_event);
+            self.scratch.clear();
+            let add_event = OutputItemEvent {
+                r#type: "response.output_item.added",
+                output_index: 0,
+                item: OutputItem::message(&self.message_id, "in_progress", &[]),
+            };
+            append_sse_event(&mut self.scratch, "response.output_item.added", &add_event);
 
-            let done_event = json!({
-                "type": "response.output_item.done",
-                "output_index": 0,
-                "item": {
-                    "id": self.message_id,
-                    "type": "message",
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [{
-                        "type": "output_text",
-                        "text": ""
-                    }]
-                }
-            });
-            append_sse_event(&mut b, "response.output_item.done", &done_event);
-            self.out_queue.push_back(b.freeze());
-            self.text_output_index = Some(0);
-            self.text_done = true;
+            let empty_text = [TextContentPart {
+                r#type: "output_text",
+                text: "",
+            }];
+            let done_event = OutputItemEvent {
+                r#type: "response.output_item.done",
+                output_index: 0,
+                item: OutputItem::message(&self.message_id, "completed", &empty_text),
+            };
+            append_sse_event(&mut self.scratch, "response.output_item.done", &done_event);
+            self.flush_scratch();
+            self.text_output_index = encode_output_index(0);
+            self.set_flag(FLAG_TEXT_DONE);
         }
 
-        let mut output_items = Vec::new();
+        let text_content = [TextContentPart {
+            r#type: "output_text",
+            text: &self.accumulated_text,
+        }];
+        let mut output_items = Vec::with_capacity(
+            usize::from(self.reasoning_output_index.is_some())
+                + usize::from(self.text_output_index.is_some())
+                + self.tool_calls.len(),
+        );
         if self.reasoning_output_index.is_some() {
-            let reasoning_text = std::mem::take(&mut self.accumulated_reasoning);
-            output_items.push(json!({
-                "id": self.reasoning_id,
-                "type": "reasoning",
-                "summary": [],
-                "content": [{
-                    "type": "reasoning_text",
-                    "text": reasoning_text,
-                }]
-            }));
+            output_items.push(OutputItem::reasoning_done(
+                &self.reasoning_id,
+                &self.accumulated_reasoning,
+            ));
         }
         if self.text_output_index.is_some() {
-            let final_text = std::mem::take(&mut self.accumulated_text);
-            output_items.push(json!({
-                "id": self.message_id,
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{
-                    "type": "output_text",
-                    "text": final_text,
-                }]
-            }));
+            output_items.push(OutputItem::message(
+                &self.message_id,
+                "completed",
+                &text_content,
+            ));
         }
-        for tc in std::mem::take(&mut self.tool_calls) {
-            output_items.push(json!({
-                "id": tc.call_id,
-                "type": "function_call",
-                "status": "completed",
-                "call_id": tc.call_id,
-                "name": tc.name,
-                "arguments": tc.arguments,
-            }));
+        for tc in &self.tool_calls {
+            output_items.push(OutputItem::function_call(
+                &tc.call_id,
+                &tc.name,
+                &tc.arguments,
+                "completed",
+            ));
         }
 
         let (prompt_tokens, completion_tokens, total_tokens, cached_tokens) = match &self.usage {
@@ -301,37 +316,37 @@ impl<S> OpenAIToResponsesSseStream<S> {
             None => (0, 0, 0, 0),
         };
 
-        let usage_val = json!({
-            "input_tokens": prompt_tokens,
-            "output_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "input_tokens_details": {
-                "cached_tokens": cached_tokens,
+        let completed_event = ResponseEvent {
+            r#type: "response.completed",
+            response: ResponseBody {
+                id: &self.response_id,
+                object: "response",
+                status: "completed",
+                model: &self.model,
+                output: &output_items,
+                usage: Some(ResponsesUsageBody {
+                    input_tokens: prompt_tokens,
+                    output_tokens: completion_tokens,
+                    total_tokens,
+                    prompt_tokens,
+                    completion_tokens,
+                    input_tokens_details: InputTokensDetails { cached_tokens },
+                    output_tokens_details: OutputTokensDetails {
+                        reasoning_tokens: 0,
+                    },
+                }),
             },
-            "output_tokens_details": {
-                "reasoning_tokens": 0,
-            }
-        });
+        };
 
-        let completed_event = json!({
-            "type": "response.completed",
-            "response": {
-                "id": self.response_id,
-                "object": "response",
-                "status": "completed",
-                "model": self.model,
-                "output": output_items,
-                "usage": usage_val,
-            }
-        });
+        self.scratch.clear();
+        append_sse_event(&mut self.scratch, "response.completed", &completed_event);
+        self.scratch.extend_from_slice(b"data: [DONE]\n\n");
+        self.flush_scratch();
 
-        let mut b = BytesMut::with_capacity(512);
-        append_sse_event(&mut b, "response.completed", &completed_event);
-        b.extend_from_slice(b"data: [DONE]\n\n");
-        self.out_queue.push_back(b.freeze());
-        self.has_completed = true;
+        self.accumulated_reasoning.clear();
+        self.accumulated_text.clear();
+        self.tool_calls.clear();
+        self.set_flag(FLAG_COMPLETED);
     }
 
     fn process_incoming_chunk(&mut self, chunk: Bytes) {
@@ -350,10 +365,10 @@ impl<S> OpenAIToResponsesSseStream<S> {
             }
 
             if trimmed.starts_with(':') {
-                let mut b = BytesMut::with_capacity(trimmed.len() + 2);
-                b.extend_from_slice(trimmed.as_bytes());
-                b.extend_from_slice(b"\n\n");
-                self.out_queue.push_back(b.freeze());
+                self.scratch.clear();
+                self.scratch.extend_from_slice(trimmed.as_bytes());
+                self.scratch.extend_from_slice(b"\n\n");
+                self.flush_scratch();
                 continue;
             }
 
@@ -376,57 +391,49 @@ impl<S> OpenAIToResponsesSseStream<S> {
 
     fn handle_error_probe(&mut self, payload: &str, probe: ResponsesSseProbe<'_>) {
         if probe.r#type.as_deref() == Some("response.failed") {
-            let mut b = BytesMut::with_capacity(payload.len() + 32);
-            b.extend_from_slice(b"event: response.failed\ndata: ");
-            b.extend_from_slice(payload.as_bytes());
-            b.extend_from_slice(b"\n\n");
-            self.out_queue.push_back(b.freeze());
-            self.has_completed = true;
+            self.scratch.clear();
+            self.scratch
+                .extend_from_slice(b"event: response.failed\ndata: ");
+            self.scratch.extend_from_slice(payload.as_bytes());
+            self.scratch.extend_from_slice(b"\n\n");
+            self.flush_scratch();
+            self.set_flag(FLAG_COMPLETED);
             return;
         }
-        let (code, msg) = match probe.error {
-            Some(serde_json::Value::Object(map)) => {
-                let c = map
-                    .get("code")
+        let (code, msg) = match &probe.error {
+            Some(serde_json::Value::Object(map)) => (
+                map.get("code")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("internal_error")
-                    .to_string();
-                let m = map
-                    .get("message")
+                    .unwrap_or("internal_error"),
+                map.get("message")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("upstream error")
-                    .to_string();
-                (c, m)
-            }
-            Some(serde_json::Value::String(s)) => ("internal_error".to_string(), s),
-            _ => {
-                let c = probe
+                    .unwrap_or("upstream error"),
+            ),
+            Some(serde_json::Value::String(s)) => ("internal_error", s.as_str()),
+            _ => (
+                probe
                     .code
                     .as_ref()
                     .and_then(|v| v.as_str())
-                    .unwrap_or("internal_error")
-                    .to_string();
-                let m = probe
-                    .message
-                    .as_deref()
-                    .unwrap_or("upstream error")
-                    .to_string();
-                (c, m)
-            }
+                    .unwrap_or("internal_error"),
+                probe.message.as_deref().unwrap_or("upstream error"),
+            ),
         };
-        let fail_event = json!({
-            "type": "response.failed",
-            "response": {
-                "id": self.response_id,
-                "status": "failed",
-                "error": {
-                    "code": code,
-                    "message": msg,
-                }
-            }
-        });
-        self.emit_event("response.failed", &fail_event);
-        self.has_completed = true;
+        let fail_event = ResponseEvent {
+            r#type: "response.failed",
+            response: ResponseFailedBody {
+                id: &self.response_id,
+                status: "failed",
+                error: ResponseErrorBody { code, message: msg },
+            },
+        };
+        emit_event_into(
+            &mut self.scratch,
+            &mut self.out_queue,
+            "response.failed",
+            &fail_event,
+        );
+        self.set_flag(FLAG_COMPLETED);
     }
 
     fn process_payload(&mut self, payload: &str) {
@@ -469,21 +476,19 @@ impl<S> OpenAIToResponsesSseStream<S> {
                 if let Some(reasoning) =
                     delta.reasoning_content.as_deref().filter(|s| !s.is_empty())
                 {
-                    let r_idx = match self.reasoning_output_index {
+                    let r_idx = match decode_output_index(self.reasoning_output_index) {
                         Some(idx) => idx,
                         None => {
                             let idx = self.next_output_index;
-                            self.next_output_index += 1;
-                            self.reasoning_output_index = Some(idx);
-                            let add_event = json!({
-                                "type": "response.output_item.added",
-                                "output_index": idx,
-                                "item": {
-                                    "id": self.reasoning_id,
-                                    "type": "reasoning",
-                                }
-                            });
-                            self.emit_event("response.output_item.added", &add_event);
+                            self.next_output_index = self.next_output_index.saturating_add(1);
+                            self.reasoning_output_index = encode_output_index(idx);
+                            emit_output_item_into(
+                                &mut self.scratch,
+                                &mut self.out_queue,
+                                "response.output_item.added",
+                                idx,
+                                OutputItem::reasoning_added(&self.reasoning_id),
+                            );
                             idx
                         }
                     };
@@ -499,7 +504,7 @@ impl<S> OpenAIToResponsesSseStream<S> {
                         .accumulated_reasoning
                         .len()
                         .saturating_add(reasoning.len())
-                        <= 4 * 1024 * 1024
+                        <= MAX_ACCUM_BYTES
                     {
                         self.accumulated_reasoning.push_str(reasoning);
                     }
@@ -507,24 +512,19 @@ impl<S> OpenAIToResponsesSseStream<S> {
 
                 if let Some(text) = delta.content.as_deref().filter(|s| !s.is_empty()) {
                     self.close_reasoning();
-                    let t_idx = match self.text_output_index {
+                    let t_idx = match decode_output_index(self.text_output_index) {
                         Some(idx) => idx,
                         None => {
                             let idx = self.next_output_index;
-                            self.next_output_index += 1;
-                            self.text_output_index = Some(idx);
-                            let add_event = json!({
-                                "type": "response.output_item.added",
-                                "output_index": idx,
-                                "item": {
-                                    "id": self.message_id,
-                                    "type": "message",
-                                    "status": "in_progress",
-                                    "role": "assistant",
-                                    "content": []
-                                }
-                            });
-                            self.emit_event("response.output_item.added", &add_event);
+                            self.next_output_index = self.next_output_index.saturating_add(1);
+                            self.text_output_index = encode_output_index(idx);
+                            emit_output_item_into(
+                                &mut self.scratch,
+                                &mut self.out_queue,
+                                "response.output_item.added",
+                                idx,
+                                OutputItem::message(&self.message_id, "in_progress", &[]),
+                            );
                             idx
                         }
                     };
@@ -537,7 +537,7 @@ impl<S> OpenAIToResponsesSseStream<S> {
                             delta: text,
                         },
                     );
-                    if self.accumulated_text.len().saturating_add(text.len()) <= 4 * 1024 * 1024 {
+                    if self.accumulated_text.len().saturating_add(text.len()) <= MAX_ACCUM_BYTES {
                         self.accumulated_text.push_str(text);
                     }
                 }
@@ -548,20 +548,21 @@ impl<S> OpenAIToResponsesSseStream<S> {
 
                     for tc in tool_calls {
                         let tc_idx = tc.index.unwrap_or(0);
-                        let pos = self.tool_calls.iter().position(|t| t.tool_index == tc_idx);
-                        let (out_idx, call_id) = match pos {
-                            Some(p) => (
-                                self.tool_calls[p].output_index,
-                                self.tool_calls[p].call_id.clone(),
-                            ),
+                        let mut fallback_call_id: Option<String> = None;
+                        let (pos, out_idx) = match self
+                            .tool_calls
+                            .iter()
+                            .position(|t| t.tool_index == tc_idx)
+                        {
+                            Some(p) => (Some(p), self.tool_calls[p].output_index as u32),
                             None => {
                                 let out_idx = self.next_output_index;
-                                self.next_output_index += 1;
-                                let id = tc.id.as_deref().unwrap_or("").to_string();
-                                let call_id = if id.is_empty() {
+                                self.next_output_index = self.next_output_index.saturating_add(1);
+                                let raw_id = tc.id.as_deref().unwrap_or("");
+                                let call_id = if raw_id.is_empty() {
                                     format!("call_{out_idx}")
                                 } else {
-                                    id
+                                    raw_id.to_string()
                                 };
                                 let name = tc
                                     .function
@@ -570,49 +571,54 @@ impl<S> OpenAIToResponsesSseStream<S> {
                                     .unwrap_or("")
                                     .to_string();
 
-                                let add_event = json!({
-                                    "type": "response.output_item.added",
-                                    "output_index": out_idx,
-                                    "item": {
-                                        "id": call_id,
-                                        "type": "function_call",
-                                        "status": "in_progress",
-                                        "call_id": call_id,
-                                        "name": name,
-                                        "arguments": ""
-                                    }
-                                });
-                                self.emit_event("response.output_item.added", &add_event);
+                                emit_output_item_into(
+                                    &mut self.scratch,
+                                    &mut self.out_queue,
+                                    "response.output_item.added",
+                                    out_idx,
+                                    OutputItem::function_call(&call_id, &name, "", "in_progress"),
+                                );
 
                                 if self.tool_calls.len() < 128 {
+                                    let idx = self.tool_calls.len();
                                     self.tool_calls.push(StreamToolCall {
                                         tool_index: tc_idx,
-                                        output_index: out_idx,
-                                        call_id: call_id.clone(),
+                                        output_index: out_idx as usize,
+                                        call_id,
                                         name,
                                         arguments: String::new(),
                                         done_emitted: false,
                                     });
+                                    (Some(idx), out_idx)
+                                } else {
+                                    fallback_call_id = Some(call_id);
+                                    (None, out_idx)
                                 }
-                                (out_idx, call_id)
                             }
                         };
 
                         if let Some(func) = tc.function
                             && let Some(args) = func.arguments.as_deref().filter(|s| !s.is_empty())
                         {
-                            if let Some(t) =
-                                self.tool_calls.iter_mut().find(|t| t.tool_index == tc_idx)
-                                && t.arguments.len().saturating_add(args.len()) <= 1024 * 1024
-                            {
-                                t.arguments.push_str(args);
-                            }
-                            self.emit_event(
+                            let call_id: &str = if let Some(p) = pos {
+                                let t = &mut self.tool_calls[p];
+                                if t.arguments.len().saturating_add(args.len())
+                                    <= MAX_TOOL_ARGS_BYTES
+                                {
+                                    t.arguments.push_str(args);
+                                }
+                                &t.call_id
+                            } else {
+                                fallback_call_id.as_deref().unwrap_or("")
+                            };
+                            emit_event_into(
+                                &mut self.scratch,
+                                &mut self.out_queue,
                                 "response.function_call_arguments.delta",
                                 &ToolArgsDeltaEvent {
                                     r#type: "response.function_call_arguments.delta",
                                     output_index: out_idx,
-                                    call_id: &call_id,
+                                    call_id,
                                     delta: args,
                                 },
                             );
@@ -642,15 +648,13 @@ impl<S: Stream<Item = Bytes> + Unpin> Stream for OpenAIToResponsesSseStream<S> {
             }
 
             match Pin::new(&mut this.inner).poll_next(cx) {
-                Poll::Ready(Some(chunk)) => {
-                    this.process_incoming_chunk(chunk);
-                }
+                Poll::Ready(Some(chunk)) => this.process_incoming_chunk(chunk),
                 Poll::Ready(None) => {
-                    if !this.has_completed {
+                    if !this.has_flag(FLAG_COMPLETED) {
                         if !this.parser.remaining_bytes().is_empty() {
                             this.process_incoming_chunk(Bytes::from_static(b"\n"));
                         }
-                        if !this.has_completed {
+                        if !this.has_flag(FLAG_COMPLETED) {
                             this.finish();
                         }
                         if let Some(chunk) = this.out_queue.pop_front() {

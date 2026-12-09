@@ -65,7 +65,7 @@ pub(super) fn decode_and_record_line<'a>(
     if line.starts_with(':') {
         return None;
     }
-    if let Some(a) = state.acc.as_mut() {
+    if let Some(a) = state.acc.as_deref_mut() {
         a.append_raw_line(line);
     }
     Some(line)
@@ -115,7 +115,12 @@ impl ChunkProcessor<'_> {
         &mut self,
         ctx: &StreamContext<'_>,
     ) -> Result<crate::streaming::ChunkEvent, CoreError> {
-        if let Some(residual) = self.state.pii_stage.as_mut().and_then(|s| s.finalize()) {
+        if let Some(residual) = self
+            .state
+            .pii_stage
+            .as_deref_mut()
+            .and_then(|s| s.finalize())
+        {
             let sse_bytes = crate::sse::build_sse_frame(&residual);
             let _ = self.state.send_gated(ctx.sink, sse_bytes).await;
         }
@@ -144,7 +149,7 @@ impl ChunkProcessor<'_> {
         status_code: u16,
     ) -> crate::streaming::ChunkEvent {
         let delivered_response_bytes = self.state.delivered_completion_chars();
-        let acc_ref = self.state.acc.as_mut().map(|a| {
+        let acc_ref = self.state.acc.as_deref_mut().map(|a| {
             a.mark_partial();
             &*a
         });
@@ -182,7 +187,7 @@ impl ChunkProcessor<'_> {
         ctx: &StreamContext<'_>,
     ) -> Result<Option<crate::streaming::ChunkEvent>, CoreError> {
         if let Some(residual) = self.state.normalizer.finalize() {
-            if let Some(a) = self.state.acc.as_mut() {
+            if let Some(a) = self.state.acc.as_deref_mut() {
                 a.append_openai_raw(&residual);
             }
             let deliver_res = self.deliver_payload_through_pii(ctx, &residual).await?;
@@ -263,7 +268,7 @@ impl ChunkProcessor<'_> {
         {
             state.stop_reason = stop_reason;
         }
-        if let Some(a) = state.acc.as_mut() {
+        if let Some(a) = state.acc.as_deref_mut() {
             if let Some(u) = &state.usage {
                 a.set_usage_with_presence(u.to_owned(), state.usage_presence);
             }
@@ -289,7 +294,7 @@ impl ChunkProcessor<'_> {
     ) -> Result<crate::streaming::ChunkEvent, CoreError> {
         use crate::streaming::{StreamAction, StreamingChunkStage};
 
-        let pii_action = match &mut self.state.pii_stage {
+        let pii_action = match self.state.pii_stage.as_deref_mut() {
             Some(stage) => stage.process_chunk(payload_str),
             None => StreamAction::Passthrough,
         };

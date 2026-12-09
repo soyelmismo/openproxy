@@ -30,9 +30,9 @@ async fn passthrough_keeps_storage_but_normalization_and_pii_still_mutate() {
     assert!(frame_text.contains("\"content\":\"respuesta\""));
     assert_ne!(frame.as_ptr(), wire.as_ptr());
 
-    processor.state.pii_stage = Some(crate::pii::PiiRestorationStage::from_mapping(
+    processor.state.pii_stage = Some(Box::new(crate::pii::PiiRestorationStage::from_mapping(
         [("[EMAIL_1]".into(), "alice@example.com".into())].into(),
-    ));
+    )));
     let payload = r#"{"choices":[{"delta":{"content":"[EMAIL_1]"}}]}"#;
     let wire = Bytes::from(format!("data: {payload}\n\n"));
     let frame = processor.prepare_content_chunk_bytes(payload, &wire);
@@ -74,8 +74,8 @@ fn transport_splits_preserve_recording_and_decoded_payloads() {
         }
         assert_eq!(actual, expected, "step={step}");
         assert_eq!(
-            state.acc.as_ref().unwrap().raw_response_body(),
-            reference.acc.as_ref().unwrap().raw_response_body(),
+            state.acc.as_deref().unwrap().raw_response_body(),
+            reference.acc.as_deref().unwrap().raw_response_body(),
             "recording differs at step={step}"
         );
         assert!(parser.is_empty());

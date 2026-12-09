@@ -293,7 +293,7 @@ impl UpstreamDispatcher {
         let materialize_body = (self.tracker.is_recording() && !params.req.zdr) || is_discard;
 
         let built_body: Option<serde_json::Value> = if materialize_body {
-            acc.as_ref()
+            acc.as_deref()
                 .map(|a| a.finish(args.chunk_id, args.created, args.model_name))
                 .map(|val| {
                     // Normalize the recorded body exactly like the unary path does:

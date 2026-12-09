@@ -15,6 +15,10 @@ use openproxy_types::usage::{
     USAGE_FLAG_STREAM_COMPLETE, UsageInput,
 };
 
+/// Builder-only bit stored in `UsageRecordBuilder::flags` (bit 7 is unused by
+/// `USAGE_FLAG_*` and masked out before building `UsageInput`).
+const BUILDER_FLAG_REDACT_LOGS: u8 = 1 << 7;
+
 pub struct UsageRecordBuilder<'a> {
     pub(crate) tracker: &'a UsageTracker,
     pub(crate) req: PipelineRequest,
@@ -31,22 +35,20 @@ pub struct UsageRecordBuilder<'a> {
     pub(crate) attempt: u8,
     pub(crate) race_size: u8,
     pub(crate) total_targets: u8,
-    pub(crate) trace_id: String,
+    pub(crate) trace_id: Option<String>,
     pub(crate) prompt_tokens: Option<u32>,
     pub(crate) completion_tokens: Option<u32>,
     pub(crate) cached_tokens: Option<u32>,
     pub(crate) response_body_json: Option<serde_json::Value>,
     pub(crate) request_headers: Option<std::collections::BTreeMap<String, String>>,
     pub(crate) response_headers: Option<std::collections::BTreeMap<String, String>>,
-    pub(crate) is_streaming: bool,
-    pub(crate) stream_complete: bool,
-    pub(crate) client_response: bool,
     pub(crate) stop_reason: Option<String>,
     pub(crate) proxy_url: Option<String>,
     pub(crate) proxy_status: Option<String>,
-    pub(crate) is_proxy_rotated: bool,
-    pub(crate) redact_logs: bool,
-    pub(crate) usage_estimated: (bool, bool),
+    /// Packed builder flags reusing `USAGE_FLAG_{IS_STREAMING,STREAM_COMPLETE,
+    /// CLIENT_RESPONSE,PROMPT_ESTIMATED,COMPLETION_ESTIMATED,PROXY_ROTATED}`
+    /// plus `BUILDER_FLAG_REDACT_LOGS`.
+    flags: u8,
     /// Real content/reasoning/tool-call character count delivered to a non-Discard
     /// client sink (`StreamingState::delivered_completion_chars()`), not raw SSE framing.
     pub(crate) delivered_response_bytes: usize,
@@ -76,7 +78,6 @@ impl<'a> UsageRecordBuilder<'a> {
         combo: &'a Combo,
         target: &'a ComboTarget,
     ) -> Self {
-        let trace_id = req.trace_id.to_string();
         Self {
             tracker,
             req,
@@ -93,28 +94,38 @@ impl<'a> UsageRecordBuilder<'a> {
             attempt: 1,
             race_size: 1,
             total_targets: 1,
-            trace_id,
+            trace_id: None,
             prompt_tokens: None,
             completion_tokens: None,
             cached_tokens: None,
             response_body_json: None,
             request_headers: None,
             response_headers: None,
-            is_streaming: false,
-            stream_complete: false,
-            client_response: false,
             stop_reason: None,
             proxy_url: None,
             proxy_status: None,
-            is_proxy_rotated: false,
-            redact_logs: true,
-            usage_estimated: (false, false),
+            flags: BUILDER_FLAG_REDACT_LOGS,
             delivered_response_bytes: 0,
         }
     }
 
+    #[inline]
+    fn set_flag(&mut self, bit: u8, value: bool) {
+        if value {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
+    #[inline]
+    fn has_flag(&self, bit: u8) -> bool {
+        (self.flags & bit) != 0
+    }
+
     pub fn usage_estimated(mut self, estimated: (bool, bool)) -> Self {
-        self.usage_estimated = estimated;
+        self.set_flag(USAGE_FLAG_PROMPT_ESTIMATED, estimated.0);
+        self.set_flag(USAGE_FLAG_COMPLETION_ESTIMATED, estimated.1);
         self
     }
 
@@ -126,7 +137,7 @@ impl<'a> UsageRecordBuilder<'a> {
     }
 
     pub fn redact_logs(mut self, redact: bool) -> Self {
-        self.redact_logs = redact;
+        self.set_flag(BUILDER_FLAG_REDACT_LOGS, redact);
         self
     }
 
@@ -184,7 +195,7 @@ impl<'a> UsageRecordBuilder<'a> {
         self
     }
     pub fn trace_id(mut self, trace_id: String) -> Self {
-        self.trace_id = trace_id;
+        self.trace_id = Some(trace_id);
         self
     }
     pub fn prompt_tokens_opt(mut self, prompt_tokens: Option<u32>) -> Self {
@@ -219,15 +230,15 @@ impl<'a> UsageRecordBuilder<'a> {
         self
     }
     pub fn is_streaming(mut self, is_streaming: bool) -> Self {
-        self.is_streaming = is_streaming;
+        self.set_flag(USAGE_FLAG_IS_STREAMING, is_streaming);
         self
     }
     pub fn stream_complete(mut self, stream_complete: bool) -> Self {
-        self.stream_complete = stream_complete;
+        self.set_flag(USAGE_FLAG_STREAM_COMPLETE, stream_complete);
         self
     }
     pub fn client_response(mut self, client_response: bool) -> Self {
-        self.client_response = client_response;
+        self.set_flag(USAGE_FLAG_CLIENT_RESPONSE, client_response);
         self
     }
     pub fn stop_reason(mut self, stop_reason: Option<String>) -> Self {
@@ -243,14 +254,24 @@ impl<'a> UsageRecordBuilder<'a> {
         self
     }
     pub fn is_proxy_rotated(mut self, is_proxy_rotated: bool) -> Self {
-        self.is_proxy_rotated = is_proxy_rotated;
+        self.set_flag(USAGE_FLAG_PROXY_ROTATED, is_proxy_rotated);
         self
+    }
+
+    fn format_error(&self) -> Option<String> {
+        self.err.map(|e| {
+            if self.req.zdr {
+                openproxy_types::zdr::zdr_sanitized_error_summary(e)
+            } else {
+                e.to_string()
+            }
+        })
     }
 
     fn compute_prompt_tokens(&self) -> (Option<u32>, bool) {
         match self.prompt_tokens {
             // `Some(0)` is an explicit upstream observation, not absence.
-            Some(t) => (Some(t), self.usage_estimated.0),
+            Some(t) => (Some(t), self.has_flag(USAGE_FLAG_PROMPT_ESTIMATED)),
             None => {
                 // Prefer the resolved upstream model id over the client name
                 // (combo names) for tokenizer selection.
@@ -288,7 +309,7 @@ impl<'a> UsageRecordBuilder<'a> {
     pub(crate) fn compute_completion_tokens(&self) -> (Option<u32>, bool) {
         match self.completion_tokens {
             // `Some(0)` is an explicit upstream observation, not absence.
-            Some(t) => (Some(t), self.usage_estimated.1),
+            Some(t) => (Some(t), self.has_flag(USAGE_FLAG_COMPLETION_ESTIMATED)),
             None => {
                 if let Some(ref body) = self.response_body_json {
                     let model = self
@@ -335,7 +356,7 @@ impl<'a> UsageRecordBuilder<'a> {
         }
     }
 
-    fn emit_record_stage_event(&self) {
+    fn emit_record_stage_event(&self, input: &UsageInput) {
         let stage_label = if self.err.is_none() {
             "completed"
         } else if self.req.race_cancelled {
@@ -343,46 +364,30 @@ impl<'a> UsageRecordBuilder<'a> {
         } else {
             "failed"
         };
-        let error_str = self.err.map(|e| {
+        let error_str = input.error_msg.as_deref().map(|msg| {
             if self.req.zdr {
-                openproxy_types::zdr::zdr_sanitized_error_summary(e)
+                msg.to_string()
             } else {
-                openproxy_db::cost::redact_error_msg(&e.to_string())
+                openproxy_db::cost::redact_error_msg(msg)
             }
         });
-        let pii_redacted = self
-            .req
-            .pii_session
-            .lock()
-            .as_ref()
-            .and_then(|s| s.summary());
         openproxy_types::emit_stage_event!(
             request_id: self.req.request_id,
-            trace_id: self.trace_id,
+            trace_id: input.trace_id,
             stage: stage_label,
             elapsed_ms: self.total_ms,
-            session_hash: if self.req.zdr {
-                None
-            } else {
-                crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&self.req)
-            },
+            session_hash: input.session_hash,
             connect_ms: self.connect_ms,
             ttft_ms: self.ttft_ms,
             status_code: self.status_code,
             error: error_str,
-            stop_reason: self.stop_reason.clone(),
-            pii_redacted: pii_redacted,
+            stop_reason: input.stop_reason.clone(),
+            pii_redacted: input.pii_redacted.clone(),
         );
     }
 
     async fn dispatch_record_job(&self, input: UsageInput) -> Result<()> {
-        let err_msg = self.err.map(|e| {
-            if self.req.zdr {
-                openproxy_types::zdr::zdr_sanitized_error_summary(e)
-            } else {
-                e.to_string()
-            }
-        });
+        let err_msg = input.error_msg.clone();
         let is_health_issue = self.err.is_some_and(is_upstream_health_issue);
 
         let job = crate::worker::BackgroundJob::RecordAttempt {
@@ -431,9 +436,13 @@ fn resolve_recorded_request_body(
         && redact_logs
         && let Some(msgs) = prepared_msgs
     {
-        let mut cloned = openai_req.clone();
-        cloned.messages = msgs.to_vec();
-        if let Ok(vec) = serde_json::to_vec(&cloned) {
+        let view = openproxy_types::OpenAIRequestView::new(
+            openai_req,
+            &openai_req.model,
+            msgs,
+            openai_req.stream,
+        );
+        if let Ok(vec) = serde_json::to_vec(&view) {
             return Some(bytes::Bytes::from(vec));
         }
     }
@@ -491,33 +500,18 @@ impl<'a> UsageRecordBuilder<'a> {
             &self.req.openai_request,
             prepared_msgs,
             has_pii,
-            self.redact_logs,
+            self.has_flag(BUILDER_FLAG_REDACT_LOGS),
         );
-        let response_body_json = if recording {
-            self.response_body_json.take()
-        } else {
-            None
-        };
-        let request_headers = if recording {
-            self.request_headers.take()
-        } else {
-            None
-        };
-        let response_headers = if recording {
-            self.response_headers.take()
-        } else {
-            None
-        };
+        let response_body_json = recording.then(|| self.response_body_json.take()).flatten();
+        let request_headers = recording.then(|| self.request_headers.take()).flatten();
+        let response_headers = recording.then(|| self.response_headers.take()).flatten();
 
-        let mut flags = 0u8;
+        let mut flags = self.flags
+            & !(BUILDER_FLAG_REDACT_LOGS
+                | USAGE_FLAG_PROMPT_ESTIMATED
+                | USAGE_FLAG_COMPLETION_ESTIMATED);
         if self.err.is_some() && self.req.race_cancelled {
             flags |= USAGE_FLAG_RACE_LOST;
-        }
-        if self.is_streaming {
-            flags |= USAGE_FLAG_IS_STREAMING;
-        }
-        if self.stream_complete {
-            flags |= USAGE_FLAG_STREAM_COMPLETE;
         }
         if prompt_tokens_estimated {
             flags |= USAGE_FLAG_PROMPT_ESTIMATED;
@@ -525,16 +519,16 @@ impl<'a> UsageRecordBuilder<'a> {
         if completion_tokens_estimated {
             flags |= USAGE_FLAG_COMPLETION_ESTIMATED;
         }
-        if self.is_proxy_rotated {
-            flags |= USAGE_FLAG_PROXY_ROTATED;
-        }
-        if self.client_response {
-            flags |= USAGE_FLAG_CLIENT_RESPONSE;
-        }
+
+        let error_msg = self.format_error();
+        let error_message = error_msg.clone();
 
         UsageInput {
             request_id: self.req.request_id,
-            trace_id: self.trace_id.clone(),
+            trace_id: self
+                .trace_id
+                .take()
+                .unwrap_or_else(|| self.req.trace_id.to_string()),
             attempt: self.attempt,
             provider_id: self.target.provider_id.clone(),
             account_id: self.target.account_id,
@@ -554,28 +548,16 @@ impl<'a> UsageRecordBuilder<'a> {
             avg_chunk_gap_ms: self.avg_chunk_gap_ms,
             total_ms: self.total_ms,
             status_code: self.status_code,
-            error_msg: self.err.map(|e| {
-                if self.req.zdr {
-                    openproxy_types::zdr::zdr_sanitized_error_summary(e)
-                } else {
-                    format!("{e}")
-                }
-            }),
+            error_msg,
             race_total: self.total_targets,
             api_key_id: self.req.api_key_id,
             request_body_json,
             response_body_json,
             request_headers,
             response_headers,
-            error_message: self.err.map(|e| {
-                if self.req.zdr {
-                    openproxy_types::zdr::zdr_sanitized_error_summary(e)
-                } else {
-                    format!("{e}")
-                }
-            }),
+            error_message,
             race_attempts: self.race_size,
-            stop_reason: self.stop_reason.clone(),
+            stop_reason: self.stop_reason.take(),
             compression_savings_pct,
             compression_techniques,
             pii_redacted,
@@ -587,8 +569,8 @@ impl<'a> UsageRecordBuilder<'a> {
             } else {
                 crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&self.req)
             },
-            proxy_url: self.proxy_url.clone(),
-            proxy_status: self.proxy_status.clone(),
+            proxy_url: self.proxy_url.take(),
+            proxy_status: self.proxy_status.take(),
         }
     }
 
@@ -653,7 +635,7 @@ impl<'a> UsageRecordBuilder<'a> {
                 compression_techniques,
             );
 
-            self.emit_record_stage_event();
+            self.emit_record_stage_event(&input);
             self.update_selection_registry();
             self.dispatch_record_job(input).await?;
 
