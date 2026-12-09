@@ -95,23 +95,33 @@ impl PipelineStage for FormattingStage {
 
         let policy_overrides = policy.request_overrides(&ctx.req.openai_request);
         let formatter = crate::formatting::get_formatter(target_format);
-        let (effective_messages_ref, synthetic_thread_header) =
+        let (effective_messages_ref, synthetic_thread_header) = if ctx.req.zdr {
+            (messages.as_ref(), None)
+        } else {
             crate::message_threads::resolve_synthetic_thread_plan(
                 ctx,
                 target_format,
                 adapter.id().as_str(),
                 &messages,
-            );
-
-        let body_bytes = match formatter
-            .format_request_with_overrides(
-                &ctx.req,
-                &effective_model,
-                effective_messages_ref,
-                stream,
-                &adapter,
-                policy_overrides,
             )
+        };
+
+        let formatted = formatter.format_request_with_overrides(
+            &ctx.req,
+            &effective_model,
+            effective_messages_ref,
+            stream,
+            &adapter,
+            policy_overrides,
+        );
+        if ctx.req.zdr
+            && let std::borrow::Cow::Owned(mut owned) = messages
+        {
+            for msg in &mut owned {
+                openproxy_types::zdr::zeroize_openai_message(msg);
+            }
+        }
+        let body_bytes = match formatted
             .and_then(|body| {
                 if let Some(thread_obj) = synthetic_thread_header.as_ref() {
                     openproxy_adapters::adapters::traits::patch_json_request_body(body, |obj| {

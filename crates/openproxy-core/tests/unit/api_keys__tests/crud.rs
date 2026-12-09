@@ -357,3 +357,82 @@ fn count_active_excludes_revoked_keys() {
     revoke(&conn, k1.id).expect("revoke");
     assert_eq!(count_active(&conn).expect("count"), 1);
 }
+
+#[test]
+fn zdr_create_read_list_and_update_roundtrip() {
+    let (conn, _p) = fresh_pool();
+
+    let (default_key, default_plaintext) =
+        create(&conn, make_input("default-zdr"), "admin").expect("create default");
+    assert!(!default_key.zdr, "zdr must default to false");
+
+    let (zdr_key, zdr_plaintext) = create(
+        &conn,
+        CreateApiKeyInput {
+            label: Some("zdr-enabled".into()),
+            scopes: vec!["chat".into()],
+            zdr: true,
+            ..Default::default()
+        },
+        "admin",
+    )
+    .expect("create zdr");
+    assert!(zdr_key.zdr, "zdr: true must persist on create");
+
+    // Verify get_by_id
+    let loaded_default = get_by_id(&conn, default_key.id)
+        .expect("get_by_id default")
+        .expect("present");
+    assert!(!loaded_default.zdr);
+    let loaded_zdr = get_by_id(&conn, zdr_key.id)
+        .expect("get_by_id zdr")
+        .expect("present");
+    assert!(loaded_zdr.zdr);
+
+    // Verify get_by_hash
+    let hashed_default = get_by_hash(&conn, &hash_key(&default_plaintext))
+        .expect("get_by_hash default")
+        .expect("present");
+    assert!(!hashed_default.zdr);
+    let hashed_zdr = get_by_hash(&conn, &hash_key(&zdr_plaintext))
+        .expect("get_by_hash zdr")
+        .expect("present");
+    assert!(hashed_zdr.zdr);
+
+    // Verify list (newest first: zdr_key then default_key)
+    let all = list(&conn).expect("list");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].id, zdr_key.id);
+    assert!(all[0].zdr);
+    assert_eq!(all[1].id, default_key.id);
+    assert!(!all[1].zdr);
+
+    // Verify update false -> true -> false on default_key
+    update(
+        &conn,
+        default_key.id,
+        UpdateParams {
+            zdr: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("enable zdr");
+    let after_enable = get_by_id(&conn, default_key.id)
+        .expect("get after enable")
+        .expect("present");
+    assert!(after_enable.zdr);
+
+    update(
+        &conn,
+        default_key.id,
+        UpdateParams {
+            zdr: Some(false),
+            ..Default::default()
+        },
+    )
+    .expect("disable zdr");
+    let after_disable = get_by_id(&conn, default_key.id)
+        .expect("get after disable")
+        .expect("present");
+    assert!(!after_disable.zdr);
+}

@@ -65,9 +65,10 @@ pub async fn generate_images(
         req.model = "dall-e-2".to_string();
     }
 
-    let api_key_id =
-        crate::middleware::auth::authenticate_and_authorize_model(&state, &headers, &req.model)
-            .await?;
+    let (api_key_id, is_zdr) = crate::middleware::auth::authenticate_and_authorize_model_with_zdr(
+        &state, &headers, &req.model,
+    )
+    .await?;
 
     let cb = state.circuit_breaker();
     let response = execute_image_generation_with_recording(
@@ -80,7 +81,8 @@ pub async fn generate_images(
         },
         req,
         api_key_id,
-        state.is_recording(),
+        state.is_recording() && !is_zdr,
+        is_zdr,
     )
     .await
     .map_err(ApiError)?;
@@ -140,7 +142,7 @@ pub async fn edit_images(
     headers: HeaderMap,
     req: Request,
 ) -> Result<Response, ApiError> {
-    let (parsed_body, api_key_id) = parse_and_authorize_image_request(
+    let (parsed_body, api_key_id, is_zdr) = parse_and_authorize_image_request(
         &state,
         &headers,
         req,
@@ -161,7 +163,8 @@ pub async fn edit_images(
         },
         parsed_body,
         api_key_id,
-        state.is_recording(),
+        state.is_recording() && !is_zdr,
+        is_zdr,
     )
     .await
     .map_err(ApiError)?;
@@ -175,7 +178,7 @@ pub async fn create_image_variation(
     headers: HeaderMap,
     req: Request,
 ) -> Result<Response, ApiError> {
-    let (parsed_body, api_key_id) = parse_and_authorize_image_request(
+    let (parsed_body, api_key_id, is_zdr) = parse_and_authorize_image_request(
         &state,
         &headers,
         req,
@@ -197,7 +200,8 @@ pub async fn create_image_variation(
         },
         parsed_body,
         api_key_id,
-        state.is_recording(),
+        state.is_recording() && !is_zdr,
+        is_zdr,
     )
     .await
     .map_err(ApiError)?;
@@ -226,6 +230,7 @@ async fn parse_image_json(
     (
         ParsedImageMultipartBody,
         Option<openproxy_types::ids::ApiKeyId>,
+        bool,
     ),
     ApiError,
 > {
@@ -239,9 +244,12 @@ async fn parse_image_json(
     // Authenticate and authorize the API key for `model_name` BEFORE fetching any
     // remote `http://`/`https://` image URLs so unauthorized keys cannot trigger
     // outbound downloads.
-    let api_key_id =
-        crate::middleware::auth::authenticate_and_authorize_model(state, headers, &model_name)
-            .await?;
+    let (api_key_id, is_zdr) = crate::middleware::auth::authenticate_and_authorize_model_with_zdr(
+        state,
+        headers,
+        &model_name,
+    )
+    .await?;
 
     const MAX_IMAGE_INPUTS: usize = 16;
     let mut files = Vec::new();
@@ -293,6 +301,7 @@ async fn parse_image_json(
             form_fields,
         },
         api_key_id,
+        is_zdr,
     ))
 }
 
@@ -306,6 +315,7 @@ async fn parse_and_authorize_image_request(
     (
         ParsedImageMultipartBody,
         Option<openproxy_types::ids::ApiKeyId>,
+        bool,
     ),
     ApiError,
 > {
@@ -320,13 +330,14 @@ async fn parse_and_authorize_image_request(
             .await
             .map_err(|e| ApiError(CoreError::Validation(format!("multipart extract: {e}"))))?;
         let parsed = parse_image_multipart(multipart).await?;
-        let api_key_id = crate::middleware::auth::authenticate_and_authorize_model(
-            state,
-            headers,
-            &parsed.model_name,
-        )
-        .await?;
-        return Ok((parsed, api_key_id));
+        let (api_key_id, is_zdr) =
+            crate::middleware::auth::authenticate_and_authorize_model_with_zdr(
+                state,
+                headers,
+                &parsed.model_name,
+            )
+            .await?;
+        return Ok((parsed, api_key_id, is_zdr));
     }
 
     // Security (OP-14): the JSON body limit is the configured

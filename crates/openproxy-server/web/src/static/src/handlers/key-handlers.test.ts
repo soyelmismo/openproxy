@@ -8,7 +8,8 @@
 // null (no scopes).
 
 import { describe, it, expect, beforeEach } from "vitest";
-import { buildKeyBodyFromForm } from "./key-handlers.js";
+import { render } from "lit-html";
+import { buildKeyBodyFromForm, keyFormTemplate } from "./key-handlers.js";
 
 /** Build a minimal-but-realistic key form. Fields omitted here stay absent from the DOM,
  *  exercising the builder's `querySelector → null` branch. */
@@ -21,6 +22,7 @@ function makeKeyForm(fields: {
   blModels?: string;
   expiresAmount?: string;
   expiresUnit?: string;
+  zdr?: boolean;
   tierId?: string;
   /** Dollar caps fieldset (payments build). Omitted → no fieldset in the DOM. */
   quota?: { weekly?: string; fiveHour?: string; disabled?: boolean };
@@ -58,6 +60,7 @@ function makeKeyForm(fields: {
   if (fields.blModels !== undefined) append("blacklisted_models", fields.blModels, "input", "hidden");
   if (fields.expiresAmount !== undefined) append("expires_amount", fields.expiresAmount, "input", "number");
   if (fields.expiresUnit !== undefined) append("expires_unit", fields.expiresUnit, "select");
+  if (fields.zdr !== undefined) checkbox("zdr", "on", fields.zdr);
   if (fields.tierId !== undefined) append("tier_id", fields.tierId, "select");
   if (fields.quota) {
     const fieldset = document.createElement("fieldset");
@@ -189,5 +192,65 @@ describe("buildKeyBodyFromForm", () => {
       const form = track(makeKeyForm({ scopes: ["chat"], quota: { weekly: bad } }));
       expect(buildKeyBodyFromForm(form), `weekly=${bad}`).toBeNull();
     }
+  });
+
+  it("sends zdr: true when checked and zdr: false when unchecked or absent", () => {
+    const enabled = track(makeKeyForm({ scopes: ["chat"], zdr: true }));
+    expect(buildKeyBodyFromForm(enabled)?.zdr).toBe(true);
+
+    const disabled = track(makeKeyForm({ scopes: ["chat"], zdr: false }));
+    expect(buildKeyBodyFromForm(disabled)?.zdr).toBe(false);
+
+    const absent = track(makeKeyForm({ scopes: ["chat"] }));
+    expect(buildKeyBodyFromForm(absent)?.zdr).toBe(false);
+  });
+});
+
+describe("keyFormTemplate", () => {
+  beforeEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("reflects key.zdr in edit mode and defaults to false in create mode", () => {
+    const wrapperTrue = document.createElement("div");
+    render(
+      keyFormTemplate({
+        mode: "edit",
+        key: { id: 7, label: "zdr-key", scopes: ["chat"], zdr: true },
+        tiers: [],
+        wrapper: wrapperTrue,
+      }),
+      wrapperTrue,
+    );
+    const inputTrue = wrapperTrue.querySelector<HTMLInputElement>('input[name="zdr"]');
+    expect(inputTrue).not.toBeNull();
+    expect(inputTrue?.checked).toBe(true);
+
+    const wrapperFalse = document.createElement("div");
+    render(
+      keyFormTemplate({
+        mode: "edit",
+        key: { id: 8, label: "std-key", scopes: ["chat"], zdr: false },
+        tiers: [],
+        wrapper: wrapperFalse,
+      }),
+      wrapperFalse,
+    );
+    const inputFalse = wrapperFalse.querySelector<HTMLInputElement>('input[name="zdr"]');
+    expect(inputFalse).not.toBeNull();
+    expect(inputFalse?.checked).toBe(false);
+
+    const wrapperCreate = document.createElement("div");
+    render(
+      keyFormTemplate({
+        mode: "create",
+        tiers: [],
+        wrapper: wrapperCreate,
+      }),
+      wrapperCreate,
+    );
+    const inputCreate = wrapperCreate.querySelector<HTMLInputElement>('input[name="zdr"]');
+    expect(inputCreate).not.toBeNull();
+    expect(inputCreate?.checked).toBe(false);
   });
 });

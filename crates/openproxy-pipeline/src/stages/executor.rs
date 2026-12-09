@@ -248,6 +248,9 @@ fn check_and_handle_thread_errors(
     target: &openproxy_types::ComboTarget,
     err: &CoreError,
 ) {
+    if ctx.req.zdr {
+        return;
+    }
     if target.provider_id.as_str() != "claude-code" {
         return;
     }

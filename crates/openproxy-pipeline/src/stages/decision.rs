@@ -21,7 +21,7 @@ pub const ELASTIC_CONFIDENCE_THRESHOLD: f64 = 0.05;
 
 pub(crate) fn redact_state_text_if_pii(
     ctx: &crate::context::PipelineContext,
-    raw_state: String,
+    mut raw_state: String,
 ) -> String {
     let pii_cfg = &ctx.pipeline.config.pii_config;
     if !pii_cfg.pii_enabled || raw_state.is_empty() {
@@ -30,7 +30,11 @@ pub(crate) fn redact_state_text_if_pii(
     let mut guard = ctx.req.pii_session.lock();
     let session = guard.get_or_insert_with(|| crate::pii::PiiSession::new(pii_cfg.pii_reversible));
     let engine = crate::pii::PiiEngine::new(&pii_cfg.pii_entities);
-    engine.redact_text(&raw_state, session)
+    let redacted = engine.redact_text(&raw_state, session);
+    if ctx.req.zdr {
+        openproxy_types::zdr::zeroize_string(&mut raw_state);
+    }
+    redacted
 }
 
 pub fn extract_prompt_state(req: &openproxy_types::OpenAIRequest, max_chars: usize) -> String {
@@ -498,7 +502,7 @@ pub(crate) async fn query_system_one_choice(
         .clone()
         .unwrap_or_else(|| "jev-latest".to_string());
 
-    let sys_req = SystemOneRequest {
+    let mut sys_req = SystemOneRequest {
         state: serde_json::Value::String(state_text),
         model: Some(decision_model.clone()),
         questions,
@@ -508,7 +512,11 @@ pub(crate) async fn query_system_one_choice(
         .decision_timeout_ms
         .unwrap_or(DEFAULT_DECISION_TIMEOUT_MS);
 
-    execute_system_one_decision(ctx, &decision_model, &sys_req, timeout_ms).await
+    let res = execute_system_one_decision(ctx, &decision_model, &sys_req, timeout_ms).await;
+    if ctx.req.zdr {
+        openproxy_types::zdr::zeroize_json_value(&mut sys_req.state);
+    }
+    res
 }
 
 pub(crate) async fn execute_system_one_decision(

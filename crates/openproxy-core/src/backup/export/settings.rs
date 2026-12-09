@@ -72,6 +72,7 @@ pub(super) fn export_api_keys(conn: &Connection) -> Result<Vec<BackupApiKey>> {
             "allowed_providers_json",
             "blacklisted_models_json",
             "only_whitelisted",
+            "zdr",
             "created_at",
             "last_used_at",
         ],
@@ -82,7 +83,7 @@ pub(super) fn export_api_keys(conn: &Connection) -> Result<Vec<BackupApiKey>> {
             "SELECT id, key_hash, key_prefix, label, scopes_json, \
              allowed_models_json, allowed_combos_json, is_active, revoked_at, \
              expires_at, created_by, blacklisted_providers_json, \
-             allowed_providers_json, blacklisted_models_json, only_whitelisted FROM api_keys ORDER BY id",
+             allowed_providers_json, blacklisted_models_json, only_whitelisted, zdr FROM api_keys ORDER BY id",
         )
         .map_err(map_db_error)?;
 
@@ -107,6 +108,7 @@ pub(super) fn export_api_keys(conn: &Connection) -> Result<Vec<BackupApiKey>> {
                 allowed_providers_json: row.get(12)?,
                 blacklisted_models_json: row.get(13)?,
                 only_whitelisted: row.get::<_, i64>(14)? != 0,
+                zdr: row.get::<_, i64>(15)? != 0,
                 extra_fields,
             })
         })

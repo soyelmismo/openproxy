@@ -186,6 +186,7 @@ pub(crate) async fn run_sync_pipeline(
     done_tx: tokio::sync::oneshot::Sender<()>,
     caller: &'static str,
 ) -> Result<(Option<openproxy_types::OpenAIResponse>, u32, u128), ApiError> {
+    let is_zdr = req.zdr;
     let started = Instant::now();
     let result = pipeline.run(req).await;
     let _ = done_tx.send(());
@@ -194,13 +195,24 @@ pub(crate) async fn run_sync_pipeline(
     if let Some(err) = result.error {
         let status =
             StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        tracing::debug!(
-            status = status.as_u16(),
-            attempts = result.attempts,
-            elapsed_ms,
-            response_error = %err,
-            "{caller}: masked error returned to the client"
-        );
+        if is_zdr {
+            let sanitized = openproxy_types::zdr::zdr_sanitized_error_summary(&err);
+            tracing::debug!(
+                status = status.as_u16(),
+                attempts = result.attempts,
+                elapsed_ms,
+                response_error = %sanitized,
+                "{caller}: masked error returned to the client"
+            );
+        } else {
+            tracing::debug!(
+                status = status.as_u16(),
+                attempts = result.attempts,
+                elapsed_ms,
+                response_error = %err,
+                "{caller}: masked error returned to the client"
+            );
+        }
         return Err(ApiError(err));
     }
 
@@ -239,13 +251,18 @@ pub(crate) async fn handle_sync_response(
     req: PipelineRequest,
     done_tx: tokio::sync::oneshot::Sender<()>,
 ) -> Result<axum::response::Response, ApiError> {
+    let is_zdr = req.zdr;
     let (final_response, attempts, elapsed_ms) =
         run_sync_pipeline(pipeline, req, done_tx, "chat_completions").await?;
 
     match final_response {
-        Some(resp) => {
+        Some(mut resp) => {
             let mut buf = bytes::BytesMut::with_capacity(1024).writer();
-            match serde_json::to_writer(&mut buf, &resp) {
+            let serialize_res = serde_json::to_writer(&mut buf, &resp);
+            if is_zdr {
+                openproxy_types::zdr::zeroize_openai_response(&mut resp);
+            }
+            match serialize_res {
                 Ok(()) => Ok((
                     [(axum::http::header::CONTENT_TYPE, "application/json")],
                     buf.into_inner().freeze(),
@@ -284,11 +301,18 @@ pub(crate) async fn handle_sync_response_responses(
     req: PipelineRequest,
     done_tx: tokio::sync::oneshot::Sender<()>,
 ) -> Result<axum::response::Response, ApiError> {
+    let is_zdr = req.zdr;
     let (final_response, attempts, elapsed_ms) =
         run_sync_pipeline(pipeline, req, done_tx, "responses_completions").await?;
 
-    let body_value = match final_response {
-        Some(resp) => resp.to_responses_envelope(),
+    let mut body_value = match final_response {
+        Some(mut resp) => {
+            let value = resp.to_responses_envelope();
+            if is_zdr {
+                openproxy_types::zdr::zeroize_openai_response(&mut resp);
+            }
+            value
+        }
         None => {
             tracing::warn!(
                 attempts,
@@ -301,6 +325,32 @@ pub(crate) async fn handle_sync_response_responses(
             })
         }
     };
+
+    if is_zdr {
+        let mut buf = bytes::BytesMut::with_capacity(1024).writer();
+        let serialize_res = serde_json::to_writer(&mut buf, &body_value);
+        openproxy_types::zdr::zeroize_json_value(&mut body_value);
+        return match serialize_res {
+            Ok(()) => Ok((
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                buf.into_inner().freeze(),
+            )
+                .into_response()),
+            Err(e) => {
+                let err = ApiError(openproxy_types::CoreError::Internal(format!(
+                    "serialize response: {e}"
+                )));
+                Ok(Json(json!({
+                    "object": "response",
+                    "error": {
+                        "code": "internal",
+                        "message": err.sanitized_message(),
+                    }
+                }))
+                .into_response())
+            }
+        };
+    }
 
     Ok(Json(body_value).into_response())
 }

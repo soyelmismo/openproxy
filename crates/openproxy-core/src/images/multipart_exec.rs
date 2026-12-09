@@ -32,6 +32,7 @@ pub(crate) async fn dispatch_horde_img2img(
     upstream_model_id: &str,
     body: &ParsedImageMultipartBody,
     _kind: ImageMultipartKind,
+    zdr: bool,
 ) -> Result<(UpstreamResponse, String)> {
     let base_url = adapter.config().base_url.as_str();
     let upstream_url = format!("{base_url}/generate/async");
@@ -44,7 +45,11 @@ pub(crate) async fn dispatch_horde_img2img(
         .ok_or_else(|| CoreError::Validation("missing source image for horde img2img".into()))?;
 
     use base64::Engine as _;
-    let source_image_b64 = base64::engine::general_purpose::STANDARD.encode(&source_image.bytes);
+    let source_image_b64 = crate::unary::ZeroizeOnDrop::new(
+        base64::engine::general_purpose::STANDARD.encode(&source_image.bytes),
+        zdr,
+        openproxy_types::zdr::zeroize_string,
+    );
 
     let explicit_mask_b64 = body
         .files
@@ -52,19 +57,38 @@ pub(crate) async fn dispatch_horde_img2img(
         .find(|f| f.name == "mask")
         .map(|f| base64::engine::general_purpose::STANDARD.encode(&f.bytes));
 
-    let source_mask_b64 = match explicit_mask_b64 {
-        Some(mask) => Some(mask),
-        None => {
-            let src_bytes = source_image.bytes.clone();
-            tokio::task::spawn_blocking(move || {
-                extract_png_alpha_mask(&src_bytes)
-                    .map(|m| base64::engine::general_purpose::STANDARD.encode(&m))
-            })
-            .await
-            .ok()
-            .flatten()
-        }
-    };
+    let source_mask_b64 = crate::unary::ZeroizeOnDrop::new(
+        match explicit_mask_b64 {
+            Some(mask) => Some(mask),
+            None => {
+                let src_bytes = source_image.bytes.clone();
+                tokio::task::spawn_blocking(move || {
+                    let src_guard = crate::unary::ZeroizeGuard::new(
+                        src_bytes,
+                        zdr,
+                        crate::unary::zeroize_bytes,
+                    );
+                    extract_png_alpha_mask(&src_guard).map(|m| {
+                        let m_guard = crate::unary::ZeroizeGuard::new(
+                            m,
+                            zdr,
+                            openproxy_types::zdr::zeroize_vec_u8,
+                        );
+                        base64::engine::general_purpose::STANDARD.encode(&*m_guard)
+                    })
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        },
+        zdr,
+        |opt: &mut Option<String>| {
+            if let Some(s) = opt {
+                openproxy_types::zdr::zeroize_string(s);
+            }
+        },
+    );
 
     let mut prompt = String::new();
     let (mut negative_prompt, mut size, mut quality) = (None, None, None);
@@ -106,36 +130,42 @@ pub(crate) async fn dispatch_horde_img2img(
         Some(post_processing_list.into_boxed_slice())
     };
 
-    let dummy_req = ImageGenerationRequest {
-        prompt,
-        model: upstream_model_id.to_string(),
-        n,
-        quality,
-        response_format: None,
-        output_format: None,
-        output_compression: None,
-        background: None,
-        moderation: None,
-        size,
-        style: None,
-        user: None,
-        safety_identifier: None,
-        stream: None,
-        partial_images: None,
-        aspect_ratio: None,
-        seed,
-        negative_prompt,
-        post_processing,
-    };
+    let dummy_req = crate::unary::ZeroizeGuard::new(
+        ImageGenerationRequest {
+            prompt,
+            model: upstream_model_id.to_string(),
+            n,
+            quality,
+            response_format: None,
+            output_format: None,
+            output_compression: None,
+            background: None,
+            moderation: None,
+            size,
+            style: None,
+            user: None,
+            safety_identifier: None,
+            stream: None,
+            partial_images: None,
+            aspect_ratio: None,
+            seed,
+            negative_prompt,
+            post_processing,
+        },
+        zdr,
+        openproxy_types::zdr::zeroize_image_generation_request,
+    );
 
     let payload = horde_adapter.build_horde_payload(
         &dummy_req,
         upstream_model_id,
-        Some(source_image_b64),
-        source_mask_b64,
+        Some(source_image_b64.take()?),
+        source_mask_b64.take()?,
         source_processing,
         denoising_strength,
     )?;
+    let _payload_guard =
+        crate::unary::ZeroizeGuard::new(payload.clone(), zdr, crate::unary::zeroize_bytes);
 
     let mut upstream_req = UpstreamRequest::post_json(&upstream_url, payload);
     apply_adapter_headers(
@@ -177,7 +207,14 @@ pub(crate) async fn execute_image_multipart(
     kind: ImageMultipartKind,
     api_key_id: Option<ApiKeyId>,
     recording: bool,
+    zdr: bool,
 ) -> Result<ImageGenerationResponse> {
+    let effective_recording = recording && !zdr;
+    let body = crate::unary::ZeroizeGuard::new(
+        body,
+        zdr,
+        crate::images::multipart::zeroize_parsed_image_multipart_body,
+    );
     // The requested image count is the only persistible billable quantity for
     // this endpoint. `None` means the field was present but not a number: a
     // prepaid request then has no bound and is refused instead of guessed.
@@ -187,7 +224,7 @@ pub(crate) async fn execute_image_multipart(
         .iter()
         .find(|(k, _)| k == "response_format")
         .map(|(_, v)| v.as_str());
-    let body_ref = &body;
+    let body_ref: &ParsedImageMultipartBody = &body;
     let upstream_client = ctx.upstream_client;
 
     execute_image_targets(
@@ -206,6 +243,7 @@ pub(crate) async fn execute_image_multipart(
             log_prefix: "Image multipart",
             horde_err_prefix: "horde img2img",
             success_label: "Image multipart request",
+            zdr,
         },
         |dt| async move {
             if dt.target.provider.as_str() == "horde" {
@@ -216,6 +254,7 @@ pub(crate) async fn execute_image_multipart(
                     &dt.effective_upstream_model,
                     body_ref,
                     kind,
+                    zdr,
                 )
                 .await
             } else {
@@ -230,13 +269,14 @@ pub(crate) async fn execute_image_multipart(
                     &dt.api_key,
                     &dt.target.upstream_model,
                     body_ref,
+                    zdr,
                 )
                 .await?;
                 Ok((resp, target_url))
             }
         },
         |parsed| {
-            if recording {
+            if effective_recording {
                 (None, serde_json::to_value(parsed).ok())
             } else {
                 (None, None)

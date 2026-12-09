@@ -348,3 +348,50 @@ fn test_restore_rejects_future_format_version() {
         "a future format version must fail closed, got {err:?}"
     );
 }
+
+#[test]
+fn test_backup_restore_preserves_api_key_zdr() {
+    let master_key = MasterKey::generate().unwrap();
+    let src_conn = setup_test_db();
+
+    src_conn
+        .execute(
+            "INSERT INTO api_keys (id, key_hash, key_prefix, label, scopes_json, is_active, zdr) \
+             VALUES (1, 'hash_zdr_off', 'op_live_off', 'Standard Key', '[\"chat\"]', 1, 0), \
+                    (2, 'hash_zdr_on', 'op_live_on_', 'ZDR Key', '[\"chat\"]', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+    let bundle = export_backup(&src_conn, &master_key, None).unwrap();
+    let payload = bundle.payload.as_ref().unwrap();
+    assert_eq!(payload.api_keys.len(), 2);
+    assert!(!payload.api_keys[0].zdr);
+    assert!(payload.api_keys[1].zdr);
+    assert!(
+        !payload.api_keys[1].extra_fields.contains_key("zdr"),
+        "zdr must be exported as a first-class BackupApiKey field, not in extra_fields"
+    );
+
+    let target_master_key = MasterKey::generate().unwrap();
+    let mut dst_conn = setup_test_db();
+    let report = restore_backup(
+        &mut dst_conn,
+        &target_master_key,
+        &bundle,
+        &RestoreOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert!(report.success);
+    assert_eq!(report.api_keys_restored, 2);
+
+    let k1 = crate::api_keys::get_by_id(&dst_conn, crate::ids::ApiKeyId(1))
+        .unwrap()
+        .expect("restored key 1");
+    let k2 = crate::api_keys::get_by_id(&dst_conn, crate::ids::ApiKeyId(2))
+        .unwrap()
+        .expect("restored key 2");
+    assert!(!k1.zdr);
+    assert!(k2.zdr);
+}

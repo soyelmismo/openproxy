@@ -128,8 +128,8 @@ impl UpstreamDispatcher {
         );
 
         let mut stream = response.body;
-        let needs_accumulator =
-            self.tracker.is_recording() || matches!(sink, crate::race_sink::StreamSink::Discard);
+        let needs_accumulator = (self.tracker.is_recording() && !req.zdr)
+            || matches!(sink, crate::race_sink::StreamSink::Discard);
         let mut state = StreamingState::new(needs_accumulator);
         if self.config.pii_config.pii_enabled
             && self.config.pii_config.pii_reversible

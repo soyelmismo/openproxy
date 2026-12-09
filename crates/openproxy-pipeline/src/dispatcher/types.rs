@@ -97,7 +97,7 @@ pub(crate) struct NonStreamingSuccessArgs {
     pub connect_and_send_ms: u64,
     pub ttft_ms: u64,
     pub response_headers: Option<std::collections::BTreeMap<String, String>>,
-    pub response_body_raw: serde_json::Value,
+    pub response_body_raw: Option<serde_json::Value>,
     pub openai_response: crate::translation::OpenAIResponse,
     /// Usage as filled by `ensure_usage_populated`, captured *before* the
     /// client-only system-prefix discount. The tracker persists observed

@@ -413,6 +413,7 @@ async fn test_app_router_e2e_pii_user_field_redacted_upstream() {
                             blacklisted_models: None,
                             only_whitelisted: false,
                             expires_at: None,
+                            zdr: false,
                         },
                         "pii-e2e",
                     )?;

@@ -47,6 +47,9 @@ impl SessionAffinityRegistry {
     /// `req.openai_request.user`, then a hash of the root non-system user
     /// message. `None` if no session identity or valid message exists.
     pub fn extract_session_hash(req: &crate::PipelineRequest) -> Option<u64> {
+        if req.zdr {
+            return None;
+        }
         for header_key in &["x-session-id", "x-conversation-id", "x-thread-id"] {
             if let Some(val) = req.request_headers.get(*header_key) {
                 let trimmed = val.trim();

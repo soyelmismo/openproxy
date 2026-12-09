@@ -126,11 +126,13 @@ impl UsageTracker {
             race_attempts: 1,
             stop_reason: None,
             flags: USAGE_FLAG_CLIENT_RESPONSE,
-            endpoint_kind: openproxy_types::endpoint::EndpointKind::Chat,
+            endpoint_kind: req.endpoint_kind,
             audio_ms: None,
-            session_hash: crate::session_affinity::SessionAffinityRegistry::extract_session_hash(
-                req,
-            ),
+            session_hash: if req.zdr {
+                None
+            } else {
+                crate::session_affinity::SessionAffinityRegistry::extract_session_hash(req)
+            },
         };
         if let Err(error) = self
             .enqueue(crate::worker::BackgroundJob::RecordUsage(Box::new(input)))
@@ -187,9 +189,11 @@ impl UsageTracker {
             flags: 0,
             endpoint_kind: req.endpoint_kind,
             audio_ms: None,
-            session_hash: crate::session_affinity::SessionAffinityRegistry::extract_session_hash(
-                req,
-            ),
+            session_hash: if req.zdr {
+                None
+            } else {
+                crate::session_affinity::SessionAffinityRegistry::extract_session_hash(req)
+            },
         };
         if let Err(error) = self
             .enqueue(crate::worker::BackgroundJob::RecordUsage(Box::new(input)))
@@ -227,24 +231,29 @@ impl UsageTracker {
             proxy_status,
         } = ctx;
         let total_ms = started.elapsed().as_millis() as u64;
-        let request_headers = if self.is_recording() {
+        let recording = self.is_recording() && !req.zdr;
+        let request_headers = if recording {
             Some(crate::redact::redact_btreemap_sensitive(
                 req.request_headers.as_ref().clone(),
             ))
         } else {
             None
         };
-        let response_body_json: Option<serde_json::Value> =
+        let response_body_json: Option<serde_json::Value> = if recording {
             acc.filter(|a| !a.is_completely_empty()).map(|a| {
                 let chunk_id_str = chunk_id.unwrap_or("partial");
                 let val = a.finish(chunk_id_str, created, model_name);
                 let think_extracted =
                     crate::think_extractor::extract_think_from_response_value(val);
                 crate::inline_tools::extract_inline_tools_from_response_value(think_extracted)
-            });
+            })
+        } else {
+            None
+        };
 
         let is_streaming = req.stream_sink.is_some() || req.openai_request.stream;
         let stream_complete = false;
+        let zdr = req.zdr;
 
         let usage_tuple = match UsageRecordBuilder::new(self, req, combo, target)
             .model_opt(model)
@@ -274,8 +283,14 @@ impl UsageTracker {
             }
         };
 
-        let client_error =
-            client_result_error(Arc::clone(&self.conn), combo.id, &target.provider_id, err).await;
+        let client_error = client_result_error(
+            Arc::clone(&self.conn),
+            combo.id,
+            &target.provider_id,
+            err,
+            zdr,
+        )
+        .await;
 
         PipelineResult {
             status_code: err.http_status(),
@@ -301,6 +316,7 @@ async fn client_result_error(
     combo_id: ComboId,
     provider_id: &ProviderId,
     err: &CoreError,
+    zdr: bool,
 ) -> CoreError {
     let status = err.http_status();
     if !crate::execution::should_mask_target_error(err, status) {
@@ -342,7 +358,7 @@ async fn client_result_error(
     {
         return err.clone();
     }
-    mask_provider_error_if_enabled(conn, combo_id, provider_id, err).await
+    mask_provider_error_if_enabled(conn, combo_id, provider_id, err, zdr).await
 }
 
 /// Mask an upstream error into `CoreError::MaskedUpstream` when the provider
@@ -352,6 +368,7 @@ pub(crate) async fn mask_provider_error_if_enabled(
     combo_id: ComboId,
     provider_id: &ProviderId,
     err: &CoreError,
+    zdr: bool,
 ) -> CoreError {
     let status = err.http_status();
     if !crate::execution::should_mask_target_error(err, status) {
@@ -381,13 +398,23 @@ pub(crate) async fn mask_provider_error_if_enabled(
         CoreError::MaskedUpstream { retry_after_ms, .. } => *retry_after_ms,
         _ => None,
     };
-    tracing::info!(
-        provider = %provider_id,
-        combo_id = combo_id.0,
-        status = status,
-        original = %err,
-        "provider sanitize_errors: upstream error masked for the client; the real cause stays in this log and in usage"
-    );
+    if zdr {
+        tracing::info!(
+            provider = %provider_id,
+            combo_id = combo_id.0,
+            status = status,
+            original = %openproxy_types::zdr::zdr_sanitized_error_summary(err),
+            "provider sanitize_errors: upstream error masked for the client; ZDR sanitized log"
+        );
+    } else {
+        tracing::info!(
+            provider = %provider_id,
+            combo_id = combo_id.0,
+            status = status,
+            original = %err,
+            "provider sanitize_errors: upstream error masked for the client; the real cause stays in this log and in usage"
+        );
+    }
     CoreError::masked_upstream(status, retry_after_ms)
 }
 

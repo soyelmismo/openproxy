@@ -67,6 +67,7 @@ memchr = { workspace = true }
 chrono = { workspace = true }
 regex = { workspace = true }
 aho-corasick = { workspace = true }
+zeroize = { workspace = true }
 
 [[bench]]
 name = "sse_openai_parse"

@@ -278,7 +278,7 @@ impl UpstreamDispatcher {
             params.req.stream_sink.as_ref(),
             Some(crate::race_sink::StreamSink::Discard)
         );
-        let materialize_body = self.tracker.is_recording() || is_discard;
+        let materialize_body = (self.tracker.is_recording() && !params.req.zdr) || is_discard;
 
         let built_body: Option<serde_json::Value> = if materialize_body {
             acc.as_ref()
@@ -300,8 +300,9 @@ impl UpstreamDispatcher {
 
         let need_both_bodies = self.config.pii_config.pii_enabled
             && self.config.pii_config.pii_reversible
-            && self.config.pii_config.pii_redact_logs;
-        let (raw_response_body_json, mut response_body_json) = if need_both_bodies {
+            && self.config.pii_config.pii_redact_logs
+            && !params.req.zdr;
+        let (mut raw_response_body_json, mut response_body_json) = if need_both_bodies {
             let cloned = built_body.clone();
             (built_body, cloned)
         } else {
@@ -459,7 +460,15 @@ impl UpstreamDispatcher {
             _ => derived_stop_reason,
         };
 
-        let recorded_response_body = if need_both_bodies {
+        let recorded_response_body = if params.req.zdr {
+            if let Some(ref mut v) = response_body_json {
+                openproxy_types::zdr::zeroize_json_value(v);
+            }
+            if let Some(ref mut v) = raw_response_body_json {
+                openproxy_types::zdr::zeroize_json_value(v);
+            }
+            None
+        } else if need_both_bodies {
             raw_response_body_json
         } else {
             response_body_json

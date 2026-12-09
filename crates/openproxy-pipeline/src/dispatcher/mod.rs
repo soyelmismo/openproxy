@@ -76,7 +76,7 @@ impl UpstreamDispatcher {
     /// fallo ya registrado en `Box`.
     async fn setup_upstream_request_and_context<'a>(
         &self,
-        params: &types::DispatchParams<'a>,
+        params: &mut types::DispatchParams<'a>,
     ) -> Result<(types::DispatchContext<'a>, UpstreamRequest), Box<PipelineResult>> {
         let mut dctx = types::DispatchContext {
             attempt: params.attempt,
@@ -87,8 +87,10 @@ impl UpstreamDispatcher {
             proxy_status: None,
         };
 
-        let mut upstream_request =
-            UpstreamRequest::post_json(params.url.to_string(), params.body_bytes.clone());
+        let mut upstream_request = UpstreamRequest::post_json(
+            params.url.to_string(),
+            std::mem::take(&mut params.body_bytes),
+        );
         // Security (audit H-3): the per-provider loopback opt-in travels on
         // the request itself; there is no process-wide knob.
         upstream_request.allow_loopback = params.allow_loopback;
@@ -146,10 +148,10 @@ impl UpstreamDispatcher {
 
     pub(crate) async fn dispatch_upstream(
         &self,
-        params: types::DispatchParams<'_>,
+        mut params: types::DispatchParams<'_>,
     ) -> PipelineResult {
         let (dctx, mut upstream_request) =
-            match self.setup_upstream_request_and_context(&params).await {
+            match self.setup_upstream_request_and_context(&mut params).await {
                 Ok(res) => res,
                 Err(err_res) => return *err_res,
             };
@@ -174,6 +176,9 @@ impl UpstreamDispatcher {
         target: &openproxy_types::combos::ComboTarget,
         message_id: &str,
     ) {
+        if req.zdr {
+            return;
+        }
         if let Some(registry) = self.message_threads.as_ref()
             && let Some(api_key_id) = req.api_key_id
             && target.provider_id.as_str() == "claude-code"

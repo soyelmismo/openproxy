@@ -88,6 +88,76 @@ pub struct PipelineRequest {
     /// may have been refreshed meanwhile. Shared through `Arc`, so cloning the
     /// request never forks the decision.
     pub pinned_adapters: PinnedAdapters,
+    /// When true (Zero Data Retention), payloads and headers are never
+    /// persisted, in-memory session/thread caches are bypassed, errors are
+    /// sanitized to metadata only, and sensitive buffers are zeroized on drop.
+    pub zdr: bool,
+}
+
+static EMPTY_OPENAI_REQUEST: LazyLock<Arc<openproxy_types::OpenAIRequest>> = LazyLock::new(|| {
+    Arc::new(openproxy_types::OpenAIRequest {
+        model: String::new(),
+        messages: Vec::new(),
+        stream: false,
+        temperature: None,
+        max_tokens: None,
+        top_p: None,
+        stop: None,
+        tools: None,
+        tool_choice: None,
+        top_k: None,
+        user: None,
+        extra: serde_json::Map::new(),
+    })
+});
+
+static EMPTY_COMPRESSED_MESSAGES: LazyLock<
+    Arc<std::sync::OnceLock<Option<Vec<openproxy_types::OpenAIMessage>>>>,
+> = LazyLock::new(|| Arc::new(std::sync::OnceLock::new()));
+
+static EMPTY_REQUEST_HEADERS: LazyLock<Arc<std::collections::BTreeMap<String, String>>> =
+    LazyLock::new(|| Arc::new(std::collections::BTreeMap::new()));
+
+impl Drop for PipelineRequest {
+    fn drop(&mut self) {
+        if !self.zdr {
+            return;
+        }
+        if let Some(ref mut b) = self.request_body_json {
+            let _ = openproxy_types::zdr::zeroize_bytes_if_unique(b);
+        }
+        let owned_req =
+            std::mem::replace(&mut self.openai_request, Arc::clone(&EMPTY_OPENAI_REQUEST));
+        if let Some(mut req) = Arc::into_inner(owned_req) {
+            openproxy_types::zdr::zeroize_openai_request(&mut req);
+        }
+        let owned_comp = std::mem::replace(
+            &mut self.compressed_messages,
+            Arc::clone(&EMPTY_COMPRESSED_MESSAGES),
+        );
+        if let Some(mut lock) = Arc::into_inner(owned_comp)
+            && let Some(Some(mut msgs)) = lock.take()
+        {
+            for msg in &mut msgs {
+                openproxy_types::zdr::zeroize_openai_message(msg);
+            }
+        }
+        let owned_hdrs = std::mem::replace(
+            &mut self.request_headers,
+            Arc::clone(&EMPTY_REQUEST_HEADERS),
+        );
+        if let Some(mut map) = Arc::into_inner(owned_hdrs) {
+            openproxy_types::zdr::zeroize_btreemap_strings(&mut map);
+        }
+        if let Some((ref mut id, ref mut url)) = self.proxy_override {
+            openproxy_types::zdr::zeroize_string(id);
+            openproxy_types::zdr::zeroize_string(url);
+        }
+        self.proxy_override = None;
+        if let Some(ref mut prefix) = self.active_system_prefix {
+            openproxy_types::zdr::zeroize_string(prefix);
+        }
+    }
 }
 
 impl PipelineRequest {

@@ -159,11 +159,13 @@ pub async fn call_unary_multipart_upstream(
     api_key: &str,
     upstream_model_id: &str,
     payload: MultipartUpstreamPayload<'_>,
+    zdr: bool,
 ) -> Result<UpstreamResponse> {
     let boundary = format!("----OpenProxyFormBoundary{}", uuid::Uuid::new_v4().simple());
-    let body = build_multipart_body(&boundary, upstream_model_id, payload);
+    let body_bytes = Bytes::from(build_multipart_body(&boundary, upstream_model_id, payload));
+    let _body_guard = super::ZeroizeGuard::new(body_bytes.clone(), zdr, super::zeroize_bytes);
 
-    let mut upstream_req = UpstreamRequest::post_json(upstream_url, Bytes::from(body));
+    let mut upstream_req = UpstreamRequest::post_json(upstream_url, body_bytes);
     apply_adapter_headers(&mut upstream_req, adapter, api_key, upstream_model_id, true);
     let content_type = format!("multipart/form-data; boundary={boundary}");
     if let Ok(hv) = axum::http::HeaderValue::from_str(&content_type) {

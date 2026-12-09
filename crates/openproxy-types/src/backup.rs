@@ -404,6 +404,9 @@ pub struct BackupApiKey {
     /// migration 000100 readable — they restore onto the additive path.
     #[serde(default)]
     pub only_whitelisted: bool,
+    /// Zero Data Retention mode. `#[serde(default)]` keeps older backups readable.
+    #[serde(default)]
+    pub zdr: bool,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_fields: BTreeMap<String, serde_json::Value>,
 }

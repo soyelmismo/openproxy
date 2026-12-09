@@ -50,6 +50,7 @@ pub struct PrepareRequestParams<'a> {
     pub combo_override: Option<Combo>,
     pub targets_override: Option<Vec<ComboTarget>>,
     pub endpoint_kind: EndpointKind,
+    pub zdr: bool,
 }
 
 static EMPTY_REQUEST_HEADERS: std::sync::LazyLock<Arc<std::collections::BTreeMap<String, String>>> =
@@ -69,6 +70,7 @@ impl PipelineRunner {
             .map(|axum::Extension(cw)| cw)
             .unwrap_or_default();
         let api_key_id = params.auth_token.as_ref().map(|r| r.key_id);
+        let zdr = params.auth_token.as_ref().is_some_and(|r| r.key.zdr);
         let pipeline = Self::build_pipeline(params.state);
         let prepared = Self::prepare_request(PrepareRequestParams {
             state: params.state,
@@ -81,6 +83,7 @@ impl PipelineRunner {
             combo_override: params.resolved_route.combo_override,
             targets_override: params.resolved_route.targets_override,
             endpoint_kind: params.endpoint_kind,
+            zdr,
         });
         (pipeline, prepared)
     }
@@ -167,12 +170,13 @@ impl PipelineRunner {
             headers,
             cancel,
             openai_req,
-            raw_request_body,
+            mut raw_request_body,
             api_key_id,
             combo_id,
             combo_override,
             targets_override,
             endpoint_kind,
+            zdr,
         } = params;
         let request_id = RequestId::new();
         let trace_id = TraceId::new();
@@ -195,6 +199,11 @@ impl PipelineRunner {
             Self::spawn_watchdog(done_rx, watchdog_tx, budget_ms);
         }
 
+        let effective_recording = state.is_recording() && !zdr;
+        if zdr {
+            openproxy_types::zdr::zeroize_bytes_if_unique(&mut raw_request_body);
+        }
+
         let req = PipelineRequest {
             request_id,
             trace_id,
@@ -205,12 +214,12 @@ impl PipelineRunner {
             api_key_id,
             combo_override,
             targets_override,
-            request_headers: if state.is_recording() {
+            request_headers: if effective_recording {
                 Arc::new(redact_sensitive_headers(headers))
             } else {
                 Arc::clone(&EMPTY_REQUEST_HEADERS)
             },
-            request_body_json: state.is_recording().then_some(raw_request_body),
+            request_body_json: effective_recording.then_some(raw_request_body),
             race_cancelled: false,
             race_cancel: None,
             endpoint_kind,
@@ -220,6 +229,7 @@ impl PipelineRunner {
             compression_stats: Arc::new(parking_lot::Mutex::new(None)),
             proxy_override: None,
             pinned_adapters: Default::default(),
+            zdr,
         };
 
         PreparedPipelineRequest {

@@ -570,6 +570,7 @@ fn settle_payment(
                 allowed_providers: None,
                 blacklisted_models: None,
                 only_whitelisted: false,
+                zdr: false,
                 expires_at: None,
             };
             let (key, plaintext) = api_keys::crud::create(conn, input, &created_by)?;

@@ -146,7 +146,8 @@ impl UpstreamDispatcher {
 
         self.record_claude_message_thread(&params.req, params.target, &args.openai_response.id);
 
-        let request_headers_btm = if self.tracker.is_recording() {
+        let effective_recording = self.tracker.is_recording() && !params.req.zdr;
+        let request_headers_btm = if effective_recording {
             Some(crate::redact::redact_btreemap_sensitive(
                 params
                     .headers
@@ -176,9 +177,17 @@ impl UpstreamDispatcher {
                 usage_fill: args.usage_fill,
                 primary_usage: args.recorded_usage.as_ref(),
                 fallback_usage: None,
-                response_body_json: Some(args.response_body_raw),
+                response_body_json: if effective_recording {
+                    args.response_body_raw
+                } else {
+                    None
+                },
                 request_headers: request_headers_btm,
-                response_headers: args.response_headers,
+                response_headers: if effective_recording {
+                    args.response_headers
+                } else {
+                    None
+                },
                 is_streaming: false,
                 stream_complete: true,
                 client_response: is_client_response,

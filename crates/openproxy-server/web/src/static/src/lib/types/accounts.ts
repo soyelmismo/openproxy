@@ -208,6 +208,9 @@ export interface ApiKey {
   /** When true, `allowed_models` is a strict gate instead of an additive
    *  grant: only the listed models are usable. Defaults to false. */
   only_whitelisted: boolean;
+  /** Zero Data Retention: disables payload/header logging (analytics metadata
+   *  only) and zeroizes in-memory buffers. */
+  zdr: boolean;
   is_active: boolean;
   revoked_at: string | null;
   expires_at: string | null;

@@ -116,6 +116,7 @@ pub async fn run(config: WorkerConfig) -> anyhow::Result<()> {
                         blacklisted_models: None,
                         only_whitelisted: false,
                         expires_at: None,
+                        zdr: false,
                     },
                     "bench_setup",
                 )?;

@@ -178,6 +178,7 @@ pub(super) fn make_stream_pipeline_request(
         compression_stats: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         proxy_override: None,
         pinned_adapters: Default::default(),
+        zdr: false,
     }
 }
 

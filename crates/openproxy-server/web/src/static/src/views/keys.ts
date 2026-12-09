@@ -260,7 +260,9 @@ function renderKeys(): TemplateResult {
       label: t("keys.list.col.label"),
       min: 90,
       elastic: true,
-      render: (k) => html`<strong class="key-name">${k.label || "—"}</strong>${scopeOf(k) === "customer"
+      render: (k) => html`<strong class="key-name">${k.label || "—"}</strong>${k.zdr
+        ? html`<span class="chip zdr-chip" title=${t("keys.list.zdr.tooltip")}>ZDR</span>`
+        : ""}${scopeOf(k) === "customer"
         ? html`<span class="chip kind-chip customer">${t("keys.list.kind.customer")}</span>`
         : ""}${k.created_by ? html`<small class="key-created-by">(${k.created_by})</small>` : ""}`,
     },

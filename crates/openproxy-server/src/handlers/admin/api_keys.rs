@@ -201,7 +201,7 @@ pub async fn create_api_key(
     super::auth::audit_secret_read(
         &identity,
         "api_key_created",
-        &format!("key:{} scopes:{:?}", key.id.0, key.scopes),
+        &format!("key:{} scopes:{:?} zdr:{}", key.id.0, key.scopes, key.zdr),
     );
     Ok(Json(serde_json::json!({
         "key": key,
@@ -230,6 +230,14 @@ pub async fn update_api_key(
     reject_plan_owned_fields(&body)?;
     #[cfg(not(feature = "payments"))]
     reject_quota_unsupported(&body)?;
+
+    let zdr = match body.get("zdr") {
+        None => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| ApiError(CoreError::Validation("'zdr' must be a boolean".into())))?,
+        ),
+    };
 
     // Tri-state tier link: absent = no-op, null = detach, number = link + apply.
     #[cfg(feature = "payments")]
@@ -305,6 +313,7 @@ pub async fn update_api_key(
                 only_whitelisted: None,
                 is_active,
                 expires_at: expires_slice,
+                zdr,
             },
         )?;
         s.invalidate_api_key_cache(None);

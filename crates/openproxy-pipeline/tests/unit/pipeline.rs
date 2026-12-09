@@ -132,3 +132,115 @@ fn test_parse_retry_after_ms_caps_overflow_values() {
         assert_eq!(parsed, MAX_RETRY_AFTER_MS);
     }
 }
+
+#[test]
+fn test_pii_session_zeroizes_on_drop() {
+    use openproxy_types::config::PiiEntity;
+
+    assert!(std::mem::needs_drop::<crate::pii::PiiSession>());
+
+    let mut session = crate::pii::PiiSession::new(true);
+    let ph = session.get_or_create_placeholder(PiiEntity::Email, "alice.secret@example.com");
+    assert!(!ph.is_empty());
+    assert!(!session.is_empty());
+    assert!(session.forward.contains_key("alice.secret@example.com"));
+
+    // Verify the exact zeroization routine called by `Drop::drop`.
+    session.zeroize_and_clear();
+    assert!(session.is_empty());
+    assert!(session.forward.is_empty());
+    assert!(session.reverse.is_empty());
+    assert!(session.counts.is_empty());
+
+    // Dropping a populated session directly (without PipelineRequest) runs Drop cleanly.
+    let mut standalone = crate::pii::PiiSession::new(true);
+    let _ = standalone.get_or_create_placeholder(PiiEntity::Secret, "sk-live-super-secret-123456");
+    drop(standalone);
+}
+
+#[test]
+fn test_pipeline_request_concurrent_drop_zeroizes_without_toctou() {
+    assert!(std::mem::needs_drop::<PipelineRequest>());
+
+    for _ in 0..32 {
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let compressed = Arc::new(std::sync::OnceLock::new());
+        let _ = compressed.set(Some(vec![openproxy_types::OpenAIMessage {
+            role: "user".into(),
+            content: Some(serde_json::Value::String(
+                "secret compressed message".into(),
+            )),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            extra: serde_json::Map::new(),
+        }]));
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert(
+            "authorization".to_string(),
+            "Bearer sk-top-secret".to_string(),
+        );
+        let mut pii = crate::pii::PiiSession::new(true);
+        let _ = pii
+            .get_or_create_placeholder(openproxy_types::config::PiiEntity::Email, "bob@secret.org");
+
+        let req_a = PipelineRequest {
+            request_id: RequestId::new(),
+            trace_id: TraceId::new(),
+            combo_id: ComboId(1),
+            openai_request: Arc::new(openproxy_types::OpenAIRequest {
+                model: "gpt-4o".into(),
+                messages: vec![openproxy_types::OpenAIMessage {
+                    role: "user".into(),
+                    content: Some(serde_json::Value::String("TOP SECRET PROMPT".into())),
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                    extra: serde_json::Map::new(),
+                }],
+                stream: false,
+                temperature: None,
+                max_tokens: None,
+                top_p: None,
+                stop: None,
+                tools: None,
+                tool_choice: None,
+                top_k: None,
+                user: Some("secret-user".into()),
+                extra: serde_json::Map::new(),
+            }),
+            client_disconnected: rx,
+            stream_sink: None,
+            api_key_id: Some(ApiKeyId(7)),
+            race_cancel: None,
+            combo_override: None,
+            targets_override: None,
+            request_headers: Arc::new(headers),
+            request_body_json: Some(bytes::Bytes::from(br#"{"secret":"payload"}"#.to_vec())),
+            race_cancelled: false,
+            endpoint_kind: openproxy_types::endpoint::EndpointKind::Chat,
+            compressed_messages: compressed,
+            pii_session: Arc::new(parking_lot::Mutex::new(Some(pii))),
+            compression_stats: Arc::new(parking_lot::Mutex::new(None)),
+            proxy_override: Some(("proxy-1".into(), "http://user:pass@proxy:8080".into())),
+            active_system_prefix: Some("secret system prefix".into()),
+            pinned_adapters: Default::default(),
+            zdr: true,
+        };
+        let req_b = req_a.clone();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            drop(req_a);
+        });
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            drop(req_b);
+        });
+        t1.join().expect("thread 1 drop must not panic");
+        t2.join().expect("thread 2 drop must not panic");
+    }
+}

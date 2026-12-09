@@ -41,6 +41,10 @@ impl ValidatedApiToken {
     pub fn is_model_allowed(&self, model: &str, provider_id: Option<&str>) -> bool {
         self.key.is_model_allowed(model, provider_id)
     }
+
+    pub fn is_zdr(&self) -> bool {
+        self.key.zdr
+    }
 }
 
 pub(crate) fn extract_bearer_or_api_key_token(headers: &HeaderMap) -> Option<&str> {
@@ -273,6 +277,7 @@ pub(crate) async fn verify_key_credentials_any_scope(
     allowed_scopes: &[&str],
 ) -> Result<Arc<core_api_keys::ApiKey>, ApiError> {
     let key_hash = core_api_keys::hash_key(token);
+    let cache_epoch = state.api_key_cache_epoch();
     let (key, was_cached) = if let Some(cached) = state.get_cached_api_key(&key_hash) {
         (cached, true)
     } else {
@@ -291,7 +296,7 @@ pub(crate) async fn verify_key_credentials_any_scope(
 
     validate_key_record_any_scope(&key, allowed_scopes)?;
     if !was_cached {
-        state.cache_api_key(Arc::clone(&key));
+        state.cache_api_key_if_epoch(Arc::clone(&key), cache_epoch);
     }
 
     // Security (OP-15): `touch_last_used` is throttled in SQL to one write per
@@ -310,7 +315,7 @@ pub(crate) async fn verify_key_credentials_any_scope(
         // the row is cloned with the new stamp).
         let mut refreshed = (*key).clone();
         refreshed.last_used_at = Some(chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string());
-        state.cache_api_key(Arc::new(refreshed));
+        state.cache_api_key_if_epoch(Arc::new(refreshed), cache_epoch);
     }
 
     Ok(key)
@@ -409,12 +414,13 @@ async fn verify_combo_authorization(
     Ok(plan)
 }
 
-/// Authenticate the request against active API keys and verify model/combo authorization.
-pub(crate) async fn authenticate_and_authorize_model(
+/// Authenticate the request against active API keys and verify model/combo authorization,
+/// returning both the key ID and whether Zero Data Retention (ZDR) is enabled for the key.
+pub(crate) async fn authenticate_and_authorize_model_with_zdr(
     state: &AppState,
     headers: &HeaderMap,
     model_name: &str,
-) -> Result<Option<ApiKeyId>, ApiError> {
+) -> Result<(Option<ApiKeyId>, bool), ApiError> {
     let auth_result = authenticate(state, headers).await?;
 
     // These endpoints dispatch the model string themselves, so a combo that
@@ -442,7 +448,8 @@ pub(crate) async fn authenticate_and_authorize_model(
         ))));
     }
 
-    Ok(auth_result.as_ref().map(|r| r.key_id))
+    let is_zdr = auth_result.as_ref().is_some_and(|r| r.key.zdr);
+    Ok((auth_result.as_ref().map(|r| r.key_id), is_zdr))
 }
 
 pub async fn auth_middleware(
@@ -460,33 +467,69 @@ pub async fn auth_middleware(
     let is_messages = path == "/v1/messages" || path == "/messages" || path.ends_with("/messages");
 
     let auth_result = authenticate(&state, &parts.headers).await?;
+    let is_zdr = auth_result.as_ref().is_some_and(|t| t.key.zdr);
 
     // Security (OP-14): use the configured request body limit instead of a
     // hardcoded 32 MiB that ignored `server.request_max_body_bytes`.
-    let bytes =
+    let mut bytes =
         match read_request_body_capped(body, state.config().server.request_max_body_bytes).await {
             Ok(b) => b,
             Err(resp) => return Ok(*resp),
         };
 
     let mut parsed: openproxy_types::OpenAIRequest = if is_responses {
-        let responses_req: openproxy_types::ResponsesRequest = serde_json::from_slice(&bytes)
-            .map_err(|e| crate::error::client_body_parse_error("Invalid Responses request", &e))?;
+        let mut responses_req: openproxy_types::ResponsesRequest =
+            match serde_json::from_slice(&bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    if is_zdr {
+                        openproxy_types::zdr::zeroize_bytes_if_unique(&mut bytes);
+                    }
+                    return Err(crate::error::client_body_parse_error(
+                        "Invalid Responses request",
+                        &e,
+                    ));
+                }
+            };
         if responses_req.model.trim().is_empty() {
+            if is_zdr {
+                openproxy_types::zdr::zeroize_responses_request(&mut responses_req);
+                openproxy_types::zdr::zeroize_bytes_if_unique(&mut bytes);
+            }
             return Err(ApiError(CoreError::Validation("model is required".into())));
         }
-        translate_responses_to_openai(&responses_req)
+        let translated = translate_responses_to_openai(&responses_req);
+        if is_zdr {
+            openproxy_types::zdr::zeroize_responses_request(&mut responses_req);
+        }
+        translated
     } else if is_messages {
         let anthropic_req: openproxy_pipeline::translation::AnthropicRequest =
-            serde_json::from_slice(&bytes).map_err(|e| {
-                ApiError(CoreError::Validation(format!(
-                    "Invalid Anthropic Request: {e}"
-                )))
-            })?;
+            match serde_json::from_slice(&bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    if is_zdr {
+                        openproxy_types::zdr::zeroize_bytes_if_unique(&mut bytes);
+                    }
+                    return Err(ApiError(CoreError::Validation(format!(
+                        "Invalid Anthropic Request: {e}"
+                    ))));
+                }
+            };
         openproxy_pipeline::translation::anthropic_request_to_openai(anthropic_req)
     } else {
-        let mut req: openproxy_types::OpenAIRequest = serde_json::from_slice(&bytes)
-            .map_err(|e| crate::error::client_body_parse_error("Invalid request body", &e))?;
+        let mut req: openproxy_types::OpenAIRequest = match serde_json::from_slice(&bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                if is_zdr {
+                    openproxy_types::zdr::zeroize_bytes_if_unique(&mut bytes);
+                }
+                return Err(crate::error::client_body_parse_error(
+                    "Invalid request body",
+                    &e,
+                ));
+            }
+        };
 
         if req.messages.is_empty()
             && let Some(input_val) = req.extra.remove("input")
@@ -507,7 +550,7 @@ pub async fn auth_middleware(
                 .remove("max_output_tokens")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32);
-            let synthetic_req = openproxy_types::ResponsesRequest {
+            let mut synthetic_req = openproxy_types::ResponsesRequest {
                 model: req.model.clone(),
                 instructions: None,
                 input: input_items,
@@ -521,6 +564,9 @@ pub async fn auth_middleware(
                 extra: req.extra.clone(),
             };
             req = translate_responses_to_openai(&synthetic_req);
+            if is_zdr {
+                openproxy_types::zdr::zeroize_responses_request(&mut synthetic_req);
+            }
         }
         req.tools = normalize_responses_tools(req.tools);
         req
@@ -546,7 +592,8 @@ pub async fn auth_middleware(
     } else {
         false
     };
-    let bytes = if state.is_recording() {
+    let effective_recording = state.is_recording() && !is_zdr;
+    let bytes = if effective_recording {
         if pii_sidecar_changed {
             serde_json::to_vec(&parsed)
                 .map(bytes::Bytes::from)
@@ -561,6 +608,9 @@ pub async fn auth_middleware(
             bytes
         }
     } else {
+        if is_zdr {
+            openproxy_types::zdr::zeroize_bytes_if_unique(&mut bytes);
+        }
         bytes::Bytes::new()
     };
 

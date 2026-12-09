@@ -505,6 +505,7 @@ pub async fn run_test_for_model(
             compression_stats: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             proxy_override,
             pinned_adapters: Default::default(),
+            zdr: false,
         };
 
         let start_req = std::time::Instant::now();

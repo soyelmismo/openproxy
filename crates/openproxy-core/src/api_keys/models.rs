@@ -44,6 +44,10 @@ pub struct ApiKey {
     /// only the listed models are usable, and the blacklists keep subtracting
     /// from that set.
     pub only_whitelisted: bool,
+    /// Zero Data Retention mode: suppresses payload recording and zeroizes
+    /// sensitive buffers in memory when enabled.
+    #[serde(default)]
+    pub zdr: bool,
     pub is_active: bool,
     pub revoked_at: Option<String>,
     pub expires_at: Option<String>,
@@ -78,6 +82,9 @@ pub struct CreateApiKeyInput {
     /// keep the additive semantics.
     #[serde(default)]
     pub only_whitelisted: bool,
+    /// Opt into Zero Data Retention mode. Defaults to `false`.
+    #[serde(default)]
+    pub zdr: bool,
     pub expires_at: Option<String>,
 }
 
@@ -92,6 +99,7 @@ pub struct UpdateParams<'a> {
     pub allowed_providers: UpdateField<&'a [String]>,
     pub blacklisted_models: UpdateField<&'a [String]>,
     pub only_whitelisted: Option<bool>,
+    pub zdr: Option<bool>,
     pub is_active: Option<bool>,
     pub expires_at: UpdateField<&'a str>,
 }

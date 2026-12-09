@@ -65,6 +65,32 @@ struct ErrorBody<'a> {
     message: String,
 }
 
+struct ZeroizeOpenAiRequestGuard {
+    req: openproxy_types::OpenAIRequest,
+    zdr: bool,
+}
+
+impl Drop for ZeroizeOpenAiRequestGuard {
+    fn drop(&mut self) {
+        if self.zdr {
+            openproxy_types::zdr::zeroize_openai_request(&mut self.req);
+        }
+    }
+}
+
+struct ZeroizeJsonGuard {
+    value: serde_json::Value,
+    zdr: bool,
+}
+
+impl Drop for ZeroizeJsonGuard {
+    fn drop(&mut self) {
+        if self.zdr {
+            openproxy_types::zdr::zeroize_json_value(&mut self.value);
+        }
+    }
+}
+
 /// Handle `POST /v1/tokenize`: validate the body, resolve the model via
 /// `routing::resolve` + `routing::expand_account_rotation`, then call
 /// `antigravity::count_tokens` (501 for any other provider). Resolution, rotation
@@ -75,11 +101,16 @@ pub async fn tokenize(
     auth_ext: Option<axum::Extension<crate::middleware::auth::ValidatedApiToken>>,
     axum::Extension(parsed_req): axum::Extension<ParsedChatRequest>,
 ) -> Result<Response, ApiError> {
-    let req = parsed_req.parsed.as_ref().clone();
+    let auth_token = auth_ext.map(|axum::Extension(t)| t);
+    let is_zdr = auth_token.as_ref().is_some_and(|a| a.is_zdr());
+    let req_guard = ZeroizeOpenAiRequestGuard {
+        req: parsed_req.parsed.as_ref().clone(),
+        zdr: is_zdr,
+    };
+    let req = &req_guard.req;
     if req.model.is_empty() {
         return Err(ApiError(CoreError::Validation("model is required".into())));
     }
-    let auth_token = auth_ext.map(|axum::Extension(t)| t);
 
     // Resolve routing + rotation + access_token decrypt in one spawn_blocking; the
     // reader guard is dropped before the future resolves (no `.await` under guard).
@@ -151,21 +182,24 @@ pub async fn tokenize(
 
     // Inner `:countTokens` body: the upstream accepts only `{"contents": [...]}`
     // and rejects `tools`/`tool_choice` today (spec GAP-3 §3.5).
-    let inner_body = serde_json::json!({
-        "contents": req
-            .messages
-            .iter()
-            .map(|m| serde_json::json!({
-                "role": m.role,
-                "parts": [{"text": message_content_to_text(m)}],
-            }))
-            .collect::<Vec<_>>(),
-    });
+    let inner_body = ZeroizeJsonGuard {
+        value: serde_json::json!({
+            "contents": req
+                .messages
+                .iter()
+                .map(|m| serde_json::json!({
+                    "role": m.role,
+                    "parts": [{"text": message_content_to_text(m)}],
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        zdr: is_zdr,
+    };
 
     let total = openproxy_adapters::adapters::antigravity::count_tokens(
         s.upstream_client(),
         &access_token,
-        &inner_body,
+        &inner_body.value,
     )
     .await
     .map_err(|e| {

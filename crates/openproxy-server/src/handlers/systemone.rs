@@ -35,12 +35,19 @@ pub async fn handle_system_one(
     }
 
     let model_name = req.model.as_deref().unwrap_or("jev-latest");
-    let api_key_id =
-        crate::middleware::auth::authenticate_and_authorize_model(&state, &headers, model_name)
-            .await?;
+    let (api_key_id, is_zdr) = crate::middleware::auth::authenticate_and_authorize_model_with_zdr(
+        &state, &headers, model_name,
+    )
+    .await?;
 
     let response = with_unary_deps!(state, |deps| {
-        execute_system_one(deps, req, api_key_id, state.is_recording(), request_id)
+        execute_system_one(
+            deps,
+            req,
+            api_key_id,
+            state.is_recording() && !is_zdr,
+            request_id,
+        )
     });
 
     Ok(Json(response).into_response())

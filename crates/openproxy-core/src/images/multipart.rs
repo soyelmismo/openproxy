@@ -51,6 +51,14 @@ pub(crate) fn effective_delivered_images(requested: Option<u32>, actual_len: usi
     })
 }
 
+pub(crate) fn zeroize_parsed_image_multipart_body(body: &mut ParsedImageMultipartBody) {
+    crate::unary::zeroize_string_pairs(&mut body.form_fields);
+    for file in &mut body.files {
+        openproxy_types::zdr::zeroize_string(&mut file.file_name);
+        crate::unary::zeroize_bytes(&mut file.bytes);
+    }
+}
+
 pub async fn dispatch_image_multipart_request(
     upstream_client: &Arc<UpstreamClient>,
     adapter: &ProviderAdapterEnum,
@@ -58,6 +66,7 @@ pub async fn dispatch_image_multipart_request(
     api_key: &str,
     upstream_model_id: &str,
     body: &ParsedImageMultipartBody,
+    zdr: bool,
 ) -> Result<UpstreamResponse> {
     let parts: Vec<MultipartFilePart<'_>> = body
         .files
@@ -80,6 +89,7 @@ pub async fn dispatch_image_multipart_request(
             files: &parts,
             inject_model_field: false,
         },
+        zdr,
     )
     .await
 }
@@ -100,18 +110,27 @@ pub async fn execute_image_edit(
         circuit_breaker,
         master_key,
     };
-    execute_image_edit_with_recording(ctx, body, api_key_id, false).await
+    execute_image_edit_with_recording(ctx, body, api_key_id, false, false).await
 }
 
 /// Like [`execute_image_edit`], allowing callers to skip serializing response
-/// JSON when payload recording is disabled.
+/// JSON when payload recording is disabled or ZDR is enabled.
 pub async fn execute_image_edit_with_recording(
     ctx: ImageServiceContext<'_>,
     body: ParsedImageMultipartBody,
     api_key_id: Option<ApiKeyId>,
     recording: bool,
+    zdr: bool,
 ) -> Result<ImageGenerationResponse> {
-    execute_image_multipart(ctx, body, ImageMultipartKind::Edit, api_key_id, recording).await
+    execute_image_multipart(
+        ctx,
+        body,
+        ImageMultipartKind::Edit,
+        api_key_id,
+        recording,
+        zdr,
+    )
+    .await
 }
 
 pub async fn execute_image_variation(
@@ -130,16 +149,17 @@ pub async fn execute_image_variation(
         circuit_breaker,
         master_key,
     };
-    execute_image_variation_with_recording(ctx, body, api_key_id, false).await
+    execute_image_variation_with_recording(ctx, body, api_key_id, false, false).await
 }
 
 /// Like [`execute_image_variation`], allowing callers to skip serializing
-/// response JSON when payload recording is disabled.
+/// response JSON when payload recording is disabled or ZDR is enabled.
 pub async fn execute_image_variation_with_recording(
     ctx: ImageServiceContext<'_>,
     body: ParsedImageMultipartBody,
     api_key_id: Option<ApiKeyId>,
     recording: bool,
+    zdr: bool,
 ) -> Result<ImageGenerationResponse> {
     execute_image_multipart(
         ctx,
@@ -147,6 +167,7 @@ pub async fn execute_image_variation_with_recording(
         ImageMultipartKind::Variation,
         api_key_id,
         recording,
+        zdr,
     )
     .await
 }

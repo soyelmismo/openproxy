@@ -31,16 +31,34 @@ fn synthetic_usage_presence(
     }
 }
 
+struct ZdrBytesGuard {
+    bytes: bytes::Bytes,
+    zdr: bool,
+}
+
+impl Drop for ZdrBytesGuard {
+    fn drop(&mut self) {
+        if self.zdr {
+            let _ = openproxy_types::zdr::zeroize_bytes_if_unique(&mut self.bytes);
+        }
+    }
+}
+
 impl UpstreamDispatcher {
     pub(crate) async fn dispatch_upstream_non_streaming(
         &self,
         params: DispatchParams<'_>,
         dctx: DispatchContext<'_>,
-        upstream_request: UpstreamRequest,
+        mut upstream_request: UpstreamRequest,
     ) -> PipelineResult {
         let send_start = Instant::now();
         let reason = *params.req.client_disconnected.borrow();
         if let Some(reason) = reason {
+            if params.req.zdr
+                && let Some(ref mut body) = upstream_request.body
+            {
+                let _ = openproxy_types::zdr::zeroize_bytes_if_unique(body);
+            }
             let elapsed = send_start.elapsed().as_millis() as u64;
             tracing::warn!(
                 combo_id = params.combo.id.0,
@@ -95,7 +113,8 @@ impl UpstreamDispatcher {
         };
 
         let status_code = response.status.as_u16();
-        let response_headers = self.is_recording().then(|| {
+        let effective_recording = self.is_recording() && !params.req.zdr;
+        let response_headers = effective_recording.then(|| {
             // Security (OP-17): upstream responses can carry credentials back
             // (`set-cookie` from the provider, `proxy-authorization`, ...).
             // The recorded row is operator-visible via /admin/api/usage/detail,
@@ -129,19 +148,22 @@ impl UpstreamDispatcher {
             );
         }
 
-        let body_bytes = match self
-            .collect_non_streaming_body(
-                response,
-                status_code,
-                &params,
-                &dctx,
-                connect_and_send_ms,
-                ttft_ms,
-            )
-            .await
-        {
-            Ok(b) => b,
-            Err(fail_res) => return *fail_res,
+        let body_bytes = ZdrBytesGuard {
+            bytes: match self
+                .collect_non_streaming_body(
+                    response,
+                    status_code,
+                    &params,
+                    &dctx,
+                    connect_and_send_ms,
+                    ttft_ms,
+                )
+                .await
+            {
+                Ok(b) => b,
+                Err(fail_res) => return *fail_res,
+            },
+            zdr: params.req.zdr,
         };
 
         if !(200..300).contains(&status_code) {
@@ -151,7 +173,8 @@ impl UpstreamDispatcher {
                     h.get("retry-after").or_else(|| h.get("Retry-After"))
                 })
                 .map(String::as_str);
-            let body_str = String::from_utf8_lossy(&body_bytes).to_string();
+            let body_str = String::from_utf8_lossy(&body_bytes.bytes).to_string();
+            drop(body_bytes);
             return self
                 .handle_non_2xx_response(
                     Non2xxResponseArgs {
@@ -169,15 +192,16 @@ impl UpstreamDispatcher {
                 .await;
         }
 
-        let (response_body_raw, mut openai_response, usage_presence) =
+        let (mut response_body_raw, mut openai_response, usage_presence) =
             match parse_unary_upstream_body(
                 params.target.provider_id.as_str(),
                 params.target_format,
-                &body_bytes,
+                &body_bytes.bytes,
                 &params.req,
             ) {
                 Ok(parsed) => parsed,
                 Err(err) => {
+                    drop(body_bytes);
                     return self
                         .record_and_fail(
                             params.req,
@@ -193,6 +217,11 @@ impl UpstreamDispatcher {
                         .await;
                 }
             };
+        drop(body_bytes);
+
+        if params.req.zdr {
+            openproxy_types::zdr::zeroize_json_value(&mut response_body_raw);
+        }
 
         for choice in &mut openai_response.choices {
             choice.message.extra.remove("raw_response_body");
@@ -274,14 +303,20 @@ impl UpstreamDispatcher {
             );
         }
 
-        let recorded_response_body =
-            if self.config.pii_config.pii_enabled && !self.config.pii_config.pii_redact_logs {
-                serde_json::to_value(&openai_response).unwrap_or_else(|_| response_body_raw.clone())
-            } else if !self.config.pii_config.pii_enabled {
-                serde_json::to_value(&openai_response).unwrap_or(response_body_raw)
-            } else {
-                response_body_raw
-            };
+        let recorded_response_body = if effective_recording {
+            Some(
+                if self.config.pii_config.pii_enabled && !self.config.pii_config.pii_redact_logs {
+                    serde_json::to_value(&openai_response)
+                        .unwrap_or_else(|_| response_body_raw.clone())
+                } else if !self.config.pii_config.pii_enabled {
+                    serde_json::to_value(&openai_response).unwrap_or(response_body_raw)
+                } else {
+                    response_body_raw
+                },
+            )
+        } else {
+            None
+        };
 
         let rotation_enabled = params
             .combo

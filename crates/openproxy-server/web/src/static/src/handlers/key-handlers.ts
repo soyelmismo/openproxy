@@ -41,6 +41,7 @@ interface KeyRow {
   allowed_providers?: string[] | null;
   blacklisted_models?: string[] | null;
   only_whitelisted?: boolean;
+  zdr?: boolean;
   tier_id?: number | null;
   expires_at?: string | null;
 }
@@ -68,6 +69,7 @@ interface KeyBody {
   blacklisted_providers: string[] | null;
   blacklisted_models: string[] | null;
   expires_at: string | null;
+  zdr: boolean;
   /** Plan link: number = link+apply, null = detach. Absent = no-op. */
   tier_id?: number | null;
   /** Custom caps: object = upsert, null = clear. Absent = no-op (locked by a plan). */
@@ -144,6 +146,7 @@ export function keyFormTemplate({ mode, key, tiers, quota, wrapper, inline = fal
   const isEdit = mode === "edit" && key;
   const labelVal = isEdit ? (key!.label || "") : "";
   const scopes: string[] = isEdit ? (key!.scopes || []) : ["chat"];
+  const zdrVal = isEdit ? Boolean(key!.zdr) : false;
   const blProvidersVal = isEdit && Array.isArray(key!.blacklisted_providers)
     ? key!.blacklisted_providers.join(", ")
     : "";
@@ -263,6 +266,21 @@ export function keyFormTemplate({ mode, key, tiers, quota, wrapper, inline = fal
                   <input type="checkbox" name="scopes" value="read" .checked=${scopes.includes("read")}>
                   <span class="scope-name">read</span>
                   <span class="scope-desc">Legacy read-only</span>
+                </label>
+              </div>
+            </section>
+            <section class="key-form-section" aria-labelledby="key-section-privacy">
+              <div class="key-form-section-head">
+                ${inline
+                  ? html`<h2 class="key-form-section-title" id="key-section-privacy">Privacy</h2>`
+                  : html`<h3 class="key-form-section-title" id="key-section-privacy">Privacy</h3>`}
+                <p class="key-form-section-hint">Zero Data Retention</p>
+              </div>
+              <div class="scopes-list" role="group" aria-labelledby="key-section-privacy">
+                <label class="scope-card" title="Log recording omits payloads and headers (metadata only for analytics) and zeroizes in-memory buffers">
+                  <input type="checkbox" name="zdr" .checked=${zdrVal}>
+                  <span class="scope-name">ZDR (Zero Data Retention)</span>
+                  <span class="scope-desc">No payload/header logging (analytics metadata only) · zeroizes memory buffers</span>
                 </label>
               </div>
             </section>
@@ -469,6 +487,8 @@ export function buildKeyBodyFromForm(form: HTMLFormElement): KeyBody | null {
   const labelEl = form.querySelector<HTMLInputElement>('input[name="label"]');
   const labelRaw = labelEl ? labelEl.value : "";
   const label: string | null = (labelRaw || "").trim() || null;
+  const zdrEl = form.querySelector<HTMLInputElement>('input[name="zdr"]');
+  const zdr = Boolean(zdrEl?.checked);
   // Plan link tri-state: "" (keep) = absent; "0" = detach; an id = link + apply.
   const tierEl = form.querySelector<HTMLSelectElement>('select[name="tier_id"]');
   let tierId: number | null | undefined;
@@ -506,6 +526,7 @@ export function buildKeyBodyFromForm(form: HTMLFormElement): KeyBody | null {
     blacklisted_providers: blacklistedProviders,
     blacklisted_models: blacklistedModels,
     expires_at: expiresAt,
+    zdr,
     ...(tierId !== undefined ? { tier_id: tierId } : {}),
   };
   if (quota !== undefined) body.quota = quota;

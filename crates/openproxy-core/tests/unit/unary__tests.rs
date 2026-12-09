@@ -157,6 +157,7 @@ fn test_is_target_allowed_for_whitelisted_combo_and_strict_model() {
         allowed_providers: None,
         blacklisted_models: None,
         only_whitelisted: true,
+        zdr: false,
         is_active: true,
         revoked_at: None,
         expires_at: None,
@@ -195,4 +196,52 @@ fn test_is_target_allowed_for_whitelisted_combo_and_strict_model() {
         "laya",
         "laya"
     ));
+}
+
+#[test]
+fn zdr_guard_and_on_drop_wipe_only_when_enabled() {
+    use std::sync::{Arc, Mutex};
+
+    let ran_enabled = Arc::new(Mutex::new(false));
+    let ran_disabled = Arc::new(Mutex::new(false));
+    {
+        let flag = Arc::clone(&ran_enabled);
+        let _g = crate::unary::ZeroizeGuard::new("secret".to_string(), true, move |s| {
+            openproxy_types::zdr::zeroize_string(s);
+            *flag.lock().unwrap() = s.is_empty();
+        });
+    }
+    {
+        let flag = Arc::clone(&ran_disabled);
+        let _g = crate::unary::ZeroizeGuard::new("keep".to_string(), false, move |_s| {
+            *flag.lock().unwrap() = true;
+        });
+    }
+    assert!(*ran_enabled.lock().unwrap());
+    assert!(!*ran_disabled.lock().unwrap());
+
+    let taken = crate::unary::ZeroizeOnDrop::new("ok".to_string(), true, |s| {
+        openproxy_types::zdr::zeroize_string(s);
+    })
+    .take()
+    .expect("take disarms guard");
+    assert_eq!(taken, "ok");
+}
+
+#[test]
+fn zdr_zeroize_parsed_image_multipart_body_wipes_fields_and_files() {
+    let mut body = crate::images::ParsedImageMultipartBody {
+        model_name: "gpt-image-1".to_string(),
+        files: vec![crate::images::MultipartFile {
+            name: "image".to_string(),
+            file_name: "private_face.png".to_string(),
+            content_type: "image/png".to_string(),
+            bytes: bytes::Bytes::from(b"raw-png-bytes".to_vec()),
+        }],
+        form_fields: vec![("prompt".to_string(), "secret edit prompt".to_string())],
+    };
+    crate::images::multipart::zeroize_parsed_image_multipart_body(&mut body);
+    assert!(body.form_fields.is_empty());
+    assert!(body.files[0].file_name.is_empty());
+    assert!(body.files[0].bytes.is_empty());
 }

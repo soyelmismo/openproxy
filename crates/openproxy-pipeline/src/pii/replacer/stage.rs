@@ -502,3 +502,13 @@ impl StreamingChunkStage for PiiRestorationStage {
         self.finalize()
     }
 }
+
+impl Drop for PiiRestorationStage {
+    fn drop(&mut self) {
+        openproxy_types::zdr::zeroize_string(&mut self.buffered_json);
+        self.content_replacers.clear();
+        self.reasoning_replacers.clear();
+        self.text_replacers.clear();
+        self.tool_replacers.clear();
+    }
+}

@@ -66,6 +66,20 @@ struct ReplacerDictionary {
     max_len: usize,
 }
 
+impl Drop for ReplacerDictionary {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for pat in &mut self.patterns {
+            pat.zeroize();
+        }
+        self.patterns.clear();
+        for rep in &mut self.replacements {
+            rep.zeroize();
+        }
+        self.replacements.clear();
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DictMatch {
     pat_idx: usize,
@@ -251,8 +265,9 @@ impl StreamingWindowReplacer {
         if self.pending.is_empty() {
             return String::new();
         }
-        let pending = std::mem::take(&mut self.pending);
+        let mut pending = std::mem::take(&mut self.pending);
         let out = self.process_internal(&pending, true);
+        openproxy_types::zdr::zeroize_string(&mut pending);
         self.last_char = None;
         out
     }
@@ -425,6 +440,12 @@ impl StreamingWindowReplacer {
         self.last_char = input[..emitted_end].chars().next_back().or(self.last_char);
 
         out
+    }
+}
+
+impl Drop for StreamingWindowReplacer {
+    fn drop(&mut self) {
+        openproxy_types::zdr::zeroize_string(&mut self.pending);
     }
 }
 

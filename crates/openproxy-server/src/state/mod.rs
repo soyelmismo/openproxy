@@ -100,6 +100,7 @@ pub struct AppStateInner {
     supervisor: Arc<crate::background::BackgroundSupervisor>,
     api_key_cache:
         Arc<dashmap::DashMap<String, (Arc<openproxy_core::api_keys::ApiKey>, std::time::Instant)>>,
+    api_key_cache_epoch: Arc<std::sync::atomic::AtomicU64>,
     ws_tickets: Arc<WsTicketStore>,
     admin_limiter: Arc<crate::handlers::admin::auth::AdminAuthLimiter>,
     public_auth_limiter: Arc<crate::middleware::auth_throttle::AuthFailureLimiter>,
@@ -229,6 +230,27 @@ impl AppState {
             .insert(key.key_hash.clone(), (key, now + ttl));
     }
 
+    /// Current generation counter for `api_key_cache` invalidations.
+    pub fn api_key_cache_epoch(&self) -> u64 {
+        self.api_key_cache_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Insert or refresh a cached API key only if no invalidation occurred since `expected_epoch`.
+    pub fn cache_api_key_if_epoch(
+        &self,
+        key: Arc<openproxy_core::api_keys::ApiKey>,
+        expected_epoch: u64,
+    ) {
+        if self
+            .api_key_cache_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == expected_epoch
+        {
+            self.cache_api_key(key);
+        }
+    }
+
     /// Invalidate one or all cached API keys upon mutations (create/update/revoke/delete).
     pub fn invalidate_api_key_cache(&self, key_hash: Option<&str>) {
         if let Some(hash) = key_hash {
@@ -236,6 +258,8 @@ impl AppState {
         } else {
             self.api_key_cache.clear();
         }
+        self.api_key_cache_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Prune expired entries from the API key in-memory cache.

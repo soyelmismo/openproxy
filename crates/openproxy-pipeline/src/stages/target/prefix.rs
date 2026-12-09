@@ -272,6 +272,11 @@ pub(crate) fn prepare_messages_for_formatting(
             let mut session =
                 crate::pii::PiiSession::new(ctx.pipeline.config.pii_config.pii_reversible);
             let redacted = engine.redact_messages(&msgs, &mut session);
+            if ctx.req.zdr {
+                for msg in &mut msgs {
+                    openproxy_types::zdr::zeroize_openai_message(msg);
+                }
+            }
             msgs = redacted;
             *ctx.req.pii_session.lock() = Some(session);
         }

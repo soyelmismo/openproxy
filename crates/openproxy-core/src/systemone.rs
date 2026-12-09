@@ -111,7 +111,7 @@ async fn dispatch_single_system_one(
     let http_status = response.status.as_u16();
     *upstream_error_status = (http_status >= 400).then_some(http_status);
     let (body_bytes, status_code) =
-        crate::unary::collect_unary_response(response, circuit_breaker, target, "SystemOne")
+        crate::unary::collect_unary_response(response, circuit_breaker, target, "SystemOne", false)
             .await?;
 
     let parsed_response = serde_json::from_slice(&body_bytes)

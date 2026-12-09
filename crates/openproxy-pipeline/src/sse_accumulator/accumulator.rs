@@ -470,6 +470,30 @@ impl crate::streaming::StreamingChunkStage for ResponseAccumulator {
     }
 }
 
+impl ResponseAccumulator {
+    pub(super) fn zeroize_buffers(&mut self) {
+        use zeroize::Zeroize;
+        self.content.zeroize();
+        if let Some(ref mut reasoning) = self.reasoning {
+            reasoning.zeroize();
+        }
+        self.reasoning = None;
+        self.raw_response_body.zeroize();
+        for tc in &mut self.tool_calls {
+            tc.id.zeroize();
+            tc.name.zeroize();
+            tc.arguments.zeroize();
+        }
+        self.tool_calls.clear();
+    }
+}
+
+impl Drop for ResponseAccumulator {
+    fn drop(&mut self) {
+        self.zeroize_buffers();
+    }
+}
+
 impl Default for ResponseAccumulator {
     fn default() -> Self {
         Self::new()

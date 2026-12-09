@@ -496,7 +496,7 @@ async fn unary_race_cancelled_records_client_response_zero() {
         connect_and_send_ms: 5,
         ttft_ms: 8,
         response_headers: None,
-        response_body_raw: serde_json::to_value(&openai_response).unwrap(),
+        response_body_raw: Some(serde_json::to_value(&openai_response).unwrap()),
         recorded_usage: openai_response.usage.clone(),
         openai_response,
         usage_fill: super::translation::UsageFill::default(),

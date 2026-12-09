@@ -34,7 +34,7 @@ impl UpstreamDispatcher {
         &self,
         params: DispatchParams<'_>,
         dctx: DispatchContext<'_>,
-        upstream_request: UpstreamRequest,
+        mut upstream_request: UpstreamRequest,
     ) -> PipelineResult {
         let DispatchParams {
             target,
@@ -48,6 +48,12 @@ impl UpstreamDispatcher {
             trace_id,
             ..
         } = params;
+
+        if req.zdr
+            && let Some(ref mut body) = upstream_request.body
+        {
+            let _ = openproxy_types::zdr::zeroize_bytes_if_unique(body);
+        }
 
         let Some(source_image) = openproxy_adapters::HordeAdapter::extract_image_from_messages(
             &req.openai_request.messages,
@@ -193,7 +199,8 @@ impl UpstreamDispatcher {
         }
 
         let total_ms_now = started.elapsed().as_millis() as u64;
-        let request_headers_btm = if self.tracker.is_recording() {
+        let effective_recording = self.tracker.is_recording() && !req.zdr;
+        let request_headers_btm = if effective_recording {
             Some(crate::redact::redact_btreemap_sensitive(
                 headers
                     .iter()
@@ -211,7 +218,8 @@ impl UpstreamDispatcher {
             session.restore_openai_response(&mut openai_response);
         }
 
-        let resp_json = serde_json::to_value(&openai_response).unwrap_or_default();
+        let resp_json =
+            effective_recording.then(|| serde_json::to_value(&openai_response).unwrap_or_default());
         let is_client_response = !req.race_cancelled;
         let usage_tuple =
             match crate::usage_tracker::UsageRecordBuilder::new(&self.tracker, req, combo, target)
@@ -229,7 +237,7 @@ impl UpstreamDispatcher {
                 .prompt_tokens_opt(Some(prompt_tokens))
                 .completion_tokens_opt(Some(completion_tokens))
                 .cached_tokens(None)
-                .response_body_json(Some(resp_json))
+                .response_body_json(resp_json)
                 .redact_logs(self.config.pii_config.pii_redact_logs)
                 .request_headers(request_headers_btm)
                 .response_headers(None)

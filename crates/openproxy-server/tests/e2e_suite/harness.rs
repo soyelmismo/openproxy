@@ -541,6 +541,7 @@ impl TestHarness {
                     blacklisted_models: None,
                     only_whitelisted: false,
                     expires_at: None,
+                    zdr: false,
                 },
                 "e2e_setup",
             )
@@ -561,6 +562,7 @@ impl TestHarness {
                     blacklisted_models: None,
                     only_whitelisted: false,
                     expires_at: None,
+                    zdr: false,
                 },
                 "e2e_setup",
             )

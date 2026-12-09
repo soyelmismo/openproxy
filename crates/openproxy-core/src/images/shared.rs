@@ -41,6 +41,7 @@ pub(crate) struct ImageAttemptContext<'a> {
     pub(crate) circuit_breaker: &'a CircuitBreakerRegistry,
     pub(crate) log_prefix: &'static str,
     pub(crate) horde_err_prefix: &'static str,
+    pub(crate) zdr: bool,
 }
 
 pub(crate) struct HordePollArgs<'a> {
@@ -59,13 +60,18 @@ pub(crate) async fn collect_and_parse_image_response(
     horde: HordePollArgs<'_>,
 ) -> Result<(ImageGenerationResponse, u16)> {
     let target = attempt.target;
+    let zdr = attempt.zdr;
     let status_code = response.status.as_u16();
-    let body_bytes = match response.collect().await {
+    let raw_body_bytes = match response.collect().await {
         Ok(b) => b,
         Err(e) => {
             let err = CoreError::UpstreamConnection(format!("read body: {e:?}"));
             crate::guarded_unary_target!(record_failure: attempt.circuit_breaker, target);
-            let sanitized = openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"));
+            let sanitized = if zdr {
+                openproxy_types::zdr::zdr_sanitized_error_summary(&err)
+            } else {
+                openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"))
+            };
             openproxy_types::emit_stage_event!(
                 request_id: attempt.request_id,
                 trace_id: attempt.trace_id,
@@ -86,9 +92,39 @@ pub(crate) async fn collect_and_parse_image_response(
             return Err(err);
         }
     };
+    let body_bytes =
+        crate::unary::ZeroizeGuard::new(raw_body_bytes, zdr, crate::unary::zeroize_bytes);
 
     if status_code >= 400 {
         crate::guarded_unary_target!(record_failure: attempt.circuit_breaker, target);
+        if zdr {
+            let err = map_upstream_status_error(
+                status_code,
+                target.provider.as_str(),
+                &target.upstream_model,
+                "",
+            );
+            let sanitized_err = openproxy_types::zdr::zdr_sanitized_error_summary(&err);
+            openproxy_types::emit_stage_event!(
+                request_id: attempt.request_id,
+                trace_id: attempt.trace_id,
+                stage: "failed",
+                elapsed_ms: attempt.started.elapsed().as_millis() as u64,
+                provider_id: target.provider.as_str(),
+                upstream_model_id: target.upstream_model.clone(),
+                status_code: status_code,
+                error: sanitized_err.clone(),
+                endpoint_kind: EndpointKind::Image,
+            );
+            tracing::warn!(
+                "{} returned error status: provider={}, status={}, error={}",
+                attempt.log_prefix,
+                target.provider,
+                status_code,
+                sanitized_err
+            );
+            return Err(err);
+        }
         let err_text = String::from_utf8_lossy(&body_bytes);
         let sanitized_err = openproxy_types::redaction::sanitize_error_message(&err_text);
         openproxy_types::emit_stage_event!(
@@ -126,6 +162,7 @@ pub(crate) async fn collect_and_parse_image_response(
                 started: attempt.started,
                 response_format: horde.response_format,
                 has_alternatives: horde.has_alternatives,
+                zdr,
             };
             match poll_horde_image_generation(
                 horde.upstream_client,
@@ -143,8 +180,11 @@ pub(crate) async fn collect_and_parse_image_response(
                         attempt.horde_err_prefix
                     ));
                     crate::guarded_unary_target!(record_failure: attempt.circuit_breaker, target);
-                    let sanitized =
-                        openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"));
+                    let sanitized = if zdr {
+                        openproxy_types::zdr::zdr_sanitized_error_summary(&err)
+                    } else {
+                        openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"))
+                    };
                     openproxy_types::emit_stage_event!(
                         request_id: attempt.request_id,
                         trace_id: attempt.trace_id,
@@ -161,8 +201,13 @@ pub(crate) async fn collect_and_parse_image_response(
                 }
             }
         } else {
-            serde_json::from_slice(&body_bytes)
-                .map_err(|e| CoreError::Parse(format!("failed to parse image response: {e}")))?
+            serde_json::from_slice(&body_bytes).map_err(|e| {
+                if zdr {
+                    CoreError::Parse("failed to parse image response".into())
+                } else {
+                    CoreError::Parse(format!("failed to parse image response: {e}"))
+                }
+            })?
         };
 
     crate::guarded_unary_target!(record_success: attempt.circuit_breaker, target);
@@ -234,6 +279,7 @@ pub(crate) struct ImageTargetExecConfig<'a> {
     pub(crate) log_prefix: &'static str,
     pub(crate) horde_err_prefix: &'static str,
     pub(crate) success_label: &'static str,
+    pub(crate) zdr: bool,
 }
 
 pub(crate) struct ImageDispatchTarget<'a> {
@@ -340,8 +386,11 @@ where
             Ok(res) => res,
             Err(e) => {
                 crate::guarded_unary_target!(record_failure: deps.circuit_breaker, target);
-                let sanitized =
-                    openproxy_types::redaction::sanitize_error_message(&format!("{e:?}"));
+                let sanitized = if cfg.zdr {
+                    openproxy_types::zdr::zdr_sanitized_error_summary(&e)
+                } else {
+                    openproxy_types::redaction::sanitize_error_message(&format!("{e:?}"))
+                };
                 openproxy_types::emit_stage_event!(
                     request_id: request_id,
                     trace_id: trace_id,
@@ -372,6 +421,7 @@ where
             circuit_breaker: deps.circuit_breaker,
             log_prefix: cfg.log_prefix,
             horde_err_prefix: cfg.horde_err_prefix,
+            zdr: cfg.zdr,
         };
         let horde_args = HordePollArgs {
             upstream_client: deps.upstream_client,
@@ -390,11 +440,23 @@ where
             };
 
         let total_ms = runner.started().elapsed().as_millis() as u64;
-        let (request_body_json, response_body_json) = record_bodies(&parsed_response);
+        let (request_body_json, response_body_json) = if cfg.zdr {
+            (None, None)
+        } else {
+            record_bodies(&parsed_response)
+        };
+        let resp_guard = crate::unary::ZeroizeOnDrop::new(
+            parsed_response,
+            cfg.zdr,
+            openproxy_types::zdr::zeroize_image_generation_response,
+        );
+        let Some(resp_ref) = resp_guard.as_ref() else {
+            return Err(CoreError::Internal("zdr response guard missing".into()));
+        };
         settle_image_usage(
             &mut runner.credit,
             deps.db_pool,
-            &parsed_response,
+            resp_ref,
             SettleImageUsageArgs {
                 request_id,
                 api_key_id: cfg.api_key_id,
@@ -414,7 +476,7 @@ where
             cfg.success_label,
             next.attempt
         );
-        return Ok(parsed_response);
+        return resp_guard.take();
     }
 
     Err(runner.into_error())

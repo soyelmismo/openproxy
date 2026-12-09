@@ -96,6 +96,7 @@ export async function mountKeyDetail(
       <dl class="cx-key-summary">
         <div class="cx-key-stat cx-key-stat--prefix"><dt>${t("keys.detail.prefix")}</dt><dd><code>${key.key_prefix || "—"}</code></dd></div>
         <div class=${`cx-key-stat cx-key-stat--status ${statusClass}`}><dt>${t("keys.detail.status")}</dt><dd>${status()}</dd></div>
+        <div class="cx-key-stat" title=${t("keys.list.zdr.tooltip")}><dt>${t("keys.detail.zdr")}</dt><dd>${key.zdr ? html`<span class="chip zdr-chip">${t("keys.detail.zdr.on")}</span>` : t("keys.detail.zdr.off")}</dd></div>
         <div class="cx-key-stat"><dt>${t("keys.detail.created")}</dt><dd title=${fullDate(key.created_at)}>${shortDate(key.created_at)}</dd></div>
         <div class="cx-key-stat"><dt>${t("keys.detail.last_used")}</dt><dd title=${fullDate(key.last_used_at)}>${shortDate(key.last_used_at)}</dd></div>
       </dl>

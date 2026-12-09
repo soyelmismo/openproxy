@@ -17,6 +17,7 @@ pub(crate) struct HordePollContext<'a> {
     pub(crate) started: Instant,
     pub(crate) response_format: Option<&'a str>,
     pub(crate) has_alternatives: bool,
+    pub(crate) zdr: bool,
 }
 
 pub(crate) async fn cancel_horde_job(
@@ -110,10 +111,11 @@ pub(crate) async fn poll_horde_image_generation(
             continue;
         }
 
-        let body = resp
+        let raw_body = resp
             .collect()
             .await
             .map_err(|e| CoreError::UpstreamConnection(format!("horde check body error: {e:?}")))?;
+        let body = crate::unary::ZeroizeGuard::new(raw_body, ctx.zdr, crate::unary::zeroize_bytes);
 
         let check: HordeCheckResponse =
             serde_json::from_slice(&body).ctx_parse("horde check parse error")?;
@@ -163,10 +165,11 @@ pub(crate) async fn poll_horde_image_generation(
         .await
         .map_err(|e| CoreError::UpstreamConnection(format!("horde status error: {e:?}")))?;
 
-    let body = resp
+    let raw_body = resp
         .collect()
         .await
         .map_err(|e| CoreError::UpstreamConnection(format!("horde status body error: {e:?}")))?;
+    let body = crate::unary::ZeroizeGuard::new(raw_body, ctx.zdr, crate::unary::zeroize_bytes);
 
     let status: HordeStatusResponse =
         serde_json::from_slice(&body).ctx_parse("horde status parse error")?;
@@ -221,25 +224,25 @@ pub(crate) async fn poll_horde_image_generation(
                     HORDE_IMAGE_FETCH_LIMIT_BYTES,
                 )
                 .await?;
-                let (b64, _mime, ext) =
-                    tokio::task::spawn_blocking(move || finalize_horde_image_bytes(&dl_bytes))
-                        .await
-                        .map_err(|e| {
-                            CoreError::UpstreamConnection(format!(
-                                "horde image transcode task failed: {e}"
-                            ))
-                        })?
-                        .map_err(|err| {
-                            tracing::warn!(
-                                request_id = ctx.request_id,
-                                job_id = %job_id,
-                                error = %err,
-                                "horde worker URL returned invalid image bytes"
-                            );
-                            CoreError::UpstreamConnection(format!(
-                                "horde returned malformed image: {err}"
-                            ))
-                        })?;
+                let zdr = ctx.zdr;
+                let (b64, _mime, ext) = tokio::task::spawn_blocking(move || {
+                    let dl_guard =
+                        crate::unary::ZeroizeGuard::new(dl_bytes, zdr, crate::unary::zeroize_bytes);
+                    finalize_horde_image_bytes(&dl_guard, zdr)
+                })
+                .await
+                .map_err(|e| {
+                    CoreError::UpstreamConnection(format!("horde image transcode task failed: {e}"))
+                })?
+                .map_err(|err| {
+                    tracing::warn!(
+                        request_id = ctx.request_id,
+                        job_id = %job_id,
+                        error = %err,
+                        "horde worker URL returned invalid image bytes"
+                    );
+                    CoreError::UpstreamConnection(format!("horde returned malformed image: {err}"))
+                })?;
                 if detected_format.is_none() {
                     detected_format = Some(ext.to_string());
                 }
@@ -250,14 +253,16 @@ pub(crate) async fn poll_horde_image_generation(
                 });
             }
         } else {
-            let normalized_res =
-                tokio::task::spawn_blocking(move || normalize_horde_base64_image(&img))
-                    .await
-                    .map_err(|e| {
-                        CoreError::UpstreamConnection(format!(
-                            "horde image normalize task failed: {e}"
-                        ))
-                    })?;
+            let zdr = ctx.zdr;
+            let normalized_res = tokio::task::spawn_blocking(move || {
+                let img_guard =
+                    crate::unary::ZeroizeGuard::new(img, zdr, openproxy_types::zdr::zeroize_string);
+                normalize_horde_base64_image_with_zdr(&img_guard, zdr)
+            })
+            .await
+            .map_err(|e| {
+                CoreError::UpstreamConnection(format!("horde image normalize task failed: {e}"))
+            })?;
             let (clean_b64, mime, ext) = match normalized_res {
                 Ok(normalized) => normalized,
                 Err(err) => {
@@ -343,6 +348,7 @@ fn transcode_webp_to_png(webp_bytes: &[u8]) -> std::result::Result<Vec<u8>, Stri
 
 fn finalize_horde_image_bytes(
     decoded: &[u8],
+    zdr: bool,
 ) -> std::result::Result<(String, &'static str, &'static str), String> {
     use base64::Engine as _;
 
@@ -350,8 +356,12 @@ fn finalize_horde_image_bytes(
         return Err("empty decoded image payload".to_string());
     }
     if is_webp_bytes(decoded) {
-        let png_bytes = transcode_webp_to_png(decoded)?;
-        let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let png_bytes = crate::unary::ZeroizeGuard::new(
+            transcode_webp_to_png(decoded)?,
+            zdr,
+            openproxy_types::zdr::zeroize_vec_u8,
+        );
+        let canonical_b64 = base64::engine::general_purpose::STANDARD.encode(&*png_bytes);
         return Ok((canonical_b64, "image/png", "png"));
     }
     let (mime, ext) = detect_horde_image_format(decoded);
@@ -366,8 +376,16 @@ fn finalize_horde_image_bytes(
 /// and re-encodes to canonical padded `STANDARD` base64.
 ///
 /// Returns `(canonical_b64, mime_type, format_ext)`.
+#[cfg(test)]
 pub(crate) fn normalize_horde_base64_image(
     raw: &str,
+) -> std::result::Result<(String, &'static str, &'static str), String> {
+    normalize_horde_base64_image_with_zdr(raw, false)
+}
+
+pub(crate) fn normalize_horde_base64_image_with_zdr(
+    raw: &str,
+    zdr: bool,
 ) -> std::result::Result<(String, &'static str, &'static str), String> {
     use base64::Engine as _;
     use std::borrow::Cow;
@@ -382,30 +400,42 @@ pub(crate) fn normalize_horde_base64_image(
         trimmed
     };
 
-    let clean: Cow<'_, str> = if payload
-        .bytes()
-        .any(|b| matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
-    {
-        Cow::Owned(
-            payload
-                .chars()
-                .filter(|c| !matches!(c, '\r' | '\n' | ' ' | '\t'))
-                .collect(),
-        )
-    } else {
-        Cow::Borrowed(payload)
-    };
+    let clean = crate::unary::ZeroizeGuard::new(
+        if payload
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
+        {
+            Cow::Owned(
+                payload
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n' | ' ' | '\t'))
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(payload)
+        },
+        zdr,
+        |c: &mut Cow<'_, str>| {
+            if let Cow::Owned(s) = c {
+                openproxy_types::zdr::zeroize_string(s);
+            }
+        },
+    );
 
     if clean.is_empty() {
         return Err("empty base64 image payload".to_string());
     }
 
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(clean.as_bytes())
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean.as_bytes()))
-        .map_err(|e| format!("invalid base64 image payload: {e}"))?;
+    let decoded = crate::unary::ZeroizeGuard::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(clean.as_bytes())
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean.as_bytes()))
+            .map_err(|e| format!("invalid base64 image payload: {e}"))?,
+        zdr,
+        openproxy_types::zdr::zeroize_vec_u8,
+    );
 
-    finalize_horde_image_bytes(&decoded)
+    finalize_horde_image_bytes(&decoded, zdr)
 }
 
 /// Hard cap on a worker-supplied Horde image download (OP-22).

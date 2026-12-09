@@ -14,6 +14,7 @@ fn allowed_providers_blocks_cross_provider_prefixed_model() {
         blacklisted_models: None,
         allowed_combos: None,
         only_whitelisted: false,
+        zdr: false,
         is_active: true,
         revoked_at: None,
         created_at: "2026-01-01T00:00:00Z".into(),

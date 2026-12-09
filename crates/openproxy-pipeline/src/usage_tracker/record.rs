@@ -295,9 +295,13 @@ impl<'a> UsageRecordBuilder<'a> {
         } else {
             "failed"
         };
-        let error_str = self
-            .err
-            .map(|e| openproxy_db::cost::redact_error_msg(&e.to_string()));
+        let error_str = self.err.map(|e| {
+            if self.req.zdr {
+                openproxy_types::zdr::zdr_sanitized_error_summary(e)
+            } else {
+                openproxy_db::cost::redact_error_msg(&e.to_string())
+            }
+        });
         let pii_redacted = self
             .req
             .pii_session
@@ -309,7 +313,11 @@ impl<'a> UsageRecordBuilder<'a> {
             trace_id: self.trace_id,
             stage: stage_label,
             elapsed_ms: self.total_ms,
-            session_hash: crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&self.req),
+            session_hash: if self.req.zdr {
+                None
+            } else {
+                crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&self.req)
+            },
             connect_ms: self.connect_ms,
             ttft_ms: self.ttft_ms,
             status_code: self.status_code,
@@ -320,7 +328,13 @@ impl<'a> UsageRecordBuilder<'a> {
     }
 
     async fn dispatch_record_job(&self, input: UsageInput) -> Result<()> {
-        let err_msg = self.err.map(std::string::ToString::to_string);
+        let err_msg = self.err.map(|e| {
+            if self.req.zdr {
+                openproxy_types::zdr::zdr_sanitized_error_summary(e)
+            } else {
+                e.to_string()
+            }
+        });
         let is_health_issue = self.err.is_some_and(is_upstream_health_issue);
 
         let job = crate::worker::BackgroundJob::RecordAttempt {
@@ -378,13 +392,26 @@ fn resolve_recorded_request_body(
     req_body.or_else(|| serde_json::to_vec(openai_req).ok().map(bytes::Bytes::from))
 }
 
-fn optional_when_recording<T>(recording: bool, val: Option<T>) -> Option<T> {
-    if recording { val } else { None }
+impl Drop for UsageRecordBuilder<'_> {
+    fn drop(&mut self) {
+        if !self.req.zdr {
+            return;
+        }
+        if let Some(ref mut body) = self.response_body_json {
+            openproxy_types::zdr::zeroize_json_value(body);
+        }
+        if let Some(ref mut headers) = self.request_headers {
+            openproxy_types::zdr::zeroize_btreemap_strings(headers);
+        }
+        if let Some(ref mut headers) = self.response_headers {
+            openproxy_types::zdr::zeroize_btreemap_strings(headers);
+        }
+    }
 }
 
 impl<'a> UsageRecordBuilder<'a> {
-    fn build_usage_input(
-        &self,
+    pub(crate) fn build_usage_input(
+        &mut self,
         prompt_tokens: Option<u32>,
         prompt_tokens_estimated: bool,
         completion_tokens: Option<u32>,
@@ -405,19 +432,34 @@ impl<'a> UsageRecordBuilder<'a> {
             .get()
             .and_then(|opt| opt.as_deref());
 
-        let recording = self.tracker.is_recording();
+        let recording = self.tracker.is_recording() && !self.req.zdr;
         let request_body_json = resolve_recorded_request_body(
             recording,
-            self.req.request_body_json.clone(),
+            if recording {
+                self.req.request_body_json.clone()
+            } else {
+                None
+            },
             &self.req.openai_request,
             prepared_msgs,
             has_pii,
             self.redact_logs,
         );
-        let response_body_json =
-            optional_when_recording(recording, self.response_body_json.clone());
-        let request_headers = optional_when_recording(recording, self.request_headers.clone());
-        let response_headers = optional_when_recording(recording, self.response_headers.clone());
+        let response_body_json = if recording {
+            self.response_body_json.take()
+        } else {
+            None
+        };
+        let request_headers = if recording {
+            self.request_headers.take()
+        } else {
+            None
+        };
+        let response_headers = if recording {
+            self.response_headers.take()
+        } else {
+            None
+        };
 
         let mut flags = 0u8;
         if self.err.is_some() && self.req.race_cancelled {
@@ -464,25 +506,39 @@ impl<'a> UsageRecordBuilder<'a> {
             avg_chunk_gap_ms: self.avg_chunk_gap_ms,
             total_ms: self.total_ms,
             status_code: self.status_code,
-            error_msg: self.err.map(|e| format!("{e}")),
+            error_msg: self.err.map(|e| {
+                if self.req.zdr {
+                    openproxy_types::zdr::zdr_sanitized_error_summary(e)
+                } else {
+                    format!("{e}")
+                }
+            }),
             race_total: self.total_targets,
             api_key_id: self.req.api_key_id,
             request_body_json,
             response_body_json,
             request_headers,
             response_headers,
-            error_message: self.err.map(|e| format!("{e}")),
+            error_message: self.err.map(|e| {
+                if self.req.zdr {
+                    openproxy_types::zdr::zdr_sanitized_error_summary(e)
+                } else {
+                    format!("{e}")
+                }
+            }),
             race_attempts: self.race_size,
             stop_reason: self.stop_reason.clone(),
             compression_savings_pct,
             compression_techniques,
             pii_redacted,
             flags,
-            endpoint_kind: openproxy_types::endpoint::EndpointKind::Chat,
+            endpoint_kind: self.req.endpoint_kind,
             audio_ms: None,
-            session_hash: crate::session_affinity::SessionAffinityRegistry::extract_session_hash(
-                &self.req,
-            ),
+            session_hash: if self.req.zdr {
+                None
+            } else {
+                crate::session_affinity::SessionAffinityRegistry::extract_session_hash(&self.req)
+            },
             proxy_url: self.proxy_url.clone(),
             proxy_status: self.proxy_status.clone(),
         }
@@ -513,7 +569,7 @@ impl<'a> UsageRecordBuilder<'a> {
     /// Await bounded worker admission. Boxing this future keeps request/body
     /// state out of every enclosing pipeline-stage future.
     pub fn record(
-        self,
+        mut self,
     ) -> impl std::future::Future<
         Output = Result<
             Option<(

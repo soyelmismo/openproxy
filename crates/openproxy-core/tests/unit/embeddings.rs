@@ -74,7 +74,7 @@ fn test_finalize_embedding_response_fills_empty_model_and_encodes_base64() {
         usage: EmbeddingUsage::default(),
     };
 
-    let finalized = finalize_embedding_response(raw, &req);
+    let finalized = finalize_embedding_response(raw, &req, false);
     assert_eq!(finalized.model, "gemini-embedding-2");
     let EmbeddingVector::Base64(b64) = &finalized.data[0].embedding else {
         panic!("expected base64 embedding vector");
@@ -93,7 +93,7 @@ fn test_finalize_embedding_response_decodes_base64_when_float_requested() {
         EmbeddingInput, EmbeddingObject, EmbeddingUsage, EmbeddingVector,
     };
 
-    let encoded = encode_floats_base64(&[1.0_f32, -2.5_f32]);
+    let encoded = encode_floats_base64(&[1.0_f32, -2.5_f32], false);
     let req = EmbeddingRequest {
         model: "text-embedding-3-small".into(),
         input: EmbeddingInput::Single("hello".into()),
@@ -113,9 +113,37 @@ fn test_finalize_embedding_response_decodes_base64_when_float_requested() {
         usage: EmbeddingUsage::default(),
     };
 
-    let finalized = finalize_embedding_response(raw, &req);
+    let finalized = finalize_embedding_response(raw, &req, true);
     let EmbeddingVector::Floats(floats) = &finalized.data[0].embedding else {
         panic!("expected float embedding vector");
     };
     assert_eq!(&**floats, &[1.0_f32, -2.5_f32]);
+}
+
+#[test]
+fn test_zdr_guard_wipes_embedding_request_on_drop() {
+    use openproxy_types::embeddings::EmbeddingInput;
+    use std::sync::{Arc, Mutex};
+
+    let observed = Arc::new(Mutex::new(String::new()));
+    let observed_clone = Arc::clone(&observed);
+    {
+        let req = EmbeddingRequest {
+            model: "text-embedding-3-small".into(),
+            input: EmbeddingInput::Single("top-secret-user-prompt".into()),
+            encoding_format: None,
+            dimensions: None,
+            user: Some("user-42".into()),
+        };
+        let _guard = crate::unary::ZeroizeGuard::new(req, true, move |r| {
+            openproxy_types::zdr::zeroize_embedding_request(r);
+            if let EmbeddingInput::Single(ref s) = r.input {
+                *observed_clone.lock().unwrap() = s.clone();
+            }
+        });
+    }
+    assert!(
+        observed.lock().unwrap().is_empty(),
+        "ZeroizeGuard must wipe EmbeddingRequest on drop when zdr=true"
+    );
 }

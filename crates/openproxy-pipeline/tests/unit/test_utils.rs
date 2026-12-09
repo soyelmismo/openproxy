@@ -274,6 +274,7 @@ pub fn make_request(
         compression_stats: Arc::new(parking_lot::Mutex::new(None)),
         proxy_override: None,
         pinned_adapters: Default::default(),
+        zdr: false,
     };
     (req, _dis_tx)
 }

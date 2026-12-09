@@ -70,7 +70,7 @@ impl PipelineStage for DispatchStage {
             let err = CoreError::Internal("missing prepared Z.ai route".into());
             return fail_stage!(ctx, target, &err, Some(model));
         }
-        let body_bytes = ctx
+        let mut body_bytes = ctx
             .body_bytes
             .take()
             .ok_or_else(|| CoreError::Internal("missing body_bytes in pipeline context".into()))?;
@@ -119,7 +119,12 @@ impl PipelineStage for DispatchStage {
         .await
         {
             Ok(res) => res,
-            Err(error) => return fail_stage!(ctx, target, &error, Some(model)),
+            Err(error) => {
+                if ctx.req.zdr {
+                    openproxy_types::zdr::zeroize_bytes_if_unique(&mut body_bytes);
+                }
+                return fail_stage!(ctx, target, &error, Some(model));
+            }
         };
 
         // Only ZCode and Coding Plan share both the model namespace and the
@@ -177,6 +182,8 @@ impl PipelineStage for DispatchStage {
                 Ok(res) => res,
                 Err(error) => return fail_stage!(ctx, target, &error, Some(model)),
             };
+        } else if ctx.req.zdr {
+            openproxy_types::zdr::zeroize_bytes_if_unique(&mut body_bytes);
         }
 
         if let Some(prepared) = zai_route.as_mut()
@@ -209,6 +216,7 @@ impl PipelineStage for DispatchStage {
                     combo.id,
                     &target.provider_id,
                     error,
+                    ctx.req.zdr,
                 )
                 .await,
             );

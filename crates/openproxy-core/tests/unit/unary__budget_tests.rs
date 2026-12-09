@@ -309,6 +309,7 @@ async fn prepaid_embedding_over_the_balance_runs_the_last_draw() {
         embedding_request(&fx.route, "hello"),
         fx.key(),
         false,
+        false,
     )
     .await
     .expect("a positive balance is admitted (last-draw)");
@@ -323,6 +324,7 @@ async fn prepaid_embedding_over_the_balance_runs_the_last_draw() {
             fx.deps(&client, &cb),
             embedding_request(&fx.route, "hello"),
             fx.key(),
+            false,
             false,
         ),
     )
@@ -346,6 +348,7 @@ async fn prepaid_embedding_within_budget_bills_the_bound_when_usage_is_zero() {
         fx.deps(&client, &cb),
         embedding_request(&fx.route, "hello"),
         fx.key(),
+        false,
         false,
     )
     .await

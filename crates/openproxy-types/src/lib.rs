@@ -138,3 +138,5 @@ pub use backup::*;
 
 pub mod histogram;
 pub use histogram::{Log2Histogram, NUM_LOG2_BUCKETS};
+
+pub mod zdr;

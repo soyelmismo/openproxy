@@ -44,3 +44,35 @@ fn parsed_audio_body_preserves_translation_endpoint() {
     assert_eq!(body.model_name, "whisper-1");
     assert_eq!(body.file_name, "clip.wav");
 }
+
+#[test]
+fn zdr_zeroize_parsed_audio_body_wipes_bytes_name_and_fields() {
+    let mut body = ParsedAudioBody {
+        endpoint: AudioEndpointKind::Transcription,
+        model_name: "whisper-1".to_string(),
+        file_bytes: Bytes::from(b"sensitive-audio-payload".to_vec()),
+        file_name: "secret_recording.wav".to_string(),
+        file_content_type: "audio/wav".to_string(),
+        form_fields: vec![("prompt".to_string(), "confidential transcript".to_string())],
+    };
+    zeroize_parsed_audio_body(&mut body);
+    assert!(body.file_name.is_empty());
+    assert!(body.form_fields.is_empty());
+    assert!(body.file_bytes.is_empty());
+}
+
+#[test]
+fn zdr_zeroize_speech_request_wipes_input_and_instructions() {
+    let mut req = SpeechRequest {
+        model: "tts-1".to_string(),
+        input: "private spoken message".to_string(),
+        voice: "alloy".to_string(),
+        response_format: Some("mp3".to_string()),
+        speed: None,
+        instructions: Some("speak softly".to_string()),
+        stream_format: None,
+    };
+    zeroize_speech_request(&mut req);
+    assert!(req.input.is_empty());
+    assert_eq!(req.instructions.as_deref(), Some(""));
+}

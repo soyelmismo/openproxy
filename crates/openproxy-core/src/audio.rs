@@ -82,6 +82,23 @@ pub fn resolve_audio_targets(
 pub use crate::unary::sanitize_header_token;
 use crate::unary::{MultipartFilePart, MultipartUpstreamPayload, call_unary_multipart_upstream};
 
+fn zeroize_parsed_audio_body(body: &mut ParsedAudioBody) {
+    crate::unary::zeroize_bytes(&mut body.file_bytes);
+    openproxy_types::zdr::zeroize_string(&mut body.file_name);
+    crate::unary::zeroize_string_pairs(&mut body.form_fields);
+}
+
+fn zeroize_speech_request(req: &mut SpeechRequest) {
+    openproxy_types::zdr::zeroize_string(&mut req.input);
+    if let Some(ref mut instructions) = req.instructions {
+        openproxy_types::zdr::zeroize_string(instructions);
+    }
+}
+
+fn zeroize_audio_response(resp: &mut AudioTranscriptionResponse) {
+    crate::unary::zeroize_bytes(&mut resp.body_bytes);
+}
+
 async fn dispatch_audio_request_ref(
     upstream_client: &Arc<UpstreamClient>,
     adapter: &ProviderAdapterEnum,
@@ -89,6 +106,7 @@ async fn dispatch_audio_request_ref(
     api_key: &str,
     upstream_model_id: &str,
     body: &ParsedAudioBody,
+    zdr: bool,
 ) -> Result<UpstreamResponse> {
     if adapter.build_auth_header(api_key).is_none() {
         return Err(CoreError::Validation("Invalid API Key".into()));
@@ -110,6 +128,7 @@ async fn dispatch_audio_request_ref(
             files: &[file_part],
             inject_model_field: true,
         },
+        zdr,
     )
     .await
 }
@@ -129,46 +148,51 @@ pub async fn dispatch_audio_request(
         api_key,
         upstream_model_id,
         &body,
+        false,
     )
     .await
 }
 
 async fn dispatch_single_transcribe(
-    db_pool: &DbPool,
-    upstream_client: &Arc<UpstreamClient>,
-    circuit_breaker: &CircuitBreakerRegistry,
-    master_key: &MasterKey,
+    deps: crate::unary::UnaryDeps<'_>,
     adapter: &ProviderAdapterEnum,
     target: &crate::unary::AudioTarget,
     parsed_body: &ParsedAudioBody,
+    zdr: bool,
 ) -> Result<AudioTranscriptionResponse> {
     let upstream_url = match parsed_body.endpoint {
         AudioEndpointKind::Transcription => adapter.build_transcription_url(),
         AudioEndpointKind::Translation => adapter.build_translation_url(),
     };
     let api_key = crate::unary::resolve_api_key_async(
-        db_pool,
-        master_key,
+        deps.db_pool,
+        deps.master_key,
         target.account_id,
         &target.provider,
     )
     .await?;
 
     let response = dispatch_audio_request_ref(
-        upstream_client,
+        deps.upstream_client,
         adapter,
         &upstream_url,
         &api_key,
         &target.upstream_model,
         parsed_body,
+        zdr,
     )
     .await
     .map_err(|e| {
-        crate::guarded_unary_target!(record_failure: circuit_breaker, target);
+        crate::guarded_unary_target!(record_failure: deps.circuit_breaker, target);
+        let sanitized = if zdr {
+            openproxy_types::zdr::zdr_sanitized_error_summary(&e)
+        } else {
+            openproxy_types::redaction::sanitize_error_message(&format!("{e:?}"))
+        };
         tracing::warn!(
-            "Audio target failed (connection error): provider={}, error={:?}",
+            "Audio target failed (connection error): provider={}, error={}",
             target.provider,
-            e
+            sanitized
         );
         e
     })?;
@@ -181,7 +205,8 @@ async fn dispatch_single_transcribe(
         .to_string();
 
     let (body_bytes, status_code) =
-        crate::unary::collect_unary_response(response, circuit_breaker, target, "Audio").await?;
+        crate::unary::collect_unary_response(response, deps.circuit_breaker, target, "Audio", zdr)
+            .await?;
 
     Ok(AudioTranscriptionResponse {
         status_code,
@@ -199,13 +224,35 @@ pub async fn execute_transcribe(
     parsed_body: ParsedAudioBody,
     api_key_id: Option<ApiKeyId>,
 ) -> Result<AudioTranscriptionResponse> {
+    execute_transcribe_with_zdr(
+        crate::unary::UnaryDeps {
+            db_pool,
+            adapters,
+            upstream_client,
+            circuit_breaker,
+            master_key,
+        },
+        parsed_body,
+        api_key_id,
+        false,
+    )
+    .await
+}
+
+pub async fn execute_transcribe_with_zdr(
+    deps: crate::unary::UnaryDeps<'_>,
+    parsed_body: ParsedAudioBody,
+    api_key_id: Option<ApiKeyId>,
+    zdr: bool,
+) -> Result<AudioTranscriptionResponse> {
     let started = Instant::now();
+    let parsed_body = crate::unary::ZeroizeGuard::new(parsed_body, zdr, zeroize_parsed_audio_body);
 
     // Hold the key's turn before resolving anything. A second request for the
     // same prepaid key must read its balance only after this request's debit is
     // persisted; without the lease both would dispatch against one balance
     // (see `UnaryCreditLease`). Free keys get a no-op lease.
-    let credit = UnaryCreditLease::admit(db_pool, api_key_id).await?;
+    let credit = UnaryCreditLease::admit(deps.db_pool, api_key_id).await?;
 
     // STT bills per hour of audio, so the duration is the request's price
     // driver — and it must be known *before* dispatch. Probing afterwards (as
@@ -214,24 +261,17 @@ pub async fn execute_transcribe(
     // the usage row.
     let audio_ms = crate::audio_duration::probe_duration_ms(&parsed_body.file_bytes);
 
-    let deps = crate::unary::UnaryDeps {
-        db_pool,
-        adapters,
-        upstream_client,
-        circuit_breaker,
-        master_key,
-    };
     let routing_plan = match routing::snapshot::resolve_with_options_snap(
-        db_pool,
+        deps.db_pool,
         &parsed_body.model_name,
         None,
         None,
     ) {
         Ok(plan) => plan,
-        Err(_) => routing::resolve_routing(db_pool, &parsed_body.model_name).await?,
+        Err(_) => routing::resolve_routing(deps.db_pool, &parsed_body.model_name).await?,
     };
     let targets = crate::unary::resolve_unary_targets_async(
-        db_pool,
+        deps.db_pool,
         routing_plan,
         "audio",
         openproxy_types::EndpointKind::Audio,
@@ -250,16 +290,7 @@ pub async fn execute_transcribe(
         )
         .await
     {
-        match dispatch_single_transcribe(
-            db_pool,
-            upstream_client,
-            circuit_breaker,
-            master_key,
-            next.adapter,
-            &next.target,
-            &parsed_body,
-        )
-        .await
+        match dispatch_single_transcribe(deps, next.adapter, &next.target, &parsed_body, zdr).await
         {
             Ok(resp) => {
                 let total_ms = runner.started().elapsed().as_millis() as u64;
@@ -273,12 +304,14 @@ pub async fn execute_transcribe(
                 if let Some(ms) = audio_ms {
                     args = args.with_audio_ms(Some(ms));
                 }
+                let resp_guard =
+                    crate::unary::ZeroizeOnDrop::new(resp, zdr, zeroize_audio_response);
                 runner
                     .credit
-                    .settle_quoted_owned(db_pool, args, next.bound.as_ref())
+                    .settle_quoted_owned(deps.db_pool, args, next.bound.as_ref())
                     .await?;
                 tracing::info!("Audio request succeeded after {} attempts", next.attempt);
-                return Ok(resp);
+                return resp_guard.take();
             }
             Err(e) => runner.record_error(e),
         }
@@ -302,18 +335,16 @@ struct SpeechWire<'a> {
 }
 
 async fn dispatch_single_speech(
-    db_pool: &DbPool,
-    upstream_client: &Arc<UpstreamClient>,
-    circuit_breaker: &CircuitBreakerRegistry,
-    master_key: &MasterKey,
+    deps: crate::unary::UnaryDeps<'_>,
     adapter: &ProviderAdapterEnum,
     target: &crate::unary::AudioTarget,
     req: &SpeechRequest,
+    zdr: bool,
 ) -> Result<AudioSpeechResponse> {
     let upstream_url = adapter.build_speech_url();
     let api_key = crate::unary::resolve_api_key_async(
-        db_pool,
-        master_key,
+        deps.db_pool,
+        deps.master_key,
         target.account_id,
         &target.provider,
     )
@@ -331,9 +362,11 @@ async fn dispatch_single_speech(
     let payload = serde_json::to_vec(&wire)
         .map(Bytes::from)
         .map_err(|e| CoreError::Internal(format!("serialize speech request: {e}")))?;
+    let _payload_guard =
+        crate::unary::ZeroizeGuard::new(payload.clone(), zdr, crate::unary::zeroize_bytes);
 
     let response = crate::unary::call_unary_upstream(
-        upstream_client,
+        deps.upstream_client,
         adapter,
         &upstream_url,
         &api_key,
@@ -343,11 +376,16 @@ async fn dispatch_single_speech(
     )
     .await
     .map_err(|e| {
-        crate::guarded_unary_target!(record_failure: circuit_breaker, target);
+        crate::guarded_unary_target!(record_failure: deps.circuit_breaker, target);
+        let sanitized = if zdr {
+            openproxy_types::zdr::zdr_sanitized_error_summary(&e)
+        } else {
+            openproxy_types::redaction::sanitize_error_message(&format!("{e:?}"))
+        };
         tracing::warn!(
-            "Speech target failed (connection error): provider={}, error={:?}",
+            "Speech target failed (connection error): provider={}, error={}",
             target.provider,
-            e
+            sanitized
         );
         e
     })?;
@@ -368,7 +406,8 @@ async fn dispatch_single_speech(
         .to_string();
 
     let (body_bytes, status_code) =
-        crate::unary::collect_unary_response(response, circuit_breaker, target, "Speech").await?;
+        crate::unary::collect_unary_response(response, deps.circuit_breaker, target, "Speech", zdr)
+            .await?;
 
     Ok(AudioSpeechResponse {
         status_code,
@@ -386,13 +425,28 @@ pub async fn execute_speech(
     req: SpeechRequest,
     api_key_id: Option<ApiKeyId>,
 ) -> Result<AudioSpeechResponse> {
-    let deps = crate::unary::UnaryDeps {
-        db_pool,
-        adapters,
-        upstream_client,
-        circuit_breaker,
-        master_key,
-    };
+    execute_speech_with_zdr(
+        crate::unary::UnaryDeps {
+            db_pool,
+            adapters,
+            upstream_client,
+            circuit_breaker,
+            master_key,
+        },
+        req,
+        api_key_id,
+        false,
+    )
+    .await
+}
+
+pub async fn execute_speech_with_zdr(
+    deps: crate::unary::UnaryDeps<'_>,
+    req: SpeechRequest,
+    api_key_id: Option<ApiKeyId>,
+    zdr: bool,
+) -> Result<AudioSpeechResponse> {
+    let req = crate::unary::ZeroizeGuard::new(req, zdr, zeroize_speech_request);
     let estimated_ms = ((req.input.chars().count() as u64).saturating_mul(1_000) / 15).max(1_000);
     let estimated_ms_u32 = u32::try_from(estimated_ms).unwrap_or(u32::MAX);
     let mut runner = crate::unary::UnaryTargetRunner::admit_and_resolve(
@@ -415,17 +469,7 @@ pub async fn execute_speech(
         )
         .await
     {
-        match dispatch_single_speech(
-            db_pool,
-            upstream_client,
-            circuit_breaker,
-            master_key,
-            next.adapter,
-            &next.target,
-            &req,
-        )
-        .await
-        {
+        match dispatch_single_speech(deps, next.adapter, &next.target, &req, zdr).await {
             Ok(resp) => {
                 let total_ms = runner.started().elapsed().as_millis() as u64;
                 let audio_ms = crate::audio_duration::probe_duration_ms(&resp.body_bytes);
@@ -439,12 +483,14 @@ pub async fn execute_speech(
                 if let Some(ms) = audio_ms {
                     args = args.with_audio_ms(Some(ms));
                 }
+                let resp_guard =
+                    crate::unary::ZeroizeOnDrop::new(resp, zdr, zeroize_audio_response);
                 runner
                     .credit
-                    .settle_quoted_owned(db_pool, args, next.bound.as_ref())
+                    .settle_quoted_owned(deps.db_pool, args, next.bound.as_ref())
                     .await?;
                 tracing::info!("Speech request succeeded after {} attempts", next.attempt);
-                return Ok(resp);
+                return resp_guard.take();
             }
             Err(e) => runner.record_error(e),
         }

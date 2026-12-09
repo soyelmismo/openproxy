@@ -85,6 +85,7 @@ async fn test_high_concurrency_compression_stats_isolation() {
             compression_stats: Arc::new(parking_lot::Mutex::new(None)),
             proxy_override: None,
             pinned_adapters: Default::default(),
+            zdr: false,
         };
 
         let ctx = crate::context::PipelineContext::new(req.clone(), pipeline.clone());
@@ -230,11 +231,11 @@ async fn test_compression_stats_failed_requests_and_cloned_retries() {
     }
 
     // Record failure on Attempt 1
-    let mut builder1 = UsageRecordBuilder::new(&tracker, req.clone(), &combo, &target);
     let err = CoreError::UpstreamTimeout {
         phase: "connect".to_string(),
         ms: 100,
     };
+    let mut builder1 = UsageRecordBuilder::new(&tracker, req.clone(), &combo, &target);
     builder1 = builder1.err(&err);
     let res1 = builder1.record().await;
     assert!(res1.is_ok(), "recording failure must succeed");

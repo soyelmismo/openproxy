@@ -488,6 +488,7 @@ pub async fn build_world(cfg: &Config, upstream_url: &str) -> anyhow::Result<Wor
                         blacklisted_models: None,
                         only_whitelisted: false,
                         expires_at: None,
+                        zdr: false,
                     },
                     "bench_setup",
                 )?;

@@ -136,6 +136,7 @@ fn api_key_model_filtering_logic() {
         last_used_at: None,
         created_at: "2024-01-01".into(),
         created_by: None,
+        zdr: false,
     };
 
     let m1 = empty_model(); // provider: openrouter, model: openai/gpt-4o
@@ -182,6 +183,7 @@ fn strict_key_with_combo_allowlist_lists_its_combos() {
         last_used_at: None,
         created_at: "2024-01-01".into(),
         created_by: None,
+        zdr: false,
     };
     let combo = |id: i64, name: &str| openproxy_types::Combo {
         id: openproxy_types::ComboId(id),
@@ -243,6 +245,7 @@ fn strict_key_without_combo_allowlist_lists_no_combos() {
         last_used_at: None,
         created_at: "2024-01-01".into(),
         created_by: None,
+        zdr: false,
     };
     let combo = openproxy_types::Combo {
         id: openproxy_types::ComboId(607),

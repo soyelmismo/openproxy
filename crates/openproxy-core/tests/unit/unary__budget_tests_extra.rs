@@ -18,6 +18,7 @@ async fn reported_usage_above_the_bound_is_kept_as_evidence_not_hidden() {
         embedding_request(&fx.route, "hello"),
         fx.key(),
         false,
+        false,
     )
     .await
     .expect("the request dispatches");
@@ -48,6 +49,7 @@ async fn unpriced_prepaid_request_is_refused_but_a_free_key_still_dispatches() {
         embedding_request(&fx.route, "hello"),
         fx.key(),
         false,
+        false,
     )
     .await
     .expect_err("missing pricing on a prepaid key must fail closed");
@@ -65,6 +67,7 @@ async fn unpriced_prepaid_request_is_refused_but_a_free_key_still_dispatches() {
         fx.deps(&client, &cb),
         embedding_request(&fx.route, "hello"),
         fx.free_key(),
+        false,
         false,
     )
     .await
@@ -99,10 +102,15 @@ async fn multimodal_embedding_input_is_refused_before_dispatch() {
         dimensions: None,
         user: None,
     };
-    let error =
-        crate::embeddings::execute_embeddings(fx.deps(&client, &cb), request, fx.key(), false)
-            .await
-            .expect_err("a remote media part has no pre-dispatch bound");
+    let error = crate::embeddings::execute_embeddings(
+        fx.deps(&client, &cb),
+        request,
+        fx.key(),
+        false,
+        false,
+    )
+    .await
+    .expect_err("a remote media part has no pre-dispatch bound");
     assert_eq!(error.http_status(), 503, "got {error:?}");
     assert_eq!(mock.calls_async().await, 0);
     assert_eq!(fx.balance(), 10_000_000);

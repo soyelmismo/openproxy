@@ -51,6 +51,27 @@ impl PiiSession {
         self.reverse.is_empty()
     }
 
+    /// Overwrites all sensitive original and placeholder strings in memory and
+    /// clears every internal map/set.
+    pub fn zeroize_and_clear(&mut self) {
+        use zeroize::Zeroize;
+        for (mut k, mut v) in self.forward.drain() {
+            k.zeroize();
+            v.zeroize();
+        }
+        for (mut k, mut v) in self.reverse.drain() {
+            k.zeroize();
+            v.zeroize();
+        }
+        for (mut k, _) in self.placeholder_entities.drain() {
+            k.zeroize();
+        }
+        for mut alias in self.ambiguous_aliases.drain() {
+            alias.zeroize();
+        }
+        self.counts.clear();
+    }
+
     pub fn summary(&self) -> Option<String> {
         if self.counts.is_empty() {
             return None;
@@ -266,8 +287,12 @@ impl PiiSession {
             if original.chars().any(|c| c.is_uppercase())
                 && !existing_key.chars().any(|c| c.is_uppercase())
             {
-                self.reverse
-                    .insert(placeholder.clone(), original.to_string());
+                if let Some(mut old) = self
+                    .reverse
+                    .insert(placeholder.clone(), original.to_string())
+                {
+                    openproxy_types::zdr::zeroize_string(&mut old);
+                }
                 if let Some((first_ph, last_ph)) = placeholder.split_once(' ') {
                     let orig_first = original.split_whitespace().next().unwrap_or(original);
                     let orig_last = original.split_whitespace().last().unwrap_or(original);
@@ -489,9 +514,14 @@ impl PiiSession {
                 .get(alias)
                 .is_some_and(|existing| existing.eq_ignore_ascii_case(original));
             if case_upgrade {
-                self.reverse.insert(alias.to_string(), original.to_string());
+                if let Some(mut old) = self.reverse.insert(alias.to_string(), original.to_string())
+                {
+                    openproxy_types::zdr::zeroize_string(&mut old);
+                }
             } else {
-                self.reverse.remove(alias);
+                if let Some(mut old) = self.reverse.remove(alias) {
+                    openproxy_types::zdr::zeroize_string(&mut old);
+                }
                 self.ambiguous_aliases.insert(alias.to_string());
             }
         } else {
@@ -660,7 +690,7 @@ impl PiiSession {
                 if (number.is_i64() || number.is_u64()) =>
             {
                 let token = number.to_string();
-                if let Some(original) = self.restoration_mapping().get(&token)
+                if let Some(original) = self.lookup_numeric_original(&token)
                     && let Ok(restored) = original.parse::<serde_json::Number>()
                     && (restored.is_i64() || restored.is_u64())
                 {
@@ -669,5 +699,41 @@ impl PiiSession {
             }
             _ => {}
         }
+    }
+
+    /// Looks up a numeric placeholder without cloning the full restoration map.
+    fn lookup_numeric_original(&self, token: &str) -> Option<&str> {
+        if let Some(original) = self.reverse.get(token) {
+            return Some(original.as_str());
+        }
+        let mut matched: Option<&str> = None;
+        for (placeholder, original) in &self.reverse {
+            let is_alias = match self.placeholder_entities.get(placeholder) {
+                Some(PiiEntity::Phone) => placeholder
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .eq(token.chars()),
+                Some(PiiEntity::CreditCard) => placeholder
+                    .chars()
+                    .filter(|&c| c != ' ' && c != '-')
+                    .eq(token.chars()),
+                _ => false,
+            };
+            if is_alias {
+                if let Some(prev) = matched
+                    && prev != original.as_str()
+                {
+                    return None;
+                }
+                matched = Some(original.as_str());
+            }
+        }
+        matched
+    }
+}
+
+impl Drop for PiiSession {
+    fn drop(&mut self) {
+        self.zeroize_and_clear();
     }
 }

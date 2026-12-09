@@ -10,11 +10,14 @@ use axum::{
     response::Response,
 };
 use openproxy_core::audio::{
-    AudioEndpointKind, ParsedAudioBody, SpeechRequest, execute_speech, execute_transcribe,
+    AudioEndpointKind, ParsedAudioBody, SpeechRequest, execute_speech_with_zdr,
+    execute_transcribe_with_zdr,
 };
 use openproxy_types::CoreError;
 
-use crate::{error::ApiError, middleware::auth::authenticate_and_authorize_model, state::AppState};
+use crate::{
+    error::ApiError, middleware::auth::authenticate_and_authorize_model_with_zdr, state::AppState,
+};
 
 pub fn router(state: &crate::state::AppState) -> axum::Router<AppState> {
     super::apply_key_auth_and_rate_limit(
@@ -103,9 +106,12 @@ pub async fn speech(
 ) -> Result<Response, ApiError> {
     validate_speech_request(&req)?;
 
-    let api_key_id = authenticate_and_authorize_model(&state, &headers, &req.model).await?;
+    let (api_key_id, is_zdr) =
+        authenticate_and_authorize_model_with_zdr(&state, &headers, &req.model).await?;
 
-    let response = call_unary_executor!(execute_speech, state, req, api_key_id);
+    let response = with_unary_deps!(state, |deps| {
+        execute_speech_with_zdr(deps, req, api_key_id, is_zdr)
+    });
 
     Ok(build_audio_response(
         response.status_code,
@@ -124,11 +130,14 @@ async fn handle_audio_multipart(
     let parsed_body = parse_multipart_body(multipart, endpoint).await?;
 
     // 2. Authenticate & authorize model (chat scope + combo check).
-    let api_key_id =
-        authenticate_and_authorize_model(&state, &headers, &parsed_body.model_name).await?;
+    let (api_key_id, is_zdr) =
+        authenticate_and_authorize_model_with_zdr(&state, &headers, &parsed_body.model_name)
+            .await?;
 
     // 3. Delegate resolution, multi-target dispatch, and usage recording to core::audio.
-    let response = call_unary_executor!(execute_transcribe, state, parsed_body, api_key_id);
+    let response = with_unary_deps!(state, |deps| {
+        execute_transcribe_with_zdr(deps, parsed_body, api_key_id, is_zdr)
+    });
 
     Ok(build_audio_response(
         response.status_code,

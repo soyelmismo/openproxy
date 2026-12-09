@@ -6,8 +6,6 @@ use std::time::Instant;
 use openproxy_adapters::adapters::ProviderAdapterEnum;
 use openproxy_adapters::upstream::{UpstreamClient, UpstreamResponse};
 use openproxy_db::DbPool;
-use openproxy_db::secrets::MasterKey;
-use openproxy_pipeline::circuit_breaker::CircuitBreakerRegistry;
 use openproxy_types::{
     EmbeddingRequest, EmbeddingResponse, EndpointKind, Result, ResultExt, ids::ApiKeyId,
 };
@@ -56,20 +54,25 @@ pub fn resolve_embedding_targets(
     )
 }
 
-fn encode_floats_base64(floats: &[f32]) -> String {
+fn encode_floats_base64(floats: &[f32], zdr: bool) -> String {
     use base64::Engine as _;
-    let mut bytes = Vec::with_capacity(floats.len() * 4);
+    let mut bytes = crate::unary::ZeroizeGuard::new(
+        Vec::with_capacity(floats.len() * 4),
+        zdr,
+        openproxy_types::zdr::zeroize_vec_u8,
+    );
     for &f in floats {
         bytes.extend_from_slice(&f.to_le_bytes());
     }
-    base64::engine::general_purpose::STANDARD.encode(&bytes)
+    base64::engine::general_purpose::STANDARD.encode(&*bytes)
 }
 
-fn decode_base64_floats(encoded: &str) -> Option<Box<[f32]>> {
+fn decode_base64_floats(encoded: &str, zdr: bool) -> Option<Box<[f32]>> {
     use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
+    let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;
+    let bytes = crate::unary::ZeroizeGuard::new(decoded, zdr, openproxy_types::zdr::zeroize_vec_u8);
     if bytes.len() % 4 != 0 {
         return None;
     }
@@ -83,6 +86,7 @@ fn decode_base64_floats(encoded: &str) -> Option<Box<[f32]>> {
 fn finalize_embedding_response(
     mut response: EmbeddingResponse,
     req: &EmbeddingRequest,
+    zdr: bool,
 ) -> EmbeddingResponse {
     if response.model.is_empty() {
         response.model = req.model.clone();
@@ -94,7 +98,7 @@ fn finalize_embedding_response(
                     obj.embedding
                 {
                     obj.embedding = openproxy_types::embeddings::EmbeddingVector::Base64(
-                        encode_floats_base64(floats),
+                        encode_floats_base64(floats, zdr),
                     );
                 }
             }
@@ -103,7 +107,7 @@ fn finalize_embedding_response(
             for obj in &mut response.data {
                 if let openproxy_types::embeddings::EmbeddingVector::Base64(ref encoded) =
                     obj.embedding
-                    && let Some(floats) = decode_base64_floats(encoded)
+                    && let Some(floats) = decode_base64_floats(encoded, zdr)
                 {
                     obj.embedding = openproxy_types::embeddings::EmbeddingVector::Floats(floats);
                 }
@@ -114,16 +118,17 @@ fn finalize_embedding_response(
     response
 }
 
-pub async fn dispatch_embedding_request(
+async fn send_embedding_payload(
     upstream_client: &Arc<UpstreamClient>,
     adapter: &ProviderAdapterEnum,
     upstream_url: &str,
     api_key: &str,
     upstream_model_id: &str,
-    target_format: openproxy_types::TargetFormat,
-    req: &EmbeddingRequest,
+    payload: bytes::Bytes,
+    zdr: bool,
 ) -> Result<UpstreamResponse> {
-    let payload = adapter.format_embedding_request(target_format, req, upstream_model_id)?;
+    let _payload_guard =
+        crate::unary::ZeroizeGuard::new(payload.clone(), zdr, crate::unary::zeroize_bytes);
     crate::unary::call_unary_upstream(
         upstream_client,
         adapter,
@@ -136,15 +141,39 @@ pub async fn dispatch_embedding_request(
     .await
 }
 
-async fn dispatch_single_embedding(
-    db_pool: &DbPool,
+pub async fn dispatch_embedding_request(
     upstream_client: &Arc<UpstreamClient>,
-    circuit_breaker: &CircuitBreakerRegistry,
-    master_key: &MasterKey,
+    adapter: &ProviderAdapterEnum,
+    upstream_url: &str,
+    api_key: &str,
+    upstream_model_id: &str,
+    target_format: openproxy_types::TargetFormat,
+    req: &EmbeddingRequest,
+) -> Result<UpstreamResponse> {
+    let payload = adapter.format_embedding_request(target_format, req, upstream_model_id)?;
+    send_embedding_payload(
+        upstream_client,
+        adapter,
+        upstream_url,
+        api_key,
+        upstream_model_id,
+        payload,
+        false,
+    )
+    .await
+}
+
+async fn dispatch_single_embedding(
+    deps: UnaryDeps<'_>,
     adapter: &ProviderAdapterEnum,
     target: &UnaryTarget,
     req: &EmbeddingRequest,
+    zdr: bool,
 ) -> Result<(EmbeddingResponse, u16)> {
+    let db_pool = deps.db_pool;
+    let upstream_client = deps.upstream_client;
+    let circuit_breaker = deps.circuit_breaker;
+    let master_key = deps.master_key;
     // Native engine: same semantics as the laya shortcut in systemone.rs — the
     // provider id is the switch, and no HTTP hop happens at all. Task side is
     // decided by the model alias: `*-doc` (or any alias containing "doc")
@@ -199,6 +228,7 @@ async fn dispatch_single_embedding(
                 usage: openproxy_types::embeddings::EmbeddingUsage::default(),
             },
             req,
+            zdr,
         );
         return Ok((resp, 200));
     }
@@ -222,29 +252,37 @@ async fn dispatch_single_embedding(
     )
     .await?;
 
-    let response = dispatch_embedding_request(
+    let payload = adapter.format_embedding_request(target_format, req, &target.upstream_model)?;
+    let response = send_embedding_payload(
         upstream_client,
         adapter,
         &upstream_url,
         &api_key,
         &target.upstream_model,
-        target_format,
-        req,
+        payload,
+        zdr,
     )
     .await
     .map_err(|e| {
         crate::guarded_unary_target!(record_failure: circuit_breaker, target);
+        let sanitized = if zdr {
+            openproxy_types::zdr::zdr_sanitized_error_summary(&e)
+        } else {
+            openproxy_types::redaction::sanitize_error_message(&format!("{e:?}"))
+        };
         tracing::warn!(
-            "Embedding target failed (connection error): provider={}, error={:?}",
+            "Embedding target failed (connection error): provider={}, error={}",
             target.provider,
-            e
+            sanitized
         );
         e
     })?;
 
-    let (body_bytes, status_code) =
-        crate::unary::collect_unary_response(response, circuit_breaker, target, "Embedding")
+    let (raw_body_bytes, status_code) =
+        crate::unary::collect_unary_response(response, circuit_breaker, target, "Embedding", zdr)
             .await?;
+    let body_bytes =
+        crate::unary::ZeroizeGuard::new(raw_body_bytes, zdr, crate::unary::zeroize_bytes);
 
     // Embeddings have no streaming variant, so this is the single response
     // hook. OpenAI-shaped providers deserialize directly without an intermediate
@@ -252,17 +290,33 @@ async fn dispatch_single_embedding(
     let parsed_response: EmbeddingResponse = if target_format
         == openproxy_types::TargetFormat::Openai
     {
-        serde_json::from_slice(&body_bytes).ctx_parse("failed to parse embedding response body")?
+        serde_json::from_slice(&body_bytes).map_err(|e| {
+            if zdr {
+                openproxy_types::CoreError::Parse("failed to parse embedding response body".into())
+            } else {
+                openproxy_types::CoreError::Parse(format!(
+                    "failed to parse embedding response body: {e}"
+                ))
+            }
+        })?
     } else {
-        adapter
-            .translate_embedding_response(
-                serde_json::from_slice(&body_bytes)
-                    .ctx_parse("failed to parse embedding response body")?,
-            )
-            .ctx_parse("failed to translate embedding response")?
+        let mut raw_val: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|e| {
+            if zdr {
+                openproxy_types::CoreError::Parse("failed to parse embedding response body".into())
+            } else {
+                openproxy_types::CoreError::Parse(format!(
+                    "failed to parse embedding response body: {e}"
+                ))
+            }
+        })?;
+        let translated = adapter.translate_embedding_response(raw_val.clone());
+        if zdr {
+            openproxy_types::zdr::zeroize_json_value(&mut raw_val);
+        }
+        translated.ctx_parse("failed to translate embedding response")?
     };
 
-    let parsed_response = finalize_embedding_response(parsed_response, req);
+    let parsed_response = finalize_embedding_response(parsed_response, req, zdr);
 
     crate::guarded_unary_target!(record_success: circuit_breaker, target);
 
@@ -274,7 +328,11 @@ pub async fn execute_embeddings(
     req: EmbeddingRequest,
     api_key_id: Option<ApiKeyId>,
     recording: bool,
+    zdr: bool,
 ) -> Result<EmbeddingResponse> {
+    let effective_recording = recording && !zdr;
+    let mut req =
+        crate::unary::ZeroizeGuard::new(req, zdr, openproxy_types::zdr::zeroize_embedding_request);
     let mut runner = crate::unary::UnaryTargetRunner::admit_and_resolve(
         deps,
         crate::unary::UnaryRunConfig {
@@ -293,21 +351,15 @@ pub async fn execute_embeddings(
         )
         .await
     {
-        match dispatch_single_embedding(
-            deps.db_pool,
-            deps.upstream_client,
-            deps.circuit_breaker,
-            deps.master_key,
-            next.adapter,
-            &next.target,
-            &req,
-        )
-        .await
-        {
+        match dispatch_single_embedding(deps, next.adapter, &next.target, &req, zdr).await {
             Ok((parsed_response, status_code)) => {
                 let total_ms = runner.started().elapsed().as_millis() as u64;
-                let (request_body, response_body) =
-                    crate::unary::serialize_recorded_bodies(recording, &req, &parsed_response);
+                let (request_body, response_body) = crate::unary::serialize_recorded_bodies(
+                    effective_recording,
+                    &*req,
+                    &parsed_response,
+                );
+                req.zeroize_now();
                 let mut args = UnaryUsageArgs::from_target(
                     &next.target,
                     EndpointKind::Embedding,
@@ -319,6 +371,11 @@ pub async fn execute_embeddings(
                 if parsed_response.usage.prompt_tokens > 0 {
                     args = args.with_tokens(Some(parsed_response.usage.prompt_tokens), None);
                 }
+                let resp_guard = crate::unary::ZeroizeOnDrop::new(
+                    parsed_response,
+                    zdr,
+                    openproxy_types::zdr::zeroize_embedding_response,
+                );
                 runner
                     .credit
                     .settle_quoted_owned(deps.db_pool, args, next.bound.as_ref())
@@ -327,7 +384,7 @@ pub async fn execute_embeddings(
                     "Embedding request succeeded after {} attempts",
                     next.attempt
                 );
-                return Ok(parsed_response);
+                return resp_guard.take();
             }
             Err(e) => runner.record_error(e),
         }

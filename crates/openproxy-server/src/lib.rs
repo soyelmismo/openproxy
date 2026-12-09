@@ -33,3 +33,7 @@ pub mod state;
 pub mod telemetry;
 
 pub use background::{BackgroundService, BackgroundSupervisor};
+
+#[cfg(test)]
+#[path = "../tests/unit/zdr_tests.rs"]
+mod zdr_tests;

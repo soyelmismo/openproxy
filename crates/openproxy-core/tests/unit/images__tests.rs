@@ -409,6 +409,7 @@ async fn test_collect_and_parse_image_response_handles_200_4xx_and_invalid_json(
         circuit_breaker: &cb,
         log_prefix: "Image target",
         horde_err_prefix: "horde generation",
+        zdr: false,
     };
     let horde = HordePollArgs {
         upstream_client: &client,

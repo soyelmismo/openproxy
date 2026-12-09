@@ -233,6 +233,7 @@ async fn setup_test_env(cut_p1_midstream: bool) -> TestEnv {
                         blacklisted_models: None,
                         only_whitelisted: false,
                         expires_at: None,
+                        zdr: false,
                     },
                     "test_setup",
                 )?;
@@ -302,6 +303,7 @@ async fn run_runner_bridge_with_cut(
         combo_override: None,
         targets_override: None,
         endpoint_kind: EndpointKind::Chat,
+        zdr: false,
     });
 
     let mut stream = PipelineRunner::spawn_streaming_bridge(
@@ -478,6 +480,7 @@ async fn pre_token_upstream_failure_returns_http_error_instead_of_200_sse() {
             combo_override: None,
             targets_override: None,
             endpoint_kind: EndpointKind::Chat,
+            zdr: false,
         });
 
         let res = PipelineRunner::spawn_streaming_bridge(

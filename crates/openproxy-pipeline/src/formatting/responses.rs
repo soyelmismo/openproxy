@@ -142,9 +142,13 @@ impl TargetFormatter for ResponsesFormatter {
             }
         }
 
-        serde_json::to_vec(&Value::Object(obj))
+        let serialized = serde_json::to_vec(&obj)
             .map(bytes::Bytes::from)
-            .ctx_parse("serialize responses request")
+            .ctx_parse("serialize responses request");
+        if req.zdr {
+            openproxy_types::zdr::zeroize_json_map(&mut obj);
+        }
+        serialized
     }
 }
 

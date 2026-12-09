@@ -31,6 +31,8 @@ pub use multipart::{
     call_unary_multipart_upstream, sanitize_header_token,
 };
 mod usage;
+pub(crate) mod zdr_guard;
+pub(crate) use zdr_guard::{ZeroizeGuard, ZeroizeOnDrop, zeroize_bytes, zeroize_string_pairs};
 
 pub use budget::{BudgetQuote, HostLocal, UnaryCharge};
 pub use credit::UnaryCreditLease;
@@ -474,12 +476,17 @@ pub async fn collect_unary_response(
     circuit_breaker: &CircuitBreakerRegistry,
     target: &UnaryTarget,
     endpoint_label: &str,
+    zdr: bool,
 ) -> Result<(Bytes, u16)> {
     let status_code = response.status.as_u16();
-    let body_bytes = response.collect().await.map_err(|e| {
+    let mut body_bytes = response.collect().await.map_err(|e| {
         let err = CoreError::UpstreamConnection(format!("read body: {e:?}"));
         crate::guarded_unary_target!(record_failure: circuit_breaker, target);
-        let sanitized = openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"));
+        let sanitized = if zdr {
+            openproxy_types::zdr::zdr_sanitized_error_summary(&err)
+        } else {
+            openproxy_types::redaction::sanitize_error_message(&format!("{err:?}"))
+        };
         tracing::warn!(
             "{endpoint_label} target body read failed: provider={}, error={}",
             target.provider,
@@ -490,6 +497,23 @@ pub async fn collect_unary_response(
 
     if status_code >= 400 {
         crate::guarded_unary_target!(record_failure: circuit_breaker, target);
+        if zdr {
+            zeroize_bytes(&mut body_bytes);
+            let err = map_upstream_status_error(
+                status_code,
+                target.provider.as_str(),
+                &target.upstream_model,
+                "",
+            );
+            let summary = openproxy_types::zdr::zdr_sanitized_error_summary(&err);
+            tracing::warn!(
+                "{endpoint_label} target returned error status: provider={}, status={}, error={}",
+                target.provider,
+                status_code,
+                summary
+            );
+            return Err(err);
+        }
         let err_text = String::from_utf8_lossy(&body_bytes);
         let sanitized_err = openproxy_types::redaction::sanitize_error_message(&err_text);
         tracing::warn!(

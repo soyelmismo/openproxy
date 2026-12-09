@@ -29,6 +29,28 @@ pub enum EmbeddingPart {
     Document { url: String },
 }
 
+const fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// RAII guard that zeroizes all remaining keys and values in an intermediate
+/// JSON object map on scope exit (both `Ok` and `Err` paths), preventing
+/// residual base64 payloads from lingering on the heap.
+struct ZeroizeMapGuard(serde_json::Map<String, Value>);
+
+impl Drop for ZeroizeMapGuard {
+    fn drop(&mut self) {
+        crate::zdr::zeroize_json_map(&mut self.0);
+    }
+}
+
 impl EmbeddingPart {
     /// Normalizes any recognized content-part dialect into the canonical form.
     ///
@@ -39,9 +61,12 @@ impl EmbeddingPart {
         match value {
             Value::String(text) => Ok(Self::Text { text: text.clone() }),
             Value::Object(map) => Self::from_object(map),
-            other => Err(format!(
-                "embedding part must be a string or an object, got {other}"
-            )),
+            other => {
+                let kind = json_type_name(other);
+                Err(format!(
+                    "embedding part must be a string or an object, got {kind}"
+                ))
+            }
         }
     }
 
@@ -55,25 +80,27 @@ impl EmbeddingPart {
         match value {
             Value::String(text) => Ok(Self::Text { text }),
             Value::Object(map) => Self::from_object_owned(map),
-            other => Err(format!(
-                "embedding part must be a string or an object, got {other}"
-            )),
+            other => {
+                let kind = json_type_name(&other);
+                Err(format!(
+                    "embedding part must be a string or an object, got {kind}"
+                ))
+            }
         }
     }
 
-    fn from_object_owned(
-        mut map: serde_json::Map<String, Value>,
-    ) -> std::result::Result<Self, String> {
+    fn from_object_owned(map: serde_json::Map<String, Value>) -> std::result::Result<Self, String> {
+        let mut guard = ZeroizeMapGuard(map);
         for key in ["text", "content"] {
-            if map.get(key).is_some_and(Value::is_string)
-                && let Some(Value::String(text)) = map.remove(key)
+            if guard.0.get(key).is_some_and(Value::is_string)
+                && let Some(Value::String(text)) = guard.0.remove(key)
             {
                 return Ok(Self::Text { text });
             }
         }
 
-        let modality = part_modality(&map)?;
-        let url = part_media_url_owned(&mut map, modality)?;
+        let modality = part_modality(&guard.0)?;
+        let url = part_media_url_owned(&mut guard.0, modality)?;
         Ok(modality.part_with_url(url))
     }
 
@@ -162,6 +189,12 @@ impl EmbeddingBatchItem {
         &self.0
     }
 
+    /// Mutable access to the parts of this item, in order.
+    #[must_use]
+    pub fn parts_mut(&mut self) -> &mut [EmbeddingPart] {
+        &mut self.0
+    }
+
     /// An item holding one text part.
     #[must_use]
     pub fn from_str_item(text: impl Into<String>) -> Self {
@@ -194,9 +227,12 @@ impl<'de> Deserialize<'de> for EmbeddingBatchItem {
                 }
                 Ok(Self(parts.into_boxed_slice()))
             }
-            other => Err(serde::de::Error::custom(format!(
-                "embedding batch item must be a string or an array of parts, got {other}"
-            ))),
+            other => {
+                let kind = json_type_name(&other);
+                Err(serde::de::Error::custom(format!(
+                    "embedding batch item must be a string or an array of parts, got {kind}"
+                )))
+            }
         }
     }
 }

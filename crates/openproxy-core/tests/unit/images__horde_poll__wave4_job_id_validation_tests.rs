@@ -56,6 +56,7 @@ async fn horde_job_id_validation_rejects_malformed_and_accepts_valid() {
                 started: Instant::now(),
                 response_format: Some("b64_json"),
                 has_alternatives: false,
+                zdr: false,
             },
         )
         .await
@@ -78,6 +79,7 @@ async fn horde_job_id_validation_rejects_malformed_and_accepts_valid() {
             started: Instant::now(),
             response_format: Some("b64_json"),
             has_alternatives: false,
+            zdr: false,
         },
     )
     .await

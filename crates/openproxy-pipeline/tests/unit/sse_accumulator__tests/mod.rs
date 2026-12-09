@@ -351,4 +351,34 @@ fn normalize_standard_and_none_reasoning() {
     assert!(extract_reasoning_content(r#"{"choices":[{"delta":{"content":"hi"}}]}"#).is_none());
 }
 
+#[test]
+fn response_accumulator_zeroizes_buffers_on_drop() {
+    assert!(std::mem::needs_drop::<ResponseAccumulator>());
+
+    let mut acc = ResponseAccumulator::new();
+    acc.append_openai_raw(r#"{"choices":[{"delta":{"content":"sensitive content"}}]}"#);
+    acc.append_reasoning("sensitive reasoning");
+    acc.append_raw_line(r#"data: {"secret":"raw_line"}"#);
+    acc.append_openai_tool_call(Some("call_secret"), "secret_tool", r#"{"key":"value"}"#);
+    assert!(!acc.is_completely_empty());
+
+    // Exercise the exact zeroization routine invoked by `Drop::drop`.
+    acc.zeroize_buffers();
+    assert!(acc.is_completely_empty());
+    assert!(acc.content_text().is_empty());
+    assert!(acc.raw_response_body().is_empty());
+
+    let v = acc.finish("id", 0, "m");
+    assert_eq!(v["choices"][0]["message"]["content"], Value::Null);
+    assert!(
+        v["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none()
+    );
+    assert!(v["choices"][0]["message"].get("tool_calls").is_none());
+    assert!(v.get("raw_response_body").is_none());
+
+    drop(acc);
+}
+
 mod extra;

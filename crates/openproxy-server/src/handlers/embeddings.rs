@@ -29,12 +29,19 @@ pub async fn create_embeddings(
 ) -> Result<Response, ApiError> {
     validate_embedding_request(&req).map_err(ApiError)?;
 
-    let api_key_id =
-        crate::middleware::auth::authenticate_and_authorize_model(&state, &headers, &req.model)
-            .await?;
+    let (api_key_id, is_zdr) = crate::middleware::auth::authenticate_and_authorize_model_with_zdr(
+        &state, &headers, &req.model,
+    )
+    .await?;
 
     let response = with_unary_deps!(state, |deps| {
-        execute_embeddings(deps, req, api_key_id, state.is_recording())
+        execute_embeddings(
+            deps,
+            req,
+            api_key_id,
+            state.is_recording() && !is_zdr,
+            is_zdr,
+        )
     });
 
     Ok(Json(response).into_response())

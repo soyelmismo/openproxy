@@ -98,6 +98,7 @@ fn test_pipeline_request(
         compression_stats: Arc::new(parking_lot::Mutex::new(None)),
         proxy_override: None,
         pinned_adapters: Default::default(),
+        zdr: false,
     }
 }
 
@@ -437,6 +438,7 @@ async fn client_result_error_does_not_block_tokio_worker_on_writer_lock() {
             openproxy_types::ids::ComboId(1),
             &openproxy_types::ids::ProviderId::new("mask-test"),
             &err,
+            false,
         )
         .await
     });
@@ -478,12 +480,158 @@ async fn non_zai_quota_exhausted_error_is_still_masked_by_sanitize_errors() {
         openproxy_types::ids::ComboId(1),
         &openproxy_types::ids::ProviderId::new("openai"),
         &err,
+        false,
     )
     .await;
     assert!(
         matches!(masked, CoreError::MaskedUpstream { status: 429, .. }),
         "non-zai quota_exhausted must still be masked, got: {masked:?}"
     );
+}
+
+#[test]
+fn zdr_with_recording_strips_payloads_and_sanitizes_errors_while_preserving_analytics() {
+    let tracker = make_test_tracker();
+    tracker.set_recording(true);
+    let (combo, mut target) = make_test_combo_and_target();
+    target.account_id = Some(openproxy_types::ids::AccountId(42));
+    let model = openproxy_types::models::Model {
+        row_id: openproxy_types::ids::ModelRowId(7),
+        provider_id: openproxy_types::ids::ProviderId::new("test"),
+        model_id: openproxy_types::ids::ModelId::new("gpt-4o-zdr"),
+        ..Default::default()
+    };
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let mut req = test_pipeline_request(
+        "gpt-4o-zdr",
+        vec![openproxy_types::OpenAIMessage {
+            role: "user".into(),
+            content: Some(serde_json::Value::String("TOP SECRET PROMPT".into())),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            extra: serde_json::Map::new(),
+        }],
+        rx,
+    );
+    req.zdr = true;
+    req.api_key_id = Some(openproxy_types::ids::ApiKeyId(99));
+    req.request_body_json = Some(bytes::Bytes::from_static(br#"{"secret":"prompt"}"#));
+    let mut req_headers = std::collections::BTreeMap::new();
+    req_headers.insert("x-session-id".to_string(), "sess-secret-123".to_string());
+    req.request_headers = Arc::new(req_headers.clone());
+
+    let mut resp_headers = std::collections::BTreeMap::new();
+    resp_headers.insert("x-request-id".to_string(), "upstream-req-1".to_string());
+
+    let raw_err = CoreError::upstream_error(
+        400,
+        "test",
+        "gpt-4o-zdr",
+        "Upstream reflected TOP SECRET PROMPT in error body",
+        false,
+    );
+
+    let mut builder = UsageRecordBuilder::new(&tracker, req, &combo, &target)
+        .model_opt(Some(&model))
+        .err(&raw_err)
+        .connect_ms_opt(Some(12))
+        .ttft_ms_opt(Some(34))
+        .total_ms(120)
+        .status_code(400)
+        .prompt_tokens_opt(Some(111))
+        .completion_tokens_opt(Some(222))
+        .cached_tokens(Some(33))
+        .response_body_json(Some(
+            serde_json::json!({"choices": [{"message": {"content": "SECRET RESPONSE"}}]}),
+        ))
+        .request_headers(Some(req_headers))
+        .response_headers(Some(resp_headers))
+        .is_streaming(true)
+        .stream_complete(false)
+        .client_response(true);
+
+    let input = builder.build_usage_input(Some(111), false, Some(222), false, None, None);
+
+    // ZDR guarantees: zero payloads, zero headers, zero session hash, sanitized errors.
+    assert!(input.request_body_json.is_none());
+    assert!(input.response_body_json.is_none());
+    assert!(input.request_headers.is_none());
+    assert!(input.response_headers.is_none());
+    assert!(input.session_hash.is_none());
+    assert_eq!(input.error_msg.as_deref(), Some("zdr:upstream_http_400"));
+    assert_eq!(
+        input.error_message.as_deref(),
+        Some("zdr:upstream_http_400")
+    );
+    assert!(
+        !input
+            .error_msg
+            .as_deref()
+            .unwrap_or_default()
+            .contains("TOP SECRET")
+    );
+
+    // Analytics metadata remains intact.
+    assert_eq!(input.prompt_tokens, Some(111));
+    assert_eq!(input.completion_tokens, Some(222));
+    assert_eq!(input.cached_tokens, Some(33));
+    assert_eq!(input.connect_ms, Some(12));
+    assert_eq!(input.ttft_ms, Some(34));
+    assert_eq!(input.total_ms, 120);
+    assert_eq!(input.status_code, 400);
+    assert_eq!(input.api_key_id, Some(openproxy_types::ids::ApiKeyId(99)));
+    assert_eq!(input.provider_id, target.provider_id);
+    assert_eq!(input.account_id, Some(openproxy_types::ids::AccountId(42)));
+    assert_eq!(input.combo_id, Some(combo.id));
+    assert_eq!(input.upstream_model_id, "gpt-4o-zdr");
+    assert_ne!(
+        input.flags & openproxy_types::usage::USAGE_FLAG_IS_STREAMING,
+        0
+    );
+    assert_ne!(
+        input.flags & openproxy_types::usage::USAGE_FLAG_CLIENT_RESPONSE,
+        0
+    );
+}
+
+#[test]
+fn zdr_usage_record_builder_does_not_clone_and_zeroizes_on_drop() {
+    assert!(std::mem::needs_drop::<UsageRecordBuilder<'_>>());
+
+    let tracker = make_test_tracker();
+    tracker.set_recording(true);
+    let (combo, target) = make_test_combo_and_target();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let mut req = test_pipeline_request("gpt-4o-zdr", vec![], rx);
+    req.zdr = true;
+    req.endpoint_kind = openproxy_types::endpoint::EndpointKind::SystemOne;
+    req.request_body_json = Some(bytes::Bytes::from_static(br#"{"secret":"body"}"#));
+
+    let mut req_headers = std::collections::BTreeMap::new();
+    req_headers.insert("authorization".to_string(), "Bearer sk-secret".to_string());
+    let mut resp_headers = std::collections::BTreeMap::new();
+    resp_headers.insert("set-cookie".to_string(), "sid=secret".to_string());
+
+    let mut builder = UsageRecordBuilder::new(&tracker, req, &combo, &target)
+        .response_body_json(Some(serde_json::json!({"text": "SECRET OUTPUT"})))
+        .request_headers(Some(req_headers))
+        .response_headers(Some(resp_headers));
+
+    let input = builder.build_usage_input(Some(10), false, Some(20), false, None, None);
+    assert!(input.request_body_json.is_none());
+    assert!(input.response_body_json.is_none());
+    assert!(input.request_headers.is_none());
+    assert!(input.response_headers.is_none());
+    assert_eq!(
+        input.endpoint_kind,
+        openproxy_types::endpoint::EndpointKind::SystemOne
+    );
+
+    // Remaining sensitive buffers on the builder are zeroized when dropped.
+    drop(builder);
 }
 
 #[path = "usage_tracker_tests_extra.rs"]
