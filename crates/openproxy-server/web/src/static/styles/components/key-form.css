@@ -87,6 +87,28 @@
 }
 .key-quota-fields:disabled { opacity: 0.6; }
 
+/* Model/combo allowlist lives in a fieldset so a linked plan can lock it in
+   one attribute while keeping the allowlist visually distinct from the
+   blocklists below. */
+.key-whitelist-fields {
+  border: 0;
+  margin: 0;
+  padding: 0 0 var(--space-2);
+  min-width: 0;
+  display: grid;
+  gap: var(--space-2);
+  border-bottom: 1px solid var(--color-border-soft);
+}
+.key-whitelist-fields > .field { margin: 0; min-width: 0; gap: var(--space-1); }
+.key-whitelist-fields:disabled { opacity: 0.6; }
+.key-whitelist-hint {
+  margin: 0;
+  min-width: 0;
+  font-size: var(--fs-2xs);
+  line-height: 1.3;
+  color: var(--color-text-muted);
+}
+
 .key-form .field label,
 .key-form .field .field-label {
   font-size: var(--fs-xs);

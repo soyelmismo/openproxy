@@ -9,7 +9,8 @@
 
 import { describe, it, expect, beforeEach } from "vitest";
 import { render } from "lit-html";
-import { buildKeyBodyFromForm, keyFormTemplate } from "./key-handlers.js";
+import { addCustomAllowedModel, buildKeyBodyFromForm, keyFormTemplate } from "./key-handlers.js";
+import { state } from "../state/index.js";
 
 /** Build a minimal-but-realistic key form. Fields omitted here stay absent from the DOM,
  *  exercising the builder's `querySelector → null` branch. */
@@ -26,6 +27,8 @@ function makeKeyForm(fields: {
   tierId?: string;
   /** Dollar caps fieldset (payments build). Omitted → no fieldset in the DOM. */
   quota?: { weekly?: string; fiveHour?: string; disabled?: boolean };
+  /** Unified whitelist fieldset. Omitted → no fieldset in the DOM. */
+  whitelist?: { allowedModels?: string; onlyWhitelisted?: boolean; disabled?: boolean };
 } = {}): HTMLFormElement {
   const form = document.createElement("form");
   const append = (name: string, value: string, tag: "input" | "select" = "input", type = "text"): void => {
@@ -77,6 +80,22 @@ function makeKeyForm(fields: {
     cap("quota_five_hour", fields.quota.fiveHour);
     form.appendChild(fieldset);
   }
+  if (fields.whitelist) {
+    const fieldset = document.createElement("fieldset");
+    fieldset.id = "key-whitelist-fields";
+    if (fields.whitelist.disabled) fieldset.disabled = true;
+    const allowed = document.createElement("input");
+    allowed.type = "hidden";
+    allowed.name = "allowed_models";
+    allowed.value = fields.whitelist.allowedModels ?? "";
+    fieldset.appendChild(allowed);
+    const strict = document.createElement("input");
+    strict.type = "checkbox";
+    strict.name = "only_whitelisted";
+    strict.checked = Boolean(fields.whitelist.onlyWhitelisted);
+    fieldset.appendChild(strict);
+    form.appendChild(fieldset);
+  }
   document.body.appendChild(form);
   return form;
 }
@@ -87,6 +106,7 @@ describe("buildKeyBodyFromForm", () => {
   beforeEach(() => {
     created = [];
     document.body.innerHTML = "";
+    state.combos = [];
     // Track every form so the test can clean up.
     const origMake = makeKeyForm;
     void origMake;
@@ -203,6 +223,113 @@ describe("buildKeyBodyFromForm", () => {
 
     const absent = track(makeKeyForm({ scopes: ["chat"] }));
     expect(buildKeyBodyFromForm(absent)?.zdr).toBe(false);
+  });
+
+  it("splits unified whitelist into allowed_models, resolved allowed_combos IDs, and only_whitelisted", () => {
+    state.combos = [
+      { id: 10, name: "fast", strategy: "priority", race_size: 1, created_at: "2026-01-01T00:00:00Z" },
+      { id: 20, name: "smart", strategy: "priority", race_size: 1, created_at: "2026-01-01T00:00:00Z" },
+    ];
+    const form = track(makeKeyForm({
+      scopes: ["chat"],
+      whitelist: {
+        allowedModels: " gpt-4* , combo:fast , claude-3* , combo:fast , gpt-4* , combo:smart ",
+        onlyWhitelisted: true,
+      },
+    }));
+    const body = buildKeyBodyFromForm(form);
+    expect(body).not.toBeNull();
+    expect(body?.allowed_models).toEqual(["gpt-4*", "claude-3*"]);
+    expect(body?.allowed_combos).toEqual([10, 20]);
+    expect(body?.only_whitelisted).toBe(true);
+
+    const emptyForm = track(makeKeyForm({
+      scopes: ["chat"],
+      whitelist: { allowedModels: "", onlyWhitelisted: false },
+    }));
+    const emptyBody = buildKeyBodyFromForm(emptyForm);
+    expect(emptyBody?.allowed_models).toBeNull();
+    expect(emptyBody?.allowed_combos).toBeNull();
+    expect(emptyBody?.only_whitelisted).toBe(false);
+  });
+
+  it("returns null when unified whitelist references an unknown combo name", () => {
+    state.combos = [
+      { id: 10, name: "fast", strategy: "priority", race_size: 1, created_at: "2026-01-01T00:00:00Z" },
+    ];
+    const form = track(makeKeyForm({
+      scopes: ["chat"],
+      whitelist: { allowedModels: "gpt-4*, combo:does-not-exist", onlyWhitelisted: true },
+    }));
+    expect(buildKeyBodyFromForm(form)).toBeNull();
+  });
+
+  it("omits whitelist fields when #key-whitelist-fields is disabled or absent", () => {
+    state.combos = [
+      { id: 10, name: "fast", strategy: "priority", race_size: 1, created_at: "2026-01-01T00:00:00Z" },
+    ];
+    const disabledForm = track(makeKeyForm({
+      scopes: ["chat"],
+      whitelist: { allowedModels: "gpt-4*, combo:fast", onlyWhitelisted: true, disabled: true },
+    }));
+    const disabledBody = buildKeyBodyFromForm(disabledForm);
+    expect(disabledBody).not.toBeNull();
+    expect("allowed_models" in (disabledBody ?? {})).toBe(false);
+    expect("allowed_combos" in (disabledBody ?? {})).toBe(false);
+    expect("only_whitelisted" in (disabledBody ?? {})).toBe(false);
+
+    const absentForm = track(makeKeyForm({ scopes: ["chat"] }));
+    const absentBody = buildKeyBodyFromForm(absentForm);
+    expect("allowed_models" in (absentBody ?? {})).toBe(false);
+    expect("allowed_combos" in (absentBody ?? {})).toBe(false);
+    expect("only_whitelisted" in (absentBody ?? {})).toBe(false);
+  });
+
+  it("round-trips unresolved combo:#id entries, handles case-insensitive combo: prefixes, and rejects empty combo:", () => {
+    state.combos = [
+      { id: 10, name: "fast", strategy: "priority", race_size: 1, created_at: "2026-01-01T00:00:00Z" },
+    ];
+    const form = track(makeKeyForm({
+      scopes: ["chat"],
+      whitelist: {
+        allowedModels: "gpt-4o, combo:#999, COMBO:fast, combo: fast",
+        onlyWhitelisted: true,
+      },
+    }));
+    const body = buildKeyBodyFromForm(form);
+    expect(body).not.toBeNull();
+    expect(body?.allowed_models).toEqual(["gpt-4o"]);
+    expect(body?.allowed_combos).toEqual([999, 10]);
+    expect(body?.only_whitelisted).toBe(true);
+
+    const emptyCombo = track(makeKeyForm({
+      scopes: ["chat"],
+      whitelist: { allowedModels: "gpt-4o, combo:   ", onlyWhitelisted: false },
+    }));
+    expect(buildKeyBodyFromForm(emptyCombo)).toBeNull();
+
+    const zeroCombo = track(makeKeyForm({
+      scopes: ["chat"],
+      whitelist: { allowedModels: "combo:#0", onlyWhitelisted: false },
+    }));
+    expect(buildKeyBodyFromForm(zeroCombo)).toBeNull();
+  });
+
+  it("ignores addCustomAllowedModel when the whitelist fieldset is disabled", () => {
+    const form = track(makeKeyForm({
+      scopes: ["chat"],
+      whitelist: { allowedModels: "gpt-4o", disabled: true },
+    }));
+    const fieldset = form.querySelector<HTMLFieldSetElement>("#key-whitelist-fields")!;
+    const custom = document.createElement("input");
+    custom.id = "key-allowed-models-custom";
+    custom.value = "claude-3*";
+    fieldset.appendChild(custom);
+
+    addCustomAllowedModel();
+
+    expect(form.querySelector<HTMLInputElement>('input[name="allowed_models"]')?.value).toBe("gpt-4o");
+    expect(custom.value).toBe("claude-3*");
   });
 });
 

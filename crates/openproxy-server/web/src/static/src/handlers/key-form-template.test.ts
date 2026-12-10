@@ -9,6 +9,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { render } from "lit-html";
 import { keyFormTemplate, buildKeyBodyFromForm } from "./key-handlers.js";
+import { state } from "../state/index.js";
 
 type KeyRow = NonNullable<Parameters<typeof keyFormTemplate>[0]["key"]>;
 
@@ -42,6 +43,8 @@ const FIELD_NAMES = [
   "scopes",
   "zdr",
   "tier_id",
+  "allowed_models",
+  "only_whitelisted",
   "blacklisted_providers",
   "blacklisted_models",
   "expires_amount",
@@ -51,6 +54,7 @@ const FIELD_NAMES = [
 describe("keyFormTemplate structure", () => {
   beforeEach(() => {
     document.body.innerHTML = "";
+    state.combos = [];
   });
 
   it("renders one form with the complete create-mode field contract", () => {
@@ -95,6 +99,10 @@ describe("keyFormTemplate structure", () => {
     const ids = [
       "key-label",
       "key-expires-amount",
+      "key-whitelist-fields",
+      "key-whitelist-hint",
+      "model-picker-display",
+      "key-allowed-models-custom",
       "blacklisted-models-display",
       "key-bl-providers",
       "key-bl-models-custom",
@@ -166,7 +174,7 @@ describe("keyFormTemplate structure", () => {
     expect(sections[1]?.querySelectorAll('input[name="scopes"]')).toHaveLength(3);
     expect(sections[2]?.querySelectorAll('input[name="zdr"]')).toHaveLength(1);
     expect(sections[3]?.querySelectorAll('select[name="tier_id"]')).toHaveLength(1);
-    expect(sections[4]?.querySelectorAll('[name="blacklisted_providers"], [name="blacklisted_models"]')).toHaveLength(2);
+    expect(sections[4]?.querySelectorAll('[name="allowed_models"], [name="only_whitelisted"], [name="blacklisted_providers"], [name="blacklisted_models"]')).toHaveLength(4);
   });
 
   it("never emits invalid nesting", () => {
@@ -194,7 +202,7 @@ describe("keyFormTemplate structure", () => {
     }
     // Each scope/toggle card label wraps exactly one labelable control.
     const wrapping = [...form.querySelectorAll("label.scope-card")];
-    expect(wrapping).toHaveLength(4);
+    expect(wrapping).toHaveLength(5);
     for (const label of wrapping) {
       expect(label.querySelectorAll("input, select, textarea, button")).toHaveLength(1);
     }
@@ -207,7 +215,7 @@ describe("keyFormTemplate structure", () => {
 
   it("leaves the blacklist picker slot empty so the chip renderer owns its content", () => {
     const form = formOf(mountCreate());
-    for (const id of ["blacklisted-models-display"]) {
+    for (const id of ["model-picker-display", "blacklisted-models-display"]) {
       const slot = form.querySelector(`#${id}`);
       expect(slot, id).not.toBeNull();
       expect(slot!.childElementCount, id).toBe(0);
@@ -230,7 +238,7 @@ describe("keyFormTemplate structure", () => {
     for (const note of notes) expect(note.textContent!.trim().length).toBeLessThanOrEqual(20);
     // The full explanation lives in a tooltip, not in a paragraph inside a control.
     const titled = [...form.querySelectorAll("label.scope-card[title]")];
-    expect(titled).toHaveLength(4);
+    expect(titled).toHaveLength(5);
     for (const el of titled) expect(el.getAttribute("title")!.length).toBeGreaterThan(20);
   });
 
@@ -351,5 +359,77 @@ describe("keyFormTemplate dollar caps (custom quotas)", () => {
     tier.dispatchEvent(new Event("change", { bubbles: true }));
     expect(fieldset.disabled).toBe(true);
     expect(form.querySelector("#key-quota-hint")?.textContent).toContain("selected plan");
+  });
+});
+
+describe("keyFormTemplate unified whitelist (models & combos)", () => {
+  beforeEach(() => {
+    document.body.innerHTML = "";
+    state.combos = [
+      { id: 10, name: "fast", strategy: "priority", race_size: 1, created_at: "2026-01-01T00:00:00Z" },
+      { id: 20, name: "smart", strategy: "priority", race_size: 1, created_at: "2026-01-01T00:00:00Z" },
+    ];
+  });
+
+  it("renders an unlocked whitelist fieldset on create with empty list and unchecked strict toggle", () => {
+    const form = formOf(mountCreate());
+    const fieldset = form.querySelector<HTMLFieldSetElement>("#key-whitelist-fields");
+    expect(fieldset, "whitelist fieldset missing").not.toBeNull();
+    expect(fieldset!.disabled).toBe(false);
+    expect((form.elements.namedItem("allowed_models") as HTMLInputElement).value).toBe("");
+    expect((form.elements.namedItem("only_whitelisted") as HTMLInputElement).checked).toBe(false);
+    expect(form.querySelector("#key-whitelist-hint")?.textContent).toBe("Models & combos · empty = unrestricted");
+  });
+
+  it("rehydrates allowed_models + allowed_combos (deduped, unresolved combo ids preserved as combo:#id) and only_whitelisted", () => {
+    const form = formOf(mountEdit({
+      id: 9,
+      label: "wl-key",
+      scopes: ["chat"],
+      allowed_models: ["gpt-4*", "combo:fast", "gpt-4*"],
+      allowed_combos: [10, 999, 20],
+      only_whitelisted: true,
+    }));
+    expect((form.elements.namedItem("allowed_models") as HTMLInputElement).value)
+      .toBe("gpt-4*,combo:fast,combo:#999,combo:smart");
+    expect((form.elements.namedItem("only_whitelisted") as HTMLInputElement).checked).toBe(true);
+    expect(form.querySelector<HTMLFieldSetElement>("#key-whitelist-fields")!.disabled).toBe(false);
+  });
+
+  it("shows fetch-error hint and locks whitelist when quota state is unavailable", () => {
+    const form = formOf(mountEdit({ id: 7, allowed_models: ["gpt-4o"] }, { locked: true }));
+    const fieldset = form.querySelector<HTMLFieldSetElement>("#key-whitelist-fields")!;
+    expect(fieldset.disabled).toBe(true);
+    expect(form.querySelector("#key-whitelist-hint")?.textContent)
+      .toBe("Access unavailable right now — reload before editing");
+    const body = buildKeyBodyFromForm(form) ?? {};
+    expect("allowed_models" in body).toBe(false);
+    expect("allowed_combos" in body).toBe(false);
+    expect("only_whitelisted" in body).toBe(false);
+  });
+
+  it("locks and unlocks #key-whitelist-fields and hint when tier_id changes", () => {
+    const host = mountEdit(
+      { id: 7, allowed_models: ["gpt-4o"], only_whitelisted: true },
+      { tier_id: 3, caps: { weekly_usd_cap: 25, five_hour_usd_cap: 1 } },
+      false,
+      [{ id: 3, name: "Pro", price_usd: 30, credit_usd: 30, ttl_days: 30 }],
+    );
+    const form = formOf(host);
+    const tier = form.elements.namedItem("tier_id") as HTMLSelectElement;
+    const fieldset = form.querySelector<HTMLFieldSetElement>("#key-whitelist-fields")!;
+    const hint = form.querySelector("#key-whitelist-hint")!;
+    expect(fieldset.disabled).toBe(true);
+    expect(hint.textContent).toContain("linked plan");
+
+    tier.value = "0";
+    tier.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(fieldset.disabled).toBe(false);
+    expect(hint.textContent).toBe("Models & combos · empty = unrestricted");
+
+    tier.value = "3";
+    tier.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(fieldset.disabled).toBe(true);
+    expect(hint.textContent).toContain("linked plan");
   });
 });

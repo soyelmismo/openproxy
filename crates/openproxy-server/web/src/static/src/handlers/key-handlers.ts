@@ -20,10 +20,11 @@ import { clearToken, isCurrentSessionKey } from "../state/auth.js";
 import { html, render, type TemplateResult } from "lit-html";
 import { showPlaintextKey } from "../components/key-display.js";
 import {
+  renderAllowedModelsChips,
   renderBlacklistedModelsChips,
   getAvailableProviders,
 } from "../components/model-picker.js";
-import type { Provider, ApiKeyId } from "../lib/types/api.js";
+import type { Provider, ApiKeyId, Combo, Model } from "../lib/types/api.js";
 import { requestUpdate } from "../state/reactive.js";
 import { showToast } from "../components/toast.js";
 import { ensureModalRoot, showApiError } from "../lib/ui-utils.js";
@@ -66,6 +67,9 @@ export interface KeyQuotaState {
 interface KeyBody {
   label: string | null;
   scopes: string[];
+  allowed_models?: string[] | null;
+  allowed_combos?: number[] | null;
+  only_whitelisted?: boolean;
   blacklisted_providers: string[] | null;
   blacklisted_models: string[] | null;
   expires_at: string | null;
@@ -115,6 +119,22 @@ function onAddBlacklistProvider(e: Event): void {
   select.value = "";
 }
 
+export function addCustomAllowedModel(): void {
+  const customInput = document.getElementById("key-allowed-models-custom") as HTMLInputElement | null;
+  if (!customInput || customInput.disabled || customInput.closest("fieldset")?.disabled || !customInput.value.trim()) return;
+  const pattern = customInput.value.trim();
+  const hidden = document.querySelector<HTMLInputElement>('input[name="allowed_models"]');
+  if (hidden) {
+    const current = hidden.value.split(",").map((s) => s.trim()).filter(Boolean);
+    if (!current.includes(pattern)) {
+      current.push(pattern);
+      hidden.value = current.join(",");
+    }
+  }
+  customInput.value = "";
+  renderAllowedModelsChips();
+}
+
 export function addCustomBlacklistedModel(): void {
   const customInput = document.getElementById("key-bl-models-custom") as HTMLInputElement | null;
   if (!customInput || !customInput.value.trim()) return;
@@ -147,6 +167,29 @@ export function keyFormTemplate({ mode, key, tiers, quota, wrapper, inline = fal
   const labelVal = isEdit ? (key!.label || "") : "";
   const scopes: string[] = isEdit ? (key!.scopes || []) : ["chat"];
   const zdrVal = isEdit ? Boolean(key!.zdr) : false;
+  const onlyWhitelistedVal = isEdit ? Boolean(key!.only_whitelisted) : false;
+  const allowedEntries: string[] = [];
+  if (isEdit) {
+    const seenAllowed = new Set<string>();
+    const pushAllowed = (entry: string): void => {
+      if (entry && !seenAllowed.has(entry)) {
+        seenAllowed.add(entry);
+        allowedEntries.push(entry);
+      }
+    };
+    if (Array.isArray(key!.allowed_models)) {
+      for (const m of key!.allowed_models) pushAllowed(m);
+    }
+    if (Array.isArray(key!.allowed_combos)) {
+      const comboById = new Map<number, string>();
+      for (const c of state.combos || []) comboById.set(c.id, c.name);
+      for (const cid of key!.allowed_combos) {
+        const name = comboById.get(cid);
+        pushAllowed(name ? `combo:${name}` : `combo:#${cid}`);
+      }
+    }
+  }
+  const allowedUnifiedVal = allowedEntries.join(",");
   const blProvidersVal = isEdit && Array.isArray(key!.blacklisted_providers)
     ? key!.blacklisted_providers.join(", ")
     : "";
@@ -169,29 +212,46 @@ export function keyFormTemplate({ mode, key, tiers, quota, wrapper, inline = fal
   // with known state edit freely.
   const planOwnsCaps = currentTierId != null;
   const capsLocked = planOwnsCaps || quota?.locked === true;
+  const accessLocked = __OP_PAYMENTS__ && capsLocked;
   const capVal = (window: "weekly_usd_cap" | "five_hour_usd_cap"): string => {
     const v = quota?.caps?.[window];
     return (v != null && isFinite(v)) ? String(v) : "";
   };
   const weeklyCapVal = isEdit ? capVal("weekly_usd_cap") : "";
   const fiveHourCapVal = isEdit ? capVal("five_hour_usd_cap") : "";
-  // Lock/unlock the caps fieldset when the plan picker moves between
-  // "keep current (tiered)", a tier, and detach/none. A fetch-locked state
-  // stays locked while the picker keeps the current (unknown) plan.
   const lockedByFetch = quota?.locked === true;
+  const whitelistHintText = (planOwns: boolean, fetchLocked: boolean): string => {
+    if (!__OP_PAYMENTS__) return "Models & combos · empty = unrestricted";
+    if (planOwns) return "Access comes from the linked plan — detach it to customize";
+    if (fetchLocked) return "Access unavailable right now — reload before editing";
+    return "Models & combos · empty = unrestricted";
+  };
   const onTierChange = (e: Event): void => {
     const sel = e.target as HTMLSelectElement;
-    const fields = document.getElementById("key-quota-fields") as HTMLFieldSetElement | null;
-    if (!fields) return;
+    const formRoot = sel.closest("form");
     const planOwns = sel.value !== "" && sel.value !== "0";
-    fields.disabled = planOwns || (lockedByFetch && sel.value === "");
-    const hint = document.getElementById("key-quota-hint");
-    if (hint) {
-      hint.textContent = planOwns
-        ? "Caps come from the selected plan"
-        : (lockedByFetch && sel.value === "")
-          ? "Caps unavailable right now"
-          : "Custom dollar caps · empty = none";
+    const fetchLocked = lockedByFetch && sel.value === "";
+    const isLocked = planOwns || fetchLocked;
+    const fields = (formRoot?.querySelector<HTMLFieldSetElement>("#key-quota-fields")
+      ?? document.getElementById("key-quota-fields")) as HTMLFieldSetElement | null;
+    if (fields) {
+      fields.disabled = isLocked;
+      const hint = formRoot?.querySelector("#key-quota-hint") ?? document.getElementById("key-quota-hint");
+      if (hint) {
+        hint.textContent = planOwns
+          ? "Caps come from the selected plan"
+          : fetchLocked
+            ? "Caps unavailable right now"
+            : "Custom dollar caps · empty = none";
+      }
+    }
+    const whitelistFields = (formRoot?.querySelector<HTMLFieldSetElement>("#key-whitelist-fields")
+      ?? document.getElementById("key-whitelist-fields")) as HTMLFieldSetElement | null;
+    if (whitelistFields) {
+      whitelistFields.disabled = __OP_PAYMENTS__ && isLocked;
+      const whitelistHint = formRoot?.querySelector("#key-whitelist-hint")
+        ?? document.getElementById("key-whitelist-hint");
+      if (whitelistHint) whitelistHint.textContent = whitelistHintText(planOwns, fetchLocked);
     }
   };
   const submitHandler = (e: Event): void => {
@@ -340,6 +400,26 @@ export function keyFormTemplate({ mode, key, tiers, quota, wrapper, inline = fal
                   : html`<h3 class="key-form-section-title" id="key-section-restrictions">Restrictions</h3>`}
                 <p class="key-form-section-hint">Optional · comma-separated</p>
               </div>
+              <fieldset class="key-whitelist-fields" id="key-whitelist-fields" ?disabled=${accessLocked}>
+                <p class="key-whitelist-hint" id="key-whitelist-hint">${whitelistHintText(planOwnsCaps, lockedByFetch)}</p>
+                <div class="field key-form-field--wide">
+                  <div class="key-form-field-head">
+                    <span class="field-label">Allowed models &amp; combos</span>
+                    <span class="key-form-field-note">wildcards ok</span>
+                  </div>
+                  <div class="model-picker-display" id="model-picker-display"></div>
+                  <input type="hidden" name="allowed_models" .value=${allowedUnifiedVal}>
+                  <div class="key-form-inline-row">
+                    <input id="key-allowed-models-custom" placeholder="gpt-4*, combo:my-combo">
+                    <button type="button" class="small" @click=${addCustomAllowedModel}>+ Add</button>
+                  </div>
+                </div>
+                <label class="scope-card key-form-toggle" title="When enabled, ONLY the listed models and combos are allowed; everything else is denied">
+                  <input type="checkbox" name="only_whitelisted" .checked=${onlyWhitelistedVal}>
+                  <span class="scope-name">Strict whitelist only</span>
+                  <span class="scope-desc">Allow only listed models &amp; combos (deny everything else)</span>
+                </label>
+              </fieldset>
               <div class="key-form-grid key-form-grid--restrictions">
                 <div class="field">
                   <div class="key-form-field-head">
@@ -378,15 +458,24 @@ export function keyFormTemplate({ mode, key, tiers, quota, wrapper, inline = fal
 }
 
 export async function showCreateKey(): Promise<void> {
-  if (!state.providers || state.providers.length === 0) {
-    state.providers = await api("/providers") as Provider[];
-  }
-  const tiers = __OP_PAYMENTS__
-    ? await api("/credits/tiers").catch(() => []) as TierOption[]
-    : [];
+  const needsProviders = !state.providers || state.providers.length === 0;
+  const needsCombos = !state.combos || state.combos.length === 0;
+  const needsModels = !state.models || state.models.length === 0;
+  const [providers, combos, models, tiers] = await Promise.all([
+    needsProviders ? api("/providers") as Promise<Provider[]> : Promise.resolve(state.providers),
+    needsCombos ? api("/combos").catch(() => []) as Promise<Combo[]> : Promise.resolve(state.combos),
+    needsModels ? api("/models").catch(() => []) as Promise<Model[]> : Promise.resolve(state.models),
+    __OP_PAYMENTS__
+      ? api("/credits/tiers").catch(() => []) as Promise<TierOption[]>
+      : Promise.resolve([] as TierOption[]),
+  ]);
+  if (needsProviders) state.providers = providers;
+  if (needsCombos) state.combos = combos;
+  if (needsModels) state.models = models;
   const wrapper = document.createElement("div");
   ensureModalRoot().appendChild(wrapper);
   render(keyFormTemplate({ mode: "create", tiers, wrapper }), wrapper);
+  renderAllowedModelsChips();
   renderBlacklistedModelsChips();
 }
 
@@ -515,6 +604,43 @@ export function buildKeyBodyFromForm(form: HTMLFormElement): KeyBody | null {
       ? null
       : { weekly_usd_cap: weekly, five_hour_usd_cap: fiveHour };
   }
+  const whitelistFields = form.querySelector<HTMLFieldSetElement>("#key-whitelist-fields");
+  let whitelist: { allowed_models: string[] | null; allowed_combos: number[] | null; only_whitelisted: boolean } | undefined;
+  if (whitelistFields && !whitelistFields.disabled) {
+    const allowedRaw = whitelistFields.querySelector<HTMLInputElement>('input[name="allowed_models"]')?.value.trim() ?? "";
+    const entries = Array.from(new Set(allowedRaw.split(",").map((s) => s.trim()).filter(Boolean)));
+    const allowedModels: string[] = [];
+    const comboNames: string[] = [];
+    for (const entry of entries) {
+      if (/^combo:/i.test(entry)) {
+        const name = entry.slice("combo:".length).trim();
+        if (!name) { showToast("Combo name cannot be empty.", "error"); return null; }
+        comboNames.push(name);
+      } else {
+        allowedModels.push(entry);
+      }
+    }
+    const comboByName = new Map<string, number>();
+    for (const c of state.combos || []) comboByName.set(c.name, c.id);
+    const allowedCombosSet = new Set<number>();
+    for (const name of comboNames) {
+      const idMatch = /^#(\d+)$/.exec(name);
+      if (idMatch && Number(idMatch[1]) > 0) {
+        allowedCombosSet.add(Number(idMatch[1]));
+        continue;
+      }
+      const comboId = comboByName.get(name);
+      if (comboId === undefined) { showToast(`Unknown combo: ${name}`, "error"); return null; }
+      allowedCombosSet.add(comboId);
+    }
+    const allowedCombos = Array.from(allowedCombosSet);
+    const onlyWhitelisted = Boolean(whitelistFields.querySelector<HTMLInputElement>('input[name="only_whitelisted"]')?.checked);
+    whitelist = {
+      allowed_models: allowedModels.length > 0 ? allowedModels : null,
+      allowed_combos: allowedCombos.length > 0 ? allowedCombos : null,
+      only_whitelisted: onlyWhitelisted,
+    };
+  }
   const body: KeyBody = {
     label,
     scopes,
@@ -522,9 +648,14 @@ export function buildKeyBodyFromForm(form: HTMLFormElement): KeyBody | null {
     blacklisted_models: blacklistedModels,
     expires_at: expiresAt,
     zdr,
-    ...(tierId !== undefined ? { tier_id: tierId } : {}),
   };
+  if (tierId !== undefined) body.tier_id = tierId;
   if (quota !== undefined) body.quota = quota;
+  if (whitelist !== undefined) {
+    body.allowed_models = whitelist.allowed_models;
+    body.allowed_combos = whitelist.allowed_combos;
+    body.only_whitelisted = whitelist.only_whitelisted;
+  }
   return body;
 }
 

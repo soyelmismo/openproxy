@@ -4,10 +4,10 @@ import { api } from "../state/api.js";
 import { state } from "../state/index.js";
 import { mountView, requestUpdate } from "../state/reactive.js";
 import { keyFormTemplate, buildKeyBodyFromForm, type KeyQuotaState, type TierOption } from "../handlers/key-handlers.js";
-import { renderBlacklistedModelsChips } from "../components/model-picker.js";
+import { renderAllowedModelsChips, renderBlacklistedModelsChips } from "../components/model-picker.js";
 import { showToast } from "../components/toast.js";
 import { t } from "../i18n/index.js";
-import type { ApiKey, Provider } from "../lib/types/api.js";
+import type { ApiKey, Combo, Model, Provider } from "../lib/types/api.js";
 
 /** GET /keys/:id/quota wire shape (payments build only). */
 interface KeyQuotaResponse {
@@ -41,10 +41,12 @@ export async function mountKeyDetail(
         ? api(`/keys/${id}/quota`).catch(() => null) as Promise<KeyQuotaResponse | null>
         : Promise.resolve(null),
       state.providers.length ? Promise.resolve() : api("/providers").then(providers => { state.providers = providers as Provider[]; }),
+      state.combos.length ? Promise.resolve() : api("/combos").then(combos => { state.combos = combos as Combo[]; }).catch(() => {}),
+      state.models.length ? Promise.resolve() : api("/models").then(models => { state.models = models as Model[]; }).catch(() => {}),
     ]);
     if (disposed || !container.isConnected) return () => {};
     let key = loaded;
-    const quota: KeyQuotaState | undefined = quotaRes
+    let quota: KeyQuotaState | undefined = quotaRes
       ? { tier_id: quotaRes.tier_id ?? null, caps: quotaRes.caps ?? null }
       : { locked: true };
     let expiryBaseline: string[] = [];
@@ -72,14 +74,30 @@ export async function mountKeyDetail(
       if (submit) submit.disabled = true;
       try {
         await api(`/keys/${id}`, { method: "PATCH", body: JSON.stringify(body) });
-        const updated = await api(`/keys/${id}`) as ApiKey;
+        const [updated, updatedQuota] = await Promise.all([
+          api(`/keys/${id}`) as Promise<ApiKey>,
+          __OP_PAYMENTS__
+            ? api(`/keys/${id}/quota`).catch(() => null) as Promise<KeyQuotaResponse | null>
+            : Promise.resolve(null),
+        ]);
         if (disposed || !container.isConnected) return;
         key = updated;
+        if (__OP_PAYMENTS__) {
+          quota = updatedQuota
+            ? { tier_id: updatedQuota.tier_id ?? null, caps: updatedQuota.caps ?? null }
+            : { locked: true };
+        }
         expiryBaseline = expiryValues(form);
         state.apiKeys = state.apiKeys.map(row => row.id === key.id ? key : row);
         showToast(t("keys.detail.saved"), "success");
         requestUpdate();
-        queueMicrotask(() => { if (!disposed && container.isConnected) expiryBaseline = expiryValues(form); });
+        queueMicrotask(() => {
+          if (!disposed && container.isConnected) {
+            expiryBaseline = expiryValues(form);
+            renderAllowedModelsChips();
+            renderBlacklistedModelsChips();
+          }
+        });
       } catch (error: unknown) {
         if (!disposed && container.isConnected) showToast(error instanceof Error ? error.message : String(error), "error");
       } finally {
@@ -102,6 +120,7 @@ export async function mountKeyDetail(
       </dl>
       ${keyFormTemplate({ mode: "edit", key, tiers, quota, wrapper: container, inline: true, onSubmit: event => { void save(event); }, onCancel: () => { location.hash = "#/keys"; } })}
     </section>`);
+    renderAllowedModelsChips();
     renderBlacklistedModelsChips();
     const form = container.querySelector("form");
     if (form) expiryBaseline = expiryValues(form);

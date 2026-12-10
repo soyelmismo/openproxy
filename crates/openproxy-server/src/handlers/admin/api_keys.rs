@@ -30,34 +30,100 @@ pub fn router() -> axum::Router<AppState> {
     router
 }
 
-/// Privileges are plan territory: the tier owns them. The admin key editor
-/// may only link a key to a tier, adjust its balance, and subtract access
-/// via blacklists. Allowlists / the whitelist gate can never be set directly
-/// on a key. Dollar caps follow the same rule ONLY while a plan is linked:
-/// a planless key may carry custom caps (`quota`), and detaching a plan
-/// hands cap ownership back to the key.
+/// Privileges (dollar caps `quota` and model/combo access allowlists +
+/// `only_whitelisted`) are plan territory ONLY while a plan is linked: a
+/// planless key (including a brand-new key or one detaching its plan with
+/// `tier_id: null`) may carry custom caps and custom access.
 ///
 /// Payments-disabled build: there are no plans, so nothing is plan-owned and
 /// the editor simply has no tier flow.
+#[derive(Debug, Clone, PartialEq)]
+struct AccessPatch {
+    allowed_models: UpdateField<Vec<String>>,
+    allowed_combos: UpdateField<Vec<i64>>,
+    allowed_providers: UpdateField<Vec<String>>,
+    only_whitelisted: Option<bool>,
+}
+
+impl AccessPatch {
+    #[cfg(feature = "payments")]
+    fn is_present(&self) -> bool {
+        !matches!(self.allowed_models, UpdateField::Ignore)
+            || !matches!(self.allowed_combos, UpdateField::Ignore)
+            || !matches!(self.allowed_providers, UpdateField::Ignore)
+            || self.only_whitelisted.is_some()
+    }
+}
+
+fn parse_optional_bool(body: &serde_json::Value, key: &str) -> Result<Option<bool>, ApiError> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| ApiError(CoreError::Validation(format!("'{key}' must be a boolean")))),
+    }
+}
+
+fn parse_access_fields(body: &serde_json::Value) -> Result<AccessPatch, ApiError> {
+    let allowed_models = extract_tristate_array(body, "allowed_models", "strings", |x| {
+        x.as_str().map(String::from)
+    })?;
+    let allowed_combos =
+        extract_tristate_array(body, "allowed_combos", "positive integers", |x| {
+            x.as_i64().filter(|&id| id > 0)
+        })?;
+    let allowed_providers = extract_tristate_array(body, "allowed_providers", "strings", |x| {
+        x.as_str().map(String::from)
+    })?;
+    let only_whitelisted = parse_optional_bool(body, "only_whitelisted")?;
+    Ok(AccessPatch {
+        allowed_models,
+        allowed_combos,
+        allowed_providers,
+        only_whitelisted,
+    })
+}
+
 #[cfg(feature = "payments")]
-const PLAN_OWNED_FIELDS: [&str; 4] = [
-    "allowed_models",
-    "allowed_combos",
-    "allowed_providers",
-    "only_whitelisted",
-];
+fn validate_access_against_tier_request(
+    has_access_fields: bool,
+    tier_request: UpdateField<i64>,
+) -> Result<(), ApiError> {
+    if has_access_fields && matches!(tier_request, UpdateField::Set(_)) {
+        return Err(ApiError(CoreError::Validation(
+            "model/combo access cannot be set while linking a plan: the tier owns access. \
+             Detach the plan first (tier_id: null) to set custom access."
+                .into(),
+        )));
+    }
+    Ok(())
+}
 
-#[cfg(not(feature = "payments"))]
-const PLAN_OWNED_FIELDS: [&str; 0] = [];
-
-fn reject_plan_owned_fields(body: &serde_json::Value) -> Result<(), ApiError> {
-    for field in PLAN_OWNED_FIELDS {
-        if body.get(field).is_some() {
-            return Err(ApiError(CoreError::Validation(format!(
-                "'{field}' is owned by the key's plan (tier): change the tier \
-                 or link this key to one with tier_id"
-            ))));
-        }
+#[cfg(feature = "payments")]
+fn ensure_access_update_allowed(
+    conn: &rusqlite::Connection,
+    id: i64,
+    has_access_fields: bool,
+    tier_request: UpdateField<i64>,
+) -> Result<(), ApiError> {
+    validate_access_against_tier_request(has_access_fields, tier_request)?;
+    if !has_access_fields || matches!(tier_request, UpdateField::Reset) {
+        return Ok(());
+    }
+    let row_tier: Option<Option<i64>> = conn
+        .query_row("SELECT tier_id FROM api_keys WHERE id = ?1", [id], |row| {
+            row.get::<_, Option<i64>>(0)
+        })
+        .optional()
+        .map_err(openproxy_db::error::map_db_error)?;
+    let current_tier = row_tier.ok_or_else(|| CoreError::not_found("api_key", id.to_string()))?;
+    if current_tier.is_some() {
+        return Err(ApiError(CoreError::Validation(
+            "this key has a plan: its model/combo access comes from the tier. \
+             Detach the plan (tier_id: null) to set custom access."
+                .into(),
+        )));
     }
     Ok(())
 }
@@ -179,7 +245,15 @@ pub async fn create_api_key(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let input: core_api_keys::CreateApiKeyInput = serde_json::from_value(body.clone())
         .map_err(|e| ApiError(CoreError::Validation(format!("invalid api key body: {e}"))))?;
-    reject_plan_owned_fields(&body)?;
+    if input
+        .allowed_combos
+        .as_ref()
+        .is_some_and(|ids| ids.iter().any(|&id| id <= 0))
+    {
+        return Err(ApiError(CoreError::Validation(
+            "'allowed_combos' must contain only positive integers".into(),
+        )));
+    }
     #[cfg(not(feature = "payments"))]
     reject_quota_unsupported(&body)?;
     // A brand-new key has no plan, so custom caps always apply. Parse before
@@ -227,29 +301,24 @@ pub async fn update_api_key(
     Path(id): Path<i64>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    // Plan fields are not editable here: they come from the tier.
-    reject_plan_owned_fields(&body)?;
     #[cfg(not(feature = "payments"))]
     reject_quota_unsupported(&body)?;
 
-    let zdr = match body.get("zdr") {
-        None => None,
-        Some(v) => Some(
-            v.as_bool()
-                .ok_or_else(|| ApiError(CoreError::Validation("'zdr' must be a boolean".into())))?,
-        ),
-    };
+    let zdr = parse_optional_bool(&body, "zdr")?;
+    let access = parse_access_fields(&body)?;
+    #[cfg(feature = "payments")]
+    let has_access_fields = access.is_present();
 
     // Tri-state tier link: absent = no-op, null = detach, number = link + apply.
     #[cfg(feature = "payments")]
-    let tier_request: Option<Option<i64>> = match body.get("tier_id") {
-        None => None,
-        Some(v) if v.is_null() => Some(None),
-        Some(v) => Some(Some(v.as_i64().ok_or_else(|| {
+    let tier_request: UpdateField<i64> = match body.get("tier_id") {
+        None => UpdateField::Ignore,
+        Some(v) if v.is_null() => UpdateField::Reset,
+        Some(v) => UpdateField::Set(v.as_i64().ok_or_else(|| {
             ApiError(CoreError::Validation(
                 "tier_id must be a number or null".into(),
             ))
-        })?)),
+        })?),
     };
 
     // Tri-state custom caps: absent = no-op, null = clear (unlimited), object
@@ -257,22 +326,32 @@ pub async fn update_api_key(
     #[cfg(feature = "payments")]
     let quota_request = parse_quota_field(&body)?;
 
-    // Validate BEFORE any write: a rejected quota+link request must not leave
-    // the tier linked (and its credit granted) behind a 400.
+    // Validate BEFORE any write: a rejected quota/access+link request must not
+    // leave the tier linked (and its credit granted) behind a 400.
     #[cfg(feature = "payments")]
-    if !matches!(quota_request, QuotaPatch::Unchanged) && matches!(tier_request, Some(Some(_))) {
+    if !matches!(quota_request, QuotaPatch::Unchanged)
+        && matches!(tier_request, UpdateField::Set(_))
+    {
         return Err(ApiError(CoreError::Validation(
             "quota cannot be set while linking a plan: the tier owns the caps. \
              Detach the plan first (tier_id: null) to set custom caps."
                 .into(),
         )));
     }
+    #[cfg(feature = "payments")]
+    validate_access_against_tier_request(has_access_fields, tier_request)?;
 
     #[cfg(feature = "payments")]
     let pool = Arc::clone(s.db_pool());
     #[cfg(feature = "payments")]
     let state_for_cache = s.clone();
     crate::error::run_blocking(move || {
+        #[cfg(feature = "payments")]
+        if has_access_fields && !matches!(tier_request, UpdateField::Reset) {
+            let r = s.db_pool().reader();
+            ensure_access_update_allowed(&r, id, has_access_fields, tier_request)?;
+        }
+
         let label = body.get("label").and_then(|v| v.as_str());
         let scopes_owned: Option<Vec<String>> =
             body.get("scopes").and_then(|v| v.as_array()).map(|a| {
@@ -282,16 +361,19 @@ pub async fn update_api_key(
             });
         let scopes_slice: Option<&[String]> = scopes_owned.as_deref();
         let is_active = body.get("is_active").and_then(serde_json::Value::as_bool);
+        let allowed_models_slice = access.allowed_models.as_ref().map(Vec::as_slice);
+        let allowed_combos_slice = access.allowed_combos.as_ref().map(Vec::as_slice);
+        let allowed_providers_slice = access.allowed_providers.as_ref().map(Vec::as_slice);
         let blacklisted_providers_owned =
-            extract_tristate_array(&body, "blacklisted_providers", |x| {
+            extract_tristate_array(&body, "blacklisted_providers", "strings", |x| {
                 x.as_str().map(String::from)
-            });
-        let blacklisted_providers_slice =
-            blacklisted_providers_owned.as_ref().map(|v| v.as_slice());
-        let blacklisted_models_owned = extract_tristate_array(&body, "blacklisted_models", |x| {
-            x.as_str().map(String::from)
-        });
-        let blacklisted_models_slice = blacklisted_models_owned.as_ref().map(|v| v.as_slice());
+            })?;
+        let blacklisted_providers_slice = blacklisted_providers_owned.as_ref().map(Vec::as_slice);
+        let blacklisted_models_owned =
+            extract_tristate_array(&body, "blacklisted_models", "strings", |x| {
+                x.as_str().map(String::from)
+            })?;
+        let blacklisted_models_slice = blacklisted_models_owned.as_ref().map(Vec::as_slice);
         let expires_field = match body.get("expires_at") {
             None => UpdateField::Ignore,
             Some(v) => match v.as_str() {
@@ -306,12 +388,12 @@ pub async fn update_api_key(
             core_api_keys::UpdateParams {
                 label,
                 scopes: scopes_slice,
-                allowed_models: UpdateField::Ignore,
-                allowed_combos: UpdateField::Ignore,
+                allowed_models: allowed_models_slice,
+                allowed_combos: allowed_combos_slice,
                 blacklisted_providers: blacklisted_providers_slice,
-                allowed_providers: UpdateField::Ignore,
+                allowed_providers: allowed_providers_slice,
                 blacklisted_models: blacklisted_models_slice,
-                only_whitelisted: None,
+                only_whitelisted: access.only_whitelisted,
                 is_active,
                 expires_at: expires_slice,
                 zdr,
@@ -326,28 +408,21 @@ pub async fn update_api_key(
     // detach+caps handover must not split — a failed quota write must not
     // leave a detached key carrying the plan's stale caps).
     #[cfg(feature = "payments")]
-    if tier_request.is_some() || !matches!(quota_request, QuotaPatch::Unchanged) {
+    if !matches!(tier_request, UpdateField::Ignore)
+        || !matches!(quota_request, QuotaPatch::Unchanged)
+    {
         pool.spawn_write(move |w| {
-            if let Some(request) = tier_request {
-                match request {
-                    None => openproxy_core::credits::tiers::set_key_tier(w, ApiKeyId(id), None)?,
-                    Some(tier_id) => {
-                        let tier =
-                            openproxy_core::credits::tiers::get(w, tier_id)?.ok_or_else(|| {
-                                CoreError::not_found("credit_tier", tier_id.to_string())
-                            })?;
-                        openproxy_core::credits::tiers::apply_to_key(
-                            w,
-                            ApiKeyId(id),
-                            &tier.config,
-                        )?;
-                        openproxy_core::credits::tiers::set_key_tier(
-                            w,
-                            ApiKeyId(id),
-                            Some(tier.id),
-                        )?;
-                        openproxy_core::credits::tiers::grant_plan(w, ApiKeyId(id), &tier)?;
-                    }
+            match tier_request {
+                UpdateField::Ignore => {}
+                UpdateField::Reset => {
+                    openproxy_core::credits::tiers::set_key_tier(w, ApiKeyId(id), None)?;
+                }
+                UpdateField::Set(tier_id) => {
+                    let tier = openproxy_core::credits::tiers::get(w, tier_id)?
+                        .ok_or_else(|| CoreError::not_found("credit_tier", tier_id.to_string()))?;
+                    openproxy_core::credits::tiers::apply_to_key(w, ApiKeyId(id), &tier.config)?;
+                    openproxy_core::credits::tiers::set_key_tier(w, ApiKeyId(id), Some(tier.id))?;
+                    openproxy_core::credits::tiers::grant_plan(w, ApiKeyId(id), &tier)?;
                 }
             }
             if !matches!(quota_request, QuotaPatch::Unchanged) {
@@ -369,7 +444,7 @@ pub async fn update_api_key(
                 // sanctioned handover: the plan goes away and the key keeps
                 // (or loses) whatever caps the form carries. quota on an
                 // already-tiered key is refused here, inside the transaction.
-                if !matches!(tier_request, Some(None)) && current_tier.is_some() {
+                if !matches!(tier_request, UpdateField::Reset) && current_tier.is_some() {
                     return Err(CoreError::Validation(
                         "this key has a plan: its dollar caps come from the tier. \
                          Detach the plan (tier_id: null) to set custom caps."
@@ -550,15 +625,29 @@ pub async fn api_key_usage(
 fn extract_tristate_array<T>(
     body: &serde_json::Value,
     key: &str,
+    expected_element: &str,
     extractor: impl Fn(&serde_json::Value) -> Option<T>,
-) -> UpdateField<Vec<T>> {
+) -> Result<UpdateField<Vec<T>>, ApiError> {
     match body.get(key) {
-        None => UpdateField::Ignore,
-        Some(v) if v.is_null() => UpdateField::Reset,
-        Some(v) => match v.as_array() {
-            Some(a) => UpdateField::Set(a.iter().filter_map(&extractor).collect()),
-            None => UpdateField::Reset,
-        },
+        None => Ok(UpdateField::Ignore),
+        Some(v) if v.is_null() => Ok(UpdateField::Reset),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                ApiError(CoreError::Validation(format!(
+                    "'{key}' must be an array of {expected_element} or null"
+                )))
+            })?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let parsed = extractor(item).ok_or_else(|| {
+                    ApiError(CoreError::Validation(format!(
+                        "'{key}' must be an array of {expected_element} or null"
+                    )))
+                })?;
+                out.push(parsed);
+            }
+            Ok(UpdateField::Set(out))
+        }
     }
 }
 

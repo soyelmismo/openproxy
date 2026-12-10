@@ -28,7 +28,7 @@ export function getAvailableProviders(): string[] {
 }
 
 function modelPickerModalTemplate(): TemplateResult {
-  let title = "Select allowed models";
+  let title = "Select Allowed Models & Combos";
   if (activeTarget === "blacklisted_models") {
     title = "Select models to blacklist";
   } else if (activeTarget === "allowed_combos") {
@@ -104,14 +104,14 @@ export function getCurrentAllowedCombos(): number[] | null {
 function allowedModelsChipsTemplate(): TemplateResult {
   const models: string[] | null = getCurrentAllowedModels();
   if (models === null) {
-    return html`<span class="muted">all models</span> <button type="button" class="link-btn" @click=${() => openModelPickerModal("allowed_models")}>Edit models</button>`;
+    return html`<span class="muted">all models &amp; combos</span> <button type="button" class="link-btn" @click=${() => openModelPickerModal("allowed_models")}>Pick models &amp; combos</button>`;
   }
   if (models.length === 0) {
-    return html`<span class="muted">no models</span> <button type="button" class="link-btn" @click=${() => openModelPickerModal("allowed_models")}>Edit models</button>`;
+    return html`<span class="muted">none</span> <button type="button" class="link-btn" @click=${() => openModelPickerModal("allowed_models")}>Pick models &amp; combos</button>`;
   }
   return html`${models.map((m) => html`
     <span class="model-chip">${m} <button type="button" @click=${() => removeModelFromKey(m, "allowed_models")}>&times;</button></span>
-  `)} <button type="button" class="link-btn" @click=${() => openModelPickerModal("allowed_models")}>Edit models</button>`;
+  `)} <button type="button" class="link-btn" @click=${() => openModelPickerModal("allowed_models")}>Pick models &amp; combos</button>`;
 }
 
 function blacklistedModelsChipsTemplate(): TemplateResult {
@@ -330,7 +330,7 @@ export function closeModelPickerModal(): void {
   const hidden: HTMLInputElement | null = document.querySelector(`input[name="${hiddenName}"]`);
   if (hidden) {
     if (state.modelPickerSelection.size === 0) {
-      if (activeTarget === "allowed_models" || activeTarget === "allowed_combos") {
+      if (activeTarget === "allowed_combos") {
         const hadValues: boolean = hidden.value !== "" && hidden.value !== " ";
         if (hadValues) hidden.value = " ";
       } else {
@@ -354,7 +354,7 @@ export function closeModelPickerModal(): void {
 export function clearModelPicker(): void {
   state.modelPickerSelection = new Set();
   const hidden: HTMLInputElement | null = document.querySelector(`input[name="${activeTarget}"]`);
-  if (hidden) hidden.value = (activeTarget === "allowed_models" || activeTarget === "allowed_combos") ? " " : "";
+  if (hidden) hidden.value = activeTarget === "allowed_combos" ? " " : "";
   renderModelPickerList();
 }
 
@@ -391,11 +391,7 @@ export function removeModelFromKey(modelId: string, target: "allowed_models" | "
     const wasNoModels: boolean = hidden.value === " ";
     const current: string[] = (wasNoModels ? [] : hidden.value.split(",").map((s) => s.trim()).filter(Boolean));
     const next: string[] = current.filter((m) => m !== modelId);
-    if (target === "allowed_models") {
-      hidden.value = next.length === 0 ? " " : next.join(",");
-    } else {
-      hidden.value = next.join(",");
-    }
+    hidden.value = next.join(",");
   }
   const modal: HTMLElement | null = document.getElementById("model-picker-modal");
   const pickerOpen: boolean = !!modal && modal.style.display !== "none" && activeTarget === target;
