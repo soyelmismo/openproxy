@@ -67,6 +67,23 @@ pub struct MiniMaxCheckinService {
     pub db_pool: Arc<DbPool>,
     pub upstream_client: Arc<UpstreamClient>,
     pub master_key: Arc<MasterKey>,
+    pub oauth_provider_registry: Arc<OAuthProviderRegistry>,
+}
+
+impl MiniMaxCheckinService {
+    pub fn new(
+        db_pool: Arc<DbPool>,
+        upstream_client: Arc<UpstreamClient>,
+        master_key: Arc<MasterKey>,
+        oauth_provider_registry: Arc<OAuthProviderRegistry>,
+    ) -> Self {
+        Self {
+            db_pool,
+            upstream_client,
+            master_key,
+            oauth_provider_registry,
+        }
+    }
 }
 
 impl BackgroundService for MiniMaxCheckinService {
@@ -80,6 +97,7 @@ impl BackgroundService for MiniMaxCheckinService {
                 Arc::clone(&self.db_pool),
                 Arc::clone(&self.upstream_client),
                 Arc::clone(&self.master_key),
+                Arc::clone(&self.oauth_provider_registry),
                 core_cancel,
             )
         })

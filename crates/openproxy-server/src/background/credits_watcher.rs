@@ -70,6 +70,7 @@ mod rpc;
 mod rpc_pool;
 
 use self::chunk_io::ReadChunk;
+use self::corroboration::CorroborationError;
 pub use self::logs::UsdcTransfer;
 pub use self::maintenance::{CreditsExpiryService, CreditsSweepService};
 use self::reorg_audit::ReorgAuditState;
@@ -85,9 +86,9 @@ use std::sync::Arc;
 pub const MAX_BLOCK_CHUNK: i64 = 500;
 
 /// Cap per chunk when multi-source corroboration is enabled (block-by-block
-/// hash-pinned scan: 25 blocks <= 50 RPC calls, fitting cleanly inside the
+/// hash-pinned scan: 10 blocks <= 20 RPC calls, fitting cleanly inside the
 /// chunk budget without cascading timeouts).
-const MAX_CORROBORATED_BLOCK_CHUNK: i64 = 25;
+const MAX_CORROBORATED_BLOCK_CHUNK: i64 = 10;
 
 const RPC_CHUNK_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 const RPC_AUDIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
@@ -280,9 +281,11 @@ impl CreditsWatcherService {
         let mut last_committed_source: Option<(usize, String)> = None;
         let mut max_observed_head = last;
         let mut pending_read_failed = false;
+        let mut healthy_behind_cursor = false;
+        let mut waiting_for_peers = false;
         let mut checkpoint_conflict = None;
         let mut last_error = "all checkout RPC endpoints are cooling down".to_string();
-        'endpoints: for index in 0..rpc_pool.len() {
+        'endpoints: for index in rpc_pool.ready_indices() {
             if cancel.is_cancelled() {
                 return Err("credits watcher cancelled".into());
             }
@@ -354,12 +357,18 @@ impl CreditsWatcherService {
                     }
                     continue;
                 }
-                Ok(_) => {
-                    last_error = format!("RPC #{index} has no safe blocks beyond cursor");
+                Ok((head, _, _)) => {
+                    healthy_behind_cursor = true;
+                    tracing::debug!(
+                        rpc_index = index,
+                        head,
+                        cursor = last,
+                        "checkout RPC finalized head is behind persisted cursor"
+                    );
                     continue;
                 }
                 Err(e) => {
-                    rpc_pool.failed(index);
+                    rpc_pool.failed_with_reason(index, &e);
                     last_error = e;
                     continue;
                 }
@@ -372,7 +381,7 @@ impl CreditsWatcherService {
                 match rpc.first_block_at_or_after(head, target).await {
                     Ok(start) => start.min(head),
                     Err(e) => {
-                        rpc_pool.failed(index);
+                        rpc_pool.failed_with_reason(index, &e);
                         last_error = e;
                         continue;
                     }
@@ -380,11 +389,13 @@ impl CreditsWatcherService {
             } else {
                 0
             };
+            let mut effective_head = head;
+            let mut peer_clamped_once = false;
             while processed < MAX_CHUNKS_PER_TICK {
                 if cancel.is_cancelled() {
                     return Err("credits watcher cancelled".into());
                 }
-                let Some((from, to)) = scan_window(last, head, boot_from, chunk) else {
+                let Some((from, to)) = scan_window(last, effective_head, boot_from, chunk) else {
                     break;
                 };
                 let read = match tokio::time::timeout(
@@ -396,7 +407,7 @@ impl CreditsWatcherService {
                     Err(_) => {
                         pending_read_failed = true;
                         rpc_pool.limit_chunk(index, (to - from + 1) / 2);
-                        rpc_pool.failed(index);
+                        rpc_pool.failed_with_reason(index, "checkout RPC chunk deadline exceeded");
                         last_error = "checkout RPC chunk deadline exceeded".into();
                         continue 'endpoints;
                     }
@@ -407,7 +418,10 @@ impl CreditsWatcherService {
                                 .is_some_and(|hash| hash != &read.end_hash) =>
                     {
                         pending_read_failed = true;
-                        rpc_pool.failed(index);
+                        rpc_pool.failed_with_reason(
+                            index,
+                            "RPC scan disagrees with finalized head hash",
+                        );
                         last_error = "RPC scan disagrees with finalized head hash".into();
                         continue 'endpoints;
                     }
@@ -421,13 +435,13 @@ impl CreditsWatcherService {
                     }
                     Ok(Err(e)) => {
                         pending_read_failed = true;
-                        rpc_pool.failed(index);
+                        rpc_pool.failed_with_reason(index, &e);
                         last_error = e;
                         continue 'endpoints;
                     }
                 };
-                if finalized_hash.is_some()
-                    && let Err(error) = self
+                if finalized_hash.is_some() {
+                    match self
                         .verify_chunk_with_peer(
                             rpc_pool,
                             index,
@@ -437,10 +451,43 @@ impl CreditsWatcherService {
                             cancel,
                         )
                         .await
-                {
-                    pending_read_failed = true;
-                    last_error = error;
-                    continue 'endpoints;
+                    {
+                        Ok(()) => {}
+                        Err(CorroborationError::Cancelled) => {
+                            return Err("credits watcher cancelled".into());
+                        }
+                        Err(CorroborationError::WaitingForPeers { max_peer_head }) => {
+                            if max_peer_head >= from && max_peer_head < to && !peer_clamped_once {
+                                tracing::debug!(
+                                    rpc_index = index,
+                                    from,
+                                    to,
+                                    max_peer_head,
+                                    "clamping chunk to corroborating peer finalized head"
+                                );
+                                effective_head = max_peer_head;
+                                peer_clamped_once = true;
+                                continue;
+                            }
+                            waiting_for_peers = true;
+                            tracing::debug!(
+                                rpc_index = index,
+                                from,
+                                to,
+                                max_peer_head,
+                                "waiting for corroborating peers to reach finalized block"
+                            );
+                            break;
+                        }
+                        Err(
+                            CorroborationError::Disagreement(error)
+                            | CorroborationError::Unavailable(error),
+                        ) => {
+                            pending_read_failed = true;
+                            last_error = error;
+                            continue 'endpoints;
+                        }
+                    }
                 }
                 // Database errors never switch HTTP endpoints.
                 let next_hash = read.end_hash.clone();
@@ -455,13 +502,17 @@ impl CreditsWatcherService {
                 report.to_block = to;
                 report.rpc_index = index;
                 last_committed_source = Some((index, url.clone()));
-                if to >= head {
+                if to >= effective_head {
                     break;
                 }
             }
             if processed == 0 {
                 report.from_block = last;
-                report.to_block = head;
+                report.to_block = if waiting_for_peers {
+                    last
+                } else {
+                    effective_head
+                };
             }
             self.run_reorg_audit_step(
                 (index, &rpc),
@@ -477,13 +528,22 @@ impl CreditsWatcherService {
         }
         // Preserve already-committed progress if a later chunk failed in this tick.
         if processed > 0 {
-            tracing::warn!(
-                error = %last_error,
-                from_block = report.from_block,
-                to_block = report.to_block,
-                chunks_committed = processed,
-                "credits watcher tick stopped after partial progress; returning committed report"
-            );
+            if waiting_for_peers {
+                tracing::debug!(
+                    from_block = report.from_block,
+                    to_block = report.to_block,
+                    chunks_committed = processed,
+                    "credits watcher tick stopped after partial progress while waiting for peers"
+                );
+            } else {
+                tracing::warn!(
+                    error = %last_error,
+                    from_block = report.from_block,
+                    to_block = report.to_block,
+                    chunks_committed = processed,
+                    "credits watcher tick stopped after partial progress; returning committed report"
+                );
+            }
             if let Some((index, url)) = last_committed_source {
                 report.rpc_index = index;
                 let rpc = BaseRpc::new(url, Arc::clone(&self.upstream_client))
@@ -521,6 +581,12 @@ impl CreditsWatcherService {
                 return Ok(report);
             }
         }
+        if healthy_behind_cursor && !pending_read_failed && checkpoint_conflict.is_none() {
+            report.from_block = last;
+            report.to_block = last;
+            report.backlog_blocks = 0;
+            return Ok(report);
+        }
         Err(checkpoint_conflict.unwrap_or(last_error))
     }
 
@@ -546,11 +612,11 @@ impl CreditsWatcherService {
                 report.reorg_alerts += alerts;
             }
             Ok(Err(e)) => {
-                rpc_pool.failed(index);
+                rpc_pool.failed_with_reason(index, &e);
                 tracing::warn!(error = %e, "credits watcher reorg audit incomplete");
             }
             Err(_) => {
-                rpc_pool.failed(index);
+                rpc_pool.failed_with_reason(index, "credits watcher reorg audit deadline exceeded");
                 tracing::warn!("credits watcher reorg audit deadline exceeded");
             }
         }
@@ -568,6 +634,8 @@ impl crate::background::BackgroundService for CreditsWatcherService {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let audit_state = ReorgAuditState::new();
         let mut rpc_pool = rpc_pool::RpcPool::new(&self.config);
+        let mut last_warn: Option<(String, std::time::Instant)> = None;
+        const WARN_THROTTLE: std::time::Duration = std::time::Duration::from_secs(120);
         loop {
             tokio::select! {
                 () = cancel.cancelled() => {
@@ -580,6 +648,7 @@ impl crate::background::BackgroundService for CreditsWatcherService {
                         .await
                     {
                         Ok(report) if report.logs_seen > 0 || report.credited > 0 => {
+                            last_warn = None;
                             tracing::info!(
                                 from = report.from_block,
                                 to = report.to_block,
@@ -596,9 +665,26 @@ impl crate::background::BackgroundService for CreditsWatcherService {
                                 "credits watcher tick"
                             );
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            last_warn = None;
+                        }
                         Err(e) => {
-                            tracing::warn!(error = %e, "credits watcher tick failed; will resume from the last committed block");
+                            let now = std::time::Instant::now();
+                            let should_warn = last_warn.as_ref().is_none_or(|(prev, at)| {
+                                prev != &e || now.duration_since(*at) >= WARN_THROTTLE
+                            });
+                            if should_warn {
+                                tracing::warn!(
+                                    error = %e,
+                                    "credits watcher tick failed; will resume from the last committed block"
+                                );
+                                last_warn = Some((e, now));
+                            } else {
+                                tracing::debug!(
+                                    error = %e,
+                                    "credits watcher tick failed (throttled); will resume from the last committed block"
+                                );
+                            }
                         }
                     }
                 }

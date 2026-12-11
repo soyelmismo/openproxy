@@ -13,15 +13,16 @@
 use super::client_contract::{
     ContractRefreshJob, ContractRefreshService, DEFAULT_INTERVAL, RefreshPolicy, RoundOutcome,
 };
-use super::runner::run_capture_round;
+use super::runner::run_refresh_round;
 use openproxy_adapters::client_contract::{Candidate, ContractError, ContractStore};
 use openproxy_adapters::spoofer::claude_code_profile::{
     ClaudeCodeProfile, capture_candidate, runtime,
 };
 use openproxy_adapters::upstream::CancellationToken;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncReadExt;
 
 /// Margen por encima del timeout del script: si el proceso no acaba solo, la
 /// ronda se descarta y el store conserva la generación buena.
@@ -30,6 +31,161 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Suelo de la cadencia: ningún valor explícito refresca más a menudo que esto.
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
+/// Exit code del script cuando el CLI `claude` no está instalado o su symlink está roto.
+const CLI_MISSING_EXIT_CODE: i32 = 3;
+
+/// Máximo de bytes de `stderr` retenidos en el diagnóstico de error.
+const MAX_STDERR_BYTES: usize = 512;
+
+/// Antigüedad mínima para barrer restos huérfanos de capturas previas.
+const STALE_SCRATCH_AGE: Duration = Duration::from_secs(120);
+
+struct ScratchDirGuard {
+    path: PathBuf,
+}
+
+impl ScratchDirGuard {
+    fn create(parent: &Path) -> Result<Self, ContractError> {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = parent.join(format!("claude-profile-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| ContractError::Rejected(format!("scratch de captura: {error}")))?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resuelve el binario `claude` en `PATH` o `~/.local/bin/claude`, verificando
+/// que exista y sea ejecutable (symlinks rotos devuelven `None`).
+pub(crate) fn resolve_claude_cli() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("claude");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let native = PathBuf::from(home)
+            .join(".local")
+            .join("bin")
+            .join("claude");
+        if is_executable_file(&native) {
+            return Some(native);
+        }
+    }
+    None
+}
+
+fn cleanup_stale_scratch(scratch: &Path) {
+    let Ok(entries) = std::fs::read_dir(scratch) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_managed =
+            name_str.starts_with("claude-profile-") || name_str.starts_with("claude-code-profile-");
+        if !is_managed {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_none_or(|age| age >= STALE_SCRATCH_AGE);
+        if is_stale {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn sanitize_stderr_tail(bytes: &[u8]) -> String {
+    let start = bytes.len().saturating_sub(MAX_STDERR_BYTES);
+    let tail = bytes.get(start..).unwrap_or(bytes);
+    let text = String::from_utf8_lossy(tail);
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in text.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+async fn read_bounded_stderr(stderr: Option<tokio::process::ChildStderr>) -> Vec<u8> {
+    let Some(mut reader) = stderr else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Some(slice) = chunk.get(..n) {
+                    buf.extend_from_slice(slice);
+                }
+                if buf.len() > MAX_STDERR_BYTES * 2 {
+                    let keep_from = buf.len().saturating_sub(MAX_STDERR_BYTES);
+                    buf.drain(..keep_from);
+                }
+            }
+        }
+    }
+    buf
+}
+
 /// La ronda de Claude Code: captura del CLI instalado a un candidato scratch y
 /// commit en el store compartido.
 ///
@@ -37,10 +193,19 @@ const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// cuanto hay candidato, [`publish`] drena el commit hasta el final sobre
 /// `spawn_blocking`, así que una parada del supervisor no puede dejar una
 /// generación publicada a medias.
+#[cfg(test)]
+pub(crate) enum CliOverride {
+    AutoDetect,
+    Missing,
+    Path(PathBuf),
+}
+
 pub struct ClaudeContractJob {
     script: PathBuf,
     scratch: PathBuf,
     store: Arc<ContractStore<ClaudeCodeProfile>>,
+    #[cfg(test)]
+    cli_override: CliOverride,
 }
 
 impl ClaudeContractJob {
@@ -51,7 +216,7 @@ impl ClaudeContractJob {
         let store = runtime().store_handle();
         let script = std::env::var_os("OPENPROXY_CLAUDE_CODE_PROFILE_CAPTURE_SCRIPT").map_or_else(
             || {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../scripts/capture-claude-code-profile.py")
             },
             PathBuf::from,
@@ -60,10 +225,28 @@ impl ClaudeContractJob {
             || runtime().store().root().join("capture-scratch"),
             PathBuf::from,
         );
+        cleanup_stale_scratch(&scratch);
         Self {
             script,
             scratch,
             store,
+            #[cfg(test)]
+            cli_override: CliOverride::AutoDetect,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_config(
+        script: PathBuf,
+        scratch: PathBuf,
+        store: Arc<ContractStore<ClaudeCodeProfile>>,
+        cli_override: CliOverride,
+    ) -> Self {
+        Self {
+            script,
+            scratch,
+            store,
+            cli_override,
         }
     }
 
@@ -76,42 +259,92 @@ impl ClaudeContractJob {
         &self.store
     }
 
+    fn resolve_cli(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        match &self.cli_override {
+            CliOverride::AutoDetect => {}
+            CliOverride::Missing => return None,
+            CliOverride::Path(path) => return Some(path.clone()),
+        }
+        resolve_claude_cli()
+    }
+
     /// Ejecuta el script sobre un candidato scratch único y devuelve el
-    /// candidato validado.
+    /// candidato validado, o `Ok(None)` si el CLI `claude` no está instalado.
     ///
     /// El ejecutable es fijo y los argumentos no llevan credenciales: el script
     /// solo observa una petición contra su propio mock de loopback. El hijo
     /// lleva `kill_on_drop`, así que una cancelación no deja un CLI huérfano.
-    async fn capture(&self) -> Result<Candidate<ClaudeCodeProfile>, ContractError> {
-        let output = self.scratch_output();
-        tokio::fs::create_dir_all(&self.scratch)
-            .await
-            .map_err(|error| ContractError::Rejected(format!("scratch de captura: {error}")))?;
+    async fn capture(&self) -> Result<Option<Candidate<ClaudeCodeProfile>>, ContractError> {
+        let Some(cli_path) = self.resolve_cli() else {
+            tracing::debug!(
+                "Claude Code CLI not found in PATH or ~/.local/bin/claude; retaining last known good generation"
+            );
+            return Ok(None);
+        };
+
+        cleanup_stale_scratch(&self.scratch);
+        let round_guard = ScratchDirGuard::create(&self.scratch)?;
+        let output = round_guard.path().join("claude-code-profile.json");
 
         let mut command = tokio::process::Command::new("python3");
         command
             .arg(&self.script)
+            .arg("--cli")
+            .arg(&cli_path)
             .arg("--output")
             .arg(&output)
             .arg("--timeout")
             .arg("30")
             .arg("--scratch")
-            .arg(&self.scratch)
+            .arg(round_guard.path())
             .kill_on_drop(true)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let status = tokio::time::timeout(CAPTURE_TIMEOUT, command.status())
-            .await
-            .map_err(|_| {
-                ContractError::Rejected("Claude Code profile capture timed out".to_string())
-            })?
-            .map_err(|error| {
-                ContractError::Rejected(format!("failed to spawn capture process: {error}"))
-            })?;
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = command.spawn().map_err(|error| {
+            ContractError::Rejected(format!("failed to spawn capture process: {error}"))
+        })?;
+        let stderr_task = tokio::spawn(read_bounded_stderr(child.stderr.take()));
+
+        let status = match tokio::time::timeout(CAPTURE_TIMEOUT, child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => {
+                let stderr_bytes = stderr_task.await.unwrap_or_default();
+                let tail = sanitize_stderr_tail(&stderr_bytes);
+                return Err(ContractError::Rejected(format!(
+                    "failed waiting for capture process: {error} (stderr: {tail})"
+                )));
+            }
+            Err(_) => {
+                drop(child);
+                let stderr_bytes = stderr_task.await.unwrap_or_default();
+                let tail = sanitize_stderr_tail(&stderr_bytes);
+                return Err(ContractError::Rejected(if tail.is_empty() {
+                    "Claude Code profile capture timed out".to_string()
+                } else {
+                    format!("Claude Code profile capture timed out (stderr: {tail})")
+                }));
+            }
+        };
+
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
         if !status.success() {
-            return Err(ContractError::Rejected(
-                "Claude Code profile capture failed".to_string(),
-            ));
+            if status.code() == Some(CLI_MISSING_EXIT_CODE) {
+                tracing::debug!(
+                    "Claude Code CLI unavailable during capture (exit 3); retaining last known good generation"
+                );
+                return Ok(None);
+            }
+            let tail = sanitize_stderr_tail(&stderr_bytes);
+            let code_desc = status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string());
+            return Err(ContractError::Rejected(if tail.is_empty() {
+                format!("Claude Code profile capture failed (exit {code_desc})")
+            } else {
+                format!("Claude Code profile capture failed (exit {code_desc}): {tail}")
+            }));
         }
 
         // El candidato pasa por los mismos guards que el hot path. Un perfil
@@ -119,25 +352,9 @@ impl ClaudeContractJob {
         let bytes = tokio::fs::read(&output).await.map_err(|error| {
             ContractError::Rejected(format!("unreadable capture candidate: {error}"))
         })?;
-        // El scratch no sobrevive a la ronda ni cuando el candidato no
-        // verifica: solo el store publica.
-        let _ = tokio::fs::remove_file(&output).await;
         let candidate = capture_candidate(&bytes)
             .map_err(|error| ContractError::Rejected(format!("invalid candidate: {error}")))?;
-        Ok(candidate)
-    }
-
-    /// Candidato scratch por ronda: único por proceso y tiempo, y **nunca** la
-    /// ruta del perfil documentado, que es configuración previa, no publicación.
-    fn scratch_output(&self) -> PathBuf {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        self.scratch.join(format!(
-            "claude-code-profile-{}-{stamp}.json",
-            std::process::id()
-        ))
+        Ok(Some(candidate))
     }
 }
 
@@ -156,7 +373,7 @@ impl ContractRefreshJob for ClaudeContractJob {
         &self,
         cancel: &CancellationToken,
     ) -> Result<RoundOutcome, ContractError> {
-        run_capture_round(&self.store, cancel, || self.capture()).await
+        run_refresh_round(&self.store, cancel, || self.capture()).await
     }
 }
 

@@ -42,11 +42,22 @@ pub async fn resolve_user_identity(
     token: &str,
     region: MiniMaxRegion,
 ) -> MiniMaxIdentity {
+    resolve_user_identity_with_proxy(upstream, token, region, None).await
+}
+
+/// User ID, email and display name from `/v1/api/user/info`, routing through an optional proxy.
+pub async fn resolve_user_identity_with_proxy(
+    upstream: &Arc<UpstreamClient>,
+    token: &str,
+    region: MiniMaxRegion,
+    proxy_url: Option<&str>,
+) -> MiniMaxIdentity {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
 
-    let req = matrix::build_matrix_get_request(region, "/v1/api/user/info", token, "0", now_ms);
+    let mut req = matrix::build_matrix_get_request(region, "/v1/api/user/info", token, "0", now_ms);
+    req.proxy = proxy_url.map(ToString::to_string);
     let Ok((status, bytes)) = crate::oauth::call_oauth(upstream, req, "minimax user info").await
     else {
         return MiniMaxIdentity::default();
@@ -111,11 +122,23 @@ pub async fn resolve_membership_info(
     real_user_id: &str,
     region: MiniMaxRegion,
 ) -> Option<(String, Option<String>, Option<String>)> {
+    resolve_membership_info_with_proxy(upstream, token, real_user_id, region, None).await
+}
+
+/// Personal workspace metadata with optional proxy routing:
+/// `(op_group_id, token_plan_tier, credit_balance)`.
+pub async fn resolve_membership_info_with_proxy(
+    upstream: &Arc<UpstreamClient>,
+    token: &str,
+    real_user_id: &str,
+    region: MiniMaxRegion,
+    proxy_url: Option<&str>,
+) -> Option<(String, Option<String>, Option<String>)> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
 
-    let req = matrix::build_matrix_post_request(
+    let mut req = matrix::build_matrix_post_request(
         region,
         "/matrix/api/v1/user/get_user_extra_info",
         token,
@@ -123,6 +146,7 @@ pub async fn resolve_membership_info(
         "{}",
         now_ms,
     );
+    req.proxy = proxy_url.map(ToString::to_string);
 
     let (status, bytes) = crate::oauth::call_oauth(upstream, req, "minimax user extra info")
         .await
@@ -168,7 +192,7 @@ pub async fn resolve_membership_info(
 
     // enrichment: query /matrix/api/v1/commerce/get_membership_info
     let commerce_body = serde_json::json!({ "workspace_id": ws_id }).to_string();
-    let commerce_req = matrix::build_matrix_post_request(
+    let mut commerce_req = matrix::build_matrix_post_request(
         region,
         "/matrix/api/v1/commerce/get_membership_info",
         token,
@@ -176,6 +200,7 @@ pub async fn resolve_membership_info(
         &commerce_body,
         now_ms,
     );
+    commerce_req.proxy = proxy_url.map(ToString::to_string);
 
     if let Ok((c_status, c_bytes)) =
         crate::oauth::call_oauth(upstream, commerce_req, "minimax commerce info").await

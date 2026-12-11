@@ -107,3 +107,164 @@ fn parse_quantity_stays_strict_for_rpc_quantities() {
     assert!(parse_quantity("16").is_err(), "JSON numbers are rejected");
     assert!(parse_quantity("0x").is_err(), "empty quantity");
 }
+
+#[test]
+fn corroborated_chunk_cap_and_peer_budget_are_aligned() {
+    const { assert!(MAX_CORROBORATED_BLOCK_CHUNK <= 10) };
+    assert!(corroboration::RPC_PEER_CORROBORATION_BUDGET >= RPC_CHUNK_BUDGET);
+}
+
+async fn spawn_mock_rpc(head: i64) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rpc");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(body_str).unwrap_or(serde_json::Value::Null);
+                let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let params = parsed.get("params").and_then(|v| v.as_array());
+                let result = match method {
+                    "eth_chainId" => serde_json::json!("0x2105"),
+                    "eth_getBlockByNumber" => {
+                        let tag = params
+                            .and_then(|p| p.first())
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("finalized");
+                        let num = if tag == "safe" || tag == "finalized" {
+                            head
+                        } else {
+                            parse_quantity(tag).unwrap_or(head)
+                        };
+                        let parent_num = num.saturating_sub(1);
+                        let hash = format!("0x{num:064x}");
+                        let parent_hash = format!("0x{parent_num:064x}");
+                        serde_json::json!({
+                            "number": format!("0x{num:x}"),
+                            "hash": hash,
+                            "parentHash": parent_hash,
+                            "timestamp": format!("0x{:x}", 1_700_000_000i64 + num),
+                        })
+                    }
+                    "eth_getLogs" => serde_json::json!([]),
+                    _ => serde_json::Value::Null,
+                };
+                let resp_body = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": result,
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn healthy_rpc_behind_cursor_returns_ok_without_error() {
+    let pool = Arc::new(
+        openproxy_db::DbPool::test_pool_with_prefix("cw-behind-cursor").expect("open pool"),
+    );
+    let master_key = Arc::new(openproxy_db::MasterKey::generate().expect("key"));
+    let master_for_init = Arc::clone(&master_key);
+    let cursor_hash = format!("0x{:064x}", 10i64);
+    pool.spawn_write(move |w| {
+        openproxy_core::credits::matcher::apply_payments_and_checkpoint(
+            w,
+            &master_for_init,
+            &[],
+            0,
+            (0, None),
+            (10, &cursor_hash),
+        )
+        .map(|_| ())
+    })
+    .await
+    .expect("set cursor");
+
+    let (rpc_url, server) = spawn_mock_rpc(9).await;
+    let cfg: CreditsConfig = serde_json::from_value(serde_json::json!({
+        "rpc_url": rpc_url,
+        "usdc_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "collector_address": "0x1111111111111111111111111111111111111111",
+    }))
+    .expect("valid config");
+
+    let svc = CreditsWatcherService {
+        db_pool: pool,
+        config: cfg,
+        master_key,
+        upstream_client: openproxy_adapters::upstream::UpstreamClient::new(),
+    };
+    let report = svc.tick().await.expect("behind-cursor RPC must return Ok");
+    assert_eq!(report.from_block, 10);
+    assert_eq!(report.to_block, 10);
+    assert_eq!(report.backlog_blocks, 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn corroboration_behind_head_clamps_to_peer_head_without_error() {
+    let pool =
+        Arc::new(openproxy_db::DbPool::test_pool_with_prefix("cw-clamp-peer").expect("open pool"));
+    let master_key = Arc::new(openproxy_db::MasterKey::generate().expect("key"));
+    let master_for_init = Arc::clone(&master_key);
+    let cursor_hash = format!("0x{:064x}", 10i64);
+    pool.spawn_write(move |w| {
+        openproxy_core::credits::matcher::apply_payments_and_checkpoint(
+            w,
+            &master_for_init,
+            &[],
+            0,
+            (0, None),
+            (10, &cursor_hash),
+        )
+        .map(|_| ())
+    })
+    .await
+    .expect("set cursor");
+
+    let (primary_url, s1) = spawn_mock_rpc(15).await;
+    let (peer_url, s2) = spawn_mock_rpc(12).await;
+    let cfg: CreditsConfig = serde_json::from_value(serde_json::json!({
+        "rpc_url": primary_url,
+        "rpc_fallbacks": [{ "url": peer_url, "max_block_chunk": 10 }],
+        "usdc_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "collector_address": "0x1111111111111111111111111111111111111111",
+    }))
+    .expect("valid config");
+
+    let svc = CreditsWatcherService {
+        db_pool: pool,
+        config: cfg,
+        master_key,
+        upstream_client: openproxy_adapters::upstream::UpstreamClient::new(),
+    };
+    let report = svc
+        .tick()
+        .await
+        .expect("clamped corroboration must return Ok");
+    assert_eq!(report.from_block, 11);
+    assert_eq!(report.to_block, 12);
+    s1.abort();
+    s2.abort();
+}

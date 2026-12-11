@@ -149,8 +149,10 @@ async fn checkin_scheduler_initial_delay_cancelled() {
     let cancel = CancellationToken::new();
     cancel.cancel(); // Pre-cancelled token
 
+    let registry = Arc::new(crate::oauth::OAuthProviderRegistry::new());
     // Must return immediately during initial delay select without hitting DB/network
-    crate::minimax_checkin::run_checkin_scheduler(pool, upstream, master_key, cancel).await;
+    crate::minimax_checkin::run_checkin_scheduler(pool, upstream, master_key, registry, cancel)
+        .await;
 }
 
 #[tokio::test]
@@ -162,11 +164,13 @@ async fn checkin_cycle_with_cancel_breaks_on_cancelled_token() {
     let cancel = CancellationToken::new();
     cancel.cancel();
 
+    let registry = Arc::new(crate::oauth::OAuthProviderRegistry::new());
     // With cancelled token, run_checkin_cycle_with_cancel must abort before processing accounts
     crate::minimax_checkin::run_checkin_cycle_with_cancel(
         &pool,
         &upstream,
         &master_key,
+        &registry,
         Some(&cancel),
     )
     .await;

@@ -29,7 +29,7 @@ pub async fn fetch_account_quota_with_proxy(
     let mut result_quota = None;
 
     let mapped_id = match provider_id {
-        "minimax-cn" => "minimax",
+        "minimax-cn" | "minimax-coding" | "minimax-managed" => "minimax",
         "agy" => "antigravity",
         "zcode" | "z.ai" => "zai",
         other => other,

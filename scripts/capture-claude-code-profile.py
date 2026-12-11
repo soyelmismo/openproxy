@@ -15,6 +15,7 @@ import re
 import select
 import shutil
 import signal
+import sys
 import tempfile
 import threading
 import time
@@ -115,11 +116,14 @@ def capture(cli, timeout, scratch):
             })
             pid, fd = pty.fork()
             if pid == 0:
-                # Do not orphan the CLI if the supervisor cancels this capture.
-                import ctypes
-                ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
-                os.chdir(work)
-                os.execve(cli, [cli, "--model", "claude-opus-5-5", "--effort", "high"], env)
+                try:
+                    # Do not orphan the CLI if the supervisor cancels this capture.
+                    import ctypes
+                    ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
+                    os.chdir(work)
+                    os.execve(cli, [cli, "--model", "claude-opus-5-5", "--effort", "high"], env)
+                finally:
+                    os._exit(127)
             start = time.monotonic()
             sent = False
             pending = b""
@@ -175,6 +179,10 @@ def capture(cli, timeout, scratch):
     raise RuntimeError("no validated interactive Claude Code request captured: " + diagnostic[-4000:])
 
 
+def _handle_sigterm(_signum, _frame):
+    raise SystemExit(128 + signal.SIGTERM)
+
+
 def installed_cli():
     """Resolve PATH first, then the native install under the service user's HOME."""
     cli = shutil.which("claude")
@@ -187,6 +195,7 @@ def installed_cli():
 
 
 def main():
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", default=installed_cli())
     parser.add_argument("--output", required=True)
@@ -194,8 +203,17 @@ def main():
     parser.add_argument("--scratch", default=os.environ.get("TMPDIR", str(pathlib.Path.home() / ".cache/openproxy")))
     args = parser.parse_args()
     if not args.cli:
-        parser.error("installed claude executable not found")
-    cli = str(pathlib.Path(args.cli).resolve())
+        print("installed claude executable not found", file=sys.stderr)
+        sys.exit(3)
+    try:
+        resolved = pathlib.Path(args.cli).resolve(strict=True)
+    except OSError:
+        print(f"claude executable missing or broken symlink: {args.cli}", file=sys.stderr)
+        sys.exit(3)
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        print(f"claude path is not an executable file: {resolved}", file=sys.stderr)
+        sys.exit(3)
+    cli = str(resolved)
     profile = capture(cli, args.timeout, args.scratch)
     defaults = profile["request_defaults"]
     if (defaults.get("thinking") != {"type": "adaptive", "display": "updates"}

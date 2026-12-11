@@ -69,15 +69,37 @@ async fn a_pinned_round_builds_a_catalog_candidate_without_identity_elevation() 
     }));
 }
 
-/// Una metadata que anuncia otra versión se rechaza: la metadata sola no
-/// eleva la identidad ni el catálogo del pin.
+/// Cuando upstream anuncia una versión estable más nueva que el pin compilado,
+/// `refresh()` retiene el pin actual devolviendo `Ok(None)` sin marcar fallo.
 #[tokio::test]
-async fn a_newer_announced_version_is_rejected_because_metadata_alone_never_elevates() {
-    let driver = driver(pin_map("2.165.0"));
-    let error = driver.refresh().await.unwrap_err();
+async fn a_newer_announced_version_returns_unchanged_and_retains_pin() {
+    let driver = driver(pin_map("2.191.0"));
+    let outcome = driver
+        .refresh()
+        .await
+        .expect("must not fail on newer upstream");
     assert!(
-        matches!(error, ContractError::Rejected(ref message) if message.contains("metadata alone")),
-        "got {error:?}"
+        outcome.is_none(),
+        "newer upstream version must return Ok(None) and retain compiled pin"
+    );
+}
+
+/// Un downgrade o un canal no estable anunciado en registry/latest sigue
+/// rechazándose con `ContractError::Rejected`.
+#[tokio::test]
+async fn downgrade_and_prerelease_announced_versions_are_still_rejected() {
+    let downgrade_driver = driver(pin_map("2.160.0"));
+    let downgrade_err = downgrade_driver.refresh().await.unwrap_err();
+    assert!(
+        matches!(downgrade_err, ContractError::Rejected(ref msg) if msg.contains("downgrade")),
+        "expected downgrade rejection, got {downgrade_err:?}"
+    );
+
+    let prerelease_driver = driver(pin_map("2.191.0-beta.1"));
+    let prerelease_err = prerelease_driver.refresh().await.unwrap_err();
+    assert!(
+        matches!(prerelease_err, ContractError::Rejected(ref msg) if msg.contains("stable channel")),
+        "expected non-stable channel rejection, got {prerelease_err:?}"
     );
 }
 

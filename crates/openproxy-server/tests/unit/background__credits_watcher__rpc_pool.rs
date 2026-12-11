@@ -180,3 +180,77 @@ fn distinguishes_log_range_limits_from_throttling() {
         );
     }
 }
+
+#[test]
+fn rate_limit_failures_use_60s_base_and_600s_cap() {
+    assert_eq!(
+        FailureKind::classify("rpc eth_getLogs HTTP 429"),
+        FailureKind::RateLimit
+    );
+    assert_eq!(
+        FailureKind::classify("rpc eth_getLogs JSON-RPC error (code Some(-32097))"),
+        FailureKind::RateLimit
+    );
+    assert_eq!(
+        FailureKind::classify("rpc eth_getLogs JSON-RPC error (code Some(15))"),
+        FailureKind::RateLimit
+    );
+    assert_eq!(
+        FailureKind::classify("rpc eth_getLogs timed out"),
+        FailureKind::Transient
+    );
+
+    let cfg = make_config(
+        "https://rpc-a.example.com",
+        500,
+        &[("https://rpc-b.example.com", 500)],
+    );
+    let mut pool = RpcPool::new(&cfg);
+    let t0 = Instant::now();
+    let mut now = t0;
+    for secs in [60u64, 120, 240, 480, 600, 600] {
+        pool.failed_with_kind(0, FailureKind::RateLimit, "HTTP 429 rate limit", now);
+        assert!(pool.ready_at(0, now).is_none());
+        assert!(
+            pool.ready_at(0, now + Duration::from_secs(secs - 1))
+                .is_none()
+        );
+        now += Duration::from_secs(secs);
+        assert!(pool.ready_at(0, now).is_some());
+    }
+}
+
+#[test]
+fn succeeded_decays_failures_gradually_and_ready_indices_prioritizes_healthy() {
+    let cfg = make_config(
+        "https://rpc-a.example.com",
+        500,
+        &[("https://rpc-b.example.com", 500)],
+    );
+    let mut pool = RpcPool::new(&cfg);
+    let t0 = Instant::now();
+
+    assert_eq!(pool.ready_indices_at(t0), vec![0, 1]);
+
+    // Fail primary twice, then advance past its 30s cooldown.
+    pool.failed_at(0, t0);
+    pool.failed_at(0, t0 + Duration::from_secs(15));
+    let after_cooldown = t0 + Duration::from_secs(45);
+    assert_eq!(pool.ready_indices_at(after_cooldown), vec![1, 0]);
+
+    // One success decays failures from 2 -> 1, so index 1 (failures=0) still leads.
+    pool.succeeded(0);
+    assert_eq!(pool.ready_indices_at(after_cooldown), vec![1, 0]);
+
+    // Second success decays failures from 1 -> 0, restoring pool order.
+    pool.succeeded(0);
+    assert_eq!(pool.ready_indices_at(after_cooldown), vec![0, 1]);
+}
+
+#[test]
+fn sanitize_reason_strips_urls_and_controls() {
+    let sanitized = sanitize_reason("upstream https://secret.example.com/v2/key123\nfailed");
+    assert!(!sanitized.contains("secret.example.com"));
+    assert!(!sanitized.contains('\n'));
+    assert!(sanitized.contains("<url>"));
+}

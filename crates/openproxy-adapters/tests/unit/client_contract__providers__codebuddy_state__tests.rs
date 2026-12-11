@@ -243,13 +243,28 @@ async fn a_metadata_only_elevation_keeps_the_active_snapshot() {
     let runtime = CodeBuddyContractRuntime::new(&dir);
     let seed = runtime.load().unwrap();
 
-    let transport = Arc::new(pin_map("2.165.0", Vec::new()));
-    let error = runtime.refresh(transport).await.unwrap_err();
+    // Downgrade (< 2.168.2) is rejected and keeps the active snapshot intact.
+    let downgrade_transport = Arc::new(pin_map("2.165.0", Vec::new()));
+    let error = runtime.refresh(downgrade_transport).await.unwrap_err();
     assert!(
-        matches!(error, ContractError::Rejected(ref message) if message.contains("metadata alone")),
+        matches!(error, ContractError::Rejected(ref message) if message.contains("downgrade rejected")),
         "got {error:?}"
     );
-    assert_eq!(runtime.snapshot().unwrap().generation, seed.generation);
+    let after_downgrade = runtime.snapshot().unwrap();
+    assert_eq!(after_downgrade.generation, seed.generation);
+    assert_eq!(after_downgrade.payload.version, CODEBUDDY_VERSION);
+
+    // Upstream ahead of pin (> 2.168.2) retains the compiled pin cleanly without elevating.
+    let ahead_transport = Arc::new(pin_map("2.191.0", Vec::new()));
+    let report = runtime.refresh(ahead_transport).await.unwrap();
+    assert!(
+        matches!(report, RefreshReport::Unchanged { ref generation } if generation == &seed.generation),
+        "got {report:?}"
+    );
+    let after_ahead = runtime.snapshot().unwrap();
+    assert_eq!(after_ahead.generation, seed.generation);
+    assert_eq!(after_ahead.payload.version, CODEBUDDY_VERSION);
+
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -157,6 +157,7 @@ pub(crate) fn spawn_background_tasks(
         db_pool: Arc::clone(&db_pool),
         upstream_client: Arc::clone(&upstream_client),
         master_key: Arc::clone(&master_key),
+        oauth_provider_registry: Arc::clone(&oauth_provider_registry),
     });
 
     supervisor.spawn(crate::background::AutoClawCheckinService {

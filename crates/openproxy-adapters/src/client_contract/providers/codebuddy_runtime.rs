@@ -262,7 +262,11 @@ impl CodeBuddyReleaseDriver {
     /// versión anunciada no es la fijada.
     pub async fn resolve_pin(&self) -> Result<ResolvedCodeBuddyPin, ContractError> {
         let acquirer = self.acquirer();
-        self.resolve_pin_with(&acquirer).await
+        self.resolve_pin_with(&acquirer).await?.ok_or_else(|| {
+            ContractError::Rejected(format!(
+                "registry/latest announced a version newer than compiled pin {CODEBUDDY_VERSION}"
+            ))
+        })
     }
 
     /// Construye el candidato completo del pin.
@@ -413,7 +417,9 @@ impl CodeBuddyReleaseDriver {
     /// Errores del pin o de la construcción del candidato.
     pub async fn refresh(&self) -> Result<Option<Candidate<CodeBuddyProfile>>, ContractError> {
         let acquirer = self.acquirer();
-        let pin = self.resolve_pin_with(&acquirer).await?;
+        let Some(pin) = self.resolve_pin_with(&acquirer).await? else {
+            return Ok(None);
+        };
         let candidate = self.build_candidate_with(&acquirer, &pin).await?;
         if acquirer.fresh_count() == 0 {
             return Ok(None);
@@ -422,10 +428,14 @@ impl CodeBuddyReleaseDriver {
     }
 
     /// Resuelve el pin reutilizando un adquisidor concreto.
+    ///
+    /// Si upstream anuncia una versión estable más nueva que [`CODEBUDDY_VERSION`],
+    /// se retiene el pin compilado devolviendo `Ok(None)` sin marcar error.
+    /// Canales no estables o downgrades siguen rechazándose con `Err`.
     async fn resolve_pin_with(
         &self,
         acquirer: &CodeBuddyReleaseAcquirer,
-    ) -> Result<ResolvedCodeBuddyPin, ContractError> {
+    ) -> Result<Option<ResolvedCodeBuddyPin>, ContractError> {
         let metadata_unit = acquirer
             .acquire(&step(
                 CODEBUDDY_REGISTRY_LATEST_URL.to_string(),
@@ -442,19 +452,26 @@ impl CodeBuddyReleaseDriver {
                 metadata.version
             )));
         }
-        if metadata.version != CODEBUDDY_VERSION {
-            return Err(ContractError::Rejected(format!(
-                "registry/latest announces {} while compiled runtime pins {}: \
-                 without compiled guards for the new revision, metadata alone \
-                 does not elevate identity and candidate is rejected",
+        let pinned = parse_version(CODEBUDDY_VERSION)?;
+        match announced.cmp_core(&pinned) {
+            std::cmp::Ordering::Less => Err(ContractError::Rejected(format!(
+                "registry/latest announces {} below compiled pin {}: downgrade rejected",
                 metadata.version, CODEBUDDY_VERSION
-            )));
+            ))),
+            std::cmp::Ordering::Greater => {
+                tracing::debug!(
+                    announced = %metadata.version,
+                    pinned = CODEBUDDY_VERSION,
+                    "registry/latest announced newer CodeBuddy version than compiled pin; retaining pinned contract"
+                );
+                Ok(None)
+            }
+            std::cmp::Ordering::Equal => Ok(Some(ResolvedCodeBuddyPin {
+                pinned_version: CODEBUDDY_VERSION.to_string(),
+                announced_version: metadata.version,
+                announced_integrity: metadata.integrity,
+            })),
         }
-        Ok(ResolvedCodeBuddyPin {
-            pinned_version: CODEBUDDY_VERSION.to_string(),
-            announced_version: metadata.version,
-            announced_integrity: metadata.integrity,
-        })
     }
 }
 

@@ -66,7 +66,9 @@ pub(crate) fn load_quota_refresh_credentials(
         return Err(crate::error::CoreError::AccountNotFound(account_id.0));
     };
 
-    let supports_quota = supported_providers.contains(&provider_str.as_str());
+    let supports_quota = supported_providers.contains(&provider_str.as_str())
+        || (crate::minimax_checkin::is_minimax_provider(&provider_str)
+            && supported_providers.contains(&"minimax"));
     if !supports_quota {
         return Ok(None);
     }
@@ -154,16 +156,6 @@ pub async fn refresh_single_account_quota(
         active_proxy.as_deref(),
     )
     .await;
-
-    if provider_id_str == "minimax" && access_token.is_some() {
-        let _ = crate::minimax_checkin::run_account_checkin(
-            db_pool,
-            upstream_client,
-            master_key,
-            account_id,
-        )
-        .await;
-    }
 
     if provider_id_str == "zai" && access_token.is_some() {
         // The daily check-in runs after the token-refresh retry below, so it
@@ -314,6 +306,25 @@ pub async fn refresh_single_account_quota(
     } else {
         q
     };
+
+    if crate::minimax_checkin::is_minimax_provider(&provider_id_str)
+        && effective_token.is_some()
+        && let Err(e) = crate::minimax_checkin::run_account_checkin_with_proxy(
+            db_pool,
+            upstream_client,
+            master_key,
+            oauth_registry,
+            account_id,
+            active_proxy.as_deref(),
+        )
+        .await
+    {
+        tracing::warn!(
+            account_id = account_id.0,
+            error = %e,
+            "minimax check-in failed during quota refresh"
+        );
+    }
 
     if provider_id_str == "zai"
         && let Some(token) = effective_token

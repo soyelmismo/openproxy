@@ -1,17 +1,28 @@
 //! Corroborate a complete, branch-pinned read before any ledger write.
 
-use super::{BaseRpc, CreditsWatcherService, ReadChunk, rpc_pool::RpcPool};
+use super::{
+    BaseRpc, CreditsWatcherService, ReadChunk,
+    rpc_pool::{RpcPool, is_log_range_limit, sanitize_reason},
+};
 use openproxy_adapters::upstream::CancellationToken;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Individual wall-clock budget per corroborating peer so a single stalled
 /// endpoint cannot starve the remaining peers in the pool.
-const RPC_PEER_CORROBORATION_BUDGET: Duration = Duration::from_secs(10);
+pub(super) const RPC_PEER_CORROBORATION_BUDGET: Duration = Duration::from_secs(18);
 
 enum PeerAttempt {
     Verified(ReadChunk),
-    BehindHead,
+    BehindHead { head: i64 },
+}
+
+#[derive(Debug)]
+pub(super) enum CorroborationError {
+    Cancelled,
+    WaitingForPeers { max_peer_head: i64 },
+    Disagreement(String),
+    Unavailable(String),
 }
 
 impl CreditsWatcherService {
@@ -23,12 +34,14 @@ impl CreditsWatcherService {
         parent: Option<&str>,
         candidate: &ReadChunk,
         cancel: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<(), CorroborationError> {
         let mut disagreement = false;
+        let mut max_behind_head: Option<i64> = None;
         let source_canonical = rpc_pool.canonical_url(source).map(str::to_owned);
-        for peer in 0..rpc_pool.len() {
+        let span = to.saturating_sub(from).saturating_add(1);
+        for peer in rpc_pool.ready_indices() {
             if cancel.is_cancelled() {
-                return Err("credits watcher cancelled".into());
+                return Err(CorroborationError::Cancelled);
             }
             if peer == source
                 || source_canonical
@@ -37,9 +50,18 @@ impl CreditsWatcherService {
             {
                 continue;
             }
-            let Some((url, _)) = rpc_pool.ready(peer) else {
+            let Some((url, peer_chunk)) = rpc_pool.ready(peer) else {
                 continue;
             };
+            if span > peer_chunk {
+                tracing::debug!(
+                    peer,
+                    peer_chunk,
+                    span,
+                    "skipping corroborating peer whose chunk cap is smaller than candidate range"
+                );
+                continue;
+            }
             let peer_cancel = cancel.child();
             let rpc = BaseRpc::new(url, Arc::clone(&self.upstream_client))
                 .with_cancel(peer_cancel.clone());
@@ -49,7 +71,7 @@ impl CreditsWatcherService {
                 }
                 let (head, head_hash) = rpc.finalized_identity().await?;
                 if head < to {
-                    return Ok(PeerAttempt::BehindHead);
+                    return Ok(PeerAttempt::BehindHead { head });
                 }
                 if rpc.block_identity(head).await?.0 != head_hash {
                     return Err("peer cannot verify its finalized head".into());
@@ -75,22 +97,43 @@ impl CreditsWatcherService {
                     }
                     disagreement = true;
                 }
-                Ok(Ok(PeerAttempt::BehindHead)) => {
+                Ok(Ok(PeerAttempt::BehindHead { head })) => {
                     // Lagging behind `to` is not an endpoint health failure.
+                    max_behind_head =
+                        Some(max_behind_head.map_or(head, |prev: i64| prev.max(head)));
                 }
-                Ok(Err(_)) => {
-                    rpc_pool.failed(peer);
+                Ok(Err(reason)) => {
+                    if is_log_range_limit(&reason) && to > from {
+                        rpc_pool.limit_chunk(peer, span / 2);
+                    }
+                    if !cancel.is_cancelled() {
+                        tracing::debug!(
+                            peer,
+                            reason = %sanitize_reason(&reason),
+                            "peer corroboration failed"
+                        );
+                        rpc_pool.failed_with_reason(peer, &reason);
+                    }
                 }
                 Err(_) => {
                     peer_cancel.cancel();
-                    rpc_pool.failed(peer);
+                    if !cancel.is_cancelled() {
+                        tracing::debug!(peer, "peer corroboration timed out");
+                        rpc_pool.failed_with_reason(peer, "peer corroboration deadline exceeded");
+                    }
                 }
             }
         }
-        Err(if disagreement {
-            "checkout RPC sources disagree on finalized checkout events".into()
+        if disagreement {
+            Err(CorroborationError::Disagreement(
+                "checkout RPC sources disagree on finalized checkout events".into(),
+            ))
+        } else if let Some(max_peer_head) = max_behind_head {
+            Err(CorroborationError::WaitingForPeers { max_peer_head })
         } else {
-            "checkout RPC has no corroborating finalized source".into()
-        })
+            Err(CorroborationError::Unavailable(
+                "checkout RPC has no corroborating finalized source".into(),
+            ))
+        }
     }
 }

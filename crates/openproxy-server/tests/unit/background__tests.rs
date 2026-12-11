@@ -376,10 +376,12 @@ async fn supervisor_supervises_minimax_checkin_service() {
     let master_key = Arc::new(openproxy_db::secrets::MasterKey::generate().expect("generate key"));
 
     let supervisor = BackgroundSupervisor::new();
+    let oauth_provider_registry = Arc::new(openproxy_core::oauth::OAuthProviderRegistry::new());
     let service = MiniMaxCheckinService {
         db_pool: pool,
         upstream_client,
         master_key,
+        oauth_provider_registry,
     };
     assert_eq!(service.name(), "minimax_checkin");
     let spawned = supervisor.spawn(service);

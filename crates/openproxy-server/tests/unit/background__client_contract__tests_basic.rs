@@ -481,3 +481,142 @@ async fn cancelling_the_owner_never_wedges_the_gate() {
     other.shutdown_and_wait().await;
     assert_eq!(peak.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn deterministic_contract_errors_use_interval_instead_of_short_backoff() {
+    let service = counting_service(
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+        policy(),
+    );
+
+    // Deterministic error (e.g. Rejected / Downgrade): wait falls back to policy.interval (3600s).
+    service.account(&Err(ContractError::Rejected("pinned".to_string())));
+    assert_eq!(service.stats().consecutive_failures, 1);
+    assert_eq!(service.next_wait(), Duration::from_secs(3600));
+
+    service.account(&Err(ContractError::Downgrade {
+        previous: "2.0.0".to_string(),
+        candidate: "1.0.0".to_string(),
+    }));
+    assert_eq!(service.stats().consecutive_failures, 2);
+    assert_eq!(service.next_wait(), Duration::from_secs(3600));
+
+    // Transient error switches back to exponential backoff (30s, 60s, ...).
+    service.account(&Ok(RoundOutcome::Unchanged));
+    assert_eq!(service.stats().consecutive_failures, 0);
+    service.account(&Err(ContractError::SourceMissing {
+        url: "https://example.test/contract.json".to_string(),
+    }));
+    assert_eq!(service.next_wait(), Duration::from_secs(30));
+}
+
+#[test]
+fn failure_warn_is_throttled_for_repeated_identical_errors() {
+    assert!(should_emit_failure_warn(1, false));
+    assert!(should_emit_failure_warn(2, false));
+    assert!(!should_emit_failure_warn(3, false));
+    assert!(should_emit_failure_warn(4, false));
+    assert!(!should_emit_failure_warn(5, false));
+    assert!(!should_emit_failure_warn(6, false));
+    assert!(should_emit_failure_warn(8, false));
+    assert!(!should_emit_failure_warn(9, false));
+    assert!(should_emit_failure_warn(24, false));
+    assert!(!should_emit_failure_warn(25, false));
+    // Any change in error message always emits a WARN.
+    assert!(should_emit_failure_warn(5, true));
+}
+
+#[tokio::test]
+async fn claude_contract_job_returns_unchanged_when_cli_missing() {
+    use crate::background::claude_profile::{ClaudeContractJob, CliOverride};
+    use openproxy_adapters::spoofer::claude_code_profile::runtime;
+
+    let temp = std::env::temp_dir().join(format!(
+        "openproxy-claude-missing-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+
+    let job = ClaudeContractJob::with_test_config(
+        temp.join("nonexistent-script.py"),
+        temp.join("scratch"),
+        runtime().store_handle(),
+        CliOverride::Missing,
+    );
+
+    let cancel = CancellationToken::new();
+    let outcome = job
+        .refresh_round(&cancel)
+        .await
+        .expect("missing claude CLI must return Ok(Unchanged), not Err");
+    assert_eq!(outcome, RoundOutcome::Unchanged);
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[tokio::test]
+async fn claude_contract_job_handles_exit_3_and_cleans_scratch_on_failure() {
+    use crate::background::claude_profile::{ClaudeContractJob, CliOverride};
+    use openproxy_adapters::spoofer::claude_code_profile::runtime;
+
+    let temp = std::env::temp_dir().join(format!(
+        "openproxy-claude-exit3-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp");
+
+    let fake_cli = temp.join("claude");
+    std::fs::write(&fake_cli, b"#!/bin/sh\nexit 0\n").expect("write fake cli");
+
+    let scratch = temp.join("scratch");
+    let script_exit3 = temp.join("exit3.py");
+    std::fs::write(&script_exit3, b"import sys\nsys.exit(3)\n").expect("write exit3");
+
+    let job3 = ClaudeContractJob::with_test_config(
+        script_exit3,
+        scratch.clone(),
+        runtime().store_handle(),
+        CliOverride::Path(fake_cli.clone()),
+    );
+    let cancel = CancellationToken::new();
+    let outcome3 = job3
+        .refresh_round(&cancel)
+        .await
+        .expect("exit code 3 must return Ok(Unchanged)");
+    assert_eq!(outcome3, RoundOutcome::Unchanged);
+
+    // Non-3 failure captures bounded stderr and RAII cleans the per-round dir.
+    let script_fail = temp.join("fail.py");
+    std::fs::write(
+        &script_fail,
+        b"import sys\nsys.stderr.write('boom-detail\\n')\nsys.exit(1)\n",
+    )
+    .expect("write fail");
+
+    let job_fail = ClaudeContractJob::with_test_config(
+        script_fail,
+        scratch.clone(),
+        runtime().store_handle(),
+        CliOverride::Path(fake_cli),
+    );
+    let err = job_fail
+        .refresh_round(&cancel)
+        .await
+        .expect_err("exit code 1 must return Err");
+    let msg = err.to_string();
+    assert!(msg.contains("exit 1"), "missing exit code: {msg}");
+    assert!(msg.contains("boom-detail"), "missing stderr tail: {msg}");
+
+    let remaining: Vec<_> = std::fs::read_dir(&scratch)
+        .expect("read scratch")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "RAII scratch guard must clean per-round dir, found: {remaining:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp);
+}

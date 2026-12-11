@@ -2,6 +2,48 @@ use openproxy_types::config::CreditsConfig;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FailureKind {
+    Transient,
+    RateLimit,
+}
+
+impl FailureKind {
+    pub(super) fn classify(reason: &str) -> Self {
+        let lower = reason.to_ascii_lowercase();
+        if lower.contains("http 429")
+            || lower.contains("429")
+            || lower.contains("rate limit")
+            || lower.contains("too many requests")
+            || lower.contains("-32097")
+            || lower.contains("code some(15)")
+            || lower.contains("code 15")
+        {
+            Self::RateLimit
+        } else {
+            Self::Transient
+        }
+    }
+}
+
+/// Strip URLs/secrets and bound length before logging an RPC failure reason.
+pub(super) fn sanitize_reason(reason: &str) -> String {
+    let cleaned: Vec<&str> = reason
+        .split_whitespace()
+        .map(|tok| if tok.contains("://") { "<url>" } else { tok })
+        .collect();
+    let joined = cleaned.join(" ");
+    let mut out = String::new();
+    for ch in joined.chars().take(120) {
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Ordered endpoints with independent cooldowns. A caller keeps a single
 /// `BaseRpc` for an entire read and may switch only before applying that read.
 pub(super) struct RpcPool {
@@ -109,6 +151,7 @@ impl RpcPool {
         Self { endpoints }
     }
 
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.endpoints.len()
     }
@@ -129,34 +172,95 @@ impl RpcPool {
         Some((e.url.clone(), e.chunk))
     }
 
+    /// Indices of currently ready endpoints sorted by `(failures, index)` so
+    /// healthy (`failures == 0`) endpoints are tried before recovering ones.
+    pub(super) fn ready_indices(&self) -> Vec<usize> {
+        self.ready_indices_at(Instant::now())
+    }
+
+    pub(super) fn ready_indices_at(&self, now: Instant) -> Vec<usize> {
+        let mut ready: Vec<(u32, usize)> = self
+            .endpoints
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                if e.retry_at.is_some_and(|at| at > now) {
+                    None
+                } else {
+                    Some((e.failures, idx))
+                }
+            })
+            .collect();
+        ready.sort_unstable();
+        ready.into_iter().map(|(_, idx)| idx).collect()
+    }
+
     pub(super) fn limit_chunk(&mut self, index: usize, chunk: i64) {
         if let Some(e) = self.endpoints.get_mut(index) {
             e.chunk = e.chunk.min(chunk.max(1));
         }
     }
 
-    pub(super) fn failed(&mut self, index: usize) {
-        self.failed_at(index, Instant::now());
+    pub(super) fn failed_with_reason(&mut self, index: usize, reason: &str) {
+        self.failed_with_kind(index, FailureKind::classify(reason), reason, Instant::now());
     }
 
+    #[cfg(test)]
     pub(super) fn failed_at(&mut self, index: usize, now: Instant) {
+        self.failed_with_kind(index, FailureKind::Transient, "transient failure", now);
+    }
+
+    pub(super) fn failed_with_kind(
+        &mut self,
+        index: usize,
+        kind: FailureKind,
+        reason: &str,
+        now: Instant,
+    ) {
         let Some(e) = self.endpoints.get_mut(index) else {
             return;
         };
         e.failures = e.failures.saturating_add(1);
-        let shift = e.failures.saturating_sub(1).min(5);
-        let delay = Duration::from_secs(15u64.saturating_mul(1u64 << shift).min(300));
+        let delay = match kind {
+            FailureKind::Transient => {
+                let shift = e.failures.saturating_sub(1).min(5);
+                Duration::from_secs(15u64.saturating_mul(1u64 << shift).min(300))
+            }
+            FailureKind::RateLimit => {
+                let shift = e.failures.saturating_sub(1).min(4);
+                Duration::from_secs(60u64.saturating_mul(1u64 << shift).min(600))
+            }
+        };
         e.retry_at = Some(now + delay);
-        tracing::warn!(
-            rpc_index = index,
-            cooldown_secs = delay.as_secs(),
-            "checkout RPC endpoint cooling down"
-        );
+        let failures = e.failures;
+        let ready_count = self
+            .endpoints
+            .iter()
+            .filter(|ep| ep.retry_at.is_none_or(|at| at <= now))
+            .count();
+        let clean_reason = sanitize_reason(reason);
+        if failures >= 2 || ready_count < 2 {
+            tracing::warn!(
+                rpc_index = index,
+                failures,
+                cooldown_secs = delay.as_secs(),
+                reason = %clean_reason,
+                "checkout RPC endpoint cooling down"
+            );
+        } else {
+            tracing::debug!(
+                rpc_index = index,
+                failures,
+                cooldown_secs = delay.as_secs(),
+                reason = %clean_reason,
+                "checkout RPC endpoint cooling down"
+            );
+        }
     }
 
     pub(super) fn succeeded(&mut self, index: usize) {
         if let Some(e) = self.endpoints.get_mut(index) {
-            e.failures = 0;
+            e.failures = e.failures.saturating_sub(1);
             e.retry_at = None;
             e.chunk = e.chunk.saturating_mul(2).min(e.max_chunk);
         }

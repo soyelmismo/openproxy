@@ -11,7 +11,10 @@ pub mod identity;
 pub mod matrix;
 pub mod md5;
 
-pub use identity::{resolve_membership_info, resolve_user_identity};
+pub use identity::{
+    resolve_membership_info, resolve_membership_info_with_proxy, resolve_user_identity,
+    resolve_user_identity_with_proxy,
+};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/oauth__minimax__tests.rs"]
@@ -491,19 +494,29 @@ impl OAuthProvider for MiniMaxOAuthProvider {
         }
 
         // checkin immediately so claimed points count toward the next read
-        if let Ok(summary) =
-            checkin::execute_daily_checkin(upstream, &access_token, &real_user_id, region).await
-        {
-            tracing::info!(
-                account_id = account_id.0,
-                streak = summary.streak_days,
-                points = summary.points_claimed,
-                "MiniMax post_exchange checkin: {}",
-                summary.message
-            );
-            current_meta.streak_days = Some(summary.streak_days);
-            current_meta.last_checkin_date =
-                Some(chrono::Utc::now().format("%Y-%m-%d").to_string());
+        match checkin::execute_daily_checkin(upstream, &access_token, &real_user_id, region).await {
+            Ok(summary) => {
+                tracing::info!(
+                    account_id = account_id.0,
+                    streak = summary.streak_days,
+                    points = summary.points_claimed,
+                    claimed_today = summary.claimed_today,
+                    "MiniMax post_exchange checkin: {}",
+                    summary.message
+                );
+                current_meta.streak_days = Some(summary.streak_days);
+                if summary.claimed_today {
+                    current_meta.last_checkin_date =
+                        Some(chrono::Utc::now().format("%Y-%m-%d").to_string());
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    account_id = account_id.0,
+                    error = %e,
+                    "MiniMax post_exchange checkin failed"
+                );
+            }
         }
 
         // workspace tier and credits after checkin

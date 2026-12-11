@@ -80,19 +80,21 @@ impl MiniMaxRegion {
     }
 }
 
-/// Constructs the Matrix Public Gateway URL with required client tracking query parameters.
-pub fn build_gateway_url(
+/// Constructs the Matrix Public Gateway URL with an explicit origin and required
+/// client tracking query parameters.
+pub fn build_gateway_url_with_origin(
+    origin: &str,
     region: MiniMaxRegion,
     pathname: &str,
     user_id: &str,
     now_ms: u64,
 ) -> (String, String) {
-    let origin = region.gateway_origin();
+    let origin_clean = origin.trim().trim_end_matches('/');
     let lang = region.language_code();
     let clean_path = if pathname.starts_with('/') {
-        pathname
+        pathname.to_string()
     } else {
-        &format!("/{pathname}")
+        format!("/{pathname}")
     };
 
     let user_id_clean = if user_id.trim().is_empty() {
@@ -108,8 +110,19 @@ pub fn build_gateway_url(
     );
 
     let path_with_query = format!("{clean_path}?{query}");
-    let full_url = format!("{origin}{path_with_query}");
+    let full_url = format!("{origin_clean}{path_with_query}");
     (full_url, path_with_query)
+}
+
+/// Constructs the Matrix Public Gateway URL with required client tracking query parameters.
+pub fn build_gateway_url(
+    region: MiniMaxRegion,
+    pathname: &str,
+    user_id: &str,
+    now_ms: u64,
+) -> (String, String) {
+    let origin = region.resolved_gateway_origin();
+    build_gateway_url_with_origin(&origin, region, pathname, user_id, now_ms)
 }
 
 /// Signs a Matrix gateway request and attaches headers.
@@ -163,6 +176,22 @@ pub fn apply_matrix_headers(
     }
 }
 
+/// Builds a signed Matrix GET request targeting an explicit origin.
+pub(super) fn build_matrix_get_request_with_origin(
+    origin: &str,
+    region: MiniMaxRegion,
+    path: &str,
+    token: &str,
+    user_id: &str,
+    now_ms: u64,
+) -> UpstreamRequest {
+    let (url, path_with_query) =
+        build_gateway_url_with_origin(origin, region, path, user_id, now_ms);
+    let mut req = UpstreamRequest::get(&url);
+    apply_matrix_headers(&mut req, &path_with_query, None, token, now_ms);
+    req
+}
+
 /// Builds a signed Matrix GET request.
 pub fn build_matrix_get_request(
     region: MiniMaxRegion,
@@ -174,6 +203,23 @@ pub fn build_matrix_get_request(
     let (url, path_with_query) = build_gateway_url(region, path, user_id, now_ms);
     let mut req = UpstreamRequest::get(&url);
     apply_matrix_headers(&mut req, &path_with_query, None, token, now_ms);
+    req
+}
+
+/// Builds a signed Matrix POST request targeting an explicit origin.
+pub(super) fn build_matrix_post_request_with_origin(
+    origin: &str,
+    region: MiniMaxRegion,
+    path: &str,
+    token: &str,
+    user_id: &str,
+    body: &str,
+    now_ms: u64,
+) -> UpstreamRequest {
+    let (url, path_with_query) =
+        build_gateway_url_with_origin(origin, region, path, user_id, now_ms);
+    let mut req = UpstreamRequest::post_json(&url, bytes::Bytes::copy_from_slice(body.as_bytes()));
+    apply_matrix_headers(&mut req, &path_with_query, Some(body), token, now_ms);
     req
 }
 

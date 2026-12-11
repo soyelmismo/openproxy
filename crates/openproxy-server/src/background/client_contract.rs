@@ -195,6 +195,45 @@ struct Counters {
     consecutive_failures: AtomicU32,
     /// `Retry-After` observado en la última ronda fallida, en segundos.
     retry_after_secs: AtomicU64,
+    /// Si el último fallo fue determinista (p. ej. `Rejected`, `Downgrade`),
+    /// para volver a `policy.interval` en lugar de reintentar cada 15 min.
+    deterministic_failure: AtomicBool,
+    /// Última firma de error vista, para deduplicar `WARN`.
+    last_error_signature: std::sync::Mutex<Option<String>>,
+}
+
+/// Devuelve `true` para fallos deterministas de contrato que no se resuelven
+/// reintentando cada pocos minutos (rechazo, downgrade, esquema, tamaño).
+#[must_use]
+pub(crate) const fn is_deterministic_contract_error(error: &ContractError) -> bool {
+    matches!(
+        error,
+        ContractError::Rejected(_)
+            | ContractError::Downgrade { .. }
+            | ContractError::ChannelMismatch { .. }
+            | ContractError::SchemaMismatch { .. }
+            | ContractError::ContractIdMismatch { .. }
+            | ContractError::MissingVersion
+            | ContractError::UnparsableVersion { .. }
+            | ContractError::VersionConflict { .. }
+            | ContractError::PayloadDigestMismatch { .. }
+            | ContractError::GenerationMismatch { .. }
+            | ContractError::CatalogDigestMismatch { .. }
+            | ContractError::SecretMaterial { .. }
+            | ContractError::PayloadTooLarge { .. }
+            | ContractError::SourceTooLarge { .. }
+            | ContractError::CatalogTooLarge { .. }
+            | ContractError::CatalogBytesTooLarge { .. }
+            | ContractError::InvalidHeader { .. }
+            | ContractError::DuplicateHeader { .. }
+            | ContractError::InvalidSourceUrl { .. }
+            | ContractError::InvalidDigest { .. }
+    )
+}
+
+#[must_use]
+pub(crate) const fn should_emit_failure_warn(failures: u32, error_changed: bool) -> bool {
+    failures == 1 || error_changed || failures.is_power_of_two() || failures.is_multiple_of(24)
 }
 
 /// Foto inmutable de los contadores, para la API de administración y los tests.
@@ -479,6 +518,15 @@ impl<J: ContractRefreshJob> ContractRefreshService<J> {
             .consecutive_failures
             .store(0, Ordering::Relaxed);
         self.counters.retry_after_secs.store(0, Ordering::Relaxed);
+        self.counters
+            .deterministic_failure
+            .store(false, Ordering::Relaxed);
+        let mut last = self
+            .counters
+            .last_error_signature
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = None;
     }
 
     /// Cuenta el resultado de la ronda y ajusta el backoff.
@@ -507,9 +555,15 @@ impl<J: ContractRefreshJob> ContractRefreshService<J> {
             }
             Err(error) => {
                 self.counters.failures.fetch_add(1, Ordering::Relaxed);
-                self.counters
+                let failures = self
+                    .counters
                     .consecutive_failures
-                    .fetch_add(1, Ordering::Relaxed);
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                let deterministic = is_deterministic_contract_error(error);
+                self.counters
+                    .deterministic_failure
+                    .store(deterministic, Ordering::Relaxed);
                 let retry_after = match error {
                     ContractError::RateLimited { retry_after, .. } => {
                         retry_after.unwrap_or_default()
@@ -519,25 +573,52 @@ impl<J: ContractRefreshJob> ContractRefreshService<J> {
                 self.counters
                     .retry_after_secs
                     .store(retry_after, Ordering::Relaxed);
-                tracing::warn!(
-                    service = self.job.name(),
-                    %error,
-                    failures = self.counters.consecutive_failures.load(Ordering::Relaxed),
-                    "contract refresh round failed; retaining last known good generation"
-                );
+
+                let err_sig = error.to_string();
+                let error_changed = {
+                    let mut last = self
+                        .counters
+                        .last_error_signature
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let changed = last.as_deref() != Some(err_sig.as_str());
+                    if changed {
+                        *last = Some(err_sig);
+                    }
+                    changed
+                };
+
+                if should_emit_failure_warn(failures, error_changed) {
+                    tracing::warn!(
+                        service = self.job.name(),
+                        %error,
+                        failures,
+                        deterministic,
+                        "contract refresh round failed; retaining last known good generation"
+                    );
+                } else {
+                    tracing::debug!(
+                        service = self.job.name(),
+                        %error,
+                        failures,
+                        deterministic,
+                        "contract refresh round failed (throttled); retaining last known good generation"
+                    );
+                }
             }
         }
     }
 
     /// Cuánto esperar antes de la próxima ronda.
     ///
-    /// Sin fallos, la cadencia. Con fallos, `backoff_base` duplicado por fallo
+    /// Sin fallos o ante un fallo determinista de contrato, la cadencia normal
+    /// (`interval`). Con fallos transitorios, `backoff_base` duplicado por fallo
     /// consecutivo, siempre acotado por `backoff_max` y por `interval`; un
     /// `Retry-After` observado solo puede alargar la espera dentro de ese mismo
     /// techo, nunca saltárselo.
     fn next_wait(&self) -> Duration {
         let failures = self.counters.consecutive_failures.load(Ordering::Relaxed);
-        if failures == 0 {
+        if failures == 0 || self.counters.deterministic_failure.load(Ordering::Relaxed) {
             return self.policy.interval;
         }
         let ceiling = self.policy.backoff_max.min(self.policy.interval);
