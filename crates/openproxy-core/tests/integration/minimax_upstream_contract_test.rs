@@ -45,7 +45,7 @@ fn test_minimax_golden_contract_spec_parity() {
     );
     assert_eq!(
         MiniMaxRegion::China.gateway_origin(),
-        "https://agent.minimax.cn"
+        "https://agent.minimaxi.com"
     );
     assert_eq!(
         MiniMaxRegion::Global.platform_origin(),

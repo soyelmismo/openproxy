@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::matrix::{
-    MiniMaxRegion, build_matrix_get_request_with_origin, build_matrix_post_request_with_origin,
+    MiniMaxRegion, build_public_gateway_get_request_with_origin,
+    build_public_gateway_post_request_with_origin,
 };
 use crate::error::{CoreError, Result};
 use openproxy_adapters::upstream::{CancellationToken, TimeoutProfile, UpstreamClient};
@@ -226,8 +227,14 @@ async fn fetch_signin_panel_at_origin(
     proxy_url: Option<&str>,
 ) -> Result<SigninPanel> {
     let now_ms = current_now_ms();
-    let mut req =
-        build_matrix_get_request_with_origin(origin, region, STATUS_PATH, token, user_id, now_ms);
+    let mut req = build_public_gateway_get_request_with_origin(
+        origin,
+        region,
+        STATUS_PATH,
+        token,
+        user_id,
+        now_ms,
+    );
     req.proxy = proxy_url.map(ToString::to_string);
     call_checkin_api(upstream, req, "minimax checkin status").await
 }
@@ -263,7 +270,7 @@ async fn claim_signin_at_origin(
     proxy_url: Option<&str>,
 ) -> Result<ClaimSigninData> {
     let now_ms = current_now_ms();
-    let mut req = build_matrix_post_request_with_origin(
+    let mut req = build_public_gateway_post_request_with_origin(
         origin, region, CLAIM_PATH, token, user_id, "{}", now_ms,
     );
     req.proxy = proxy_url.map(ToString::to_string);

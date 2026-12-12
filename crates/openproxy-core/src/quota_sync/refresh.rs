@@ -276,6 +276,7 @@ pub async fn refresh_single_account_quota(
                     .await
                 }
                 Err(e) => {
+                    effective_token = None;
                     tracing::warn!(
                         account_id = account_id.0,
                         error = %e,
@@ -297,6 +298,7 @@ pub async fn refresh_single_account_quota(
                 }
             }
         } else {
+            effective_token = None;
             tracing::debug!(
                 account_id = account_id.0,
                 "401 but no refresh token available for on-demand refresh"
@@ -307,25 +309,7 @@ pub async fn refresh_single_account_quota(
         q
     };
 
-    if crate::minimax_checkin::is_minimax_provider(&provider_id_str)
-        && effective_token.is_some()
-        && let Err(e) = crate::minimax_checkin::run_account_checkin_with_proxy(
-            db_pool,
-            upstream_client,
-            master_key,
-            oauth_registry,
-            account_id,
-            active_proxy.as_deref(),
-        )
-        .await
-    {
-        tracing::warn!(
-            account_id = account_id.0,
-            error = %e,
-            "minimax check-in failed during quota refresh"
-        );
-    }
-
+    let has_effective_token = effective_token.is_some();
     if provider_id_str == "zai"
         && let Some(token) = effective_token
     {
@@ -350,6 +334,21 @@ pub async fn refresh_single_account_quota(
         .await
         .map_err(|e| crate::error::CoreError::Internal(e.to_string()))?;
         res?;
+    }
+
+    if crate::minimax_checkin::is_minimax_provider(&provider_id_str)
+        && has_effective_token
+        && q.fetch_error.is_none()
+    {
+        spawn_minimax_checkin(
+            account_id,
+            db_pool,
+            master_key,
+            upstream_client,
+            oauth_registry,
+            active_proxy.clone(),
+            effective_provider_specific.as_deref(),
+        );
     }
 
     if provider_id_str == "codebuddy"
@@ -553,4 +552,71 @@ pub(crate) fn quota_pool_health(
     } else {
         accounts::HealthStatus::Degraded
     }
+}
+
+/// Advisory daily gate for MiniMax check-in triggered from quota sync.
+/// Returns `false` when `oauth_provider_specific` already records `last_checkin_date == today_utc`.
+pub(crate) fn should_spawn_minimax_checkin(
+    provider_specific: Option<&str>,
+    today_utc: &str,
+) -> bool {
+    if let Some(raw) = provider_specific
+        && let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+        && map.get("last_checkin_date").and_then(|v| v.as_str()) == Some(today_utc)
+    {
+        return false;
+    }
+    true
+}
+
+fn spawn_minimax_checkin(
+    account_id: AccountId,
+    db_pool: &Arc<DbPool>,
+    master_key: &Arc<MasterKey>,
+    upstream_client: &Arc<UpstreamClient>,
+    oauth_registry: &Arc<OAuthProviderRegistry>,
+    proxy: Option<String>,
+    provider_specific: Option<&str>,
+) {
+    let today_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    if !should_spawn_minimax_checkin(provider_specific, &today_utc) {
+        tracing::debug!(
+            account_id = account_id.0,
+            date = %today_utc,
+            "minimax check-in already recorded for today; skipping background spawn"
+        );
+        return;
+    }
+
+    let pool = Arc::clone(db_pool);
+    let up = Arc::clone(upstream_client);
+    let mk = Arc::clone(master_key);
+    let reg = Arc::clone(oauth_registry);
+    tokio::spawn(async move {
+        if let Err(e) = crate::minimax_checkin::run_account_checkin_with_proxy(
+            &pool,
+            &up,
+            &mk,
+            &reg,
+            account_id,
+            proxy.as_deref(),
+            None,
+        )
+        .await
+        {
+            if crate::minimax_checkin::is_transient_5xx(&e) {
+                tracing::debug!(
+                    account_id = account_id.0,
+                    error = %e,
+                    "minimax check-in transient failure during quota refresh (cooldown applied)"
+                );
+            } else {
+                tracing::warn!(
+                    account_id = account_id.0,
+                    error = %e,
+                    "minimax check-in failed during quota refresh"
+                );
+            }
+        }
+    });
 }

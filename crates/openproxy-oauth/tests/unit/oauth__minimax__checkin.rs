@@ -314,3 +314,80 @@ async fn test_upcoming_and_disabled_return_claimed_today_false() {
     assert!(!summary.already_claimed);
     assert_eq!(summary.points_claimed, 0);
 }
+
+#[tokio::test]
+async fn test_checkin_uses_public_gateway_query_params_and_china_origin() {
+    assert_eq!(
+        MiniMaxRegion::China.gateway_origin(),
+        "https://agent.minimaxi.com"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local mock");
+    let addr = listener.local_addr().expect("local_addr");
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(2);
+
+    tokio::spawn(async move {
+        let status_body = r#"{"base_resp":{"status_code":0,"status_msg":"ok"},"data":{"cycle_id":"c1","days":[{"day_no":1,"points":10,"status":2,"is_today":true}]}}"#;
+        let claim_body = r#"{"base_resp":{"status_code":0,"status_msg":"ok"},"data":{"claim_result":1,"day_no":1,"points":10,"panel":{"cycle_id":"c1","days":[{"day_no":1,"points":10,"status":3,"is_today":true}]}}}"#;
+        for body in [status_body, claim_body] {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let _ = tx.send(req_line).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        }
+    });
+
+    let client = UpstreamClient::new();
+    let origin = format!("http://{addr}");
+    let summary = execute_daily_checkin_at_origin(
+        &client,
+        &origin,
+        "tok-cn",
+        "424242",
+        MiniMaxRegion::China,
+        None,
+    )
+    .await
+    .expect("checkin succeeds");
+    assert!(summary.claimed_today);
+    assert_eq!(summary.points_claimed, 10);
+
+    let status_req = rx.recv().await.expect("status request line");
+    let claim_req = rx.recv().await.expect("claim request line");
+    for (label, line) in [("status", status_req), ("claim", claim_req)] {
+        assert!(
+            line.contains("device_platform=web"),
+            "{label} missing device_platform=web: {line}"
+        );
+        assert!(
+            line.contains("is_desktop=1"),
+            "{label} missing is_desktop=1: {line}"
+        );
+        assert!(
+            line.contains("desktop_version=0.8.5"),
+            "{label} missing desktop_version=0.8.5: {line}"
+        );
+        assert!(
+            line.contains("sys_language=zh&lang=zh"),
+            "{label} missing zh language params: {line}"
+        );
+        assert!(
+            line.contains("user_id=424242&client=mcode"),
+            "{label} missing user_id/client params: {line}"
+        );
+    }
+}

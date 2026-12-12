@@ -395,3 +395,67 @@ fn load_quota_refresh_credentials_decrypts_oauth_provider_specific_for_zai() {
     );
     assert_eq!(tokens.autoclaw_credential(), Some("ac-tok-123"));
 }
+
+#[test]
+fn load_quota_refresh_credentials_supports_minimax_aliases_and_rejects_when_unsupported() {
+    let pool = DbPool::test_pool_with_prefix("openproxy-minimax-quota-alias").expect("open pool");
+    let mk = MasterKey::generate().expect("master key");
+    let enc_tok = mk.encrypt("minimax-oauth-tok").expect("encrypt token");
+
+    for (idx, alias) in ["minimax-coding", "minimax-managed", "minimax-cn"]
+        .into_iter()
+        .enumerate()
+    {
+        let aid = AccountId((idx + 1) as i64);
+        {
+            let w = pool.writer();
+            w.execute(
+                "INSERT INTO providers(id, name, base_url, auth_type, format)                  VALUES (?1, ?1, 'https://agent.minimax.io', 'oauth', 'anthropic')",
+                rusqlite::params![alias],
+            )
+            .expect("seed alias provider");
+            w.execute(
+                "INSERT INTO accounts(provider_id, auth_type, access_token_encrypted)                  VALUES (?1, 'oauth', ?2)",
+                rusqlite::params![alias, enc_tok],
+            )
+            .expect("seed alias account");
+        }
+
+        let r = pool.reader();
+        let creds = refresh::load_quota_refresh_credentials(&r, aid, &["minimax", "zai"], &mk)
+            .expect("load credentials")
+            .expect("minimax alias must be accepted when 'minimax' is supported");
+        assert_eq!(creds.provider_id, alias);
+        assert_eq!(creds.access_token.as_deref(), Some("minimax-oauth-tok"));
+
+        let rejected = refresh::load_quota_refresh_credentials(&r, aid, &["zai", "codex"], &mk)
+            .expect("load credentials without minimax");
+        assert!(
+            rejected.is_none(),
+            "alias {alias} must be rejected when 'minimax' is absent from supported_providers"
+        );
+    }
+}
+
+#[test]
+fn should_spawn_minimax_checkin_respects_last_checkin_date_gate() {
+    let today = "2026-12-11";
+    assert!(
+        !refresh::should_spawn_minimax_checkin(
+            Some(r#"{"last_checkin_date":"2026-12-11","streak_days":3}"#),
+            today
+        ),
+        "must skip when last_checkin_date matches today"
+    );
+    assert!(
+        refresh::should_spawn_minimax_checkin(
+            Some(r#"{"last_checkin_date":"2026-12-10","streak_days":2}"#),
+            today
+        ),
+        "must allow when last_checkin_date is an earlier day"
+    );
+    assert!(
+        refresh::should_spawn_minimax_checkin(None, today),
+        "must allow when provider_specific is absent"
+    );
+}

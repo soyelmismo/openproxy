@@ -8,16 +8,31 @@ pub(super) enum FailureKind {
     RateLimit,
 }
 
+fn contains_code_15(lower: &str) -> bool {
+    if lower.contains("code some(15)") {
+        return true;
+    }
+    let mut rest = lower;
+    while let Some(pos) = rest.find("code 15") {
+        let after = rest.get(pos + "code 15".len()..).unwrap_or("");
+        if after.bytes().next().is_none_or(|b| !b.is_ascii_digit()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 impl FailureKind {
     pub(super) fn classify(reason: &str) -> Self {
         let lower = reason.to_ascii_lowercase();
         if lower.contains("http 429")
-            || lower.contains("429")
+            || lower.contains("status 429")
+            || lower.contains("code some(429)")
             || lower.contains("rate limit")
             || lower.contains("too many requests")
             || lower.contains("-32097")
-            || lower.contains("code some(15)")
-            || lower.contains("code 15")
+            || contains_code_15(&lower)
         {
             Self::RateLimit
         } else {

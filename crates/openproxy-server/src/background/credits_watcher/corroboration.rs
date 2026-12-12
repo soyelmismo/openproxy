@@ -21,6 +21,7 @@ enum PeerAttempt {
 pub(super) enum CorroborationError {
     Cancelled,
     WaitingForPeers { max_peer_head: i64 },
+    ChunkTooLarge { max_peer_chunk: i64 },
     Disagreement(String),
     Unavailable(String),
 }
@@ -37,6 +38,7 @@ impl CreditsWatcherService {
     ) -> Result<(), CorroborationError> {
         let mut disagreement = false;
         let mut max_behind_head: Option<i64> = None;
+        let mut max_skipped_peer_chunk: Option<i64> = None;
         let source_canonical = rpc_pool.canonical_url(source).map(str::to_owned);
         let span = to.saturating_sub(from).saturating_add(1);
         for peer in rpc_pool.ready_indices() {
@@ -54,6 +56,9 @@ impl CreditsWatcherService {
                 continue;
             };
             if span > peer_chunk {
+                max_skipped_peer_chunk = Some(
+                    max_skipped_peer_chunk.map_or(peer_chunk, |prev: i64| prev.max(peer_chunk)),
+                );
                 tracing::debug!(
                     peer,
                     peer_chunk,
@@ -103,26 +108,31 @@ impl CreditsWatcherService {
                         Some(max_behind_head.map_or(head, |prev: i64| prev.max(head)));
                 }
                 Ok(Err(reason)) => {
+                    if cancel.is_cancelled() {
+                        return Err(CorroborationError::Cancelled);
+                    }
                     if is_log_range_limit(&reason) && to > from {
                         rpc_pool.limit_chunk(peer, span / 2);
                     }
-                    if !cancel.is_cancelled() {
-                        tracing::debug!(
-                            peer,
-                            reason = %sanitize_reason(&reason),
-                            "peer corroboration failed"
-                        );
-                        rpc_pool.failed_with_reason(peer, &reason);
-                    }
+                    tracing::debug!(
+                        peer,
+                        reason = %sanitize_reason(&reason),
+                        "peer corroboration failed"
+                    );
+                    rpc_pool.failed_with_reason(peer, &reason);
                 }
                 Err(_) => {
                     peer_cancel.cancel();
-                    if !cancel.is_cancelled() {
-                        tracing::debug!(peer, "peer corroboration timed out");
-                        rpc_pool.failed_with_reason(peer, "peer corroboration deadline exceeded");
+                    if cancel.is_cancelled() {
+                        return Err(CorroborationError::Cancelled);
                     }
+                    tracing::debug!(peer, "peer corroboration timed out");
+                    rpc_pool.failed_with_reason(peer, "peer corroboration deadline exceeded");
                 }
             }
+        }
+        if cancel.is_cancelled() {
+            return Err(CorroborationError::Cancelled);
         }
         if disagreement {
             Err(CorroborationError::Disagreement(
@@ -130,6 +140,8 @@ impl CreditsWatcherService {
             ))
         } else if let Some(max_peer_head) = max_behind_head {
             Err(CorroborationError::WaitingForPeers { max_peer_head })
+        } else if let Some(max_peer_chunk) = max_skipped_peer_chunk {
+            Err(CorroborationError::ChunkTooLarge { max_peer_chunk })
         } else {
             Err(CorroborationError::Unavailable(
                 "checkout RPC has no corroborating finalized source".into(),

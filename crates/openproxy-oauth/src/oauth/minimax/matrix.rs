@@ -44,7 +44,7 @@ impl MiniMaxRegion {
     pub fn gateway_origin(self) -> &'static str {
         match self {
             Self::Global => "https://agent.minimax.io",
-            Self::China => "https://agent.minimax.cn",
+            Self::China => "https://agent.minimaxi.com",
         }
     }
 
@@ -80,14 +80,23 @@ impl MiniMaxRegion {
     }
 }
 
-/// Constructs the Matrix Public Gateway URL with an explicit origin and required
-/// client tracking query parameters.
-pub fn build_gateway_url_with_origin(
+/// Query-parameter profile for MiniMax gateway endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayClientProfile {
+    /// Matrix account APIs (`/v1/api/user/info`, `/matrix/api/v1/...`).
+    MatrixAccount,
+    /// Public gateway APIs (`/minimax-cloud/api/v1/signin/...`), matching
+    /// upstream `packages/tui/src/runtime/public-gateway.ts`.
+    PublicGateway,
+}
+
+fn build_gateway_url_for_profile(
     origin: &str,
     region: MiniMaxRegion,
     pathname: &str,
     user_id: &str,
     now_ms: u64,
+    profile: GatewayClientProfile,
 ) -> (String, String) {
     let origin_clean = origin.trim().trim_end_matches('/');
     let lang = region.language_code();
@@ -103,15 +112,62 @@ pub fn build_gateway_url_with_origin(
         user_id.trim()
     };
 
-    let query = format!(
-        "device_platform=mcode&biz_id=3&app_id=3001&version_code=22201&unix={now_ms}\
-         &timezone_offset=0&sys_language={lang}&lang={lang}&device_id=0&os_name=linux\
-         &browser_name=mcode&user_id={user_id_clean}&client=mcode"
-    );
+    let query = match profile {
+        GatewayClientProfile::MatrixAccount => format!(
+            "device_platform=mcode&biz_id=3&app_id=3001&version_code=22201&unix={now_ms}\
+             &timezone_offset=0&sys_language={lang}&lang={lang}&device_id=0&os_name=linux\
+             &browser_name=mcode&user_id={user_id_clean}&client=mcode"
+        ),
+        GatewayClientProfile::PublicGateway => format!(
+            "device_platform=web&biz_id=3&app_id=3001&version_code=22201&is_desktop=1\
+             &desktop_version=0.8.5&unix={now_ms}&timezone_offset=0&sys_language={lang}\
+             &lang={lang}&device_id=0&os_name=linux&browser_name=mcode\
+             &user_id={user_id_clean}&client=mcode"
+        ),
+    };
 
     let path_with_query = format!("{clean_path}?{query}");
     let full_url = format!("{origin_clean}{path_with_query}");
     (full_url, path_with_query)
+}
+
+/// Constructs the Matrix Account Gateway URL with an explicit origin and required
+/// client tracking query parameters.
+pub fn build_gateway_url_with_origin(
+    origin: &str,
+    region: MiniMaxRegion,
+    pathname: &str,
+    user_id: &str,
+    now_ms: u64,
+) -> (String, String) {
+    build_gateway_url_for_profile(
+        origin,
+        region,
+        pathname,
+        user_id,
+        now_ms,
+        GatewayClientProfile::MatrixAccount,
+    )
+}
+
+/// Constructs the Public Gateway URL (`device_platform=web`, `is_desktop=1`,
+/// `desktop_version=0.8.5`) with an explicit origin, matching upstream
+/// `packages/tui/src/runtime/public-gateway.ts`.
+pub fn build_public_gateway_url_with_origin(
+    origin: &str,
+    path: &str,
+    user_id: &str,
+    region: MiniMaxRegion,
+    now_ms: u64,
+) -> (String, String) {
+    build_gateway_url_for_profile(
+        origin,
+        region,
+        path,
+        user_id,
+        now_ms,
+        GatewayClientProfile::PublicGateway,
+    )
 }
 
 /// Constructs the Matrix Public Gateway URL with required client tracking query parameters.
@@ -200,10 +256,8 @@ pub fn build_matrix_get_request(
     user_id: &str,
     now_ms: u64,
 ) -> UpstreamRequest {
-    let (url, path_with_query) = build_gateway_url(region, path, user_id, now_ms);
-    let mut req = UpstreamRequest::get(&url);
-    apply_matrix_headers(&mut req, &path_with_query, None, token, now_ms);
-    req
+    let origin = region.resolved_gateway_origin();
+    build_matrix_get_request_with_origin(&origin, region, path, token, user_id, now_ms)
 }
 
 /// Builds a signed Matrix POST request targeting an explicit origin.
@@ -232,7 +286,38 @@ pub fn build_matrix_post_request(
     body: &str,
     now_ms: u64,
 ) -> UpstreamRequest {
-    let (url, path_with_query) = build_gateway_url(region, path, user_id, now_ms);
+    let origin = region.resolved_gateway_origin();
+    build_matrix_post_request_with_origin(&origin, region, path, token, user_id, body, now_ms)
+}
+
+/// Builds a signed Public Gateway GET request targeting an explicit origin.
+pub(super) fn build_public_gateway_get_request_with_origin(
+    origin: &str,
+    region: MiniMaxRegion,
+    path: &str,
+    token: &str,
+    user_id: &str,
+    now_ms: u64,
+) -> UpstreamRequest {
+    let (url, path_with_query) =
+        build_public_gateway_url_with_origin(origin, path, user_id, region, now_ms);
+    let mut req = UpstreamRequest::get(&url);
+    apply_matrix_headers(&mut req, &path_with_query, None, token, now_ms);
+    req
+}
+
+/// Builds a signed Public Gateway POST request targeting an explicit origin.
+pub(super) fn build_public_gateway_post_request_with_origin(
+    origin: &str,
+    region: MiniMaxRegion,
+    path: &str,
+    token: &str,
+    user_id: &str,
+    body: &str,
+    now_ms: u64,
+) -> UpstreamRequest {
+    let (url, path_with_query) =
+        build_public_gateway_url_with_origin(origin, path, user_id, region, now_ms);
     let mut req = UpstreamRequest::post_json(&url, bytes::Bytes::copy_from_slice(body.as_bytes()));
     apply_matrix_headers(&mut req, &path_with_query, Some(body), token, now_ms);
     req

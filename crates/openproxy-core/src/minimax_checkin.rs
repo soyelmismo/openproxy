@@ -1,9 +1,17 @@
 //! Background daemon and runner for MiniMax daily check-in (signin rewards).
 
+mod persistence;
+
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+pub use self::persistence::resolve_display_label;
+use self::persistence::{
+    LoadedAccountState, PersistCheckinInput, default_region_for_provider, load_account_state,
+    persist_minimax_checkin, user_id_from_jwt,
+};
 
 use crate::accounts;
 use crate::error::{CoreError, Result};
@@ -20,15 +28,17 @@ use openproxy_db::secrets::MasterKey;
 pub const MINIMAX_PROVIDERS: [&str; 4] =
     ["minimax", "minimax-coding", "minimax-managed", "minimax-cn"];
 const DEFAULT_CHECKIN_INTERVAL_SECS: u64 = 14_400; // 4 hours
-const INTER_ACCOUNT_DELAY_MS: u64 = 500;
-const TRANSIENT_RETRY_BACKOFF_MS: u64 = 500;
+const INTER_ACCOUNT_DELAY_MS: u64 = 2_000;
+const TRANSIENT_RETRY_BACKOFF_MS: u64 = 2_000;
+const FAILURE_COOLDOWN_SECS: u64 = 900; // 15 minutes
+const MAX_FAILURE_COOLDOWN_ENTRIES: usize = 512;
 
 /// Returns `true` when `id` is a MiniMax provider or alias.
 pub fn is_minimax_provider(id: &str) -> bool {
     MINIMAX_PROVIDERS.contains(&id)
 }
 
-static INFLIGHT_LOCKS: OnceLock<std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
+static INFLIGHT_LOCKS: OnceLock<std::sync::Mutex<HashMap<i64, Weak<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
 fn account_inflight_lock(account_id: AccountId) -> Arc<tokio::sync::Mutex<()>> {
@@ -36,11 +46,53 @@ fn account_inflight_lock(account_id: AccountId) -> Arc<tokio::sync::Mutex<()>> {
     let mut guard = map_mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(
-        guard
-            .entry(account_id.0)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-    )
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(&account_id.0).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(account_id.0, Arc::downgrade(&lock));
+    lock
+}
+
+static FAILURE_COOLDOWNS: OnceLock<std::sync::Mutex<HashMap<i64, Instant>>> = OnceLock::new();
+
+fn failure_cooldown_remaining_at(account_id: AccountId, now: Instant) -> Option<Duration> {
+    let map_mutex = FAILURE_COOLDOWNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|_, until| *until > now);
+    guard
+        .get(&account_id.0)
+        .and_then(|until| until.checked_duration_since(now))
+}
+
+fn record_failure_cooldown_at(account_id: AccountId, now: Instant, ttl: Duration) {
+    let map_mutex = FAILURE_COOLDOWNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|_, until| *until > now);
+    if guard.len() >= MAX_FAILURE_COOLDOWN_ENTRIES
+        && !guard.contains_key(&account_id.0)
+        && let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, until)| **until)
+            .map(|(k, _)| *k)
+    {
+        guard.remove(&oldest_key);
+    }
+    guard.insert(account_id.0, now + ttl);
+}
+
+fn clear_failure_cooldown(account_id: AccountId) {
+    if let Some(map_mutex) = FAILURE_COOLDOWNS.get() {
+        let mut guard = map_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&account_id.0);
+    }
 }
 
 /// Starts the background scheduler for MiniMax daily checkins.
@@ -193,12 +245,14 @@ pub async fn run_checkin_cycle_with_cancel(
             break;
         }
 
-        match run_account_checkin(
+        match run_account_checkin_with_proxy(
             db_pool,
             upstream_client,
             master_key,
             oauth_provider_registry,
             account_id,
+            None,
+            cancel,
         )
         .await
         {
@@ -238,69 +292,6 @@ pub async fn run_checkin_cycle_with_cancel(
     }
 }
 
-struct LoadedAccountState {
-    provider_id: String,
-    access_token: String,
-    refresh_token: Option<String>,
-    expires_at: Option<String>,
-    meta: MiniMaxAccountMeta,
-}
-
-async fn load_account_state(
-    db_pool: &Arc<DbPool>,
-    master_key: &Arc<MasterKey>,
-    account_id: AccountId,
-) -> Result<LoadedAccountState> {
-    let pool = Arc::clone(db_pool);
-    let key = Arc::clone(master_key);
-    tokio::task::spawn_blocking(move || -> Result<LoadedAccountState> {
-        let conn = pool.reader();
-        let account = accounts::get(&conn, account_id, &key)?
-            .ok_or(CoreError::AccountNotFound(account_id.0))?;
-        let access_token = accounts::decrypt_access_token(&conn, account_id, &key)?;
-        let refresh_token = accounts::decrypt_refresh_token(&conn, account_id, &key)
-            .ok()
-            .flatten();
-        let meta = openproxy_db::accounts::read_provider_meta::<MiniMaxAccountMeta>(
-            &conn,
-            Some(&key),
-            account_id.0,
-        )?
-        .unwrap_or_default();
-
-        Ok(LoadedAccountState {
-            provider_id: account.provider_id.0,
-            access_token,
-            refresh_token,
-            expires_at: account.expires_at.map(|b| b.to_string()),
-            meta,
-        })
-    })
-    .await
-    .map_err(|e| CoreError::Internal(format!("spawn failed: {e}")))?
-}
-
-fn default_region_for_provider(provider_id: &str) -> MiniMaxRegion {
-    if provider_id.eq_ignore_ascii_case("minimax-cn") {
-        MiniMaxRegion::China
-    } else {
-        MiniMaxRegion::Global
-    }
-}
-
-fn user_id_from_jwt(access_token: &str) -> Option<String> {
-    openproxy_adapters::jwt::payload_json(access_token).and_then(|claims| {
-        claims
-            .get("sub")
-            .or_else(|| claims.get("account_id"))
-            .or_else(|| claims.get("user_id"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-    })
-}
-
 fn is_auth_error(err: &CoreError) -> bool {
     match err {
         CoreError::UpstreamError { status, .. } => matches!(*status, 401 | 403),
@@ -312,7 +303,7 @@ fn is_auth_error(err: &CoreError) -> bool {
     }
 }
 
-fn is_transient_5xx(err: &CoreError) -> bool {
+pub(crate) fn is_transient_5xx(err: &CoreError) -> bool {
     match err {
         CoreError::UpstreamError { status, .. } => (500..600).contains(status),
         CoreError::UpstreamConnection(_) => true,
@@ -362,129 +353,17 @@ async fn try_refresh_access_token(
     }
 }
 
-/// Derives the best non-empty account display label, prioritizing email, then a
-/// non-generic display name, then `MiniMax User {user_id}`.
-pub fn resolve_display_label(
-    email: Option<&str>,
-    identity: &MiniMaxIdentity,
-    user_id: &str,
-) -> String {
-    if let Some(em) = email.map(str::trim).filter(|s| !s.is_empty()) {
-        return em.to_string();
-    }
-    if let Some(name) = identity
-        .display_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("MiniMax User"))
-    {
-        return name.to_string();
-    }
-    format!("MiniMax User {user_id}")
-}
-
-/// Persists MiniMax check-in and identity/membership fields atomically inside an
-/// `unchecked_transaction()`, merging into the existing `oauth_provider_specific`
-/// JSON map so OAuth credentials and unrelated keys are preserved.
-pub(crate) fn persist_minimax_checkin(
-    db_pool: &DbPool,
-    master_key: &MasterKey,
-    account_id: AccountId,
-    meta: &MiniMaxAccountMeta,
-    summary: Option<&DailyCheckinSummary>,
-    final_email: Option<&str>,
-    final_label: &str,
-) -> Result<()> {
-    let conn = db_pool
-        .try_writer_for(openproxy_db::conn::ADMIN_LOCK_TIMEOUT)
-        .ok_or_else(|| CoreError::Internal("writer timeout".into()))?;
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(openproxy_db::error::map_db_error)?;
-
-    let row: Option<String> = tx
-        .query_row(
-            "SELECT oauth_provider_specific FROM accounts WHERE id = ?1",
-            rusqlite::params![account_id.0],
-            |r| r.get(0),
-        )
-        .ok()
-        .flatten();
-
-    let mut map = match row.as_deref() {
-        Some(raw_enc) => {
-            let plain =
-                openproxy_db::accounts::decrypt_oauth_provider_specific(Some(raw_enc), master_key);
-            match plain.as_deref().and_then(|p| {
-                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(p).ok()
-            }) {
-                Some(existing) => existing,
-                None => {
-                    tracing::error!(
-                        account_id = account_id.0,
-                        "minimax check-in metadata not persisted: existing oauth_provider_specific is unreadable"
-                    );
-                    return Ok(());
-                }
-            }
+async fn sleep_cancelable(duration: Duration, cancel: Option<&CancellationToken>) -> bool {
+    if let Some(c) = cancel {
+        tokio::select! {
+            biased;
+            () = c.cancelled() => false,
+            () = tokio::time::sleep(duration) => true,
         }
-        None => serde_json::Map::new(),
-    };
-
-    if let Some(ref uid) = meta.real_user_id {
-        map.insert(
-            "real_user_id".to_string(),
-            serde_json::Value::String(uid.clone()),
-        );
+    } else {
+        tokio::time::sleep(duration).await;
+        true
     }
-    if let Some(ref em) = meta.email {
-        map.insert("email".to_string(), serde_json::Value::String(em.clone()));
-    }
-    if let Some(ref gid) = meta.op_group_id {
-        map.insert(
-            "op_group_id".to_string(),
-            serde_json::Value::String(gid.clone()),
-        );
-    }
-    if let Some(ref tier) = meta.token_plan_tier {
-        map.insert(
-            "token_plan_tier".to_string(),
-            serde_json::Value::String(tier.clone()),
-        );
-    }
-    if let Some(ref credits) = meta.credit_balance {
-        map.insert(
-            "credit_balance".to_string(),
-            serde_json::Value::String(credits.clone()),
-        );
-    }
-    if let Some(sum) = summary {
-        map.insert(
-            "streak_days".to_string(),
-            serde_json::Value::Number(sum.streak_days.into()),
-        );
-        if sum.claimed_today {
-            let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-            map.insert(
-                "last_checkin_date".to_string(),
-                serde_json::Value::String(today),
-            );
-        }
-    }
-
-    let updated_json = serde_json::to_string(&map).map_err(|e| CoreError::Parse(e.to_string()))?;
-    let encrypted_meta =
-        openproxy_db::accounts::encrypt_oauth_provider_specific(&updated_json, master_key)?;
-    tx.execute(
-        "UPDATE accounts SET oauth_provider_specific = ?1, email = COALESCE(?2, email), \
-         label = COALESCE(NULLIF(label, ''), ?3) WHERE id = ?4",
-        rusqlite::params![encrypted_meta, final_email, final_label, account_id.0],
-    )
-    .map_err(openproxy_db::error::map_db_error_ctx(
-        "update minimax provider_specific + label",
-    ))?;
-    tx.commit().map_err(openproxy_db::error::map_db_error)?;
-    Ok(())
 }
 
 /// Executes daily checkin on a single account and updates metadata.
@@ -502,11 +381,13 @@ pub async fn run_account_checkin(
         oauth_provider_registry,
         account_id,
         None,
+        None,
     )
     .await
 }
 
-/// Executes daily checkin on a single account with an optional pre-resolved proxy URL.
+/// Executes daily checkin on a single account with an optional pre-resolved proxy URL
+/// and optional cooperative cancellation token.
 pub async fn run_account_checkin_with_proxy(
     db_pool: &Arc<DbPool>,
     upstream_client: &Arc<UpstreamClient>,
@@ -514,17 +395,91 @@ pub async fn run_account_checkin_with_proxy(
     oauth_provider_registry: &Arc<OAuthProviderRegistry>,
     account_id: AccountId,
     proxy_override: Option<&str>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<DailyCheckinSummary> {
     let inflight = account_inflight_lock(account_id);
     let _guard = inflight.lock().await;
 
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+
+    if let Some(remaining) = failure_cooldown_remaining_at(account_id, Instant::now()) {
+        tracing::debug!(
+            account_id = account_id.0,
+            cooldown_remaining_secs = remaining.as_secs(),
+            "[MiniMaxCheckin] Skipping check-in while account is in transient failure cooldown"
+        );
+        return Ok(DailyCheckinSummary {
+            already_claimed: false,
+            claimed_today: false,
+            points_claimed: 0,
+            streak_days: 0,
+            message: format!(
+                "Check-in skipped: transient failure cooldown active ({}s remaining)",
+                remaining.as_secs()
+            ),
+        });
+    }
+
     let LoadedAccountState {
         provider_id,
-        mut access_token,
+        label,
+        access_token: loaded_access_token,
         refresh_token,
         expires_at,
         mut meta,
     } = load_account_state(db_pool, master_key, account_id).await?;
+
+    let already_checked_in_today = meta.last_checkin_date.as_deref() == Some(today.as_str());
+    let needs_enrichment = meta.credit_balance.is_none()
+        || meta
+            .real_user_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        || label.as_deref().unwrap_or("").trim().is_empty();
+
+    if already_checked_in_today && !needs_enrichment {
+        let cached_streak = meta.streak_days.unwrap_or(0);
+        return Ok(DailyCheckinSummary {
+            already_claimed: true,
+            claimed_today: true,
+            points_claimed: 0,
+            streak_days: cached_streak,
+            message: format!(
+                "Today's check-in already recorded for {today}. Current streak: {cached_streak} days"
+            ),
+        });
+    }
+
+    let refresh_deps = RefreshDeps {
+        db_pool,
+        upstream_client,
+        master_key,
+        oauth_registry: oauth_provider_registry,
+    };
+
+    let mut refreshed_already = false;
+    let mut access_token = match loaded_access_token {
+        Some(tok) if !tok.trim().is_empty() => tok,
+        _ => {
+            if let Some(fresh) = try_refresh_access_token(
+                &refresh_deps,
+                account_id,
+                &provider_id,
+                refresh_token.as_deref(),
+                true,
+            )
+            .await
+            {
+                refreshed_already = true;
+                fresh
+            } else {
+                return Err(CoreError::Auth(format!(
+                    "MiniMax account {} missing access_token and OAuth refresh unavailable",
+                    account_id.0
+                )));
+            }
+        }
+    };
 
     let proxy_url = match proxy_override {
         Some(p) => Some(p.to_string()),
@@ -537,24 +492,20 @@ pub async fn run_account_checkin_with_proxy(
         .unwrap_or(None),
     };
 
-    let mut refreshed_already = false;
-    if crate::oauth::pipeline_token_needs_refresh(
-        expires_at.as_deref(),
-        Some(access_token.as_str()),
-        &provider_id,
-    ) && let Some(fresh) = try_refresh_access_token(
-        &RefreshDeps {
-            db_pool,
-            upstream_client,
-            master_key,
-            oauth_registry: oauth_provider_registry,
-        },
-        account_id,
-        &provider_id,
-        refresh_token.as_deref(),
-        false,
-    )
-    .await
+    if !refreshed_already
+        && crate::oauth::pipeline_token_needs_refresh(
+            expires_at.as_deref(),
+            Some(access_token.as_str()),
+            &provider_id,
+        )
+        && let Some(fresh) = try_refresh_access_token(
+            &refresh_deps,
+            account_id,
+            &provider_id,
+            refresh_token.as_deref(),
+            false,
+        )
+        .await
     {
         access_token = fresh;
         refreshed_already = true;
@@ -566,13 +517,27 @@ pub async fn run_account_checkin_with_proxy(
         .as_deref()
         .map_or(default_region, MiniMaxRegion::parse_str);
 
-    let mut identity = crate::oauth::minimax::resolve_user_identity_with_proxy(
-        upstream_client,
-        &access_token,
-        region,
-        proxy_url.as_deref(),
-    )
-    .await;
+    let has_real_user_id = meta
+        .real_user_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_email = meta.email.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+    let mut identity = if has_real_user_id && has_email {
+        MiniMaxIdentity {
+            real_user_id: meta.real_user_id.clone(),
+            email: meta.email.clone(),
+            display_name: None,
+        }
+    } else {
+        crate::oauth::minimax::resolve_user_identity_with_proxy(
+            upstream_client,
+            &access_token,
+            region,
+            proxy_url.as_deref(),
+        )
+        .await
+    };
 
     if meta
         .real_user_id
@@ -592,12 +557,7 @@ pub async fn run_account_checkin_with_proxy(
         .is_none_or(|s| s.trim().is_empty())
         && !refreshed_already
         && let Some(fresh) = try_refresh_access_token(
-            &RefreshDeps {
-                db_pool,
-                upstream_client,
-                master_key,
-                oauth_registry: oauth_provider_registry,
-            },
+            &refresh_deps,
             account_id,
             &provider_id,
             refresh_token.as_deref(),
@@ -641,9 +601,6 @@ pub async fn run_account_checkin_with_proxy(
         meta.email = Some(em.clone());
     }
 
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    let already_checked_in_today = meta.last_checkin_date.as_deref() == Some(today.as_str());
-
     let (summary, summary_for_persist) = if already_checked_in_today {
         let cached_streak = meta.streak_days.unwrap_or(0);
         let summary = DailyCheckinSummary {
@@ -669,12 +626,7 @@ pub async fn run_account_checkin_with_proxy(
             Ok(s) => Ok(s),
             Err(e) if is_auth_error(&e) && !refreshed_already => {
                 if let Some(fresh) = try_refresh_access_token(
-                    &RefreshDeps {
-                        db_pool,
-                        upstream_client,
-                        master_key,
-                        oauth_registry: oauth_provider_registry,
-                    },
+                    &refresh_deps,
                     account_id,
                     &provider_id,
                     refresh_token.as_deref(),
@@ -696,18 +648,39 @@ pub async fn run_account_checkin_with_proxy(
                 }
             }
             Err(e) if is_transient_5xx(&e) => {
-                tokio::time::sleep(Duration::from_millis(TRANSIENT_RETRY_BACKOFF_MS)).await;
-                checkin::execute_daily_checkin_with_proxy(
-                    upstream_client,
-                    &access_token,
-                    &real_user_id,
-                    region,
-                    proxy_url.as_deref(),
-                )
-                .await
+                if sleep_cancelable(Duration::from_millis(TRANSIENT_RETRY_BACKOFF_MS), cancel).await
+                {
+                    checkin::execute_daily_checkin_with_proxy(
+                        upstream_client,
+                        &access_token,
+                        &real_user_id,
+                        region,
+                        proxy_url.as_deref(),
+                    )
+                    .await
+                } else {
+                    Err(e)
+                }
             }
             Err(e) => Err(e),
-        }?;
+        };
+
+        let res = match res {
+            Ok(s) => {
+                clear_failure_cooldown(account_id);
+                s
+            }
+            Err(e) => {
+                if is_transient_5xx(&e) {
+                    record_failure_cooldown_at(
+                        account_id,
+                        Instant::now(),
+                        Duration::from_secs(FAILURE_COOLDOWN_SECS),
+                    );
+                }
+                return Err(e);
+            }
+        };
         (res.clone(), Some(res))
     };
 
@@ -733,6 +706,7 @@ pub async fn run_account_checkin_with_proxy(
 
     let final_email = meta.email.clone();
     let final_label = resolve_display_label(final_email.as_deref(), &identity, &real_user_id);
+    let checkin_date = today;
 
     let pool = Arc::clone(db_pool);
     let key = Arc::clone(master_key);
@@ -741,10 +715,13 @@ pub async fn run_account_checkin_with_proxy(
             &pool,
             &key,
             account_id,
-            &meta,
-            summary_for_persist.as_ref(),
-            final_email.as_deref(),
-            &final_label,
+            &PersistCheckinInput {
+                meta: &meta,
+                summary: summary_for_persist.as_ref(),
+                checkin_date: &checkin_date,
+                final_email: final_email.as_deref(),
+                final_label: &final_label,
+            },
         )
     })
     .await

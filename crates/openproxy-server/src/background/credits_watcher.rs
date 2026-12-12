@@ -95,6 +95,7 @@ const RPC_AUDIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10)
 
 /// Chunks one tick may process back-to-back during catch-up.
 const MAX_CHUNKS_PER_TICK: usize = 40;
+const MAX_NORMAL_FINALITY_LAG: i64 = 1_000;
 
 /// Slack ahead of an order's `created_at` when locating its block: the DB
 /// stores wall-clock seconds (`datetime('now')`) and the matcher compares them
@@ -281,8 +282,10 @@ impl CreditsWatcherService {
         let mut last_committed_source: Option<(usize, String)> = None;
         let mut max_observed_head = last;
         let mut pending_read_failed = false;
+        let mut any_endpoint_failed = false;
         let mut healthy_behind_cursor = false;
         let mut waiting_for_peers = false;
+        let mut waiting_source: Option<(usize, BaseRpc, &str, i64)> = None;
         let mut checkpoint_conflict = None;
         let mut last_error = "all checkout RPC endpoints are cooling down".to_string();
         'endpoints: for index in rpc_pool.ready_indices() {
@@ -358,16 +361,26 @@ impl CreditsWatcherService {
                     continue;
                 }
                 Ok((head, _, _)) => {
-                    healthy_behind_cursor = true;
-                    tracing::debug!(
-                        rpc_index = index,
-                        head,
-                        cursor = last,
-                        "checkout RPC finalized head is behind persisted cursor"
-                    );
+                    if last.saturating_sub(head) <= MAX_NORMAL_FINALITY_LAG {
+                        healthy_behind_cursor = true;
+                        tracing::debug!(
+                            rpc_index = index,
+                            head,
+                            cursor = last,
+                            "checkout RPC finalized head is behind persisted cursor"
+                        );
+                    } else {
+                        any_endpoint_failed = true;
+                        let msg = format!(
+                            "checkout RPC #{index} finalized head {head} lags persisted cursor {last} by more than {MAX_NORMAL_FINALITY_LAG} blocks"
+                        );
+                        tracing::warn!(rpc_index = index, head, cursor = last, "{msg}");
+                        last_error = msg;
+                    }
                     continue;
                 }
                 Err(e) => {
+                    any_endpoint_failed = true;
                     rpc_pool.failed_with_reason(index, &e);
                     last_error = e;
                     continue;
@@ -381,6 +394,7 @@ impl CreditsWatcherService {
                 match rpc.first_block_at_or_after(head, target).await {
                     Ok(start) => start.min(head),
                     Err(e) => {
+                        any_endpoint_failed = true;
                         rpc_pool.failed_with_reason(index, &e);
                         last_error = e;
                         continue;
@@ -456,6 +470,26 @@ impl CreditsWatcherService {
                         Err(CorroborationError::Cancelled) => {
                             return Err("credits watcher cancelled".into());
                         }
+                        Err(CorroborationError::ChunkTooLarge { max_peer_chunk }) => {
+                            let clamped = max_peer_chunk.max(1);
+                            if clamped < chunk {
+                                tracing::debug!(
+                                    rpc_index = index,
+                                    from,
+                                    to,
+                                    chunk,
+                                    max_peer_chunk = clamped,
+                                    "shrinking chunk to match corroborating peer chunk cap"
+                                );
+                                chunk = clamped;
+                                rpc_pool.limit_chunk(index, clamped);
+                                continue;
+                            }
+                            pending_read_failed = true;
+                            last_error =
+                                "checkout RPC corroborating peers cannot cover range".into();
+                            continue 'endpoints;
+                        }
                         Err(CorroborationError::WaitingForPeers { max_peer_head }) => {
                             if max_peer_head >= from && max_peer_head < to && !peer_clamped_once {
                                 tracing::debug!(
@@ -477,7 +511,10 @@ impl CreditsWatcherService {
                                 max_peer_head,
                                 "waiting for corroborating peers to reach finalized block"
                             );
-                            break;
+                            if processed == 0 && waiting_source.is_none() {
+                                waiting_source = Some((index, rpc, head_tag, head));
+                            }
+                            continue 'endpoints;
                         }
                         Err(
                             CorroborationError::Disagreement(error)
@@ -581,7 +618,31 @@ impl CreditsWatcherService {
                 return Ok(report);
             }
         }
-        if healthy_behind_cursor && !pending_read_failed && checkpoint_conflict.is_none() {
+        if let Some((index, rpc, tag, head)) = waiting_source
+            && !pending_read_failed
+            && checkpoint_conflict.is_none()
+        {
+            report.from_block = last;
+            report.to_block = last;
+            report.rpc_index = index;
+            report.head_tag = tag.to_string();
+            self.run_reorg_audit_step(
+                (index, &rpc),
+                head,
+                audit_state,
+                rpc_pool,
+                &mut report,
+                true,
+            )
+            .await;
+            report.backlog_blocks = max_observed_head.saturating_sub(last).max(0);
+            return Ok(report);
+        }
+        if healthy_behind_cursor
+            && !any_endpoint_failed
+            && !pending_read_failed
+            && checkpoint_conflict.is_none()
+        {
             report.from_block = last;
             report.to_block = last;
             report.backlog_blocks = 0;

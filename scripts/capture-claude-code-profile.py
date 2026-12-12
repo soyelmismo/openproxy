@@ -84,6 +84,11 @@ def capture(cli, timeout, scratch):
                 "usage": {"input_tokens": 1, "output_tokens": 1},
             })
 
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None)
+    except OSError:
+        libc = None
     server = http.server.ThreadingHTTPServer((str(ipaddress.IPv4Address(2130706433)), 0), Handler)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -118,8 +123,8 @@ def capture(cli, timeout, scratch):
             if pid == 0:
                 try:
                     # Do not orphan the CLI if the supervisor cancels this capture.
-                    import ctypes
-                    ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
+                    if libc is not None:
+                        libc.prctl(1, signal.SIGKILL, 0, 0, 0)
                     os.chdir(work)
                     os.execve(cli, [cli, "--model", "claude-opus-5-5", "--effort", "high"], env)
                 finally:
@@ -149,11 +154,17 @@ def capture(cli, timeout, scratch):
             finally:
                 for sig in (signal.SIGTERM, signal.SIGKILL):
                     try:
-                        os.kill(pid, sig)
-                    except ProcessLookupError:
-                        pass
+                        os.killpg(pid, sig)
+                    except (ProcessLookupError, PermissionError):
+                        try:
+                            os.kill(pid, sig)
+                        except ProcessLookupError:
+                            pass
                 os.close(fd)
-                os.waitpid(pid, 0)
+                try:
+                    os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
     finally:
         server.shutdown()
         server.server_close()

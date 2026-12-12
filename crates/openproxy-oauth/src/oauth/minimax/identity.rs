@@ -76,9 +76,6 @@ pub async fn resolve_user_identity_with_proxy(
     let real_user_id = user_info
         .get("realUserID")
         .or_else(|| user_info.get("real_user_id"))
-        .or_else(|| user_info.get("userID"))
-        .or_else(|| user_info.get("userId"))
-        .or_else(|| user_info.get("user_id"))
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(std::string::ToString::to_string);

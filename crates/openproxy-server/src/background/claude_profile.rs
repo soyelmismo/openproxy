@@ -126,7 +126,7 @@ fn cleanup_stale_scratch(scratch: &Path) {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
-            .is_none_or(|age| age >= STALE_SCRATCH_AGE);
+            .is_some_and(|age| age >= STALE_SCRATCH_AGE);
         if is_stale {
             let path = entry.path();
             if path.is_dir() {
@@ -161,6 +161,25 @@ fn sanitize_stderr_tail(bytes: &[u8]) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn collect_bounded_stderr(guard: &mut AbortOnDrop<Vec<u8>>) -> Vec<u8> {
+    match tokio::time::timeout(Duration::from_secs(2), &mut guard.0).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            guard.0.abort();
+            Vec::new()
+        }
+    }
 }
 
 async fn read_bounded_stderr(stderr: Option<tokio::process::ChildStderr>) -> Vec<u8> {
@@ -283,7 +302,9 @@ impl ClaudeContractJob {
             return Ok(None);
         };
 
-        cleanup_stale_scratch(&self.scratch);
+        let scratch_for_cleanup = self.scratch.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || cleanup_stale_scratch(&scratch_for_cleanup)).await;
         let round_guard = ScratchDirGuard::create(&self.scratch)?;
         let output = round_guard.path().join("claude-code-profile.json");
 
@@ -305,12 +326,13 @@ impl ClaudeContractJob {
         let mut child = command.spawn().map_err(|error| {
             ContractError::Rejected(format!("failed to spawn capture process: {error}"))
         })?;
-        let stderr_task = tokio::spawn(read_bounded_stderr(child.stderr.take()));
+        let mut stderr_task = AbortOnDrop(tokio::spawn(read_bounded_stderr(child.stderr.take())));
 
         let status = match tokio::time::timeout(CAPTURE_TIMEOUT, child.wait()).await {
             Ok(Ok(status)) => status,
             Ok(Err(error)) => {
-                let stderr_bytes = stderr_task.await.unwrap_or_default();
+                drop(child);
+                let stderr_bytes = collect_bounded_stderr(&mut stderr_task).await;
                 let tail = sanitize_stderr_tail(&stderr_bytes);
                 return Err(ContractError::Rejected(format!(
                     "failed waiting for capture process: {error} (stderr: {tail})"
@@ -318,7 +340,7 @@ impl ClaudeContractJob {
             }
             Err(_) => {
                 drop(child);
-                let stderr_bytes = stderr_task.await.unwrap_or_default();
+                let stderr_bytes = collect_bounded_stderr(&mut stderr_task).await;
                 let tail = sanitize_stderr_tail(&stderr_bytes);
                 return Err(ContractError::Rejected(if tail.is_empty() {
                     "Claude Code profile capture timed out".to_string()
@@ -328,7 +350,7 @@ impl ClaudeContractJob {
             }
         };
 
-        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        let stderr_bytes = collect_bounded_stderr(&mut stderr_task).await;
         if !status.success() {
             if status.code() == Some(CLI_MISSING_EXIT_CODE) {
                 tracing::debug!(

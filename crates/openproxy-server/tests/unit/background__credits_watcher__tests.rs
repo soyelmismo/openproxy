@@ -268,3 +268,140 @@ async fn corroboration_behind_head_clamps_to_peer_head_without_error() {
     s1.abort();
     s2.abort();
 }
+
+#[tokio::test]
+async fn corroboration_chunk_too_large_shrinks_chunk_and_completes() {
+    let pool = Arc::new(
+        openproxy_db::DbPool::test_pool_with_prefix("cw-chunk-too-large").expect("open pool"),
+    );
+    let master_key = Arc::new(openproxy_db::MasterKey::generate().expect("key"));
+    let master_for_init = Arc::clone(&master_key);
+    let cursor_hash = format!("0x{:064x}", 10i64);
+    pool.spawn_write(move |w| {
+        openproxy_core::credits::matcher::apply_payments_and_checkpoint(
+            w,
+            &master_for_init,
+            &[],
+            0,
+            (0, None),
+            (10, &cursor_hash),
+        )
+        .map(|_| ())
+    })
+    .await
+    .expect("set cursor");
+
+    let (primary_url, s1) = spawn_mock_rpc(18).await;
+    let (peer_url, s2) = spawn_mock_rpc(18).await;
+    // Primary attempts span 8 (11..=18), peer only allows max_block_chunk 4 -> ChunkTooLarge -> shrinks to 4.
+    let cfg: CreditsConfig = serde_json::from_value(serde_json::json!({
+        "rpc_url": primary_url,
+        "max_block_chunk": 100,
+        "rpc_fallbacks": [{ "url": peer_url, "max_block_chunk": 4 }],
+        "usdc_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "collector_address": "0x1111111111111111111111111111111111111111",
+    }))
+    .expect("valid config");
+
+    let svc = CreditsWatcherService {
+        db_pool: pool,
+        config: cfg,
+        master_key,
+        upstream_client: openproxy_adapters::upstream::UpstreamClient::new(),
+    };
+    let report = svc
+        .tick()
+        .await
+        .expect("ChunkTooLarge must shrink chunk and corroborate cleanly");
+    assert_eq!(report.from_block, 11);
+    assert_eq!(report.to_block, 18);
+    s1.abort();
+    s2.abort();
+}
+
+#[tokio::test]
+async fn behind_cursor_does_not_mask_failed_primary_or_excessive_lag() {
+    // Case 1: primary fails while fallback is slightly behind cursor -> must return Err.
+    let pool = Arc::new(
+        openproxy_db::DbPool::test_pool_with_prefix("cw-behind-with-err").expect("open pool"),
+    );
+    let master_key = Arc::new(openproxy_db::MasterKey::generate().expect("key"));
+    let master_for_init = Arc::clone(&master_key);
+    let cursor_hash = format!("0x{:064x}", 10i64);
+    pool.spawn_write(move |w| {
+        openproxy_core::credits::matcher::apply_payments_and_checkpoint(
+            w,
+            &master_for_init,
+            &[],
+            0,
+            (0, None),
+            (10, &cursor_hash),
+        )
+        .map(|_| ())
+    })
+    .await
+    .expect("set cursor");
+
+    let (behind_url, s_behind) = spawn_mock_rpc(9).await;
+    let cfg: CreditsConfig = serde_json::from_value(serde_json::json!({
+        "rpc_url": "http://127.0.0.1:1",
+        "rpc_fallbacks": [{ "url": behind_url, "max_block_chunk": 10 }],
+        "usdc_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "collector_address": "0x1111111111111111111111111111111111111111",
+    }))
+    .expect("valid config");
+
+    let svc = CreditsWatcherService {
+        db_pool: pool,
+        config: cfg,
+        master_key,
+        upstream_client: openproxy_adapters::upstream::UpstreamClient::new(),
+    };
+    assert!(
+        svc.tick().await.is_err(),
+        "behind-cursor fallback must not silence a failing primary endpoint"
+    );
+    s_behind.abort();
+
+    // Case 2: single endpoint lagging > MAX_NORMAL_FINALITY_LAG (1000) behind cursor -> must return Err.
+    let pool2 = Arc::new(
+        openproxy_db::DbPool::test_pool_with_prefix("cw-behind-excessive").expect("open pool"),
+    );
+    let master_key2 = Arc::new(openproxy_db::MasterKey::generate().expect("key"));
+    let master_for_init2 = Arc::clone(&master_key2);
+    let cursor_hash2 = format!("0x{:064x}", 2_000i64);
+    pool2
+        .spawn_write(move |w| {
+            openproxy_core::credits::matcher::apply_payments_and_checkpoint(
+                w,
+                &master_for_init2,
+                &[],
+                0,
+                (0, None),
+                (2_000, &cursor_hash2),
+            )
+            .map(|_| ())
+        })
+        .await
+        .expect("set cursor 2000");
+
+    let (stale_url, s_stale) = spawn_mock_rpc(500).await;
+    let cfg2: CreditsConfig = serde_json::from_value(serde_json::json!({
+        "rpc_url": stale_url,
+        "usdc_address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "collector_address": "0x1111111111111111111111111111111111111111",
+    }))
+    .expect("valid config");
+
+    let svc2 = CreditsWatcherService {
+        db_pool: pool2,
+        config: cfg2,
+        master_key: master_key2,
+        upstream_client: openproxy_adapters::upstream::UpstreamClient::new(),
+    };
+    assert!(
+        svc2.tick().await.is_err(),
+        "endpoint lagging more than MAX_NORMAL_FINALITY_LAG must return Err"
+    );
+    s_stale.abort();
+}

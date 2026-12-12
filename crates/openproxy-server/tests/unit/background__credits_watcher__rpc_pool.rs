@@ -254,3 +254,31 @@ fn sanitize_reason_strips_urls_and_controls() {
     assert!(!sanitized.contains('\n'));
     assert!(sanitized.contains("<url>"));
 }
+
+#[test]
+fn failure_kind_does_not_misclassify_block_numbers_or_code_150_as_rate_limit() {
+    assert_eq!(
+        FailureKind::classify("range probe for block 68904290: rpc eth_getBlockByNumber timed out"),
+        FailureKind::Transient
+    );
+    assert_eq!(
+        FailureKind::classify("rpc eth_getLogs JSON-RPC error (code Some(150))"),
+        FailureKind::Transient
+    );
+    assert_eq!(
+        FailureKind::classify("rpc eth_getLogs JSON-RPC error code 150"),
+        FailureKind::Transient
+    );
+    assert_eq!(
+        FailureKind::classify("rpc eth_getLogs JSON-RPC error (code Some(15))"),
+        FailureKind::RateLimit
+    );
+    assert_eq!(
+        FailureKind::classify("rpc eth_getLogs JSON-RPC error code 15: throttled"),
+        FailureKind::RateLimit
+    );
+    assert_eq!(
+        FailureKind::classify("upstream status 429"),
+        FailureKind::RateLimit
+    );
+}

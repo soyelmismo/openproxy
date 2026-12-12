@@ -1,6 +1,8 @@
 use super::{
-    default_region_for_provider, is_minimax_provider, persist_minimax_checkin,
-    resolve_display_label, run_account_checkin_with_proxy, run_periodic_checkin_scheduler,
+    INFLIGHT_LOCKS, PersistCheckinInput, account_inflight_lock, clear_failure_cooldown,
+    default_region_for_provider, failure_cooldown_remaining_at, is_minimax_provider,
+    persist_minimax_checkin, record_failure_cooldown_at, resolve_display_label,
+    run_account_checkin_with_proxy, run_periodic_checkin_scheduler,
 };
 use crate::error::CoreError;
 use crate::ids::AccountId;
@@ -176,10 +178,13 @@ fn persist_minimax_checkin_merges_fields_and_respects_claimed_today() {
         &pool,
         &mk,
         aid,
-        &meta,
-        Some(&not_claimed),
-        meta.email.as_deref(),
-        "dev@example.com",
+        &PersistCheckinInput {
+            meta: &meta,
+            summary: Some(&not_claimed),
+            checkin_date: "2026-12-11",
+            final_email: meta.email.as_deref(),
+            final_label: "dev@example.com",
+        },
     )
     .expect("persist unclaimed");
 
@@ -208,17 +213,23 @@ fn persist_minimax_checkin_merges_fields_and_respects_claimed_today() {
         &pool,
         &mk,
         aid,
-        &meta,
-        Some(&claimed),
-        meta.email.as_deref(),
-        "dev@example.com",
+        &PersistCheckinInput {
+            meta: &meta,
+            summary: Some(&claimed),
+            checkin_date: "2026-12-11",
+            final_email: meta.email.as_deref(),
+            final_label: "dev@example.com",
+        },
     )
     .expect("persist claimed");
 
     let plain2 = read_specific(&pool, aid, &mk).expect("read specific 2");
     let map2: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&plain2).expect("parse map 2");
-    assert!(map2.contains_key("last_checkin_date"));
+    assert_eq!(
+        map2.get("last_checkin_date").and_then(|v| v.as_str()),
+        Some("2026-12-11")
+    );
     assert_eq!(map2.get("streak_days").and_then(|v| v.as_u64()), Some(4));
 }
 
@@ -238,8 +249,19 @@ fn persist_minimax_checkin_fails_closed_on_corrupt_blob() {
         real_user_id: Some("u-123".into()),
         ..Default::default()
     };
-    persist_minimax_checkin(&pool, &mk, aid, &meta, None, None, "MiniMax User u-123")
-        .expect("fail-closed returns Ok without overwriting");
+    persist_minimax_checkin(
+        &pool,
+        &mk,
+        aid,
+        &PersistCheckinInput {
+            meta: &meta,
+            summary: None,
+            checkin_date: "2026-12-11",
+            final_email: None,
+            final_label: "MiniMax User u-123",
+        },
+    )
+    .expect("fail-closed returns Ok without overwriting");
 
     let conn = pool.open_connection().expect("open conn");
     let raw: String = conn
@@ -290,7 +312,7 @@ fn run_account_checkin_errors_when_real_user_id_missing() {
                 format!("http://{addr}"),
             );
         }
-        let res = run_account_checkin_with_proxy(&pool, &upstream, &mk, &registry, aid, None).await;
+        let res = run_account_checkin_with_proxy(&pool, &upstream, &mk, &registry, aid, None, None).await;
         unsafe {
             std::env::remove_var("OPENPROXY_MINIMAX_GATEWAY_BASE_URL");
         }
@@ -302,4 +324,167 @@ fn run_account_checkin_errors_when_real_user_id_missing() {
         matches!(err, CoreError::Auth(_)),
         "expected CoreError::Auth, got: {err:?}"
     );
+}
+
+#[test]
+fn persist_minimax_checkin_treats_empty_string_as_empty_map() {
+    let (pool, aid, mk) = minimax_pool();
+    {
+        let conn = pool.open_connection().expect("open conn");
+        conn.execute(
+            "UPDATE accounts SET oauth_provider_specific = '' WHERE id = ?1",
+            rusqlite::params![aid.0],
+        )
+        .expect("seed empty string");
+    }
+
+    let meta = MiniMaxAccountMeta {
+        real_user_id: Some("u-empty".into()),
+        email: Some("empty@example.com".into()),
+        ..Default::default()
+    };
+    let claimed = DailyCheckinSummary {
+        already_claimed: false,
+        claimed_today: true,
+        points_claimed: 15,
+        streak_days: 2,
+        message: "claimed".into(),
+    };
+    persist_minimax_checkin(
+        &pool,
+        &mk,
+        aid,
+        &PersistCheckinInput {
+            meta: &meta,
+            summary: Some(&claimed),
+            checkin_date: "2026-12-11",
+            final_email: meta.email.as_deref(),
+            final_label: "empty@example.com",
+        },
+    )
+    .expect("empty string column must be treated as None");
+
+    let plain = read_specific(&pool, aid, &mk).expect("read specific");
+    let map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&plain).expect("parse map");
+    assert_eq!(
+        map.get("real_user_id").and_then(|v| v.as_str()),
+        Some("u-empty")
+    );
+    assert_eq!(
+        map.get("last_checkin_date").and_then(|v| v.as_str()),
+        Some("2026-12-11")
+    );
+}
+
+#[test]
+fn failure_cooldown_blocks_until_expiry_and_skips_upstream() {
+    let now = std::time::Instant::now();
+    let aid = AccountId(99_001);
+    clear_failure_cooldown(aid);
+    assert!(failure_cooldown_remaining_at(aid, now).is_none());
+
+    record_failure_cooldown_at(aid, now, std::time::Duration::from_secs(900));
+    assert!(failure_cooldown_remaining_at(aid, now + std::time::Duration::from_secs(10)).is_some());
+    assert!(
+        failure_cooldown_remaining_at(aid, now + std::time::Duration::from_secs(901)).is_none()
+    );
+
+    // Re-arm and verify run_account_checkin_with_proxy returns Ok no-op without touching DB/network.
+    record_failure_cooldown_at(
+        aid,
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(900),
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let summary = rt
+        .block_on(async {
+            let (pool, _seeded_id, mk) = minimax_pool();
+            let upstream = UpstreamClient::new();
+            let registry = Arc::new(OAuthProviderRegistry::new());
+            run_account_checkin_with_proxy(&pool, &upstream, &mk, &registry, aid, None, None).await
+        })
+        .expect("cooldown must return Ok no-op");
+    clear_failure_cooldown(aid);
+    assert!(!summary.claimed_today);
+    assert_eq!(summary.points_claimed, 0);
+    assert!(summary.message.contains("cooldown"));
+}
+
+#[test]
+fn run_account_checkin_early_returns_when_checked_in_and_enriched() {
+    let _guard = openproxy_adapters::spoofer::MINIMAX_TEST_LOCK
+        .lock()
+        .expect("lock");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let summary = rt
+        .block_on(async {
+            let (pool, aid, mk) = minimax_pool();
+            let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            {
+                let conn = pool.open_connection().expect("open conn");
+                conn.execute(
+                    "UPDATE accounts SET label = 'alice@example.com' WHERE id = ?1",
+                    rusqlite::params![aid.0],
+                )
+                .expect("seed label");
+            }
+            write_specific(
+                &pool,
+                aid,
+                &mk,
+                &format!(
+                    r#"{{"real_user_id":"u-555","email":"alice@example.com","credit_balance":"100","last_checkin_date":"{today}","streak_days":5}}"#
+                ),
+            );
+            clear_failure_cooldown(aid);
+
+            // Point gateway to an unroutable port so any upstream HTTP call would fail.
+            unsafe {
+                std::env::set_var("OPENPROXY_MINIMAX_GATEWAY_BASE_URL", "http://127.0.0.1:1");
+            }
+            let upstream = UpstreamClient::new();
+            let registry = Arc::new(OAuthProviderRegistry::new());
+            let res =
+                run_account_checkin_with_proxy(&pool, &upstream, &mk, &registry, aid, None, None)
+                    .await;
+            unsafe {
+                std::env::remove_var("OPENPROXY_MINIMAX_GATEWAY_BASE_URL");
+            }
+            res
+        })
+        .expect("early return must succeed without calling upstream");
+
+    assert!(summary.already_claimed);
+    assert!(summary.claimed_today);
+    assert_eq!(summary.streak_days, 5);
+    assert_eq!(summary.points_claimed, 0);
+}
+
+#[test]
+fn inflight_locks_prune_dead_weak_entries() {
+    let transient_id = AccountId(88_001);
+    let survivor_id = AccountId(88_002);
+
+    {
+        let lock = account_inflight_lock(transient_id);
+        assert_eq!(Arc::strong_count(&lock), 1);
+    }
+    // After dropping `lock`, calling `account_inflight_lock` for another id prunes dead Weak entries.
+    let _survivor = account_inflight_lock(survivor_id);
+    let map_mutex = INFLIGHT_LOCKS.get().expect("inflight map initialized");
+    let guard = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        !guard.contains_key(&transient_id.0),
+        "dropped account lock must be pruned from INFLIGHT_LOCKS"
+    );
+    assert!(guard.contains_key(&survivor_id.0));
 }
