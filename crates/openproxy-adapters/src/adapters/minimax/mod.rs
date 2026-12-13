@@ -190,7 +190,7 @@ impl ProviderAdapter for MiniMaxAdapter {
         api_key: &str,
         access_token: Option<&str>,
         provider_specific: Option<&str>,
-        _: Option<&str>,
+        proxy_url: Option<&str>,
     ) -> Option<Result<openproxy_types::AccountQuota>> {
         Some(
             self.fetch_minimax_quota_unified(
@@ -198,10 +198,192 @@ impl ProviderAdapter for MiniMaxAdapter {
                 api_key,
                 access_token,
                 provider_specific,
+                proxy_url,
             )
             .await,
         )
     }
+}
+
+const MAX_QUOTA_ERROR_BODY_BYTES: usize = 256;
+
+fn is_china_region(region: Option<&str>) -> bool {
+    region.is_some_and(|r| {
+        matches!(
+            r.trim().to_ascii_lowercase().as_str(),
+            "cn" | "china" | "minimax-cn"
+        )
+    })
+}
+
+fn minimax_oauth_quota_urls(region: Option<&str>) -> [&'static str; 2] {
+    if is_china_region(region) {
+        [
+            "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+            "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+        ]
+    } else {
+        [
+            "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
+            "https://platform.minimax.io/v1/api/openplatform/coding_plan/remains",
+        ]
+    }
+}
+
+fn minimax_api_key_quota_urls(region: Option<&str>) -> [&'static str; 2] {
+    if is_china_region(region) {
+        [
+            "https://api.minimaxi.com/v1/token_plan/remains",
+            "https://api.minimaxi.com/v1/coding_plan/remains",
+        ]
+    } else {
+        [
+            "https://api.minimax.io/v1/token_plan/remains",
+            "https://api.minimax.io/v1/coding_plan/remains",
+        ]
+    }
+}
+
+fn sanitize_quota_error_snippet(bytes: &[u8]) -> String {
+    let capped = bytes
+        .get(..bytes.len().min(MAX_QUOTA_ERROR_BODY_BYTES))
+        .unwrap_or(bytes);
+    let text = String::from_utf8_lossy(capped);
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in text.chars() {
+        let mapped = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+async fn format_non_success_quota_error(
+    url: &str,
+    response: crate::upstream::UpstreamResponse,
+) -> (u16, CoreError) {
+    let status = response.status.as_u16();
+    let content_type = response
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let allow = response
+        .headers
+        .get(http::header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let body_snippet = response
+        .collect()
+        .await
+        .ok()
+        .map(|b| sanitize_quota_error_snippet(&b))
+        .unwrap_or_default();
+
+    let mut msg = format!("{url}: status {status}");
+    if let Some(ct) = content_type {
+        let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" content-type={ct}"));
+    }
+    if let Some(allow_hdr) = allow {
+        let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" allow={allow_hdr}"));
+    }
+    if !body_snippet.is_empty() {
+        let _ = std::fmt::Write::write_fmt(&mut msg, format_args!(" body={body_snippet}"));
+    }
+    (status, CoreError::UpstreamConnection(msg))
+}
+
+fn build_minimax_quota_request(
+    url: &str,
+    bearer: &str,
+    op_group_id: Option<&str>,
+    proxy_url: Option<&str>,
+) -> UpstreamRequest {
+    let mut req = UpstreamRequest::get_json(url);
+    req.headers.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("application/json"),
+    );
+    req.headers.insert(
+        http::header::USER_AGENT,
+        http::HeaderValue::from_static("MiniMaxCode"),
+    );
+    if let Ok(val) = crate::upstream::bearer_header_value(bearer) {
+        req.headers.insert(http::header::AUTHORIZATION, val);
+    }
+    if let Some(gid) = op_group_id
+        && let Ok(val) = http::HeaderValue::from_str(gid)
+    {
+        req.headers
+            .insert(http::HeaderName::from_static("x-group-id"), val);
+    }
+    req.proxy = proxy_url.map(ToString::to_string);
+    req
+}
+
+async fn fetch_minimax_oauth_quota_from_urls(
+    upstream: &Arc<UpstreamClient>,
+    urls: &[&str],
+    token: &str,
+    op_group_id: Option<&str>,
+    tier: Option<String>,
+    proxy_url: Option<&str>,
+) -> Result<openproxy_types::AccountQuota> {
+    let mut last_err: Option<CoreError> = None;
+    for (idx, url) in urls.iter().enumerate() {
+        let has_fallback = idx + 1 < urls.len();
+        let req = build_minimax_quota_request(url, token, op_group_id, proxy_url);
+        let cancel = CancellationToken::new();
+        let response = match upstream.call(req, TimeoutProfile::Quota, cancel).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let err = e.to_core_error(url);
+                if has_fallback {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+
+        if !response.status.is_success() {
+            let (status, err) = format_non_success_quota_error(url, response).await;
+            if has_fallback && matches!(status, 404 | 405) {
+                last_err = Some(err);
+                continue;
+            }
+            return Err(err);
+        }
+
+        let body_bytes = response.collect().await.map_err(|e| e.to_core_error(url))?;
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes).ctx_parse(url)?;
+
+        let mut quota = parse_minimax_quota(&json, url)?;
+        if quota.plan_name.is_none() && tier.is_some() {
+            quota.plan_name = tier;
+        }
+        return Ok(quota);
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        CoreError::UpstreamConnection("minimax quota: no candidate URLs configured".into())
+    }))
 }
 
 impl MiniMaxAdapter {
@@ -211,70 +393,40 @@ impl MiniMaxAdapter {
         api_key: &str,
         access_token: Option<&str>,
         provider_specific: Option<&str>,
+        proxy_url: Option<&str>,
     ) -> Result<openproxy_types::AccountQuota> {
+        let (op_group_id, region, tier) = parse_minimax_meta(provider_specific);
         let token = access_token.map(str::trim).filter(|t| !t.is_empty());
         if let Some(token) = token {
-            let (op_group_id, region, tier) = parse_minimax_meta(provider_specific);
-            let platform_origin = match region.as_deref() {
-                Some("cn") => "https://platform.minimaxi.com",
-                _ => "https://platform.minimax.io",
-            };
-            let url = format!("{platform_origin}/v1/api/openplatform/coding_plan/remains");
-
-            let mut req = UpstreamRequest::get_json(&url);
-            if let Ok(val) = crate::upstream::bearer_header_value(token) {
-                req.headers.insert(http::header::AUTHORIZATION, val);
-            }
-            if let Some(ref gid) = op_group_id
-                && let Ok(val) = http::HeaderValue::from_str(gid)
-            {
-                req.headers
-                    .insert(http::HeaderName::from_static("x-group-id"), val);
-            }
-
-            let cancel = CancellationToken::new();
-            let response = upstream
-                .call(req, TimeoutProfile::Quota, cancel)
-                .await
-                .map_err(|e| e.to_core_error(&url))?;
-
-            if !response.status.is_success() {
-                return Err(CoreError::UpstreamConnection(format!(
-                    "{url}: status {}",
-                    response.status.as_u16()
-                )));
-            }
-
-            let body_bytes = response
-                .collect()
-                .await
-                .map_err(|e| e.to_core_error(&url))?;
-            let json: serde_json::Value = serde_json::from_slice(&body_bytes).ctx_parse(&url)?;
-
-            let mut quota = parse_minimax_quota(&json, &url)?;
-            if quota.plan_name.is_none() && tier.is_some() {
-                quota.plan_name = tier;
-            }
-            return Ok(quota);
+            let urls = minimax_oauth_quota_urls(region.as_deref());
+            return fetch_minimax_oauth_quota_from_urls(
+                upstream,
+                &urls,
+                token,
+                op_group_id.as_deref(),
+                tier,
+                proxy_url,
+            )
+            .await;
         }
 
-        self.fetch_minimax_quota_local(upstream, api_key).await
+        self.fetch_minimax_quota_local(upstream, api_key, region.as_deref(), proxy_url)
+            .await
     }
 
     async fn fetch_minimax_quota_local(
         &self,
         upstream: &Arc<UpstreamClient>,
         api_key: &str,
+        region: Option<&str>,
+        proxy_url: Option<&str>,
     ) -> Result<openproxy_types::AccountQuota> {
-        let urls = [
-            "https://api.minimax.io/v1/token_plan/remains",
-            "https://api.minimax.io/v1/coding_plan/remains",
-        ];
+        let urls = minimax_api_key_quota_urls(region);
 
         let mut last_err: Option<String> = None;
         for url in &urls {
             match self
-                .fetch_minimax_from_url_local(upstream, api_key, url)
+                .fetch_minimax_from_url_local(upstream, api_key, url, proxy_url)
                 .await
             {
                 Ok(quota) => return Ok(quota),
@@ -302,8 +454,9 @@ impl MiniMaxAdapter {
         upstream: &Arc<UpstreamClient>,
         api_key: &str,
         url: &str,
+        proxy_url: Option<&str>,
     ) -> Result<openproxy_types::AccountQuota> {
-        let body = send_minimax_quota_request(upstream, api_key, url).await?;
+        let body = send_minimax_quota_request(upstream, api_key, url, proxy_url).await?;
         let json: serde_json::Value = serde_json::from_slice(&body).ctx_parse(url)?;
         parse_minimax_quota(&json, url)
     }
@@ -313,11 +466,9 @@ async fn send_minimax_quota_request(
     upstream: &Arc<UpstreamClient>,
     api_key: &str,
     url: &str,
+    proxy_url: Option<&str>,
 ) -> Result<bytes::Bytes> {
-    let mut req = UpstreamRequest::get(url);
-    if let Ok(v) = crate::upstream::bearer_header_value(api_key) {
-        req.headers.insert(http::header::AUTHORIZATION, v);
-    }
+    let req = build_minimax_quota_request(url, api_key, None, proxy_url);
     let cancel = CancellationToken::new();
     let response = upstream
         .call(req, TimeoutProfile::Quota, cancel)
@@ -325,10 +476,8 @@ async fn send_minimax_quota_request(
         .map_err(|e| e.to_core_error(url))?;
 
     if !response.status.is_success() {
-        return Err(CoreError::UpstreamConnection(format!(
-            "{url}: status {}",
-            response.status.as_u16()
-        )));
+        let (_, err) = format_non_success_quota_error(url, response).await;
+        return Err(err);
     }
 
     response.collect().await.map_err(|e| e.to_core_error(url))

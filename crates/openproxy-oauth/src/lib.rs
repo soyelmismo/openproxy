@@ -34,6 +34,8 @@ pub async fn fetch_account_quota_with_proxy(
         "zcode" | "z.ai" => "zai",
         other => other,
     };
+    let effective_provider_specific =
+        normalize_provider_specific_for_quota(provider_id, provider_specific);
 
     let adapters = openproxy_adapters::adapters::builtin_adapters();
     if let Some(adapter) = adapters.iter().find(|a| a.id().as_str() == mapped_id)
@@ -42,7 +44,7 @@ pub async fn fetch_account_quota_with_proxy(
                 upstream,
                 api_key,
                 access_token,
-                provider_specific,
+                effective_provider_specific.as_deref(),
                 proxy_url,
             )
             .await
@@ -85,3 +87,33 @@ pub use account_scanner::*;
 
 pub mod oauth;
 pub use oauth::*;
+
+fn normalize_provider_specific_for_quota(
+    provider_id: &str,
+    provider_specific: Option<&str>,
+) -> Option<String> {
+    if !provider_id.eq_ignore_ascii_case("minimax-cn") {
+        return provider_specific.map(ToString::to_string);
+    }
+    let Some(raw) = provider_specific.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(r#"{"region":"cn"}"#.to_string());
+    };
+    let Ok(mut map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+    else {
+        return Some(raw.to_string());
+    };
+    let has_region = map
+        .get("region")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_region {
+        map.insert("region".to_string(), serde_json::Value::String("cn".into()));
+    }
+    serde_json::to_string(&map)
+        .ok()
+        .or_else(|| Some(raw.to_string()))
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/lib__quota.rs"]
+mod quota_tests;

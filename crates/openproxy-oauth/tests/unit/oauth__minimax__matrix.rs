@@ -38,6 +38,10 @@ fn test_china_gateway_origin_and_public_gateway_url_params() {
         MiniMaxRegion::China.gateway_origin(),
         "https://agent.minimaxi.com"
     );
+    assert_eq!(
+        MiniMaxRegion::China.platform_origin(),
+        "https://www.minimaxi.com"
+    );
     let (full_url, path_with_query) = build_public_gateway_url_with_origin(
         MiniMaxRegion::China.gateway_origin(),
         "/minimax-cloud/api/v1/signin/status",

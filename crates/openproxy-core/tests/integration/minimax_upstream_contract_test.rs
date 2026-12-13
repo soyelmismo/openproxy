@@ -53,7 +53,7 @@ fn test_minimax_golden_contract_spec_parity() {
     );
     assert_eq!(
         MiniMaxRegion::China.platform_origin(),
-        "https://platform.minimaxi.com"
+        "https://www.minimaxi.com"
     );
 
     let url =

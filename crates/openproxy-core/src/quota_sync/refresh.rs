@@ -336,10 +336,7 @@ pub async fn refresh_single_account_quota(
         res?;
     }
 
-    if crate::minimax_checkin::is_minimax_provider(&provider_id_str)
-        && has_effective_token
-        && q.fetch_error.is_none()
-    {
+    if crate::minimax_checkin::is_minimax_provider(&provider_id_str) && has_effective_token {
         spawn_minimax_checkin(
             account_id,
             db_pool,

@@ -61,7 +61,7 @@ impl MiniMaxRegion {
     pub fn platform_origin(self) -> &'static str {
         match self {
             Self::Global => "https://platform.minimax.io",
-            Self::China => "https://platform.minimaxi.com",
+            Self::China => "https://www.minimaxi.com",
         }
     }
 

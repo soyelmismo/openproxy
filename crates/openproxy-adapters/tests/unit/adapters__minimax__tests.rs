@@ -588,3 +588,143 @@ fn test_dynamic_minimax_models_runtime_lifecycle() {
     reset_dynamic_minimax_models();
     assert!(current_dynamic_minimax_models().is_none());
 }
+
+#[test]
+fn minimax_quota_urls_use_api_host_primary_and_platform_fallback() {
+    assert_eq!(
+        minimax_oauth_quota_urls(None),
+        [
+            "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
+            "https://platform.minimax.io/v1/api/openplatform/coding_plan/remains",
+        ]
+    );
+    assert_eq!(
+        minimax_oauth_quota_urls(Some("cn")),
+        [
+            "https://api.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+            "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains",
+        ]
+    );
+    assert_eq!(
+        minimax_api_key_quota_urls(Some("cn")),
+        [
+            "https://api.minimaxi.com/v1/token_plan/remains",
+            "https://api.minimaxi.com/v1/coding_plan/remains",
+        ]
+    );
+    assert_eq!(
+        minimax_api_key_quota_urls(None),
+        [
+            "https://api.minimax.io/v1/token_plan/remains",
+            "https://api.minimax.io/v1/coding_plan/remains",
+        ]
+    );
+}
+
+#[test]
+fn build_minimax_quota_request_sets_headers_and_proxy_url() {
+    let req = build_minimax_quota_request(
+        "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
+        "tok-secret",
+        Some("grp-42"),
+        Some("http://127.0.0.1:8888"),
+    );
+    assert_eq!(
+        req.headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
+        Some("MiniMaxCode")
+    );
+    assert_eq!(
+        req.headers
+            .get(http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    assert_eq!(
+        req.headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer tok-secret")
+    );
+    assert_eq!(
+        req.headers.get("x-group-id").and_then(|v| v.to_str().ok()),
+        Some("grp-42")
+    );
+    assert_eq!(req.proxy.as_deref(), Some("http://127.0.0.1:8888"));
+}
+
+#[tokio::test]
+async fn fetch_minimax_oauth_quota_falls_back_on_405_and_formats_bounded_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_once(raw_response: String) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(raw_response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}/v1/api/openplatform/coding_plan/remains")
+    }
+
+    let waf_405 = "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/html\r\nAllow: POST\r\nContent-Length: 24\r\nConnection: close\r\n\r\n<html>\nWAF acw_tc</html>".to_string();
+    let ok_body = r#"{"base_resp":{"status_code":0},"model_remains":[{"model_name":"coding-plan","current_interval_total_count":100,"current_interval_usage_count":25}]}"#;
+    let ok_200 = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+        ok_body.len()
+    );
+
+    let primary = spawn_once(waf_405.clone()).await;
+    let fallback = spawn_once(ok_200).await;
+    let upstream = UpstreamClient::new();
+
+    let quota = fetch_minimax_oauth_quota_from_urls(
+        &upstream,
+        &[primary.as_str(), fallback.as_str()],
+        "tok-abc",
+        Some("grp-1"),
+        Some("pro".into()),
+        None,
+    )
+    .await
+    .expect("must fall back on 405 and succeed");
+    assert_eq!(quota.session_used, Some(25));
+    assert_eq!(quota.session_limit, Some(100));
+    assert_eq!(quota.plan_name.as_deref(), Some("pro"));
+
+    // When all candidates fail with non-2xx, error includes status, content-type, allow, and bounded sanitized body.
+    let long_body = format!("waf\n{}", "x".repeat(400));
+    let fail_resp = format!(
+        "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/html\r\nAllow: POST\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{long_body}",
+        long_body.len()
+    );
+    let only_url = spawn_once(fail_resp).await;
+    let err = fetch_minimax_oauth_quota_from_urls(
+        &upstream,
+        &[only_url.as_str()],
+        "tok-abc",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("single 405 must error");
+    let msg = err.to_string();
+    assert!(msg.contains("status 405"), "missing status: {msg}");
+    assert!(
+        msg.contains("content-type=text/html"),
+        "missing content-type: {msg}"
+    );
+    assert!(msg.contains("allow=POST"), "missing allow: {msg}");
+    assert!(msg.contains("body=waf "), "missing sanitized body: {msg}");
+    assert!(!msg.contains('\n'), "body must not contain newlines: {msg}");
+    let body_part = msg.split("body=").nth(1).unwrap_or("");
+    assert!(body_part.len() <= MAX_QUOTA_ERROR_BODY_BYTES);
+}
