@@ -109,7 +109,10 @@ impl UpstreamDispatcher {
                         params.combo,
                         params.target,
                         &dctx,
-                        connect_and_send_ms,
+                        (
+                            connect_and_send_ms,
+                            params.resolved_timeouts.ttft.as_millis() as u64,
+                        ),
                     )
                     .await;
             }

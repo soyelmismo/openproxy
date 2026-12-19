@@ -127,6 +127,7 @@ fn streaming_state_zeroize_buffers_clears_all_sensitive_fields() {
             tool_calls: vec![json!({"id": "fc_1", "arguments": "secret-arg"})],
             usage: None,
             usage_presence: openproxy_types::UsagePresence::none(),
+            ..Default::default()
         },
     )));
 

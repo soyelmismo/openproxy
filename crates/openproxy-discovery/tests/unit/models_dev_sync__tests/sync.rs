@@ -2,6 +2,71 @@ use super::{TEST_JSON, create_sync_table};
 use crate::models_dev_sync::*;
 use rusqlite::Connection;
 
+/// `subq-savant*` on OpenCode Go/Zen routes to Responses with reasoning on,
+/// even when the feed omits or disables the flags.
+#[test]
+fn test_models_dev_sync_subq_savant_uses_responses() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    openproxy_db::migrations::run(&mut conn).unwrap();
+    conn.execute_batch(
+        r#"INSERT INTO providers (id, name, base_url, auth_type, format) VALUES
+            ('opencode-go', 'Go', 'https://example.test', 'bearer', 'mixed'),
+            ('other', 'Other', 'https://example.test', 'bearer', 'mixed');
+           INSERT INTO models (provider_id, model_id, target_format, capabilities_json) VALUES
+            ('opencode-go', 'subq-savant-1.4-free', 'openai', '{"vision":true}'),
+            ('other', 'subq-savant-1.4', 'openai', '{"vision":true}');"#,
+    )
+    .unwrap();
+    let full = br#"{
+        "opencode-go": {"npm":"@ai-sdk/openai-compatible", "models": {
+            "subq-savant-1.4-free":{"id":"subq-savant-1.4-free","provider":{"npm":"@ai-sdk/openai"},"reasoning":true}
+        }},
+        "other": {"npm":"@ai-sdk/openai-compatible", "models": {
+            "subq-savant-1.4":{"id":"subq-savant-1.4","reasoning":false,"tool_call":true}
+        }}
+    }"#;
+    let partial = br#"{
+        "opencode-go": {"npm":"@ai-sdk/openai-compatible", "models": {
+            "subq-savant-1.4-free":{"id":"subq-savant-1.4-free","reasoning":false}
+        }}
+    }"#;
+    for payload in [full.as_slice(), partial.as_slice()] {
+        upsert_models_dev(payload, &conn).unwrap();
+        enrich_models_from_sync(&conn).unwrap();
+        let row: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM models WHERE provider_id = 'opencode-go'
+                 AND model_id = 'subq-savant-1.4-free' AND target_format = 'responses'
+                 AND json_type(capabilities_json, '$.reasoning') = 'true'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(row, 1);
+        let cached: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_capabilities_sync
+                 WHERE provider_id = 'opencode-go' AND model_id = 'subq-savant-1.4-free'
+                   AND routing_format = 'responses' AND reasoning = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached, 1);
+        assert_eq!(enrich_models_from_sync(&conn).unwrap(), 0);
+    }
+    // The same alias on an unrelated provider is not touched by the contract.
+    let other: String = conn
+        .query_row(
+            "SELECT target_format FROM models WHERE provider_id = 'other'
+             AND model_id = 'subq-savant-1.4'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(other, "openai");
+}
+
 #[test]
 fn upsert_parses_nested_format_and_stores_pricing() {
     let conn = Connection::open_in_memory().unwrap();
@@ -339,6 +404,77 @@ fn test_models_dev_sync_persists_and_enriches_routing_format() {
     assert_eq!(query_routing("gpt-5"), Some("responses".into()));
     assert_eq!(query_routing("gemini-3-flash"), Some("gemini".into()));
     assert_eq!(query_routing("deepseek-v4-flash"), Some("openai".into()));
+}
+
+#[test]
+fn opencode_muse_ember_survives_partial_and_cross_provider_syncs() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    openproxy_db::migrations::run(&mut conn).unwrap();
+    conn.execute_batch(
+        r#"INSERT INTO providers (id, name, base_url, auth_type, format) VALUES
+            ('opencode-go', 'Go', 'https://example.test', 'bearer', 'mixed'),
+            ('opencode-zen', 'Zen', 'https://example.test', 'bearer', 'mixed');
+           INSERT INTO models (provider_id, model_id, target_format, capabilities_json) VALUES
+            ('opencode-go', 'muse-ember-1.1-free', 'openai', '{"reasoning":false}'),
+            ('opencode-zen', 'muse-ember-1.0', 'openai', NULL),
+            ('opencode-zen', 'muse-ember-2-preview-free', 'responses', '{"reasoning":true}');"#,
+    )
+    .unwrap();
+
+    let full = br#"{
+        "opencode": {"npm":"@ai-sdk/openai-compatible", "models": {
+            "muse-ember-1.0":{"id":"muse-ember-1.0","provider":{"npm":"@ai-sdk/openai"},"reasoning":true}
+        }},
+        "opencode-go": {"models": {
+            "muse-ember-1.1-free":{"id":"muse-ember-1.1-free","provider":{"npm":"@ai-sdk/openai"},"reasoning":true}
+        }},
+        "other": {"npm":"@ai-sdk/openai-compatible", "models": {
+            "muse-ember-2-preview":{"id":"muse-ember-2-preview","reasoning":false,"tool_call":true}
+        }}
+    }"#;
+    let partial = br#"{
+        "opencode": {"npm":"@ai-sdk/openai-compatible", "models": {
+            "muse-ember-1.0":{"id":"muse-ember-1.0"}
+        }},
+        "opencode-go": {"npm":"@ai-sdk/openai-compatible", "models": {
+            "muse-ember-1.1-free":{"id":"muse-ember-1.1-free","reasoning":false}
+        }}
+    }"#;
+    for payload in [full.as_slice(), partial.as_slice()] {
+        upsert_models_dev(payload, &conn).unwrap();
+        enrich_models_from_sync(&conn).unwrap();
+        let matches: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM models WHERE target_format = 'responses'
+             AND json_type(capabilities_json, '$.reasoning') = 'true'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(matches, 3);
+        let cached: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_capabilities_sync
+             WHERE provider_id IN ('opencode-go','opencode-zen')
+               AND routing_format = 'responses' AND reasoning = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached, 2);
+        assert_eq!(enrich_models_from_sync(&conn).unwrap(), 0);
+    }
+    let fallback: bool = conn
+        .query_row(
+            "SELECT json_extract(m.capabilities_json, '$.tool_calling') = 1
+             AND s.routing_format = 'openai' AND s.reasoning = 0
+         FROM models m JOIN model_capabilities_sync s USING(model_id_normalized)
+         WHERE s.provider_id = 'other'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(fallback);
 }
 
 #[test]

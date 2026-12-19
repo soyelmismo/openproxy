@@ -21,7 +21,7 @@ impl TargetFormatter for ResponsesFormatter {
         model: &Model,
         messages_ref: &[OpenAIMessage],
         stream: bool,
-        _adapter: &openproxy_adapters::adapters::ProviderAdapterEnum,
+        adapter: &openproxy_adapters::adapters::ProviderAdapterEnum,
     ) -> Result<bytes::Bytes, CoreError> {
         let (resolved_model, effort_from_model) =
             normalize_model_and_effort(model.model_id.as_str());
@@ -119,6 +119,34 @@ impl TargetFormatter for ResponsesFormatter {
         }
         apply_responses_text_format(&mut obj);
         apply_responses_reasoning_and_tier(&mut obj, effort_from_model);
+        if matches!(
+            adapter,
+            openproxy_adapters::adapters::ProviderAdapterEnum::Codex(_)
+        ) {
+            // The Responses ingress flattens reasoning.summary separately from
+            // effort. A summary-only request is valid; do not invent an effort.
+            if let Some(summary) = req
+                .openai_request
+                .extra
+                .get("reasoning_summary")
+                .filter(|s| s.is_string())
+                && req
+                    .openai_request
+                    .extra
+                    .get("reasoning_effort")
+                    .and_then(Value::as_str)
+                    != Some("none")
+            {
+                obj.entry("reasoning")
+                    .or_insert_with(|| json!({"summary":summary}));
+            }
+            if stream {
+                openproxy_adapters::adapters::codex::apply_summary_delivery(
+                    &mut obj,
+                    req.openai_request.extra.get("stream_options"),
+                );
+            }
+        }
 
         if obj
             .get("prompt_cache_key")

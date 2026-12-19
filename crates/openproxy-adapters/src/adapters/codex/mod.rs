@@ -298,6 +298,31 @@ fn normalize_codex_text_format(fmt: serde_json::Value) -> Option<serde_json::Val
     Some(serde_json::Value::Object(out))
 }
 
+/// Codex 0.177.1 negotiates sequential cutoff only with a requested summary.
+/// Never forward Chat Completions' include_usage or unknown client options.
+pub fn apply_summary_delivery(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    options: Option<&serde_json::Value>,
+) {
+    use serde_json::{Value, json};
+    if options
+        .and_then(|o| o.get("reasoning_summary_delivery"))
+        .and_then(Value::as_str)
+        == Some("sequential_cutoff")
+        && let Some(reasoning) = obj.get("reasoning")
+        && matches!(
+            reasoning.get("summary").and_then(Value::as_str),
+            Some("auto" | "concise" | "detailed")
+        )
+        && reasoning.get("effort").and_then(Value::as_str) != Some("none")
+    {
+        obj.insert(
+            "stream_options".into(),
+            json!({"reasoning_summary_delivery":"sequential_cutoff"}),
+        );
+    }
+}
+
 pub fn patch_codex_request_object(obj: &mut serde_json::Map<String, serde_json::Value>) {
     // Codex backend ALWAYS requires stream: true, else it returns HTTP 400 {"detail":"Stream must be set to true"}
     obj.insert("stream".to_string(), serde_json::Value::Bool(true));
@@ -320,26 +345,32 @@ pub fn patch_codex_request_object(obj: &mut serde_json::Map<String, serde_json::
         "logit_bias",
         "logprobs",
         "top_logprobs",
-        "stream_options",
-        "reasoning_summary",
     ];
 
     for key in UNSUPPORTED_CODEX_PARAMS {
         obj.remove(*key);
     }
 
-    // Map top-level reasoning_effort into reasoning.effort if not already mapped
-    if let Some(effort) = obj.remove("reasoning_effort")
-        && !obj.contains_key("reasoning")
-    {
-        obj.insert(
-            "reasoning".to_string(),
+    let summary = obj
+        .remove("reasoning_summary")
+        .filter(serde_json::Value::is_string);
+    if let Some(effort) = obj.remove("reasoning_effort") {
+        obj.entry("reasoning").or_insert_with(|| {
             serde_json::json!({
                 "effort": effort,
-                "summary": "auto"
-            }),
-        );
+                "summary": summary.unwrap_or_else(|| serde_json::json!("auto"))
+            })
+        });
+    } else if let Some(summary) = summary {
+        obj.entry("reasoning")
+            .or_insert_with(|| serde_json::json!({"summary":summary}));
     }
+    let options = obj.remove("stream_options");
+    apply_summary_delivery(obj, options.as_ref());
+    // Replay capability, not a heartbeat. An explicit include list (even
+    // empty) belongs to the caller; never replace it or duplicate entries.
+    obj.entry("include")
+        .or_insert_with(|| serde_json::json!(["reasoning.encrypted_content"]));
 
     // Rewrite Chat Completions `response_format` into the Responses `text.format`
     // shape. Copying it verbatim nests the schema one level too deep and the

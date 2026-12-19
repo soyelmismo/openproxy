@@ -68,6 +68,7 @@ pub(super) async fn run_dsml_stream_case(
         req,
         model: &model,
         target_format: openproxy_types::TargetFormat::Openai,
+        idle_ceiling_ms: None,
         resolved_timeouts: &crate::timeouts::Timeouts::from_config(
             &openproxy_types::config::TimeoutsConfig::default(),
         ),

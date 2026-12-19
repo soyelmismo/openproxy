@@ -420,3 +420,119 @@ fn migration_000154_consolidates_legacy_read_scope_to_analytics() {
         );
     }
 }
+
+#[test]
+fn migration_000155_opencode_muse_ember_repairs_only_family_and_is_idempotent() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run(&mut conn).unwrap();
+    let sql = MIGRATIONS.iter().find(|m| m.version == 155).unwrap().sql;
+    conn.execute_batch(
+        r#"INSERT INTO providers (id, name, base_url, auth_type, format) VALUES
+            ('opencode-go', 'Go', 'https://example.test', 'bearer', 'mixed'),
+            ('opencode-zen', 'Zen', 'https://example.test', 'bearer', 'mixed'),
+            ('other', 'Other', 'https://example.test', 'bearer', 'mixed');
+           INSERT INTO models (provider_id, model_id, target_format, active, capabilities_json) VALUES
+            ('opencode-go', 'muse-ember-1.1-free', 'openai', 0, '{"reasoning":false,"vision":true}'),
+            ('opencode-zen', 'muse-ember-1.0', 'responses', 1, NULL),
+            ('opencode-zen', 'MUSE-EMBER-2-preview', 'openai', 1, 'invalid'),
+            ('opencode-go', 'muse-embers', 'openai', 1, NULL),
+            ('opencode-zen', 'other-muse-ember-1.0', 'openai', 1, NULL),
+            ('other', 'muse-ember-1.0', 'openai', 1, NULL);
+           INSERT INTO model_capabilities_sync (provider_id, model_id, routing_format, reasoning)
+            SELECT provider_id, model_id, 'openai', 0 FROM models;"#,
+    ).unwrap();
+
+    conn.execute_batch(sql).unwrap();
+    let repaired: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM models m JOIN model_capabilities_sync s USING(provider_id,model_id)
+         WHERE m.target_format = 'responses' AND s.routing_format = 'responses'
+           AND json_type(m.capabilities_json, '$.reasoning') = 'true' AND s.reasoning = 1",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(repaired, 3);
+    let untouched: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM models m JOIN model_capabilities_sync s USING(provider_id,model_id)
+         WHERE m.target_format = 'openai' AND m.capabilities_json IS NULL
+           AND s.routing_format = 'openai' AND s.reasoning = 0",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(untouched, 3);
+    let preserved: bool = conn
+        .query_row(
+            "SELECT active = 0 AND json_extract(capabilities_json, '$.vision') = 1
+         FROM models WHERE model_id = 'muse-ember-1.1-free'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(preserved);
+    let writes = conn.total_changes();
+    conn.execute_batch(sql).unwrap();
+    assert_eq!(conn.total_changes(), writes);
+}
+
+#[test]
+fn migration_000156_opencode_subq_savant_repairs_only_family_and_is_idempotent() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    run(&mut conn).unwrap();
+    let sql = MIGRATIONS.iter().find(|m| m.version == 156).unwrap().sql;
+    conn.execute_batch(
+        r#"INSERT INTO providers (id, name, base_url, auth_type, format) VALUES
+            ('opencode-go', 'Go', 'https://example.test', 'bearer', 'mixed'),
+            ('opencode-zen', 'Zen', 'https://example.test', 'bearer', 'mixed'),
+            ('other', 'Other', 'https://example.test', 'bearer', 'mixed');
+           INSERT INTO models (provider_id, model_id, target_format, active, capabilities_json) VALUES
+            ('opencode-go', 'subq-savant-1.4-free', 'openai', 1, '{"vision":true}'),
+            ('opencode-zen', 'subq-savant-1.4-free', 'responses', 0, '{"reasoning":true}'),
+            ('opencode-zen', 'SUBQ-SAVANT-2-preview', 'openai', 1, 'invalid'),
+            ('opencode-go', 'subq-savants', 'openai', 1, NULL),
+            ('opencode-zen', 'other-subq-savant-1.4', 'openai', 1, NULL),
+            ('other', 'subq-savant-1.4', 'openai', 1, NULL);
+           INSERT INTO model_capabilities_sync (provider_id, model_id, routing_format, reasoning)
+            SELECT provider_id, model_id, 'openai', 0 FROM models;"#,
+    ).unwrap();
+
+    conn.execute_batch(sql).unwrap();
+    let repaired: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM models m JOIN model_capabilities_sync s USING(provider_id,model_id)
+             WHERE m.target_format = 'responses' AND s.routing_format = 'responses'
+               AND json_type(m.capabilities_json, '$.reasoning') = 'true' AND s.reasoning = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(repaired, 3);
+    let untouched: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM models m JOIN model_capabilities_sync s USING(provider_id,model_id)
+             WHERE m.target_format = 'openai' AND s.routing_format = 'openai' AND s.reasoning = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(untouched, 3);
+    // Manual activation state and unrelated capabilities are preserved.
+    let preserved: bool = conn
+        .query_row(
+            "SELECT active = 1 AND json_extract(capabilities_json, '$.vision') = 1
+             FROM models WHERE provider_id = 'opencode-go' AND model_id = 'subq-savant-1.4-free'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(preserved);
+    // Migrations 155 and 156 must not overlap families.
+    let ember_untouched: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM models WHERE model_id LIKE 'muse-ember%'
+             AND target_format = 'responses'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ember_untouched, 0);
+    let writes = conn.total_changes();
+    conn.execute_batch(sql).unwrap();
+    assert_eq!(conn.total_changes(), writes);
+}

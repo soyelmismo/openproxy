@@ -86,7 +86,7 @@ impl UpstreamDispatcher {
         combo: &Combo,
         target: &ComboTarget,
         dctx: &DispatchContext<'_>,
-        connect_and_send_ms: u64,
+        (connect_and_send_ms, ttft_ms): (u64, u64),
     ) -> PipelineResult {
         if matches!(err, UpstreamError::Cancel) {
             let reason = req
@@ -117,19 +117,19 @@ impl UpstreamDispatcher {
                 .await;
         }
 
-        // Con un TTFT explícito, conserva la fase para que el executor rote
-        // en vez de tratar el deadline elegido por el operador como un 504 remoto.
+        // This is the local upload-to-headers clock, never an HTTP response.
+        // Keep its phase even without a combo pin (including ZDR). Connection
+        // acquisition and upload are part of elapsed time, not the TTFT limit.
         if matches!(
             err,
             UpstreamError::Timeout(openproxy_adapters::upstream::UpstreamPhase::Headers)
-        ) && combo
-            .timeout_overrides
-            .as_deref()
-            .is_some_and(|o| o.ttft_ms.is_some())
-        {
+        ) {
+            tracing::warn!(combo_id = combo.id.0, target_id = target.id.0,
+                provider = %target.provider_id, phase = "headers", elapsed_ms = connect_and_send_ms,
+                ttft_ms, "local upstream TTFT deadline expired");
             let core_err = CoreError::UpstreamTimeout {
                 phase: "ttft".into(),
-                ms: connect_and_send_ms,
+                ms: ttft_ms,
             };
             return self
                 .record_and_fail(

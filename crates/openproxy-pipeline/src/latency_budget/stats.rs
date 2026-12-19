@@ -14,8 +14,23 @@ pub(super) const MIN_BUCKET_SAMPLES: usize = 6;
 pub(super) const SIGMA_MULT: f64 = 3.0;
 /// Small fixed margin on top of the statistical bound.
 pub(super) const MARGIN_MS: u64 = 1_000;
-/// Never cut a request earlier than this, no matter how fast the target is.
-pub(super) const FLOOR_MS: u64 = 5_000;
+/// Never cut a request earlier than the floor of its prompt bucket, however
+/// fast the target's warm norm is. Prefill time scales with the tokens the
+/// provider must read, so a prefix-cache hit is not a safe lower bound for a
+/// cold prompt: the floor grows with the estimated prompt size, indexed by
+/// [`tokens_bucket`]. A hung attempt of a fast target still dies far below
+/// the resolved timeout, just not before it could have answered a cold
+/// prompt of that size.
+pub(super) const FLOOR_MS_BY_BUCKET: [u64; BUCKET_COUNT] = [
+    5_000,  // < 1k: prefill is noise, a slow answer is provider queueing
+    5_000,  // 1-4k
+    8_000,  // 4-16k
+    12_000, // 16-64k
+    15_000, // 64-256k
+    15_000, // > 256k
+];
+/// Absolute minimum for any TTFT budget (the smallest bucket's floor).
+pub(super) const FLOOR_MS: u64 = FLOOR_MS_BY_BUCKET[0];
 
 /// Logarithmic prompt-token buckets. Index by `tokens_bucket(est)` and widen
 /// upwards when a bucket lacks samples, never downwards: a wider bucket is
@@ -155,6 +170,12 @@ pub(super) fn budget_from_stats(
         }
     }
     let mut budget_ms = budget_ms?;
+    // Warm prefix-cache hits are not a safe lower bound for cold prefill.
+    // The floor of the request's own prompt bucket protects the prompt the
+    // provider actually has to read; it never raises the caller's resolved
+    // ceiling (the `>= ceiling_ms` check below yields `None`). A slow learned
+    // tail still gets its full budget.
+    budget_ms = budget_ms.max(FLOOR_MS_BY_BUCKET[start]);
     // Anti-starvation relax (correction 1): every cut raises the floor of
     // the next budget. When the relax reaches the resolved timeout the
     // predictor turns itself off for this level.

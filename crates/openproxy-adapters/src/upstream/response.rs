@@ -471,6 +471,16 @@ impl UpstreamBodyStream {
         }
     }
 
+    /// Change only the gap used on the next read. This is not a progress
+    /// notification and cannot move TTFT, total, cancellation or the last note.
+    pub fn set_body_chunk_ms(&mut self, ms: u64) {
+        self.body_chunk_ms = ms;
+    }
+
+    pub fn body_chunk_ms(&self) -> u64 {
+        self.body_chunk_ms
+    }
+
     /// Mark the most recent chunk as real content (token delta, tool-call
     /// fragment, or other payload the pipeline forwarded), resetting the
     /// chunk-gap timer to `last_chunk_at + body_chunk_ms` clamped by

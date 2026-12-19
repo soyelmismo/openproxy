@@ -86,6 +86,7 @@ impl UpstreamDispatcher {
             model,
             target_format,
             resolved_timeouts,
+            idle_ceiling_ms,
             started,
             attempt,
             race_size,
@@ -169,7 +170,17 @@ impl UpstreamDispatcher {
             Ok(r) => r,
             Err(err) => {
                 return self
-                    .handle_upstream_error(err, req, combo, target, &dctx, connect_and_send_ms)
+                    .handle_upstream_error(
+                        err,
+                        req,
+                        combo,
+                        target,
+                        &dctx,
+                        (
+                            connect_and_send_ms,
+                            resolved_timeouts.ttft.as_millis() as u64,
+                        ),
+                    )
                     .await;
             }
         };
@@ -227,6 +238,9 @@ impl UpstreamDispatcher {
         let needs_accumulator =
             (self.tracker.is_recording() && !req.zdr) || matches!(sink, StreamSink::Discard);
         let mut state = StreamingState::new_with_zdr(needs_accumulator, zdr);
+        if target_format == openproxy_types::TargetFormat::Responses {
+            state.responses_sse_mut().reasoning.idle_ceiling_ms = idle_ceiling_ms;
+        }
         if self.config.pii_config.pii_enabled
             && self.config.pii_config.pii_reversible
             && let Some(ref session) = *req.pii_session.lock()
@@ -440,6 +454,7 @@ impl UpstreamDispatcher {
                 model,
                 target_format,
                 resolved_timeouts,
+                idle_ceiling_ms,
                 started,
                 attempt,
                 race_size,

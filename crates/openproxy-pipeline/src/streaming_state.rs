@@ -373,7 +373,34 @@ impl StreamingState {
             sse_parser,
             &mut processor,
         ))
-        .await?;
+        .await;
+        // One metadata-only record even on timeout, disconnect or early return.
+        if let Some(FormatStreamState::Responses(rs)) = processor.state.format_state.as_deref() {
+            let rp = &rs.reasoning;
+            let timeout_phase = match &pipeline_result {
+                Err(CoreError::UpstreamTimeout { phase, .. }) => Some(phase.as_str()),
+                _ => None,
+            };
+            if rp.signals != 0 || timeout_phase.is_some() {
+                tracing::info!(
+                    request_id = %ctx.req.request_id,
+                    trace_id = %ctx.trace_id,
+                    target_id = ctx.target.id.0,
+                    reasoning_starts = rp.starts,
+                    reasoning_ends = rp.ends,
+                    reasoning_signals = rp.signals,
+                    reasoning_active = rp.active,
+                    first_reasoning_ms = ?rp.first.map(|t|t.saturating_duration_since(ctx.started).as_millis() as u64),
+                    since_last_reasoning_ms = ?rp.last.map(|t| t.elapsed().as_millis() as u64),
+                    normal_idle_ms = ctx.resolved_timeouts.idle_chunk.as_millis() as u64,
+                    ceiling_idle_ms = ?rp.idle_ceiling_ms,
+                    effective_idle_ms = stream.body_chunk_ms(),
+                    timeout_phase = ?timeout_phase,
+                    "responses reasoning metadata summary"
+                );
+            }
+        }
+        let pipeline_result = pipeline_result?;
         // The stream ended without a timeout error (the `?` above propagates
         // failures): every gap it carried was survived, so the telemetry is a
         // valid sample for the learned idle-chunk budget. Failed streams and

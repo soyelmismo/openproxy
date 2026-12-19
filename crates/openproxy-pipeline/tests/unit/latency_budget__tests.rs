@@ -48,7 +48,7 @@ fn independent_instances_do_not_share_cache() {
 #[test]
 fn ceiling_below_floor_leaves_the_override_intact() {
     // A resolved timeout tighter than the floor (e.g. a model override of
-    // 2s): the learned budget (>= floor 5s) can only extend it, so the
+    // 2s): the learned budget (>= the bucket floor) can only extend it, so the
     // predictor stays silent and the override stands untouched.
     let mconn = shared_conn(test_conn());
     {
@@ -250,7 +250,7 @@ fn note_censored_relaxes_without_db_row() {
     let before = budget_of(&budget, &mconn, "instant", 9, 5_000, 60_000).unwrap();
     budget.note_censored("instant", ModelRowId(9), None, 9_000);
     let after = budget_of(&budget, &mconn, "instant", 9, 5_000, 60_000).unwrap();
-    assert_eq!(before, 5_000);
+    assert_eq!(before, 8_000, "4-16k bucket floor");
     assert_eq!(after, 13_500, "9s cut * 1.5 relaxes immediately: {after}");
 }
 
@@ -266,16 +266,18 @@ fn estimated_population_preferred_for_buckets() {
         // 20 rows with REAL upstream tokens at 20s (different tokenizer:
         // not comparable with the dispatch estimate).
         for _ in 0..20 {
-            insert_est(&c, "est", 4, 20_000, 30_000, 0);
+            insert_est(&c, "est", 4, 20_000, 3_000, 0);
         }
         // 10 rows estimated the same way dispatch does: 3s.
         for _ in 0..10 {
-            insert_est(&c, "est", 4, 3_000, 30_000, 1);
+            insert_est(&c, "est", 4, 3_000, 3_000, 1);
         }
     }
     let budget = Arc::new(LatencyBudget::new());
-    let b = budget_of(&budget, &mconn, "est", 4, 30_000, 60_000).expect("budget");
-    assert!(b <= 6_000, "estimated population drives the bucket: {b}");
+    let b = budget_of(&budget, &mconn, "est", 4, 3_000, 60_000).expect("budget");
+    // Estimated population wins (3s+1s) and the 1-4k bucket floor caps the
+    // relaxation at 5s; had the real rows driven it, it would be ~21s.
+    assert_eq!(b, 5_000, "estimated population drives the bucket: {b}");
 }
 
 #[test]
@@ -397,8 +399,8 @@ fn antigravity_targets_are_predicted_like_any_other() {
     // floor already applied: the predictor shortens inside it.
     let b = budget_of(&budget, &mconn, "antigravity", 5, 5_000, 120_000)
         .expect("antigravity gets predictions");
-    // mean 3k + 0 + 1k = 4k -> floor 5s.
-    assert_eq!(b, 5_000);
+    // mean 3k + 0 + 1k = 4k -> 4-16k bucket floor 8s.
+    assert_eq!(b, 8_000);
     // And "agy" alias too.
     {
         let c = mconn.lock();
@@ -408,7 +410,7 @@ fn antigravity_targets_are_predicted_like_any_other() {
     }
     let b2 =
         budget_of(&budget, &mconn, "agy", 6, 5_000, 120_000).expect("agy alias gets predictions");
-    assert_eq!(b2, 5_000);
+    assert_eq!(b2, 8_000);
 }
 
 // ------------------------------------------------------------------
@@ -484,8 +486,9 @@ fn real_production_schema_query_works() {
     let budget = Arc::new(LatencyBudget::new());
     let b = budget_of(&budget, &mconn, "prov", 42, 5_000, 60_000)
         .expect("production schema yields a budget");
-    // mean ~1937, sigma ~269 -> 1937 + 807 + 1000 = ~3744 -> floor 5000.
-    assert_eq!(b, 5_000, "production schema: {b}");
+    // mean ~1937, sigma ~269 -> 1937 + 807 + 1000 = ~3744 -> 4-16k
+    // bucket floor 8000.
+    assert_eq!(b, 8_000, "production schema: {b}");
 }
 
 // ----------
@@ -506,7 +509,7 @@ fn session_level_overrides_global_when_fresher() {
         }
     }
     let global = budget_of(&budget, &mconn, "mix", 1, 5_000, 60_000).unwrap();
-    assert_eq!(global, 5_000);
+    assert_eq!(global, 8_000);
     {
         let c = mconn.lock();
         for _ in 0..10 {
@@ -538,7 +541,7 @@ fn session_without_data_falls_back_to_global() {
     let budget = Arc::new(LatencyBudget::new());
     let global = budget_of(&budget, &mconn, "fb", 2, 5_000, 60_000).unwrap();
     let sess = budget_of_sess(&budget, &mconn, "fb", 2, Some(999), 5_000, 60_000);
-    assert_eq!(global, 5_000);
+    assert_eq!(global, 8_000);
     assert_eq!(sess, Some(global), "empty session falls back to global");
 }
 
@@ -558,10 +561,10 @@ fn session_forgets_after_ttl_and_falls_back() {
             insert(&c, "ttl", 3, 2_000, 5_000);
         }
     }
-    // Warm the global level first: its 5s floor is the fallback value.
+    // Warm the global level first: its bucket floor is the fallback value.
     assert_eq!(
         budget_of(&budget, &mconn, "ttl", 3, 5_000, 60_000),
-        Some(5_000)
+        Some(8_000)
     );
     {
         let c = mconn.lock();
@@ -585,7 +588,7 @@ fn session_forgets_after_ttl_and_falls_back() {
     assert_eq!(sess_cached, 21_000, "TTL holds the session snapshot");
     std::thread::sleep(Duration::from_millis(80));
     let sess_later = budget_of_sess(&budget, &mconn, "ttl", 3, Some(54321), 5_000, 60_000).unwrap();
-    assert_eq!(sess_later, 5_000, "expired session falls back to global");
+    assert_eq!(sess_later, 8_000, "expired session falls back to global");
 }
 
 #[test]
@@ -619,8 +622,8 @@ fn session_censored_max_is_isolated() {
     let sess_b = budget_of_sess(&budget, &mconn, "iso", 4, Some(222), 5_000, 60_000).unwrap();
     let global = budget_of(&budget, &mconn, "iso", 4, 5_000, 60_000).unwrap();
     assert_eq!(sess_a, 13_500, "session A relaxed by its own cut: {sess_a}");
-    assert_eq!(sess_b, 5_000, "session B untouched: {sess_b}");
-    assert_eq!(global, 5_000, "global untouched: {global}");
+    assert_eq!(sess_b, 8_000, "session B untouched: {sess_b}");
+    assert_eq!(global, 8_000, "global untouched: {global}");
 }
 
 #[test]
@@ -649,7 +652,7 @@ fn session_window_forgets_the_previous_regime() {
     let budget = Arc::new(LatencyBudget::new());
     let sess = budget_of_sess(&budget, &mconn, "win", 5, Some(777), 5_000, 60_000).unwrap();
     assert_eq!(
-        sess, 5_000,
+        sess, 8_000,
         "stale regime outside the window is forgotten: {sess}"
     );
 }

@@ -330,6 +330,19 @@ impl ChunkProcessor<'_> {
             ctx.model_name,
         );
 
+        // Use the parser's state rather than decoding the same SSE twice.
+        // Only actual chunks below may advance the last-progress instant.
+        if ctx.target_format == openproxy_types::TargetFormat::Responses && parsed.is_ok() {
+            let rp = &self.state.responses_sse_mut().reasoning;
+            let normal_ms = ctx.resolved_timeouts.idle_chunk.as_millis() as u64;
+            let effective_ms = if rp.active {
+                rp.idle_ceiling_ms.unwrap_or(normal_ms)
+            } else {
+                normal_ms
+            };
+            stream.set_body_chunk_ms(effective_ms);
+        }
+
         match parsed {
             Ok(Some(chunk)) => {
                 if chunk.done {

@@ -131,6 +131,117 @@ fn test_openai_to_anthropic_response_format_json_schema_and_json_object() {
 }
 
 #[test]
+fn fable_messages_round_trip_preserves_adaptive_thinking_and_schema() {
+    use crate::stages::profile_cloaking::{finalize_profile_request, wrap_profile_request_body};
+    use openproxy_types::{ClientProfile, TargetFormat, context::ResolvedTarget};
+
+    let incoming = serde_json::from_value(json!({
+        "model": "combo:fable52", "max_tokens": 512,
+        "messages": [{"role":"user", "content":"hi"}],
+        "thinking": {"type":"adaptive", "display":"updates"},
+        "output_config": {"effort":"high", "format":{"type":"json_schema","schema":{"type":"object"}}}
+    })).unwrap();
+    let req = anthropic_request_to_openai(incoming);
+    for model in ["claude-fable-5", "claude-fable-5-1", "claude-fable-5-2"] {
+        let out = openai_to_anthropic(&req, model, &req.messages, true);
+        let mut target = ResolvedTarget::default();
+        target.model.model_id = model.into();
+        let profile = ClientProfile::ClaudeCode;
+        let format = TargetFormat::Anthropic;
+        let body = serde_json::to_vec(&out).unwrap().into();
+        let wrapped = wrap_profile_request_body(body, profile, format, &target).unwrap();
+        let wire =
+            finalize_profile_request(wrapped, &mut vec![], profile, format, &target).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(
+            wire["thinking"],
+            json!({"type":"adaptive","display":"updates"}),
+            "{model}"
+        );
+        assert_eq!(wire["output_config"]["effort"], "high");
+        assert_eq!(
+            wire["output_config"]["format"]["schema"],
+            json!({"type":"object"})
+        );
+        assert_eq!(wire["max_tokens"], 512);
+    }
+}
+
+#[test]
+fn fable_converts_effort_and_manual_budgets_without_raising_max_tokens() {
+    for (model, input, expected) in [
+        (
+            "claude-fable-5-2",
+            json!({"reasoning_effort":"high"}),
+            "high",
+        ),
+        (
+            "anthropic/claude-fable-5.2",
+            json!({"reasoning":{"effort":"low"}}),
+            "low",
+        ),
+        (
+            "claude-fable-5.2-fast",
+            json!({"thinking":{"type":"enabled","budget_tokens":8192}}),
+            "medium",
+        ),
+        (
+            "claude-fable-5-1",
+            json!({"reasoning_effort":"32768"}),
+            "max",
+        ),
+        (
+            "claude-fable-5",
+            json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}}),
+            "xhigh",
+        ),
+        (
+            "claude-fable-latest",
+            json!({"reasoning_effort":"low","thinking":{"type":"enabled","budget_tokens":16384}}),
+            "low",
+        ),
+    ] {
+        let req = OpenAIRequest {
+            max_tokens: Some(512),
+            extra: input.as_object().unwrap().clone(),
+            ..Default::default()
+        };
+        let out = openai_to_anthropic(&req, model, &req.messages, false);
+        assert_eq!(out.extra["thinking"], json!({"type":"adaptive"}), "{model}");
+        assert_eq!(out.extra["output_config"]["effort"], expected, "{model}");
+        assert_eq!(out.max_tokens, 512);
+    }
+}
+
+#[test]
+fn fable_omits_inactive_thinking_and_does_not_change_legacy_targets() {
+    for input in [
+        json!({}),
+        json!({"thinking":{"type":"disabled"}}),
+        json!({"reasoning_effort":"none"}),
+    ] {
+        let req = OpenAIRequest {
+            extra: input.as_object().unwrap().clone(),
+            ..Default::default()
+        };
+        let out = openai_to_anthropic(&req, "claude-fable-5-2", &req.messages, false);
+        assert!(!out.extra.contains_key("thinking"));
+        assert!(!out.extra.contains_key("output_config"));
+    }
+    let mut req = OpenAIRequest {
+        model: "claude-fable-5-2".into(),
+        ..Default::default()
+    };
+    req.extra.insert("reasoning_effort".into(), json!("high"));
+    let legacy = openai_to_anthropic(&req, "claude-sonnet-4-5", &req.messages, false);
+    assert_eq!(
+        legacy.extra["thinking"],
+        json!({"type":"enabled","budget_tokens":16384})
+    );
+    assert_eq!(legacy.max_tokens, 16384 + 1024);
+}
+
+#[test]
 fn test_anthropic_thinking_sampling_constraints_text_format_and_tools() {
     let mut extra = serde_json::Map::new();
     extra.insert("reasoning_effort".to_string(), serde_json::json!("high"));

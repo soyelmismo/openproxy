@@ -357,3 +357,83 @@ fn test_responses_sse_exhaustive_cached_tokens() {
         Some(128)
     );
 }
+
+#[test]
+fn responses_progress_is_metadata_only_and_parts_do_not_close_the_item() {
+    let mut s = ResponsesSseState::default();
+    for event in ["response.created", "response.in_progress"] {
+        let line = format!(r#"data: {{"type":"{event}"}}"#);
+        assert!(
+            parse_responses_sse_stream_line(&line, "c", 0, "m", &mut s)
+                .unwrap()
+                .unwrap()
+                .is_liveness()
+        );
+        assert!(!s.reasoning.active);
+    }
+    for line in [
+        r#"data: {"type":"response.output_item.added","item":{"type":"reasoning"}}"#,
+        r#"data: {"type":"response.reasoning_summary_part.added"}"#,
+        r#"data: {"type":"response.reasoning_text.done","text":"not replayed"}"#,
+        r#"data: {"type":"response.reasoning_summary_text.done","text":"not replayed"}"#,
+        r#"data: {"type":"response.reasoning_summary_part.done"}"#,
+    ] {
+        let c = parse_responses_sse_stream_line(line, "c", 0, "m", &mut s)
+            .unwrap()
+            .unwrap();
+        assert!(
+            c.is_liveness() && !c.has_content && c.usage.is_none() && c.delta_reasoning.is_none()
+        );
+        assert!(s.reasoning.active);
+    }
+    for line in [
+        ": ping",
+        r#"data: {"type":"ping"}"#,
+        r#"data: {"type":"response.unknown"}"#,
+    ] {
+        assert!(
+            parse_responses_sse_stream_line(line, "c", 0, "m", &mut s)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!((s.reasoning.starts, s.reasoning.signals), (1, 5));
+    assert!(s.reasoning.first.is_some() && s.reasoning.last >= s.reasoning.first);
+    assert!(s.usage.is_none());
+}
+
+#[test]
+fn responses_reasoning_recovers_even_when_item_done_is_missing() {
+    for end in [
+        r#"data: {"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"not replayed"}}"#,
+        r#"data: {"type":"response.output_item.added","item":{"type":"function_call","name":"f"}}"#,
+        r#"data: {"type":"response.output_item.added","item":{"type":"message"}}"#,
+        r#"data: {"type":"response.output_text.delta","delta":"reply"}"#,
+        r#"data: {"type":"response.completed"}"#,
+        "data: [DONE]",
+    ] {
+        let mut s = ResponsesSseState::default();
+        let delta = r#"data: {"type":"response.reasoning_summary_text.delta","delta":"step"}"#;
+        parse_responses_sse_stream_line(delta, "c", 0, "m", &mut s).unwrap();
+        assert!(s.reasoning.active);
+        let chunk = parse_responses_sse_stream_line(end, "c", 0, "m", &mut s)
+            .unwrap()
+            .unwrap();
+        if end.contains("output_item.done") {
+            assert!(chunk.is_liveness());
+        }
+        assert!(!s.reasoning.active);
+        assert_eq!(s.reasoning.ends, 1);
+        parse_responses_sse_stream_line(delta, "c", 0, "m", &mut s).unwrap();
+        assert!(!s.reasoning.active, "late summary");
+        parse_responses_sse_stream_line(
+            r#"data: {"type":"response.output_item.added","item":{"type":"reasoning"}}"#,
+            "c",
+            0,
+            "m",
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(s.reasoning.starts, 2);
+    }
+}

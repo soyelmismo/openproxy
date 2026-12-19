@@ -31,7 +31,8 @@ fn tokens_bucket_log_scale() {
 #[test]
 fn steady_fast_target_is_cut_quickly() {
     // 30 identical 2s successes. mean=2s, sigma=0 -> 2+0+1=3s, floored
-    // to 5s: a hung attempt of this target dies at 5s, not at 60s.
+    // to the 8s floor of the 4-16k prompt bucket: a hung attempt of this
+    // target dies at 8s, not at 60s.
     let mconn = shared_conn(test_conn());
     {
         let c = mconn.lock();
@@ -54,7 +55,7 @@ fn steady_fast_target_is_cut_quickly() {
     }
     let budget = Arc::new(LatencyBudget::new());
     let b = budget_of(&budget, &mconn, "fast", 7, 5_000, 60_000).expect("budget from 30 samples");
-    assert_eq!(b, 5_000, "3+0+1=3s under the floor: {b}");
+    assert_eq!(b, 8_000, "3+0+1=3s under the 8s bucket floor: {b}");
 }
 
 #[test]
@@ -65,16 +66,16 @@ fn jittery_target_earns_its_spread() {
     {
         let c = mconn.lock();
         for _ in 0..20 {
-            insert(&c, "steady", 1, 2_000, 5_000);
+            insert(&c, "steady", 1, 2_000, 2_000);
         }
         for ttft in [500i64, 1_000, 1_500, 2_000, 2_500, 3_000, 4_000, 5_500] {
-            insert(&c, "jittery", 2, ttft, 5_000);
-            insert(&c, "jittery", 2, ttft, 5_000);
+            insert(&c, "jittery", 2, ttft, 2_000);
+            insert(&c, "jittery", 2, ttft, 2_000);
         }
     }
     let budget = Arc::new(LatencyBudget::new());
-    let steady = budget_of(&budget, &mconn, "steady", 1, 5_000, 60_000).unwrap();
-    let jittery = budget_of(&budget, &mconn, "jittery", 2, 5_000, 60_000).unwrap();
+    let steady = budget_of(&budget, &mconn, "steady", 1, 2_000, 60_000).unwrap();
+    let jittery = budget_of(&budget, &mconn, "jittery", 2, 2_000, 60_000).unwrap();
     assert_eq!(steady, 5_000, "zero sigma -> floor");
     // jittery: mean 2500, sigma ~1591 -> 2500 + 4774 + 1000 = 8274.
     assert!(
@@ -189,7 +190,7 @@ fn window_excludes_rows_older_than_seven_days() {
     let budget = Arc::new(LatencyBudget::new());
     let b = budget_of(&budget, &mconn, "old", 1, 5_000, 60_000).expect("in-window samples exist");
     assert_eq!(
-        b, 5_000,
+        b, 8_000,
         "only the recent fast samples feed the budget: {b}"
     );
 }
@@ -243,5 +244,56 @@ fn sample_limit_keeps_most_recent_only() {
     }
     let budget = Arc::new(LatencyBudget::new());
     let b = budget_of(&budget, &mconn, "lim", 4, 5_000, 60_000).expect("budget");
-    assert_eq!(b, 5_000, "old slow rows fell out of the sample limit: {b}");
+    assert_eq!(b, 8_000, "old slow rows fell out of the sample limit: {b}");
+}
+
+#[test]
+fn long_context_ttft_floor_is_bounded_by_the_resolved_ceiling() {
+    let conn = shared_conn(test_conn());
+    for _ in 0..20 {
+        insert(&conn.lock(), "large", 42, 1_200, 113_238);
+    }
+    let budget = Arc::new(LatencyBudget::new());
+    let predict = |tokens, cap| budget_of(&budget, &conn, "large", 42, tokens, cap);
+    assert_eq!(predict(113_238, 60_000), Some(15_000));
+    assert_eq!(predict(64_000, 60_000), Some(15_000));
+    assert_eq!(predict(63_999, 60_000), Some(12_000));
+    assert_eq!(predict(113_238, 9_000), None);
+    budget.note_censored("large", ModelRowId(42), None, 15_000);
+    assert_eq!(predict(113_238, 60_000), Some(22_500));
+}
+
+/// Regression: a fast target whose warm norm is ~1.5s used to be cut at the
+/// flat 5s floor even when the request carried 39k tokens of prompt, so a
+/// cold prefill of a legitimate cold start died at 5s. The floor now follows
+/// the prompt bucket: 39k tokens earn 12s, while a small prompt keeps the
+/// original 5s cut.
+#[test]
+fn ttft_floor_follows_the_prompt_bucket_not_a_flat_five_seconds() {
+    let mconn = shared_conn(test_conn());
+    {
+        let c = mconn.lock();
+        // 39k-token cold prefill answers in 1.2-1.5s when the prefix cache
+        // is warm: the learned budget alone would be 3s.
+        for ttft in [1_100i64, 1_200, 1_300, 1_400, 1_500, 1_600] {
+            insert(&c, "ember", 21, ttft, 39_000);
+        }
+        for ttft in [700i64, 800, 900, 1_000, 1_100, 1_200] {
+            insert(&c, "ember", 21, ttft, 900);
+        }
+    }
+    let budget = Arc::new(LatencyBudget::new());
+    // 16-64k bucket: 12s, never 5s.
+    assert_eq!(
+        budget_of(&budget, &mconn, "ember", 21, 39_000, 60_000),
+        Some(12_000)
+    );
+    // The smallest buckets keep the 5s cut: a hung tiny prompt still dies fast.
+    assert_eq!(
+        budget_of(&budget, &mconn, "ember", 21, 900, 60_000),
+        Some(5_000)
+    );
+    // A resolved timeout tighter than the bucket floor still wins: the
+    // predictor stays silent instead of extending the ceiling.
+    assert_eq!(budget_of(&budget, &mconn, "ember", 21, 39_000, 6_000), None);
 }

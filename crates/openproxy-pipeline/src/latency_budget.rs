@@ -16,6 +16,10 @@
 //!   floors). With fewer than [`MIN_BUCKET_SAMPLES`] successful samples in a
 //!   bucket the predictor widens the bucket; with no data at all it returns
 //!   `None` and the request keeps the plain resolved timeout.
+//! - A warm prefix-cache hit is not a safe lower bound for a cold prompt:
+//!   every budget is floored by the size of the prompt it guards
+//!   (`FLOOR_MS_BY_BUCKET`: 5s < 4k, 8s 4-16k, 12s 16-64k, 15s >= 64k), so a
+//!   fast target's cold prefill is not cut mid-flight.
 //! - Snapshots are cached per target for [`SNAPSHOT_TTL`] so steady-state
 //!   dispatch adds zero queries.
 //!

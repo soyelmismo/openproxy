@@ -55,6 +55,7 @@ pub fn hardcoded_models() -> Vec<DiscoveredModel> {
         // Upstream added 2026-11: codex-rs models-manager drift (visible models).
         ("gpt-6.2-sol", "GPT-6.2-Sol", 500_000, 872_000, true),
         ("gpt-6.2-astra", "GPT-6.2-Astra", 272_000, 872_000, true),
+        ("gpt-6.3-astra", "GPT-6.3-Astra", 272_000, 872_000, true),
         ("gpt-6-sol", "GPT-6-Sol", 272_000, 872_000, true),
         ("gpt-6-luna", "GPT-6-Luna", 272_000, 872_000, true),
         ("gpt-5.6-sol", "GPT-5.6-Sol", 272_000, 872_000, true),

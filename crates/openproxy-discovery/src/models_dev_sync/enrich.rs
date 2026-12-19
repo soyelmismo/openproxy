@@ -2,6 +2,9 @@
 
 use super::backfill::backfill_model_id_normalized;
 use crate::error::Result;
+use openproxy_adapters::adapters::opencode_common::{
+    is_opencode_muse_ember, is_opencode_subq_savant,
+};
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 
@@ -83,8 +86,10 @@ where
 }
 
 /// Apply an RFC 7396 JSON merge patch matching SQLite's `json_patch`.
-fn patch_capabilities_json(base_json: Option<&str>, sync_row: &SyncCapRow) -> Option<String> {
-    let mut map = base_json
+fn patch_capabilities_json(model: &ModelRow, sync_row: &SyncCapRow) -> Option<String> {
+    let mut map = model
+        .capabilities_json
+        .as_deref()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         .and_then(|v| match v {
             serde_json::Value::Object(m) => Some(m),
@@ -113,6 +118,13 @@ fn patch_capabilities_json(base_json: Option<&str>, sync_row: &SyncCapRow) -> Op
                 map.remove(key);
             }
         }
+    }
+    // A normalized match may come from another provider (or a non-free alias)
+    // and omit reasoning or explicitly disable it. Keep the OpenCode contract.
+    if is_opencode_muse_ember(&model.provider_id, &model.model_id)
+        || is_opencode_subq_savant(&model.provider_id, &model.model_id)
+    {
+        map.insert("reasoning".into(), serde_json::Value::Bool(true));
     }
 
     serde_json::to_string(&serde_json::Value::Object(map)).ok()
@@ -311,7 +323,7 @@ fn run_enrich_inner(conn: &Connection) -> Result<usize> {
                 new_max_out = best.max_output_tokens;
             }
             if let Some(best) = pick_best(sync_rows, &m.provider_id, has_any_capability)
-                && let Some(patched) = patch_capabilities_json(m.capabilities_json.as_deref(), best)
+                && let Some(patched) = patch_capabilities_json(m, best)
             {
                 new_caps = Some(patched);
             }

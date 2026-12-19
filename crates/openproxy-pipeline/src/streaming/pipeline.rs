@@ -76,7 +76,7 @@ pub(crate) async fn run_pipeline(
         let bytes = match stream.next_chunk().await {
             Ok(Some(b)) => b,
             Ok(None) => break,
-            Err(e) => match map_upstream_stream_error(e, ctx) {
+            Err(e) => match map_upstream_stream_error(e, ctx, stream.body_chunk_ms()) {
                 Some(err) => {
                     return finalize_error_with_drain(
                         err,
@@ -406,7 +406,11 @@ fn is_aborted(ctx: &StreamContext<'_>, mode: DispatchMode) -> bool {
     }
 }
 
-fn map_upstream_stream_error(e: UpstreamError, ctx: &StreamContext<'_>) -> Option<CoreError> {
+fn map_upstream_stream_error(
+    e: UpstreamError,
+    ctx: &StreamContext<'_>,
+    idle_ms: u64,
+) -> Option<CoreError> {
     match e {
         UpstreamError::Timeout(UpstreamPhase::Headers) => Some(CoreError::UpstreamTimeout {
             phase: "ttft".into(),
@@ -414,7 +418,7 @@ fn map_upstream_stream_error(e: UpstreamError, ctx: &StreamContext<'_>) -> Optio
         }),
         UpstreamError::Timeout(UpstreamPhase::Body) => Some(CoreError::UpstreamTimeout {
             phase: "idle_chunk".into(),
-            ms: ctx.resolved_timeouts.idle_chunk.as_millis() as u64,
+            ms: idle_ms,
         }),
         UpstreamError::Timeout(UpstreamPhase::Total) => Some(CoreError::UpstreamTimeout {
             phase: "total".into(),

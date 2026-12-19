@@ -29,9 +29,8 @@ pub struct PipelineContext {
 
     // State passed between inner stages
     pub resolved_timeouts: Option<crate::timeouts::Timeouts>,
-    /// Resolved TTFT ceiling BEFORE the predictive budget shortened it.
-    /// The executor retry loop uses it to cap the anti-flapping bump.
-    pub ttft_ceiling_ms: Option<u64>,
+    /// Per-attempt gap after model/combination overrides, before learning.
+    pub(crate) idle_ceiling_ms: Option<u64>,
     pub target_format: Option<openproxy_types::TargetFormat>,
     pub body_bytes: Option<bytes::Bytes>,
     pub(crate) zai_route: Option<crate::stages::zai::ZaiPreparedRoute>,
@@ -59,7 +58,7 @@ impl PipelineContext {
             trace_id,
             started: None,
             resolved_timeouts: None,
-            ttft_ceiling_ms: None,
+            idle_ceiling_ms: None,
             target_format: None,
             body_bytes: None,
             zai_route: None,

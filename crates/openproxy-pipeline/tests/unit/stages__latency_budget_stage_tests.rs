@@ -1,6 +1,4 @@
-//! Integration tests for `apply_predictive_ttft_budget` (the pure function
-//! behind `TimeoutResolutionStage`). All on an in-memory DB - production is
-//! never touched.
+//! Tests for `TimeoutResolutionStage` and its adaptive budgets, using a temporary DB.
 
 use crate::pipeline::{Pipeline, PipelineRequest};
 use crate::stages::target::apply_predictive_ttft_budget;
@@ -100,7 +98,6 @@ fn applies_learned_budget_when_shorter() {
         &pipeline,
         &req,
         ("trace-t", 0),
-        "fastprov",
         &make_target("fastprov", 42),
         &make_model("fastprov", 42),
         stage_with_defaults(),
@@ -116,7 +113,6 @@ fn keeps_resolved_timeout_when_no_data() {
         &pipeline,
         &req,
         ("trace-t", 0),
-        "unknownprov",
         &make_target("unknownprov", 7),
         &make_model("unknownprov", 7),
         stage_with_defaults(),
@@ -133,7 +129,6 @@ fn never_extends_below_resolved_timeout() {
         &pipeline,
         &req,
         ("trace-t", 0),
-        "slowprov",
         &make_target("slowprov", 9),
         &make_model("slowprov", 9),
         resolved,
@@ -158,7 +153,6 @@ fn antigravity_fast_targets_get_predicted_inside_the_floor() {
         &pipeline,
         &req,
         ("trace-t", 0),
-        "antigravity",
         &make_target("antigravity", 5),
         &make_model("antigravity", 5),
         resolved,
@@ -182,7 +176,6 @@ fn antigravity_thinking_budget_reaching_floor_is_not_predicted() {
         &pipeline,
         &req,
         ("trace-t", 0),
-        "antigravity",
         &make_target("antigravity", 7),
         &make_model("antigravity", 7),
         resolved,
@@ -208,7 +201,6 @@ fn jittery_target_gets_more_headroom_than_steady() {
         &pipeline,
         &req,
         ("trace-t", 0),
-        "jit",
         &make_target("jit", 3),
         &make_model("jit", 3),
         stage_with_defaults(),
@@ -225,7 +217,6 @@ fn empty_database_never_panics() {
         &pipeline,
         &req,
         ("trace-t", 0),
-        "ghost",
         &make_target("ghost", 1),
         &make_model("ghost", 1),
         stage_with_defaults(),
@@ -242,8 +233,8 @@ fn seed_gaps(pool: &openproxy_db::DbPool, provider: &str, model_row: i64, gaps: 
     for gap in gaps {
         conn.execute(
             "INSERT INTO usage (request_id, trace_id, attempt, provider_id, upstream_model_id, \
-                 status_code, ttft_ms, model_row_id, max_chunk_gap_ms, avg_chunk_gap_ms, created_at) \
-             VALUES ('r', 't', 1, ?1, 'm', 200, 900, ?2, ?3, ?3/2, datetime('now'))",
+                 status_code, ttft_ms, prompt_tokens, model_row_id, max_chunk_gap_ms, avg_chunk_gap_ms, created_at) \
+             VALUES ('r', 't', 1, ?1, 'm', 200, 900, 2000, ?2, ?3, ?3/2, datetime('now'))",
             rusqlite::params![provider, model_row, gap],
         )
         .unwrap();
@@ -274,6 +265,50 @@ fn stage_with_gaps(
     (pipeline, req)
 }
 
+/// The same history predicts 5s for headers and 10s for gaps. A combo
+/// must be able to pin either phase without disabling the other predictor.
+#[tokio::test]
+async fn combo_pins_only_explicit_phases_over_learned_budgets() {
+    use crate::context::{PipelineContext, ResolvedTarget};
+    use openproxy_types::combos::{Combo, ComboTimeoutOverrides};
+
+    let (pipeline, req) = stage_with_gaps("lb-pinned", "fastprov", 42, &[4_000; 12]);
+    let mut ctx = PipelineContext::new(req, pipeline);
+    ctx.current_target = Some(ResolvedTarget {
+        target: make_target("fastprov", 42),
+        model: make_model("fastprov", 42),
+        ..Default::default()
+    });
+    let chain = crate::pipeline_chain![super::TimeoutResolutionStage];
+    for (ttft_ms, idle_chunk_ms, headers, gap) in [
+        (None, None, 5_000, 10_000),
+        (None, Some(60_000), 5_000, 60_000),
+        (Some(60_000), None, 60_000, 10_000),
+        (Some(60_000), Some(60_000), 60_000, 60_000),
+    ] {
+        let overrides = ComboTimeoutOverrides {
+            ttft_ms,
+            idle_chunk_ms,
+            ..Default::default()
+        };
+        ctx.combo = Some(Combo {
+            id: ComboId(1),
+            timeout_overrides: overrides.normalized().map(Box::new),
+            ..Default::default()
+        });
+        // The chain ends after resolution, before any upstream dispatch.
+        let _ = chain.execute_nested(&mut ctx).await;
+        let wire = ctx
+            .resolved_timeouts
+            .take()
+            .expect("resolved")
+            .as_resolved();
+        assert_eq!(wire.headers_ms, headers, "{overrides:?}");
+        assert_eq!(wire.body_chunk_ms, gap, "{overrides:?}");
+        assert_eq!(ctx.idle_ceiling_ms, Some(idle_chunk_ms.unwrap_or(30_000)));
+    }
+}
+
 /// Completed streams with steady 4s gaps teach the predictor a 10s gap
 /// budget (4s + margin 2s = 6s, floored): a stream that goes silent mid
 /// generation dies at 10s instead of 30s.
@@ -284,7 +319,6 @@ fn applies_learned_idle_chunk_budget() {
         &pipeline,
         &req,
         ("trace-t", 0),
-        "gapprov",
         &make_target("gapprov", 11),
         &make_model("gapprov", 11),
         stage_with_defaults(),
@@ -304,7 +338,6 @@ fn keeps_idle_chunk_timeout_without_gap_data() {
         &pipeline,
         &req,
         ("trace-t", 0),
-        "nogapprov",
         &make_target("nogapprov", 12),
         &make_model("nogapprov", 12),
         stage_with_defaults(),
@@ -314,4 +347,62 @@ fn keeps_idle_chunk_timeout_without_gap_data() {
         Duration::from_secs(30),
         "no gap data -> resolved timeout untouched"
     );
+}
+
+#[tokio::test]
+async fn predictive_cut_relaxes_a_fresh_attempt_but_remote_504_does_not() {
+    use crate::context::{PipelineContext, ResolvedTarget};
+    use openproxy_types::error::CoreError;
+    let (pipeline, mut req) = setup("ttft-local", "fastprov", 42, &[1_200; 20]);
+    req.zdr = true;
+    let fresh = || {
+        let mut c = PipelineContext::new(req.clone(), pipeline.clone());
+        c.current_target = Some(ResolvedTarget {
+            target: make_target("fastprov", 42),
+            model: make_model("fastprov", 42),
+            ..Default::default()
+        });
+        c
+    };
+    let chain = crate::pipeline_chain![super::TimeoutResolutionStage];
+    for (expected, err) in [
+        (
+            5_000,
+            CoreError::upstream_error(504, "fastprov", "m", "remote timeout", false),
+        ),
+        (
+            5_000,
+            CoreError::UpstreamTimeout {
+                phase: "idle_chunk".into(),
+                ms: 5_000,
+            },
+        ),
+        (
+            5_000,
+            CoreError::UpstreamTimeout {
+                phase: "ttft".into(),
+                ms: 5_000,
+            },
+        ),
+        (
+            7_500,
+            CoreError::UpstreamTimeout {
+                phase: "ttft".into(),
+                ms: 7_500,
+            },
+        ),
+        (
+            11_250,
+            CoreError::UpstreamTimeout {
+                phase: "ttft".into(),
+                ms: 11_250,
+            },
+        ),
+    ] {
+        let mut ctx = fresh();
+        let _ = chain.execute_nested(&mut ctx).await;
+        let budget = ctx.resolved_timeouts.unwrap().ttft;
+        assert_eq!(budget, Duration::from_millis(expected));
+        super::note_predictive_ttft_cut(&ctx, &err, budget);
+    }
 }

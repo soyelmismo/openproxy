@@ -133,6 +133,7 @@ impl UpstreamDispatcher {
                 model: params.model,
                 target_format: params.target_format,
                 resolved_timeouts: params.resolved_timeouts,
+                idle_ceiling_ms: params.idle_ceiling_ms,
                 started: params.started,
                 attempt: params.attempt,
                 race_size: params.race_size,

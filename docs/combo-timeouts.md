@@ -13,7 +13,7 @@ The chat pipeline uses the policy of the requested combo for all its candidates,
 | `total_ms` | Total budget per upstream attempt, including its body |
 | `rotation_budget_ms` | Shared budget from execution through races, retry delays and sequential fallback until the first downstream frame or a complete unary response. Does not stop an already delivered stream |
 
-Explicit phase values override inherited server, model and provider defaults for that combo. Adaptive timeouts may shorten the effective TTFT and idle gap. With a TTFT override, the executor moves on after a TTFT timeout if there are alternatives instead of retrying the same target locally. Independent client and server watchdogs still apply.
+Explicit phase values override inherited server, model and provider defaults for that combo. The predictor may shorten only a phase left blank. For example, `idle_chunk_ms: 60000` pins the gap at 60 s but still allows adaptive TTFT. A shorter total deadline still wins. With a TTFT override, the executor moves on after a TTFT timeout if there are alternatives instead of retrying the same target locally. Independent client and server watchdogs still apply.
 
 ## Rotation depends on the timeout phase, not on the masked class
 

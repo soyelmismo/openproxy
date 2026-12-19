@@ -3,6 +3,9 @@
 use super::provider_map::resolve_provider_target_ids;
 use super::upsert_fields::{LenientModelSeed, LenientOptStr, ModelsDevModel};
 use crate::error::{CoreError, Result};
+use openproxy_adapters::adapters::opencode_common::{
+    is_opencode_muse_ember, is_opencode_subq_savant,
+};
 use rusqlite::Connection;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
@@ -68,11 +71,19 @@ fn upsert_single_model(
 
     let normalized = crate::model_normalize::normalize_model_id(model_id);
     let pricing_key = crate::pricing::catalog_model_key(model_id);
-    let routing_format: Option<&'static str> =
-        resolve_routing_format(model.provider_npm.as_deref(), provider_npm).map(|f| f.as_str());
+    let format = resolve_routing_format(model.provider_npm.as_deref(), provider_npm);
 
     let mut count = 0;
     for our_id in all_ids {
+        // A partial feed can fall back to the provider-wide openai-compatible
+        // npm. The DB discovery path uses this exact cache as a routing override.
+        let (routing_format, reasoning) = if is_opencode_muse_ember(our_id, model_id)
+            || is_opencode_subq_savant(our_id, model_id)
+        {
+            (Some(openproxy_types::TargetFormat::Responses), Some(true))
+        } else {
+            (format, model.reasoning)
+        };
         stmt.execute(rusqlite::params![
             our_id,
             model_id,
@@ -82,7 +93,7 @@ fn upsert_single_model(
             model.output_price,
             model.cached_price,
             model.tool_call.map(i64::from),
-            model.reasoning.map(i64::from),
+            reasoning.map(i64::from),
             is_vision.map(i64::from),
             model.structured_output.map(i64::from),
             mod_in.as_deref(),
@@ -90,7 +101,7 @@ fn upsert_single_model(
             model.family.as_deref(),
             model.status.as_deref(),
             &normalized,
-            routing_format,
+            routing_format.map(|f| f.as_str()),
             &pricing_key,
         ])
         .map_err(openproxy_db::error::map_db_error)?;

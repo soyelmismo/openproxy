@@ -10,6 +10,7 @@ use openproxy_types::providers::{AuthType, ProviderFormat, RateLimitScope};
 mod cancellation;
 mod dsml_char;
 mod dsml_e2e;
+mod responses_idle;
 
 pub(super) fn build_dispatcher_for_stream_test(
     conn_arc: std::sync::Arc<parking_lot::Mutex<rusqlite::Connection>>,
@@ -221,6 +222,7 @@ async fn run_sse_stream_fixture(
         req,
         model: &model,
         target_format: openproxy_types::TargetFormat::Openai,
+        idle_ceiling_ms: None,
         resolved_timeouts: &crate::timeouts::Timeouts::from_config(
             &openproxy_types::config::TimeoutsConfig::default(),
         ),
@@ -257,6 +259,7 @@ async fn dispatch_upstream_streaming_errors_without_sink() {
         req,
         model: &model,
         target_format: openproxy_types::TargetFormat::Openai,
+        idle_ceiling_ms: None,
         resolved_timeouts: &crate::timeouts::Timeouts::from_config(
             &openproxy_types::config::TimeoutsConfig::default(),
         ),
@@ -403,6 +406,7 @@ async fn run_discard_sse_fixture(
         req,
         model: &model,
         target_format: openproxy_types::TargetFormat::Openai,
+        idle_ceiling_ms: None,
         resolved_timeouts: &crate::timeouts::Timeouts::from_config(
             &openproxy_types::config::TimeoutsConfig::default(),
         ),

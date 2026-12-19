@@ -49,69 +49,25 @@ pub fn openai_to_anthropic(
             }
         });
 
-    let (max_tokens_override, thinking_val) = if let Some(effort) = effort_opt {
-        let (val, budget) = match effort {
-            "none" => (None, 0u32),
-            "low" => (
-                Some(json!({"type": "enabled", "budget_tokens": 2048})),
-                2048,
-            ),
-            "medium" => (
-                Some(json!({"type": "enabled", "budget_tokens": 8192})),
-                8192,
-            ),
-            "high" => (
-                Some(json!({"type": "enabled", "budget_tokens": 16384})),
-                16384,
-            ),
-            "max" | "xhigh" => (
-                Some(json!({"type": "enabled", "budget_tokens": 32768})),
-                32768,
-            ),
-            s => {
-                let b = s.parse::<u32>().unwrap_or(8192);
-                (Some(json!({"type": "enabled", "budget_tokens": b})), b)
-            }
-        };
-        (budget, val)
-    } else if let Some(client_thinking) = req.extra.get("thinking") {
-        let is_disabled = client_thinking
-            .get("type")
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| t == "disabled");
-        if is_disabled {
-            (0, None)
-        } else {
-            let budget = client_thinking
-                .get("budget_tokens")
-                .and_then(|v| v.as_u64())
-                .map_or(0, |b| b as u32);
-            (budget, Some(client_thinking.clone()))
-        }
+    let thinking = req.extra.get("thinking");
+    let (max_tokens_override, thinking_val, output_effort) = if is_fable(override_model) {
+        // Messages clients also arrive here via reasoning_effort. Do not turn
+        // an adaptive request back into a manual budget or inflate max_tokens.
+        let effort = effort_opt.or_else(|| req.extra.get("output_config")?.get("effort")?.as_str());
+        let (value, effort) = fable_thinking(thinking, effort);
+        (0, value, effort)
     } else {
-        (0, None)
+        let (budget, value) = legacy_thinking(thinking, effort_opt);
+        let effort = effort_opt.filter(|e| matches!(*e, "low" | "medium" | "high" | "max"));
+        (budget, value, effort)
     };
 
     let thinking_active = thinking_val.is_some();
     if let Some(tv) = thinking_val {
         extra.insert("thinking".to_string(), tv);
     }
-
-    if let Some(effort) = effort_opt
-        && matches!(effort, "low" | "medium" | "high" | "max")
-    {
-        match extra
-            .get_mut("output_config")
-            .and_then(|v| v.as_object_mut())
-        {
-            Some(oc) => {
-                oc.entry("effort".to_string())
-                    .or_insert_with(|| json!(effort));
-            }
-            None => {
-                extra.insert("output_config".to_string(), json!({ "effort": effort }));
-            }
-        }
+    if let Some(effort) = output_effort {
+        extra.insert("output_config".to_string(), json!({ "effort": effort }));
     }
 
     let rf_opt = req
@@ -177,6 +133,97 @@ pub fn openai_to_anthropic(
             .map(|u| serde_json::json!({ "user_id": u })),
         stream: override_stream,
         extra,
+    }
+}
+
+/// Match the upstream model, not the incoming combo name. Provider prefixes,
+/// dotted versions and speed variants all share the Fable Messages dialect.
+fn is_fable(model: &str) -> bool {
+    model.rsplit('/').next().is_some_and(|id| {
+        id.get(.."claude-fable-".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude-fable-"))
+    })
+}
+
+fn fable_thinking<'a>(
+    thinking: Option<&serde_json::Value>,
+    effort: Option<&'a str>,
+) -> (Option<serde_json::Value>, Option<&'a str>) {
+    let kind = thinking.and_then(|t| t.get("type")?.as_str());
+    if matches!(effort, Some("none" | "disabled" | "off"))
+        || (effort.is_none() && !matches!(kind, Some("enabled" | "adaptive")))
+    {
+        return (None, None);
+    }
+    let effort = match effort {
+        Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => level,
+        Some("minimal") => "low",
+        // Invert the manual budget tiers used below. Explicit effort wins.
+        other => match other
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| thinking?.get("budget_tokens")?.as_u64())
+        {
+            Some(..=2048) => "low",
+            Some(2049..=8192) => "medium",
+            Some(8193..=16384) | None => "high",
+            Some(_) => "max",
+        },
+    };
+    let mut adaptive = json!({"type":"adaptive"});
+    if let Some(display) = thinking
+        .and_then(|t| t.get("display"))
+        .filter(|v| v.is_string())
+    {
+        adaptive["display"] = display.clone();
+    }
+    (Some(adaptive), Some(effort))
+}
+
+fn legacy_thinking(
+    thinking: Option<&serde_json::Value>,
+    effort: Option<&str>,
+) -> (u32, Option<serde_json::Value>) {
+    if let Some(effort) = effort {
+        let (val, budget) = match effort {
+            "none" => (None, 0u32),
+            "low" => (
+                Some(json!({"type": "enabled", "budget_tokens": 2048})),
+                2048,
+            ),
+            "medium" => (
+                Some(json!({"type": "enabled", "budget_tokens": 8192})),
+                8192,
+            ),
+            "high" => (
+                Some(json!({"type": "enabled", "budget_tokens": 16384})),
+                16384,
+            ),
+            "max" | "xhigh" => (
+                Some(json!({"type": "enabled", "budget_tokens": 32768})),
+                32768,
+            ),
+            s => {
+                let b = s.parse::<u32>().unwrap_or(8192);
+                (Some(json!({"type": "enabled", "budget_tokens": b})), b)
+            }
+        };
+        (budget, val)
+    } else if let Some(client_thinking) = thinking {
+        let is_disabled = client_thinking
+            .get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t == "disabled");
+        if is_disabled {
+            (0, None)
+        } else {
+            let budget = client_thinking
+                .get("budget_tokens")
+                .and_then(|v| v.as_u64())
+                .map_or(0, |b| b as u32);
+            (budget, Some(client_thinking.clone()))
+        }
+    } else {
+        (0, None)
     }
 }
 

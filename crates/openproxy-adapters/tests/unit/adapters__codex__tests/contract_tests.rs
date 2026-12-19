@@ -308,3 +308,30 @@ fn test_snapshot_catalog_of_the_pinned_fixture_filters_hidden_models() {
             .any(|m| m.model_id.as_str() == "codex-auto-review")
     );
 }
+
+#[test]
+fn codex_only_negotiates_requested_supported_summary_delivery() {
+    let mut request = json!({"model":"gpt-6","reasoning_effort":"high", "reasoning_summary":"detailed",
+        "stream_options":{"include_usage":true,"reasoning_summary_delivery":"sequential_cutoff","other":true}});
+    let obj = request.as_object_mut().unwrap();
+    patch_codex_request_object(obj);
+    patch_codex_request_object(obj);
+    assert_eq!(
+        obj["stream_options"],
+        json!({"reasoning_summary_delivery":"sequential_cutoff"})
+    );
+    assert_eq!(obj["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(obj["reasoning"]["summary"], "detailed");
+    for mut value in [
+        json!({"reasoning":{"summary":"auto"}}),
+        json!({"reasoning":{"summary":"auto"},"stream_options":{"include_usage":true}}),
+        json!({"stream_options":{"reasoning_summary_delivery":"sequential_cutoff"}}),
+        json!({"reasoning":{"summary":"auto"},"stream_options":{"reasoning_summary_delivery":"unknown"}}),
+        json!({"reasoning":{"summary":"none"},"stream_options":{"reasoning_summary_delivery":"sequential_cutoff"}}),
+    ] {
+        value["include"] = json!(["output.encrypted_content"]);
+        patch_codex_request_object(value.as_object_mut().unwrap());
+        assert!(value.get("stream_options").is_none());
+        assert_eq!(value["include"], json!(["output.encrypted_content"]));
+    }
+}

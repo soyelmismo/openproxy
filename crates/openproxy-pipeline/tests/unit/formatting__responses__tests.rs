@@ -170,3 +170,41 @@ fn test_responses_formatter_preserves_max_output_tokens_and_reasoning_summary() 
     assert_eq!(body["reasoning"]["effort"], "high");
     assert_eq!(body["reasoning"]["summary"], "concise");
 }
+
+#[test]
+fn codex_summary_delivery_survives_formatter_and_adapter_only_for_codex() {
+    use crate::formatting::test_helpers::{test_model, test_req};
+    use openproxy_adapters::adapters::ProviderAdapterEnum;
+    use openproxy_types::{OpenAIRequest, TargetFormat};
+    let model = test_model();
+    let request:OpenAIRequest=serde_json::from_value(json!({
+        "model":"gpt-6", "messages":[{"role":"user","content":"test"}],"stream":true,
+        "reasoning_summary":"auto", "stream_options":{"include_usage":true,"reasoning_summary_delivery":"sequential_cutoff"}
+    })).unwrap();
+    let req = test_req(request);
+    for id in ["codex", "opencode-go"] {
+        let adapter = ProviderAdapterEnum::from_provider_id(id).unwrap();
+        let bytes = ResponsesFormatter
+            .format_request(&req, &model, &req.openai_request.messages, true, &adapter)
+            .unwrap();
+        let wire = adapter
+            .wrap_request_body(
+                bytes,
+                TargetFormat::Responses,
+                &model.model_id,
+                &Default::default(),
+            )
+            .unwrap();
+        let obj: Value = serde_json::from_slice(&wire).unwrap();
+        if id == "codex" {
+            assert_eq!(obj["reasoning"], json!({"summary":"auto"}));
+            assert_eq!(
+                obj["stream_options"],
+                json!({"reasoning_summary_delivery":"sequential_cutoff"})
+            );
+            assert_eq!(obj["include"], json!(["reasoning.encrypted_content"]));
+        } else {
+            assert!(obj.get("stream_options").is_none());
+        }
+    }
+}

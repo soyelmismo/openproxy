@@ -149,6 +149,27 @@ async fn try_proactive_oauth_refresh(
 #[derive(Clone, Copy)]
 pub struct TimeoutResolutionStage;
 
+#[cfg(test)]
+pub(crate) fn apply_predictive_ttft_budget(
+    pipeline: &crate::Pipeline,
+    req: &crate::PipelineRequest,
+    attempt_trace: (&str, u64),
+    target: &openproxy_types::combos::ComboTarget,
+    model: &openproxy_types::models::Model,
+    resolved: crate::timeouts::Timeouts,
+) -> crate::timeouts::Timeouts {
+    let session_hash = crate::session_affinity::SessionAffinityRegistry::extract_session_hash(req);
+    apply_predictive_budgets(
+        pipeline,
+        req,
+        (attempt_trace.0, attempt_trace.1, session_hash),
+        None,
+        target,
+        model,
+        resolved,
+    )
+}
+
 /// Adaptive budgets for one target (see `crate::latency_budget`): shortens
 /// the resolved TTFT to the learned per-bucket budget (the larger of
 /// `mean + 3σ` and the empirical p99, plus a 1s margin) of recent successful
@@ -161,98 +182,81 @@ pub struct TimeoutResolutionStage;
 /// targets get cut promptly when they hang. The predictor only shortens:
 /// model overrides and provider floors act as hard ceilings, and cuts relax
 /// the next budget by 1.5x (anti-starvation, see the executor retry loop).
-#[cfg(test)]
-pub(crate) fn apply_predictive_ttft_budget(
-    pipeline: &crate::Pipeline,
-    req: &crate::PipelineRequest,
-    attempt_trace: (&str, u64),
-    provider_str: &str,
-    target: &openproxy_types::combos::ComboTarget,
-    model: &openproxy_types::models::Model,
-    resolved: crate::timeouts::Timeouts,
-) -> crate::timeouts::Timeouts {
-    let session_hash = crate::session_affinity::SessionAffinityRegistry::extract_session_hash(req);
-    apply_predictive_ttft_budget_with_session(
-        pipeline,
-        req,
-        (attempt_trace.0, attempt_trace.1, session_hash),
-        provider_str,
-        target,
-        model,
-        resolved,
-    )
-}
-
-fn apply_predictive_ttft_budget_with_session(
+/// A phase explicitly pinned by the combo is a deadline, not a ceiling
+/// for prediction. Skip its lookup and telemetry independently of the other.
+fn apply_predictive_budgets(
     pipeline: &crate::Pipeline,
     req: &crate::PipelineRequest,
     attempt_trace: (&str, u64, Option<u64>),
-    provider_str: &str,
+    overrides: Option<&openproxy_types::combos::ComboTimeoutOverrides>,
     target: &openproxy_types::combos::ComboTarget,
     model: &openproxy_types::models::Model,
     mut resolved: crate::timeouts::Timeouts,
 ) -> crate::timeouts::Timeouts {
     let (trace_id, attempt_elapsed_ms, session_hash) = attempt_trace;
-    // TTFT prediction only needs the logarithmic prompt-size bucket, not a
-    // billing-grade count. Borrow the effective messages (no deep clone) and
-    // use the allocation-free bucket hint instead of running a BPE tokenizer
-    // on every attempt.
-    let effective_messages: &[openproxy_types::OpenAIMessage] = req
-        .compressed_messages
-        .get()
-        .and_then(|opt| opt.as_deref())
-        .unwrap_or(&req.openai_request.messages);
-    let est_prompt_tokens =
-        openproxy_compression::token_estimate::estimate_prompt_tokens_bucket_hint(
-            effective_messages,
-        )
-        .max(1);
-    let budget_ms = pipeline.latency_budget.ttft_budget_ms(
-        provider_str,
-        model.row_id,
-        session_hash,
-        est_prompt_tokens,
-        resolved.ttft.as_millis() as u64,
-        // The shared connection is only locked in sync mode (no DB pool,
-        // i.e. tests); in production the hot path never touches it
-        // (correction 4).
-        Some(&pipeline.conn),
-    );
-    if let Some(budget_ms) = budget_ms
-        && (budget_ms as u128) < resolved.ttft.as_millis()
-    {
-        openproxy_types::emit_stage_event!(
-            request_id: req.request_id,
-            trace_id: trace_id,
-            stage: "predictive_ttft_budget",
-            elapsed_ms: attempt_elapsed_ms,
-            api_key_id: req.api_key_id,
-            session_hash: session_hash,
-            provider_id: provider_str.to_string(),
-            upstream_model_id: model.model_id.as_str().to_string(),
-        );
-        tracing::debug!(
-            target_id = target.id.0,
-            provider = %provider_str,
-            model_row_id = model.row_id.0,
+    let provider_str = target.provider_id.as_str();
+    if overrides.is_none_or(|o| o.ttft_ms.is_none()) {
+        // TTFT prediction only needs the logarithmic prompt-size bucket, not a
+        // billing-grade count. Borrow the effective messages (no deep clone) and
+        // use the allocation-free bucket hint instead of running a BPE tokenizer
+        // on every attempt.
+        let effective_messages: &[openproxy_types::OpenAIMessage] = req
+            .compressed_messages
+            .get()
+            .and_then(|opt| opt.as_deref())
+            .unwrap_or(&req.openai_request.messages);
+        let est_prompt_tokens =
+            openproxy_compression::token_estimate::estimate_prompt_tokens_bucket_hint(
+                effective_messages,
+            )
+            .max(1);
+        let budget_ms = pipeline.latency_budget.ttft_budget_ms(
+            provider_str,
+            model.row_id,
+            session_hash,
             est_prompt_tokens,
-            budget_ms,
-            resolved_ms = resolved.ttft.as_millis() as u64,
-            "adaptive ttft budget applied"
+            resolved.ttft.as_millis() as u64,
+            // The shared connection is only locked in sync mode (no DB pool,
+            // i.e. tests); in production the hot path never touches it
+            // (correction 4).
+            Some(&pipeline.conn),
         );
-        resolved.ttft = std::time::Duration::from_millis(budget_ms);
+        if let Some(budget_ms) = budget_ms
+            && (budget_ms as u128) < resolved.ttft.as_millis()
+        {
+            openproxy_types::emit_stage_event!(
+                request_id: req.request_id,
+                trace_id: trace_id,
+                stage: "predictive_ttft_budget",
+                elapsed_ms: attempt_elapsed_ms,
+                api_key_id: req.api_key_id,
+                session_hash: session_hash,
+                provider_id: provider_str.to_string(),
+                upstream_model_id: model.model_id.as_str().to_string(),
+            );
+            tracing::debug!(
+                target_id = target.id.0,
+                provider = %provider_str,
+                model_row_id = model.row_id.0,
+                est_prompt_tokens,
+                budget_ms,
+                resolved_ms = resolved.ttft.as_millis() as u64,
+                "adaptive ttft budget applied"
+            );
+            resolved.ttft = std::time::Duration::from_millis(budget_ms);
+        }
     }
     // Learned idle-chunk budget (streaming): same engine, gap distribution.
     // No prompt-size bucketing, so no token estimate is involved. Only
     // shortens the resolved idle_chunk timeout, never lengthens it.
-    let chunk_budget_ms = pipeline.latency_budget.idle_chunk_budget_ms(
-        provider_str,
-        model.row_id,
-        session_hash,
-        resolved.idle_chunk.as_millis() as u64,
-        Some(&pipeline.conn),
-    );
-    if let Some(budget_ms) = chunk_budget_ms
+    if overrides.is_none_or(|o| o.idle_chunk_ms.is_none())
+        && let Some(budget_ms) = pipeline.latency_budget.idle_chunk_budget_ms(
+            provider_str,
+            model.row_id,
+            session_hash,
+            resolved.idle_chunk.as_millis() as u64,
+            Some(&pipeline.conn),
+        )
         && (budget_ms as u128) < resolved.idle_chunk.as_millis()
     {
         openproxy_types::emit_stage_event!(
@@ -303,17 +307,18 @@ impl PipelineStage for TimeoutResolutionStage {
         if provider_str == "antigravity" || provider_str == "agy" {
             resolved_timeouts = timeouts::apply_antigravity_floor(resolved_timeouts);
         }
-        resolved_timeouts = resolved_timeouts.with_combo_overrides(
-            ctx.combo
-                .as_ref()
-                .and_then(|c| c.timeout_overrides.as_deref()),
-        );
+        let combo_overrides = ctx
+            .combo
+            .as_ref()
+            .and_then(|c| c.timeout_overrides.as_deref());
+        resolved_timeouts = resolved_timeouts.with_combo_overrides(combo_overrides);
 
-        // Remember the resolved ceiling (pre-predictor) so the executor
-        // retry bump (anti-flapping, correction 8) can cap itself.
-        ctx.ttft_ceiling_ms = Some(resolved_timeouts.ttft.as_millis() as u64);
+        // execute_single creates a fresh context for each attempt; the outer
+        // executor never owns these deadlines. Feed cuts back before returning.
+        let ttft_ceiling = resolved_timeouts.ttft;
+        ctx.idle_ceiling_ms = Some(resolved_timeouts.idle_chunk.as_millis() as u64);
 
-        resolved_timeouts = apply_predictive_ttft_budget_with_session(
+        resolved_timeouts = apply_predictive_budgets(
             &ctx.pipeline,
             &ctx.req,
             (
@@ -321,7 +326,7 @@ impl PipelineStage for TimeoutResolutionStage {
                 ctx.started.map_or(0, |s| s.elapsed().as_millis() as u64),
                 ctx.session_hash(),
             ),
-            provider_str,
+            combo_overrides,
             &current.target,
             model,
             resolved_timeouts,
@@ -336,7 +341,30 @@ impl PipelineStage for TimeoutResolutionStage {
         );
 
         ctx.resolved_timeouts = Some(resolved_timeouts);
-        next.execute(ctx).await
+        let result = next.execute(ctx).await?;
+        if resolved_timeouts.ttft < ttft_ceiling
+            && let Some(error) = result.error.as_ref()
+        {
+            note_predictive_ttft_cut(ctx, error, resolved_timeouts.ttft);
+        }
+        Ok(result)
+    }
+}
+
+fn note_predictive_ttft_cut(ctx: &PipelineContext, error: &CoreError, budget: std::time::Duration) {
+    let CoreError::UpstreamTimeout { phase, ms } = error else {
+        return;
+    };
+    if !matches!(phase.as_str(), "ttft" | "headers") || *ms != budget.as_millis() as u64 {
+        return;
+    }
+    if let Some(current) = &ctx.current_target {
+        ctx.pipeline.latency_budget.note_censored(
+            current.target.provider_id.as_str(),
+            current.model.row_id,
+            ctx.session_hash(),
+            *ms,
+        );
     }
 }
 

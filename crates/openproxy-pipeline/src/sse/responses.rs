@@ -16,6 +16,50 @@ pub struct ResponsesSseState {
     pub tool_calls: Vec<serde_json::Value>,
     pub usage: Option<OpenAIUsage>,
     pub usage_presence: openproxy_types::UsagePresence,
+    pub(crate) reasoning: ResponsesReasoning,
+}
+
+/// Per-response transport metadata. Never retain item IDs, text or ciphertext.
+#[derive(Default, Debug)]
+pub(crate) struct ResponsesReasoning {
+    pub(crate) idle_ceiling_ms: Option<u64>,
+    pub(crate) active: bool,
+    pub(crate) starts: u32,
+    pub(crate) ends: u32,
+    pub(crate) signals: u32,
+    pub(crate) first: Option<std::time::Instant>,
+    pub(crate) last: Option<std::time::Instant>,
+    // Summaries may arrive after the item or concurrently with the answer.
+    // A late summary must not restart the protected window.
+    output_started: bool,
+}
+
+impl ResponsesReasoning {
+    fn signal(&mut self, explicit_start: bool) {
+        if explicit_start {
+            self.output_started = false;
+        }
+        if !self.active && !self.output_started {
+            self.active = true;
+            self.starts = self.starts.saturating_add(1);
+        }
+        self.note_signal();
+    }
+
+    fn note_signal(&mut self) {
+        let now = std::time::Instant::now();
+        self.first.get_or_insert(now);
+        self.last = Some(now);
+        self.signals = self.signals.saturating_add(1);
+    }
+
+    fn finish(&mut self) {
+        if self.active {
+            self.ends = self.ends.saturating_add(1);
+            self.active = false;
+        }
+        self.output_started = true;
+    }
 }
 
 fn extract_function_call_ids(item: &serde_json::Value) -> (&str, &str) {
@@ -93,6 +137,7 @@ pub fn parse_responses_sse_stream_line(
     let data = match parse_sse_data_or_done(line) {
         super::SseDataOrDone::Payload(p) => p,
         super::SseDataOrDone::Done => {
+            state.reasoning.finish();
             let mut chunk = UpstreamSseChunk::done();
             chunk.usage = state.usage.clone();
             chunk.usage_presence = state.usage_presence;
@@ -154,10 +199,50 @@ pub fn parse_responses_sse_stream_line(
         return Ok(Some(UpstreamSseChunk::liveness()));
     }
 
+    match event_type {
+        "response.reasoning_summary_part.added" => {
+            state.reasoning.signal(false);
+            return Ok(Some(UpstreamSseChunk::liveness()));
+        }
+        "response.reasoning_summary_part.done"
+        | "response.reasoning_summary_text.done"
+        | "response.reasoning_summary.done"
+        | "response.reasoning_text.done" => {
+            // A part is not an item: another summary part may follow.
+            state.reasoning.note_signal();
+            return Ok(Some(UpstreamSseChunk::liveness()));
+        }
+        "response.output_item.done"
+            if value
+                .get("item")
+                .and_then(|i| i.get("type"))
+                .and_then(Value::as_str)
+                == Some("reasoning") =>
+        {
+            state.reasoning.note_signal();
+            state.reasoning.finish();
+            return Ok(Some(UpstreamSseChunk::liveness()));
+        }
+        "response.done"
+        | "response.completed"
+        | "response.incomplete"
+        | "response.output_text.delta"
+        | "response.text.delta"
+        | "response.audio.delta"
+        | "response.function_call_arguments.delta"
+        | "response.function_call_arguments.done" => state.reasoning.finish(),
+        _ => {}
+    }
+
     if event_type == "response.output_item.added"
         && let Some(item) = value.get("item")
     {
         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if item_type == "reasoning" {
+            state.reasoning.signal(true);
+            return Ok(Some(UpstreamSseChunk::liveness()));
+        }
+        state.reasoning.finish();
         if item_type == "function_call" {
             let (item_id, call_id) = extract_function_call_ids(item);
             let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -194,7 +279,7 @@ pub fn parse_responses_sse_stream_line(
             );
             return Ok(Some(chunk));
         }
-        if matches!(item_type, "reasoning" | "message") {
+        if item_type == "message" {
             return Ok(Some(UpstreamSseChunk::liveness()));
         }
     }
@@ -288,6 +373,7 @@ pub fn parse_responses_sse_stream_line(
     {
         let text = part.get("text").and_then(|v| v.as_str()).unwrap_or("");
         if !text.is_empty() {
+            state.reasoning.finish();
             return Ok(Some(make_text_delta(
                 chunk_id, created, model_name, text, false,
             )));
@@ -300,6 +386,7 @@ pub fn parse_responses_sse_stream_line(
             | "response.reasoning_summary.delta"
             | "response.reasoning_summary_text.delta"
     ) {
+        state.reasoning.signal(false);
         let delta = value.get("delta").and_then(|v| v.as_str()).unwrap_or("");
         if !delta.is_empty() {
             return Ok(Some(make_text_delta(

@@ -60,10 +60,40 @@ pub fn classify_go_target_format(id: &str) -> TargetFormat {
     classify_opencode_target_format(OpenCodeFlavor::Go, id)
 }
 
+fn is_muse_ember(id: &str) -> bool {
+    const FAMILY: &str = "muse-ember";
+    id.split_at_checked(FAMILY.len())
+        .is_some_and(|(name, suffix)| {
+            name.eq_ignore_ascii_case(FAMILY) && (suffix.is_empty() || suffix.starts_with('-'))
+        })
+}
+
+/// Only OpenCode's Muse Ember aliases have this Responses + reasoning contract.
+/// Keep the family boundary in sync with migration 000155.
+pub fn is_opencode_muse_ember(provider_id: &str, id: &str) -> bool {
+    matches!(provider_id, "opencode-zen" | "opencode-go") && is_muse_ember(id)
+}
+
+fn is_subq_savant(id: &str) -> bool {
+    const FAMILY: &str = "subq-savant";
+    id.split_at_checked(FAMILY.len())
+        .is_some_and(|(name, suffix)| {
+            name.eq_ignore_ascii_case(FAMILY) && (suffix.is_empty() || suffix.starts_with('-'))
+        })
+}
+
+/// `subq-savant*` on OpenCode Go/Zen is served on `/responses` (models.dev:
+/// `@ai-sdk/openai` Responses, `routing_format = responses`). Sent as chat
+/// completions, its tool-call history is rejected upstream with
+/// `[validation_error] input/N/output`. Keep in sync with migration 000156.
+pub fn is_opencode_subq_savant(provider_id: &str, id: &str) -> bool {
+    matches!(provider_id, "opencode-zen" | "opencode-go") && is_subq_savant(id)
+}
+
 /// Wire target format per the OpenCode Console routing tables:
 /// - Anthropic `/messages`: claude, minimax, qwen, union-alpha
 /// - Gemini `/models/{model}:streamGenerateContent?alt=sse`: gemini
-/// - Responses `/responses`: gpt-5, gpt-6, grok, muse-spark
+/// - Responses `/responses`: gpt-5, gpt-6, grok, muse-spark, muse-ember
 /// - OpenAI `/chat/completions`: deepseek, glm, kimi, mimo, ling, nemotron,
 ///   big-pickle, etc.
 ///
@@ -78,6 +108,7 @@ pub fn classify_go_target_format(id: &str) -> TargetFormat {
 pub fn classify_opencode_target_format(flavor: OpenCodeFlavor, id: &str) -> TargetFormat {
     let lower = id.to_ascii_lowercase();
     match (flavor, lower.as_str()) {
+        (_, id) if is_muse_ember(id) || is_subq_savant(id) => TargetFormat::Responses,
         // `messages`-only, with no Anthropic substring to match on.
         (_, "union-alpha") => TargetFormat::Anthropic,
         (
@@ -169,6 +200,16 @@ pub fn build_opencode_headers(
     headers
 }
 
+fn discover_opencode_model(flavor: OpenCodeFlavor, id: String) -> DiscoveredModel {
+    let target_format = classify_opencode_target_format(flavor, &id);
+    let mut model = super::build_discovered_model_with(id, target_format);
+    // /models only supplies IDs. Don't reset models.dev's reasoning flag on refresh.
+    if is_muse_ember(model.model_id.as_str()) || is_subq_savant(model.model_id.as_str()) {
+        model.capabilities.get_or_insert_default().reasoning = Some(true);
+    }
+    model
+}
+
 pub async fn fetch_opencode_models(
     adapter: &impl ProviderAdapter,
     flavor: OpenCodeFlavor,
@@ -207,10 +248,7 @@ pub async fn fetch_opencode_models(
     let out = payload
         .data
         .into_iter()
-        .map(|m| {
-            let target_format = classify_opencode_target_format(flavor, &m.id);
-            super::build_discovered_model_with(m.id, target_format)
-        })
+        .map(|m| discover_opencode_model(flavor, m.id))
         .collect();
     Ok(out)
 }
