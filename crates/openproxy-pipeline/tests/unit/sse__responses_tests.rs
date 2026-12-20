@@ -403,12 +403,30 @@ fn responses_progress_is_metadata_only_and_parts_do_not_close_the_item() {
 }
 
 #[test]
-fn responses_reasoning_recovers_even_when_item_done_is_missing() {
+fn responses_reasoning_item_done_keeps_ceiling_active_until_real_output() {
+    let mut s = ResponsesSseState::default();
+    let start = r#"data: {"type":"response.output_item.added","item":{"type":"reasoning"}}"#;
+    let done = r#"data: {"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"not replayed"}}"#;
+    parse_responses_sse_stream_line(start, "c", 0, "m", &mut s).unwrap();
+    let chunk = parse_responses_sse_stream_line(done, "c", 0, "m", &mut s)
+        .unwrap()
+        .unwrap();
+    assert!(chunk.is_liveness());
+    assert!(
+        s.reasoning.active,
+        "must stay protected until output or tool item starts"
+    );
+    assert_eq!(s.reasoning.ends, 0);
+    assert_eq!(s.reasoning.signals, 2);
+}
+
+#[test]
+fn responses_reasoning_ends_on_non_reasoning_output_or_terminal_event() {
     for end in [
-        r#"data: {"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"not replayed"}}"#,
         r#"data: {"type":"response.output_item.added","item":{"type":"function_call","name":"f"}}"#,
         r#"data: {"type":"response.output_item.added","item":{"type":"message"}}"#,
         r#"data: {"type":"response.output_text.delta","delta":"reply"}"#,
+        r#"data: {"type":"response.custom_tool_call_input.delta","delta":"{}"}"#,
         r#"data: {"type":"response.completed"}"#,
         "data: [DONE]",
     ] {
@@ -416,13 +434,8 @@ fn responses_reasoning_recovers_even_when_item_done_is_missing() {
         let delta = r#"data: {"type":"response.reasoning_summary_text.delta","delta":"step"}"#;
         parse_responses_sse_stream_line(delta, "c", 0, "m", &mut s).unwrap();
         assert!(s.reasoning.active);
-        let chunk = parse_responses_sse_stream_line(end, "c", 0, "m", &mut s)
-            .unwrap()
-            .unwrap();
-        if end.contains("output_item.done") {
-            assert!(chunk.is_liveness());
-        }
-        assert!(!s.reasoning.active);
+        let _ = parse_responses_sse_stream_line(end, "c", 0, "m", &mut s).unwrap();
+        assert!(!s.reasoning.active, "expected finish on {end}");
         assert_eq!(s.reasoning.ends, 1);
         parse_responses_sse_stream_line(delta, "c", 0, "m", &mut s).unwrap();
         assert!(!s.reasoning.active, "late summary");

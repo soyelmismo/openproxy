@@ -120,3 +120,41 @@ fn test_apply_antigravity_floor_preserves_larger_budgets() {
     assert_eq!(floored.idle_chunk, Duration::from_millis(240_000));
     assert_eq!(floored.total, Duration::from_millis(600_000));
 }
+
+#[test]
+fn test_apply_codex_floor_lifts_idle_and_total_without_inflating_ttft() {
+    let low_timeouts = Timeouts {
+        connect: Duration::from_millis(5_000),
+        request_send: Duration::from_millis(10_000),
+        ttft: Duration::from_millis(6_000),
+        idle_chunk: Duration::from_millis(30_000),
+        total: Duration::from_millis(60_000),
+    };
+    let floored = apply_codex_floor(low_timeouts);
+    assert_eq!(floored.connect, Duration::from_millis(5_000));
+    assert_eq!(floored.request_send, Duration::from_millis(10_000));
+    assert_eq!(floored.ttft, Duration::from_millis(6_000));
+    assert_eq!(
+        floored.idle_chunk,
+        Duration::from_millis(CODEX_MIN_IDLE_CHUNK_MS)
+    );
+    assert_eq!(
+        floored.total,
+        Duration::from_millis(CODEX_MIN_IDLE_CHUNK_MS)
+    );
+}
+
+#[test]
+fn test_apply_codex_floor_preserves_larger_budgets() {
+    let large_timeouts = Timeouts {
+        connect: Duration::from_millis(5_000),
+        request_send: Duration::from_millis(10_000),
+        ttft: Duration::from_millis(60_000),
+        idle_chunk: Duration::from_millis(300_000),
+        total: Duration::from_millis(600_000),
+    };
+    let floored = apply_codex_floor(large_timeouts);
+    assert_eq!(floored.ttft, Duration::from_millis(60_000));
+    assert_eq!(floored.idle_chunk, Duration::from_millis(300_000));
+    assert_eq!(floored.total, Duration::from_millis(600_000));
+}

@@ -306,6 +306,8 @@ impl PipelineStage for TimeoutResolutionStage {
         let provider_str = current.target.provider_id.as_str();
         if provider_str == "antigravity" || provider_str == "agy" {
             resolved_timeouts = timeouts::apply_antigravity_floor(resolved_timeouts);
+        } else if provider_str == "codex" {
+            resolved_timeouts = timeouts::apply_codex_floor(resolved_timeouts);
         }
         let combo_overrides = ctx
             .combo

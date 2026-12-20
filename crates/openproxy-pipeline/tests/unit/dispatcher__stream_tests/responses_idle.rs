@@ -7,6 +7,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const START: &str =
     "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\"}}\n\n";
 const END: &str = "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"secret\"}}\n\n";
+const MSG_START: &str =
+    "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\"}}\n\n";
 
 async fn delayed(first: &str, ceiling: u64, total: u64) -> (Option<CoreError>, Vec<u8>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -71,20 +73,23 @@ async fn delayed(first: &str, ceiling: u64, total: u64) -> (Option<CoreError>, V
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_hidden_silence_survives_learned_gap_then_delivers_text_only() {
-    let (error, bytes) = delayed(START, 2_000, 4_000).await;
-    assert!(error.is_none(), "{error:?}");
-    let wire = String::from_utf8(bytes).unwrap();
-    assert!(wire.contains("\"content\":\"ok\""), "{wire}");
-    assert!(!wire.contains("output_item") && !wire.contains("reasoning\""));
+    let after_done = format!("{START}{END}");
+    for first in [START, after_done.as_str()] {
+        let (error, bytes) = delayed(first, 2_000, 4_000).await;
+        assert!(error.is_none(), "{error:?}");
+        let wire = String::from_utf8(bytes).unwrap();
+        assert!(wire.contains("\"content\":\"ok\""), "{wire}");
+        assert!(!wire.contains("output_item") && !wire.contains("reasoning\""));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_idle_timeout_reports_effective_phase_and_restores_normal_gap() {
-    let closed = format!("{START}{END}");
+    let output_started = format!("{START}{END}{MSG_START}");
     for (first, ceiling, total, phase, ms) in [
         (START, 180, 4_000, "idle_chunk", 180),
         (START, 2_000, 230, "total", 230),
-        (closed.as_str(), 2_000, 4_000, "idle_chunk", 80),
+        (output_started.as_str(), 2_000, 4_000, "idle_chunk", 80),
         (
             "data: {\"type\":\"response.in_progress\"}\n\n",
             2_000,

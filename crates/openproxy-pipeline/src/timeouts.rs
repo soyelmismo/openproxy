@@ -105,6 +105,25 @@ pub fn apply_antigravity_floor(mut timeouts: Timeouts) -> Timeouts {
     timeouts
 }
 
+/// Minimum idle chunk timeout (in milliseconds) for Codex upstream requests.
+/// Codex Responses models do not emit real-time reasoning token heartbeats and
+/// can pause server-side between reasoning items and the first output/tool delta
+/// (upstream `codex-rs` defaults to 300s).
+pub const CODEX_MIN_IDLE_CHUNK_MS: u64 = 180_000;
+
+/// Enforce minimum idle chunk (and total) timeouts for Codex without clipping
+/// larger budgets or inflating TTFT.
+pub fn apply_codex_floor(mut timeouts: Timeouts) -> Timeouts {
+    let min_dur = Duration::from_millis(CODEX_MIN_IDLE_CHUNK_MS);
+    if timeouts.idle_chunk < min_dur {
+        timeouts.idle_chunk = min_dur;
+    }
+    if timeouts.total < min_dur {
+        timeouts.total = min_dur;
+    }
+    timeouts
+}
+
 /// Resolve the final timeouts for a request by applying 2-level precedence.
 pub fn resolve(defaults: &Timeouts, model_overrides: Option<&ModelTimeoutOverrides>) -> Timeouts {
     // Model overrides win; unset fields keep the system default.

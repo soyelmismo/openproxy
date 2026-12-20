@@ -219,8 +219,11 @@ pub fn parse_responses_sse_stream_line(
                 .and_then(Value::as_str)
                 == Some("reasoning") =>
         {
+            // Closing a reasoning item does not guarantee immediate visible output:
+            // Responses/Codex models may pause server-side before emitting another
+            // reasoning item, a tool call, or the first text delta. Keep the ceiling
+            // active until a non-reasoning item, output delta, or terminal event.
             state.reasoning.note_signal();
-            state.reasoning.finish();
             return Ok(Some(UpstreamSseChunk::liveness()));
         }
         "response.done"
@@ -229,6 +232,7 @@ pub fn parse_responses_sse_stream_line(
         | "response.output_text.delta"
         | "response.text.delta"
         | "response.audio.delta"
+        | "response.custom_tool_call_input.delta"
         | "response.function_call_arguments.delta"
         | "response.function_call_arguments.done" => state.reasoning.finish(),
         _ => {}
