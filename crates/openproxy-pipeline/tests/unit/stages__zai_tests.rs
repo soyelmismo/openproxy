@@ -35,8 +35,18 @@ const AUTOCLAW_SENTINEL: &str = "synthetic-autoclaw-token";
 
 const STARTER_MODEL: &str = "glm-5.3-flash";
 
+/// Synthetic timestamp 5s in the past: well inside `SNAPSHOT_MAX_AGE_SECS` (60s)
+/// while remaining `<= now` even across small backward NTP clock adjustments.
+fn fresh_fetched_at() -> String {
+    now_unix_secs_str()
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_sub(5)
+        .to_string()
+}
+
 fn starter_pool(status: QuotaPoolStatus, models: &[&str]) -> QuotaPool {
-    let now = now_unix_secs_str();
+    let now = fresh_fetched_at();
     QuotaPool {
         id: "zcode-starter".into(),
         source: QuotaSource::ZcodeStarter,
@@ -57,7 +67,7 @@ fn starter_pool(status: QuotaPoolStatus, models: &[&str]) -> QuotaPool {
 }
 
 fn paid_pool(status: QuotaPoolStatus) -> QuotaPool {
-    let now = now_unix_secs_str();
+    let now = fresh_fetched_at();
     QuotaPool {
         id: "coding-plan".into(),
         source: QuotaSource::CodingPlan,
@@ -149,7 +159,7 @@ fn pipeline_with_zai_account(tag: &str, pools: Vec<QuotaPool>) -> (Pipeline, Acc
                 weekly_limit: None,
                 weekly_reset_at: None,
                 plan_name: None,
-                last_fetched_at: now_unix_secs_str(),
+                last_fetched_at: fresh_fetched_at(),
                 fetch_error: None,
                 model_details: None,
                 pools: Some(pools.into_boxed_slice()),

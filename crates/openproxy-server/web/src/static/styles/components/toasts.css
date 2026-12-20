@@ -4,7 +4,9 @@
 .toast-container {
   position: fixed;
   right: max(var(--space-6), env(safe-area-inset-right));
-  bottom: max(var(--space-6), env(safe-area-inset-bottom));
+  /* Clear sticky bottom action footers (e.g. .key-properties-footer Cancel/Save)
+     so a save toast never intercepts clicks or stalls its hover-pause timer. */
+  bottom: max(4.25rem, calc(env(safe-area-inset-bottom) + 4.25rem));
   left: auto;
   display: flex;
   flex-direction: column;
