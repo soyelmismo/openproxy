@@ -29,9 +29,10 @@ import {
   type AnalyticsCharts,
 } from "./shared.js";
 import { kindOf } from "../../lib/keys-api.js";
+import type { UsagePreset } from "../../lib/types/usage.js";
 
 function usageData(container: HTMLElement): ReturnType<typeof dailyUsageData> {
-  return container.dataset["hourly"] === "true" ? hourlyUsageData(byDay, usageSnapshotTime) : dailyUsageData(byDay);
+  return container.dataset["hourly"] === "true" ? hourlyUsageData(byDay, usageSnapshotTime, (container.dataset["preset"] as UsagePreset | undefined) ?? "today") : dailyUsageData(byDay);
 }
 
 /** Create the uPlot chart instance after the first data-bearing render. Idempotent. */

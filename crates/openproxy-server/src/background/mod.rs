@@ -397,17 +397,22 @@ impl BackgroundService for MaintenanceVacuumService {
             tokio::select! {
                 () = cancel.cancelled() => break,
                 _ = prune_tick.tick() => {
-                    let (auto_vacuum, interval_hours, retention_days) = {
+                    let (auto_vacuum, interval_hours, retention_days, daily_rollup_retention_days) = {
                         let m = self.maintenance_cell.read();
                         (
                             m.auto_vacuum,
                             (m.interval_secs / 3600) as u32,
                             m.usage_retention_days,
+                            m.usage_daily_rollup_retention_days,
                         )
                     };
                     let pool = Arc::clone(&self.db_pool);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        prune_usage_and_dead_proxies(&pool, retention_days);
+                        prune_usage_and_dead_proxies(
+                            &pool,
+                            retention_days,
+                            daily_rollup_retention_days,
+                        );
                     })
                     .await
                     {

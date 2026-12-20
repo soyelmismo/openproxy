@@ -331,6 +331,7 @@ pub async fn get_maintenance_config(
         "auto_vacuum": cfg.auto_vacuum,
         "vacuum_interval_hours": cfg.interval_secs / 3600,
         "usage_retention_days": cfg.usage_retention_days,
+        "usage_daily_rollup_retention_days": cfg.usage_daily_rollup_retention_days,
         "vacuum_status": status,
     })))
 }
@@ -349,15 +350,42 @@ pub async fn put_maintenance_config(
     {
         cfg.interval_secs = v.max(1) * 3600;
     }
-    if let Some(v) = body
+    let updated_usage_retention = body
         .get("usage_retention_days")
         .and_then(serde_json::Value::as_u64)
-    {
-        cfg.usage_retention_days = v as u32;
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+    if let Some(v) = updated_usage_retention {
+        cfg.usage_retention_days = v;
     }
+    let updated_daily_rollup_retention = body
+        .get("usage_daily_rollup_retention_days")
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+    if let Some(v) = updated_daily_rollup_retention {
+        cfg.usage_daily_rollup_retention_days = v;
+    }
+
+    if updated_usage_retention.is_some() || updated_daily_rollup_retention.is_some() {
+        let pool = std::sync::Arc::clone(s.db_pool());
+        tokio::task::spawn_blocking(move || -> Result<(), CoreError> {
+            let w = pool.writer();
+            let now = chrono::Utc::now().timestamp();
+            if let Some(days) = updated_usage_retention {
+                core_db::app_config::save_usage_retention_days_to_db(&w, days, now)?;
+            }
+            if let Some(days) = updated_daily_rollup_retention {
+                core_db::app_config::save_usage_daily_rollup_retention_days_to_db(&w, days, now)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError(CoreError::Internal(format!("persist maintenance task failed: {e}"))))??;
+    }
+
     let auto_vacuum = cfg.auto_vacuum;
     let vacuum_interval_hours = cfg.interval_secs / 3600;
     let usage_retention_days = cfg.usage_retention_days;
+    let usage_daily_rollup_retention_days = cfg.usage_daily_rollup_retention_days;
     s.set_maintenance_config(cfg);
     Ok(Json(serde_json::json!({
         "updated": true,
@@ -365,6 +393,7 @@ pub async fn put_maintenance_config(
             "auto_vacuum": auto_vacuum,
             "vacuum_interval_hours": vacuum_interval_hours,
             "usage_retention_days": usage_retention_days,
+            "usage_daily_rollup_retention_days": usage_daily_rollup_retention_days,
         }
     })))
 }
@@ -512,3 +541,7 @@ pub async fn put_concurrency_caps(
     })
     .await
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/handlers__admin__runtime.rs"]
+mod tests;

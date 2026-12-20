@@ -497,13 +497,6 @@ pub fn prune_expired_recording_bodies(conn: &Connection, ttl_secs: i64) -> Resul
 }
 
 pub fn prune_expired_usage_rows(conn: &Connection, ttl_days: i64) -> Result<usize> {
-    let ttl_days = ttl_days.max(0);
-    let n = conn
-        .execute(
-            "DELETE FROM usage \
-             WHERE created_at <= datetime(?1, ?2)",
-            params![chrono::Utc::now().to_rfc3339(), format!("-{ttl_days} days")],
-        )
-        .map_err(openproxy_db::error::map_db_error)?;
-    Ok(n)
+    let report = openproxy_db::usage_rollups::rollup_and_prune_usage_rows(conn, ttl_days)?;
+    Ok(report.pruned_usage_rows)
 }

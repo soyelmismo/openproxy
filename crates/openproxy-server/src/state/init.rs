@@ -151,6 +151,30 @@ fn load_persisted_config_overrides(
         overrides.max_concurrent_per_key,
         overrides.max_concurrent_global,
     )?;
+    load_persisted_maintenance_retention(w, overrides.config)?;
+    Ok(())
+}
+
+/// Hydrate persisted usage retention settings from `app_config` so changes
+/// made via `PUT /admin/api/config/maintenance` survive server restarts.
+fn load_persisted_maintenance_retention(
+    w: &WriterGuard<'_>,
+    config: &mut openproxy_core::AppConfig,
+) -> anyhow::Result<()> {
+    if let Some(days) = openproxy_db::app_config::load_usage_retention_days_from_db(w)? {
+        config.storage.maintenance.usage_retention_days = days;
+    }
+    if let Some(days) =
+        openproxy_db::app_config::load_usage_daily_rollup_retention_days_from_db(w)?
+    {
+        config.storage.maintenance.usage_daily_rollup_retention_days = days;
+    }
+    tracing::info!(
+        usage_retention_days = config.storage.maintenance.usage_retention_days,
+        usage_daily_rollup_retention_days =
+            config.storage.maintenance.usage_daily_rollup_retention_days,
+        "loaded usage retention settings from app_config"
+    );
     Ok(())
 }
 

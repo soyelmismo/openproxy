@@ -158,6 +158,8 @@ pub struct MaintenanceConfig {
     pub interval_secs: u64,
     #[serde(default = "default_usage_retention_days")]
     pub usage_retention_days: u32,
+    #[serde(default = "default_usage_daily_rollup_retention_days")]
+    pub usage_daily_rollup_retention_days: u32,
     #[serde(default = "default_recording_ttl_secs")]
     pub recording_ttl_secs: i64,
 }
@@ -171,6 +173,9 @@ fn default_maintenance_interval_secs() -> u64 {
 fn default_usage_retention_days() -> u32 {
     7
 }
+fn default_usage_daily_rollup_retention_days() -> u32 {
+    180
+}
 fn default_recording_ttl_secs() -> i64 {
     300
 }
@@ -181,6 +186,7 @@ impl Default for MaintenanceConfig {
             auto_vacuum: default_auto_vacuum(),
             interval_secs: default_maintenance_interval_secs(),
             usage_retention_days: default_usage_retention_days(),
+            usage_daily_rollup_retention_days: default_usage_daily_rollup_retention_days(),
             recording_ttl_secs: default_recording_ttl_secs(),
         }
     }

@@ -124,6 +124,7 @@ export const PRESET_LABEL_KEYS = {
   last_month: "analytics.preset.last_month",
   last_6_months: "analytics.preset.last_6_months",
   ytd: "analytics.preset.ytd",
+  all_time: "analytics.preset.all_time",
   custom: "analytics.preset.custom",
 } satisfies Record<UsagePreset, string>;
 
@@ -377,8 +378,12 @@ export function groupByStatus(rows: ByStatusRow[]): StatusBuckets {
   return { s2xx: s2, s4xx: s4, s5xx: s5, other };
 }
 
+export function isHourlyPreset(preset: UsagePreset): boolean {
+  return preset === "today" || preset === "7d";
+}
+
 export function usageTrendPath(preset: UsagePreset): string {
-  return preset === "today" ? "/usage/by-hour" : "/usage/by-day";
+  return isHourlyPreset(preset) ? "/usage/by-hour" : "/usage/by-day";
 }
 
 /** Parse daily dates and RFC 3339 hour buckets into UTC seconds. */
@@ -402,13 +407,24 @@ export function dailyUsageData(rows: ByDayRow[]): uPlot.AlignedData {
   return [xs, cost, tokens];
 }
 
-/** Fill elapsed UTC hours with zero and leave future hours unplotted. */
-export function hourlyUsageData(rows: ByDayRow[], now = Date.now()): uPlot.AlignedData {
+/** Fill elapsed UTC hours with zero and leave future hours unplotted (24h for Today, 168h rolling for 7d). */
+export function hourlyUsageData(
+  rows: ByDayRow[],
+  now = Date.now(),
+  preset: UsagePreset = "today",
+): uPlot.AlignedData {
   const hour = 3600;
   const current = Math.floor(now / 1000 / hour) * hour;
-  const midnight = Math.floor(current / 86400) * 86400;
   const byHour = new Map(rows.map((row) => [dateToSeconds(row.date), row]));
-  const times = Array.from({ length: 24 }, (_, i) => midnight + i * hour);
+  let times: number[];
+  if (preset === "7d") {
+    const totalHours = 7 * 24;
+    const start = current - (totalHours - 1) * hour;
+    times = Array.from({ length: totalHours }, (_, i) => start + i * hour);
+  } else {
+    const midnight = Math.floor(current / 86400) * 86400;
+    times = Array.from({ length: 24 }, (_, i) => midnight + i * hour);
+  }
   const values = (getValue: (row: ByDayRow) => number) => times.map((time) => {
     const row = byHour.get(time);
     return row ? getValue(row) : time <= current ? 0 : null;

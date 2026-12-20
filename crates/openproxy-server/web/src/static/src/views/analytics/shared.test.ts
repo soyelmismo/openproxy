@@ -136,6 +136,8 @@ describe("buildUsageQuery", () => {
     expect(buildUsageQuery("custom", "", "k1")).toBe("?api_key_id=k1");
     expect(buildUsageQuery("30d", "", "")).toBe("?preset=30d");
     expect(buildUsageQuery("30d", "p1", "k1")).toBe("?preset=30d&provider_id=p1&api_key_id=k1");
+    expect(buildUsageQuery("all_time", "", "")).toBe("?preset=all_time");
+    expect(buildUsageQuery("all_time", "p1", "k1")).toBe("?preset=all_time&provider_id=p1&api_key_id=k1");
     expect(buildUsageQuery("7d", "p1", "k1", { limit: "10" })).toBe("?preset=7d&provider_id=p1&api_key_id=k1&limit=10");
     expect(buildUsageQuery("custom", "", "", { limit: "10" })).toBe("?limit=10");
     expect(buildUsageQuery("custom", "", "", { from: "" })).toBe("");
@@ -266,9 +268,10 @@ describe("formatters", () => {
 });
 
 
-it("uses hourly buckets only for Today and keeps distinct UTC hours on the chart", () => {
+it("uses hourly buckets for Today and 7d and keeps distinct UTC hours on the chart", () => {
   expect(usageTrendPath("today")).toBe("/usage/by-hour");
-  for (const preset of ["7d", "30d", "this_month", "custom"] as const) {
+  expect(usageTrendPath("7d")).toBe("/usage/by-hour");
+  for (const preset of ["30d", "this_month", "all_time", "custom"] as const) {
     expect(usageTrendPath(preset)).toBe("/usage/by-day");
   }
   const hourly = dailyUsageData([
@@ -288,4 +291,23 @@ it("fills elapsed hours but does not plot future hours", () => {
   expect(times[23]).toBe(midnight / 1000 + 23 * 3600);
   expect(cost?.slice(0, 4)).toEqual([0, 2, 0, null]);
   expect(tokens?.slice(0, 4)).toEqual([0, 7, 0, null]);
+});
+
+
+it("builds 168 continuous rolling UTC hours for 7d preset", () => {
+  const nowMs = Date.UTC(2026, 5, 21, 14, 30);
+  const [times, cost, tokens] = hourlyUsageData([
+    drow("2026-06-15T00:00:00Z", 1, 0, 1.5, 10, 20),
+    drow("2026-06-21T14:00:00Z", 1, 0, 3.0, 40, 60),
+  ], nowMs, "7d");
+  expect(times).toHaveLength(168);
+  expect(times[167]).toBe(Date.UTC(2026, 5, 21, 14, 0) / 1000);
+  expect(times[0]).toBe(Date.UTC(2026, 5, 14, 15, 0) / 1000);
+  const idxMid = times.indexOf(Date.UTC(2026, 5, 15, 0, 0) / 1000);
+  expect(idxMid).toBeGreaterThan(0);
+  expect(cost?.[idxMid]).toBe(1.5);
+  expect(tokens?.[idxMid]).toBe(30);
+  expect(cost?.[167]).toBe(3.0);
+  expect(tokens?.[167]).toBe(100);
+  expect(cost?.[0]).toBe(0);
 });

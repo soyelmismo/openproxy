@@ -113,6 +113,7 @@ export type UsagePreset =
   | "last_month"
   | "last_6_months"
   | "ytd"
+  | "all_time"
   | "custom";
 
 export interface UsageSummary {

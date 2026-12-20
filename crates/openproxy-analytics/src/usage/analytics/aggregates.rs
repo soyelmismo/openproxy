@@ -9,6 +9,7 @@ use super::filter::{
     BuiltWhere, SqlParam, UsageFilter, as_u64, get_status_code_u16, get_u64_col,
     query_filtered_rows,
 };
+use super::rollups;
 
 /// Aggregate roll-up of a filtered set of usage rows.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,7 +169,17 @@ pub fn summary(conn: &Connection, f: &UsageFilter) -> Result<UsageSummary> {
              AVG(ttft_ms) FILTER (WHERE status_code >= 200 AND status_code < 400 AND ttft_ms IS NOT NULL) AS avg_success_ttft_ms, \
              AVG(total_ms) FILTER (WHERE status_code >= 200 AND status_code < 400 AND total_ms IS NOT NULL) AS avg_success_total_ms, \
              AVG(compression_savings_pct) FILTER (WHERE status_code >= 200 AND status_code < 400) AS avg_compression_savings_pct, \
-             COUNT(DISTINCT request_id) AS all_requests \
+             COUNT(DISTINCT request_id) AS all_requests, \
+             COALESCE(SUM(CASE WHEN error_msg IS NULL OR error_msg != 'predict_skipped' THEN total_ms ELSE 0 END), 0.0), \
+             SUM(CASE WHEN error_msg IS NULL OR error_msg != 'predict_skipped' THEN 1 ELSE 0 END), \
+             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 AND connect_ms IS NOT NULL THEN connect_ms ELSE 0 END), 0.0), \
+             SUM(CASE WHEN status_code >= 200 AND status_code < 400 AND connect_ms IS NOT NULL THEN 1 ELSE 0 END), \
+             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 AND ttft_ms IS NOT NULL THEN ttft_ms ELSE 0 END), 0.0), \
+             SUM(CASE WHEN status_code >= 200 AND status_code < 400 AND ttft_ms IS NOT NULL THEN 1 ELSE 0 END), \
+             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 AND total_ms IS NOT NULL THEN total_ms ELSE 0 END), 0.0), \
+             SUM(CASE WHEN status_code >= 200 AND status_code < 400 AND total_ms IS NOT NULL THEN 1 ELSE 0 END), \
+             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 AND compression_savings_pct IS NOT NULL THEN compression_savings_pct ELSE 0.0 END), 0.0), \
+             SUM(CASE WHEN status_code >= 200 AND status_code < 400 AND compression_savings_pct IS NOT NULL THEN 1 ELSE 0 END) \
          FROM usage {}",
         w.sql,
     );
@@ -177,9 +188,26 @@ pub fn summary(conn: &Connection, f: &UsageFilter) -> Result<UsageSummary> {
         .prepare(&sql)
         .map_err(openproxy_db::error::map_db_error)?;
 
-    let mut summary = stmt
-        .query_row(params_from_iter(&w.params), row_to_usage_summary)
+    let (mut summary, hot_weights) = stmt
+        .query_row(params_from_iter(&w.params), |row| {
+            let s = row_to_usage_summary(row)?;
+            let hw = rollups::HotSummaryWeights {
+                total_ms_sum: row.get(18)?,
+                total_ms_count: as_u64(row.get::<_, Option<i64>>(19)?.unwrap_or(0), "total_ms_count")?,
+                success_connect_ms_sum: row.get(20)?,
+                success_connect_ms_count: as_u64(row.get::<_, Option<i64>>(21)?.unwrap_or(0), "success_connect_ms_count")?,
+                success_ttft_ms_sum: row.get(22)?,
+                success_ttft_ms_count: as_u64(row.get::<_, Option<i64>>(23)?.unwrap_or(0), "success_ttft_ms_count")?,
+                success_total_ms_sum: row.get(24)?,
+                success_total_ms_count: as_u64(row.get::<_, Option<i64>>(25)?.unwrap_or(0), "success_total_ms_count")?,
+                compression_sum: row.get(26)?,
+                compression_count: as_u64(row.get::<_, Option<i64>>(27)?.unwrap_or(0), "compression_count")?,
+            };
+            Ok((s, hw))
+        })
         .map_err(openproxy_db::error::map_db_error)?;
+
+    rollups::merge_summary(conn, f, &mut summary, &hot_weights)?;
 
     // A reference is supplemental information, even for a zero estimate. Do
     // not clear the missing-cost count or alter accounting totals. The same
@@ -297,7 +325,8 @@ pub fn by_model(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByModelRow>> {
         )
     };
     let sql = format!("{select} {from} {} {group} {order}", w.sql);
-    query_filtered_rows(conn, &sql, &w.params, "by_model", row_to_by_model)
+    let hot = query_filtered_rows(conn, &sql, &w.params, "by_model", row_to_by_model)?;
+    rollups::merge_by_model(conn, f, hot)
 }
 
 fn row_to_by_provider(row: &Row<'_>) -> rusqlite::Result<ByProviderRow> {
@@ -341,7 +370,8 @@ pub fn by_provider(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByProviderR
         )
     };
 
-    query_filtered_rows(conn, &sql, &w.params, "by_provider", row_to_by_provider)
+    let hot = query_filtered_rows(conn, &sql, &w.params, "by_provider", row_to_by_provider)?;
+    rollups::merge_by_provider(conn, f, hot)
 }
 
 pub fn monthly_by_provider(
@@ -373,7 +403,7 @@ pub fn monthly_by_provider(
         )
     };
 
-    query_filtered_rows(conn, &sql, &w.params, "monthly_by_provider", |row| {
+    let hot = query_filtered_rows(conn, &sql, &w.params, "monthly_by_provider", |row| {
         Ok(MonthlyByProviderRow {
             provider_id: row.get(0)?,
             month: row.get(1)?,
@@ -383,11 +413,13 @@ pub fn monthly_by_provider(
             total_completion_tokens: get_u64_col(row, 5, "total_completion_tokens")?,
             total_cost_usd: row.get(6)?,
         })
-    })
+    })?;
+    rollups::merge_monthly_by_provider(conn, f, hot)
 }
 
 pub fn by_day(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByDayRow>> {
-    by_time_bucket(conn, f, "%Y-%m-%d", "by_day")
+    let hot = by_time_bucket(conn, f, "%Y-%m-%d", "by_day")?;
+    rollups::merge_by_day(conn, f, hot)
 }
 
 /// Like `by_day`, but each row's `date` is the UTC start of an hour (RFC 3339).
@@ -443,7 +475,7 @@ pub fn by_account(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByAccountRow
          ORDER BY total_cost_usd DESC, account_id ASC"
     );
 
-    query_filtered_rows(conn, &sql, &w.params, "by_account", |row| {
+    let hot = query_filtered_rows(conn, &sql, &w.params, "by_account", |row| {
         let aid: i64 = row.get(0)?;
         let pid: String = row.get(1)?;
         Ok(ByAccountRow {
@@ -454,7 +486,8 @@ pub fn by_account(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByAccountRow
             errors: as_u64(row.get::<_, Option<i64>>(4)?.unwrap_or(0), "errors")?,
             total_cost_usd: row.get(5)?,
         })
-    })
+    })?;
+    rollups::merge_by_account(conn, f, hot)
 }
 
 /// Health of one combo at request granularity.
@@ -521,7 +554,7 @@ pub fn by_combo(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByComboRow>> {
          ORDER BY requests DESC, r.combo_id ASC"
     );
 
-    query_filtered_rows(conn, &sql, &w.params, "by_combo", |row| {
+    let hot = query_filtered_rows(conn, &sql, &w.params, "by_combo", |row| {
         Ok(ByComboRow {
             combo_id: row.get(0)?,
             combo_name: row.get(1)?,
@@ -535,7 +568,8 @@ pub fn by_combo(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByComboRow>> {
             avg_ok_ms: row.get(9)?,
             avg_error_ms: row.get(10)?,
         })
-    })
+    })?;
+    rollups::merge_by_combo(conn, f, hot)
 }
 
 pub fn by_status(conn: &Connection, f: &UsageFilter) -> Result<Vec<ByStatusRow>> {

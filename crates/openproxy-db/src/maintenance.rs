@@ -92,6 +92,21 @@ define_db_tables!(
         "SELECT COUNT(*) FROM \"combo_targets\""
     ),
     (Usage, "usage", "SELECT COUNT(*) FROM \"usage\""),
+    (
+        AnalyticsDimDict,
+        "analytics_dim_dict",
+        "SELECT COUNT(*) FROM \"analytics_dim_dict\""
+    ),
+    (
+        UsageDailyRollups,
+        "usage_daily_rollups",
+        "SELECT COUNT(*) FROM \"usage_daily_rollups\""
+    ),
+    (
+        UsageMonthlyRollups,
+        "usage_monthly_rollups",
+        "SELECT COUNT(*) FROM \"usage_monthly_rollups\""
+    ),
     (ApiKeys, "api_keys", "SELECT COUNT(*) FROM \"api_keys\""),
     (
         TargetCooldowns,

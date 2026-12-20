@@ -242,6 +242,24 @@ function utcHour(value: number): string {
   return Number.isFinite(date.getTime()) ? `${String(date.getUTCHours()).padStart(2, "0")}:${String(date.getUTCMinutes()).padStart(2, "0")}` : "";
 }
 
+/** Multi-day hourly tooltip formatter in UTC (e.g. "Dec 20, 14:00"). */
+function utcDateHour(value: number): string {
+  const date = new Date(value * 1000);
+  if (!Number.isFinite(date.getTime())) return "";
+  const day = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" }).format(date);
+  return `${day}, ${utcHour(value)}`;
+}
+
+/** Multi-day hourly axis tick formatter: date on midnight ticks, HH:MM otherwise. */
+function utcMultiDayHourTick(value: number): string {
+  const date = new Date(value * 1000);
+  if (!Number.isFinite(date.getTime())) return "";
+  if (date.getUTCHours() === 0 && date.getUTCMinutes() === 0) {
+    return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", timeZone: "UTC" }).format(date);
+  }
+  return utcHour(value);
+}
+
 /** Align ticks to epoch multiples, independently of the browser timezone. */
 export function utcHourSplits(min: number, max: number, increment: number): number[] {
   const step = Math.max(3600, Math.ceil(increment / 3600) * 3600);
@@ -254,7 +272,10 @@ export function utcHourSplits(min: number, max: number, increment: number): numb
 export function buildDailyUsageChart(container: HTMLElement, hourly = false): uPlot {
   return createLiveChart(container, {
     series: [
-      hourly ? { label: "Hour (UTC)", value: (_u, value) => utcHour(value) } : { label: "Date" },
+      hourly ? {
+        label: "Hour (UTC)",
+        value: (u, value) => ((u.scales["x"]?.max ?? 0) - (u.scales["x"]?.min ?? 0) > 86400 ? utcDateHour(value) : utcHour(value)),
+      } : { label: "Date" },
       pointSeries("Cost", CHART_COLORS.orange, {
         fill: areaFill(CHART_COLORS.orange, 0.14),
         scale: "cost",
@@ -273,8 +294,11 @@ export function buildDailyUsageChart(container: HTMLElement, hourly = false): uP
     },
     axes: [
       hourly ? {
-        ...timeXAxis((_u, vals) => vals.map(utcHour)),
-        incrs: [3600, 7200, 10800, 21600, 43200],
+        ...timeXAxis((u, vals) => {
+          const multiDay = (u.scales["x"]?.max ?? 0) - (u.scales["x"]?.min ?? 0) > 86400;
+          return vals.map(multiDay ? utcMultiDayHourTick : utcHour);
+        }),
+        incrs: [3600, 7200, 10800, 21600, 43200, 86400],
         splits: (_u, _axis, min, max, increment) => utcHourSplits(min, max, increment),
       } : timeXAxis(dateFormatter),
       yAxis({ scale: "cost", side: 3, stroke: CHART_COLORS.orange, values: costAxisFormatter, size: 44 }),

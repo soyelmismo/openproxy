@@ -14,6 +14,8 @@ fn q(from: Option<&str>, to: Option<&str>, preset: Option<&str>) -> UsageQuery {
         api_key_kind: None,
         exclude_models: None,
         exclude_providers: None,
+        granularity: None,
+        limit: None,
         public_scope: None,
     }
 }

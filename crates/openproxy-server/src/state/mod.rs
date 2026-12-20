@@ -671,5 +671,20 @@ impl AppState {
         if let Ok(Some(max)) = db::app_config::load_max_concurrent_global_from_db(conn) {
             self.set_max_concurrent_global(max);
         }
+        let mut maint_dirty = false;
+        let mut maint = self.maintenance_config();
+        if let Ok(Some(days)) = db::app_config::load_usage_retention_days_from_db(conn) {
+            maint.usage_retention_days = days;
+            maint_dirty = true;
+        }
+        if let Ok(Some(days)) =
+            db::app_config::load_usage_daily_rollup_retention_days_from_db(conn)
+        {
+            maint.usage_daily_rollup_retention_days = days;
+            maint_dirty = true;
+        }
+        if maint_dirty {
+            self.set_maintenance_config(maint);
+        }
     }
 }

@@ -4,6 +4,7 @@ pub mod aggregates;
 pub mod detail;
 pub mod filter;
 pub mod recent;
+mod rollups;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/usage__analytics__tests.rs"]

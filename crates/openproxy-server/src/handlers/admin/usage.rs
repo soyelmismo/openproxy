@@ -52,6 +52,12 @@ pub struct UsageQuery {
     pub exclude_models: Option<String>,
     /// Comma-separated providers excluded from every aggregate.
     pub exclude_providers: Option<String>,
+    /// Optional bucket granularity for `/usage/dashboard` (`hour` | `day`).
+    #[serde(default)]
+    pub granularity: Option<String>,
+    /// Optional row cap for recent errors in `/usage/dashboard`.
+    #[serde(default)]
+    pub limit: Option<u32>,
     /// Set by the tenant/public-scope guard, not by the query string.
     #[serde(skip)]
     pub public_scope: Option<core_usage::analytics::filter::PublicScope>,
@@ -73,7 +79,9 @@ fn parse_exclude_list(raw: Option<&str>) -> Vec<String> {
 }
 
 pub fn router() -> axum::Router<AppState> {
-    let router = axum::Router::new().route("/summary", axum::routing::get(usage_summary));
+    let router = axum::Router::new()
+        .route("/dashboard", axum::routing::get(usage_dashboard))
+        .route("/summary", axum::routing::get(usage_summary));
     // The plan-quota view only exists with payments (api_key_quotas).
     #[cfg(feature = "payments")]
     let router = router.route("/quota", axum::routing::get(usage_quota));
@@ -228,6 +236,131 @@ pub async fn usage_summary(
             }
             .map_err(|e| ApiError(CoreError::Internal(format!("summary serialize: {e}"))))?;
             Ok(Json(value))
+        })
+        .await
+}
+
+/// Consolidated analytics payload: fetches all dashboard widgets on a single
+/// DB reader acquisition instead of firing 10 concurrent `/usage/*` requests
+/// that contend on the reader pool and trigger `reader lock busy`.
+const ANALYTICS_DASHBOARD_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Serialize)]
+struct UsageDashboardResponse {
+    summary: serde_json::Value,
+    by_model: Vec<core_usage::ByModelRow>,
+    by_provider: Vec<core_usage::ByProviderRow>,
+    monthly_by_provider: Vec<core_usage::MonthlyByProviderRow>,
+    latency: Option<analytics::LatencyPercentiles>,
+    races: Option<analytics::RaceStats>,
+    by_day: Vec<core_usage::ByDayRow>,
+    by_status: Vec<core_usage::ByStatusRow>,
+    by_combo: Vec<core_usage::ByComboRow>,
+    errors: Vec<core_usage::ErrorRow>,
+}
+
+pub async fn usage_dashboard(
+    State(s): State<AppState>,
+    identity: Option<axum::Extension<super::auth::AdminIdentity>>,
+    Query(mut q): Query<UsageQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    let operator = identity
+        .as_ref()
+        .is_none_or(|axum::Extension(id)| id.has_manage_scope());
+    if let Some(axum::Extension(ref id)) = identity {
+        apply_tenant_and_public_scope(id, &mut q)?;
+    }
+
+    let hourly = match q.granularity.as_deref() {
+        Some("hour") => true,
+        Some("day") => false,
+        _ => matches!(q.preset.as_deref(), Some("today" | "7d")),
+    };
+    let error_limit = q
+        .limit
+        .map(|l| l.clamp(1, 200))
+        .unwrap_or(ERRORS_DEFAULT_LIMIT);
+
+    let key = format!("analytics:dashboard:{operator}:{hourly}:{error_limit}:{q:?}");
+    s.read_flights()
+        .json(key, move || {
+            let f = q.into_filter()?;
+            let reader = s
+                .db_pool()
+                .try_reader_for(ANALYTICS_DASHBOARD_LOCK_TIMEOUT)
+                .ok_or_else(|| {
+                    ApiError(CoreError::ServiceUnavailable(
+                        "reader lock busy: another query is holding the database; retry in a few seconds"
+                            .into(),
+                    ))
+                })?;
+
+            let run_all = |conn: &openproxy_db::conn::ReaderGuard<'_>| -> Result<UsageDashboardResponse, CoreError> {
+                let summary_raw = core_usage::summary(conn, &f)?;
+                let summary = if operator {
+                    serde_json::to_value(summary_raw)
+                } else {
+                    Ok(serde_json::json!({
+                        "unique_requests": summary_raw.unique_requests,
+                        "total_prompt_tokens": summary_raw.total_prompt_tokens,
+                        "total_completion_tokens": summary_raw.total_completion_tokens,
+                        "total_cached_tokens": summary_raw.total_cached_tokens,
+                        "total_cost_usd": summary_raw.total_cost_usd,
+                    }))
+                }
+                .map_err(|e| CoreError::Internal(format!("summary serialize: {e}")))?;
+
+                let by_model = core_usage::by_model(conn, &f)?;
+                let by_day = if hourly {
+                    core_usage::by_hour(conn, &f)?
+                } else {
+                    core_usage::by_day(conn, &f)?
+                };
+
+                if !operator {
+                    return Ok(UsageDashboardResponse {
+                        summary,
+                        by_model,
+                        by_provider: Vec::new(),
+                        monthly_by_provider: Vec::new(),
+                        latency: None,
+                        races: None,
+                        by_day,
+                        by_status: Vec::new(),
+                        by_combo: Vec::new(),
+                        errors: Vec::new(),
+                    });
+                }
+
+                Ok(UsageDashboardResponse {
+                    summary,
+                    by_model,
+                    by_provider: core_usage::by_provider(conn, &f)?,
+                    monthly_by_provider: core_usage::monthly_by_provider(conn, &f)?,
+                    latency: Some(analytics::latency_percentiles(conn, &f)?),
+                    races: Some(analytics::race_stats(conn, &f)?),
+                    by_day,
+                    by_status: core_usage::by_status(conn, &f)?,
+                    by_combo: core_usage::by_combo(conn, &f)?,
+                    errors: core_usage::errors(conn, &f, error_limit)?,
+                })
+            };
+
+            let resp = match run_all(&reader) {
+                Ok(r) => r,
+                Err(err) if is_disk_io_error(&err) => {
+                    tracing::warn!(
+                        error = %err,
+                        query = "dashboard",
+                        "analytics query failed with disk I/O error; attempting WAL checkpoint + retry"
+                    );
+                    drop(reader);
+                    let reader2 = recover_and_retry_reader(&s, "dashboard")?;
+                    run_all(&reader2).map_err(ApiError)?
+                }
+                Err(err) => return Err(ApiError(err)),
+            };
+            Ok(Json(resp))
         })
         .await
 }
@@ -433,7 +566,6 @@ fn is_disk_io_error(err: &CoreError) -> bool {
     err_str.contains("disk I/O")
         || err_str.contains("SQLITE_IOERR")
         || err_str.contains("database disk image is malformed")
-        || err_str.contains("database is locked")
 }
 
 fn recover_and_retry_reader<'a>(
@@ -578,9 +710,9 @@ pub(crate) fn resolve_preset(preset: &str) -> Result<Option<(String, String)>, A
     match preset {
         "7d" => Ok(Some((iso_z(now - Duration::days(7)), iso_z(now)))),
         "30d" => Ok(Some((iso_z(now - Duration::days(30)), iso_z(now)))),
-        "custom" => Ok(None),
+        "all_time" | "custom" => Ok(None),
         other => Err(CoreError::Validation(format!(
-            "preset must be one of today|7d|30d|this_month|last_month|last_6_months|ytd|custom; got `{other}`"
+            "preset must be one of today|7d|30d|this_month|last_month|last_6_months|ytd|all_time|custom; got `{other}`"
         ))
         .into()),
     }
@@ -635,6 +767,9 @@ fn resolve_query_time_bounds(
         if let Some((pf, pt)) = resolve_preset(p)? {
             from = Some(pf);
             to = Some(pt);
+        } else if p == "all_time" {
+            from = None;
+            to = None;
         }
     }
 

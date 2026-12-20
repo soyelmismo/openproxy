@@ -436,24 +436,61 @@ pub fn update(conn: &Connection, id: ApiKeyId, params: UpdateParams<'_>) -> Resu
     Ok(())
 }
 
-fn fetch_key_usage_stats(conn: &Connection, id: ApiKeyId) -> Result<(i64, i64, i64, f64)> {
-    conn.query_row(
+fn fetch_key_rollup_stats(
+    conn: &Connection,
+    table: &str,
+    id: ApiKeyId,
+) -> Result<(i64, i64, i64, i64)> {
+    let has_rows: bool = conn
+        .query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} LIMIT 1)"), [], |r| r.get(0))
+        .unwrap_or(false);
+    if !has_rows {
+        return Ok((0, 0, 0, 0));
+    }
+    let sql = format!(
         "SELECT \
-             COUNT(*), \
-             COUNT(DISTINCT request_id), \
-             SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), \
-             COALESCE(SUM(cost_usd), 0.0) \
-         FROM usage WHERE api_key_id = ?1",
-        params![id.0],
-        |r| {
-            let total: i64 = r.get(0)?;
-            let unique: i64 = r.get(1)?;
-            let errors: Option<i64> = r.get(2)?;
-            let cost: f64 = r.get(3)?;
-            Ok((total, unique, errors.unwrap_or(0), cost))
-        },
-    )
-    .map_err(|e| map_db_error_ctx(format!("usage_summary for api_key {}", id.0))(e))
+             COALESCE(SUM(total_rows), 0), \
+             COALESCE(SUM(all_requests), 0), \
+             COALESCE(SUM(errors), 0), \
+             COALESCE(SUM(cost_micros), 0) \
+         FROM {table} WHERE api_key_id = ?1"
+    );
+    conn.query_row(&sql, params![id.0], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })
+    .map_err(|e| map_db_error_ctx(format!("usage_summary rollup ({table}) for api_key {}", id.0))(e))
+}
+
+fn fetch_key_usage_stats(conn: &Connection, id: ApiKeyId) -> Result<(i64, i64, i64, f64)> {
+    let (mut total, mut unique, mut errors, mut cost) = conn
+        .query_row(
+            "SELECT \
+                 COUNT(*), \
+                 COUNT(DISTINCT request_id), \
+                 SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), \
+                 COALESCE(SUM(cost_usd), 0.0) \
+             FROM usage WHERE api_key_id = ?1",
+            params![id.0],
+            |r| {
+                let total: i64 = r.get(0)?;
+                let unique: i64 = r.get(1)?;
+                let errors: Option<i64> = r.get(2)?;
+                let cost: f64 = r.get(3)?;
+                Ok((total, unique, errors.unwrap_or(0), cost))
+            },
+        )
+        .map_err(|e| map_db_error_ctx(format!("usage_summary for api_key {}", id.0))(e))?;
+
+    for table in ["usage_daily_rollups", "usage_monthly_rollups"] {
+        let (r_total, r_unique, r_errors, r_cost_micros) =
+            fetch_key_rollup_stats(conn, table, id)?;
+        total += r_total;
+        unique += r_unique;
+        errors += r_errors;
+        cost += r_cost_micros as f64 / 1_000_000.0;
+    }
+
+    Ok((total, unique, errors, cost))
 }
 
 pub fn usage_summary(conn: &Connection, id: ApiKeyId) -> Result<UsageSummary> {

@@ -15,6 +15,16 @@ pub const RECORDING_TTL_KEY: &str = "recording_ttl_secs";
 /// Default recording body TTL in seconds (5 minutes).
 pub const RECORDING_TTL_DEFAULT_SECS: i64 = 300;
 
+/// Key under which raw `usage` retention (days before rolling up & pruning) is stored.
+pub const USAGE_RETENTION_DAYS_KEY: &str = "usage_retention_days";
+
+/// Key under which `usage_daily_rollups` retention (days before compacting complete
+/// past months into `usage_monthly_rollups`) is stored.
+pub const USAGE_DAILY_ROLLUP_RETENTION_DAYS_KEY: &str = "usage_daily_rollup_retention_days";
+
+/// Default daily rollup retention before monthly compaction (180 days).
+pub const USAGE_DAILY_ROLLUP_RETENTION_DEFAULT_DAYS: u32 = 180;
+
 /// Key under which the compression mode override is stored.
 pub const COMPRESSION_KEY: &str = "compression";
 
@@ -190,6 +200,10 @@ app_config_kv! {
     load_credits_renewals_enabled_from_db, save_credits_renewals_enabled_to_db, CREDITS_RENEWALS_ENABLED_KEY, bool;
     /// Recording TTL in seconds.
     load_recording_ttl_from_db, save_recording_ttl_to_db, RECORDING_TTL_KEY, i64;
+    /// Raw `usage` retention in days before rolling up to daily rollups and pruning.
+    load_usage_retention_days_from_db, save_usage_retention_days_to_db, USAGE_RETENTION_DAYS_KEY, u32;
+    /// Daily rollup retention in days before compacting complete past months to monthly rollups.
+    load_usage_daily_rollup_retention_days_from_db, save_usage_daily_rollup_retention_days_to_db, USAGE_DAILY_ROLLUP_RETENTION_DAYS_KEY, u32;
     /// Per-key concurrent-request cap (live-tunable fairness bound).
     load_max_concurrent_per_key_from_db, save_max_concurrent_per_key_to_db, MAX_CONCURRENT_PER_KEY_KEY, usize;
     /// Proxy-wide concurrent-request cap (live-tunable memory/socket guard).

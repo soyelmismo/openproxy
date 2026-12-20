@@ -6,21 +6,71 @@ use std::sync::Arc;
 pub(crate) fn prune_usage_and_dead_proxies(
     prune_pool: &Arc<openproxy_db::DbPool>,
     retention_days: u32,
+    daily_rollup_retention_days: u32,
 ) {
+    let mut pruned_any = false;
     if retention_days > 0 {
         if let Some(w) = prune_pool.try_writer_for(std::time::Duration::from_secs(5)) {
             match openproxy_core::usage::prune_expired_usage_rows(&w, i64::from(retention_days)) {
                 Ok(deleted) if deleted > 0 => {
-                    tracing::info!(deleted, retention_days, "pruned expired usage records");
+                    pruned_any = true;
+                    tracing::info!(
+                        deleted,
+                        retention_days,
+                        "rolled up and pruned expired usage records"
+                    );
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    tracing::warn!(error = %e, "usage prune failed");
+                    tracing::warn!(error = %e, "usage rollup & prune failed");
                 }
             }
         } else {
             tracing::warn!("prune_usage_and_dead_proxies: writer lock contention, skipping tick");
             return;
+        }
+    }
+    if daily_rollup_retention_days > 0 {
+        if let Some(w) = prune_pool.try_writer_for(std::time::Duration::from_secs(5)) {
+            match openproxy_db::usage_rollups::compact_daily_to_monthly(
+                &w,
+                i64::from(daily_rollup_retention_days),
+            ) {
+                Ok(report) if report.compacted_daily_rows > 0 => {
+                    pruned_any = true;
+                    tracing::info!(
+                        compacted_daily_rows = report.compacted_daily_rows,
+                        upserted_monthly_buckets = report.upserted_monthly_buckets,
+                        daily_rollup_retention_days,
+                        "compacted expired daily usage rollups into monthly tier"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "daily-to-monthly rollup compaction failed");
+                }
+            }
+        } else {
+            tracing::warn!(
+                "prune_usage_and_dead_proxies: writer lock contention, skipping monthly compaction"
+            );
+        }
+    }
+    if pruned_any {
+        if let Some(w) = prune_pool.try_writer_for(std::time::Duration::from_secs(5)) {
+            let _ = w.pragma_update(None, "auto_vacuum", "INCREMENTAL");
+            let free_pages: i64 = w
+                .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
+                .unwrap_or(0);
+            if free_pages > 0 {
+                let pages = free_pages.min(5000);
+                if let Err(e) = w.pragma_update(None, "incremental_vacuum", pages) {
+                    tracing::warn!(error = %e, pages, "post-prune incremental_vacuum failed");
+                } else {
+                    let _ = w.pragma_update(None, "wal_checkpoint", "PASSIVE");
+                    tracing::info!(pages, free_pages, "reclaimed freelist pages after usage prune");
+                }
+            }
         }
     }
     if let Some(w) = prune_pool.try_writer_for(std::time::Duration::from_secs(5)) {

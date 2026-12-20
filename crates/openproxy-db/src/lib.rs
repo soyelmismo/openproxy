@@ -208,6 +208,7 @@ pub mod secrets;
 #[cfg(feature = "sql-profile")]
 pub mod sql_profile;
 pub mod usage_journal;
+pub mod usage_rollups;
 pub mod usage_writer;
 
 pub use batch::{

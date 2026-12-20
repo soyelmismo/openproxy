@@ -26,7 +26,7 @@ import {
   setViewState,
   summary,
   toggleRankExclusion,
-  usageTrendPath,
+  isHourlyPreset,
   type ApiKeyFilterRow,
   type LatencyPayload,
   type RaceStatsPayload,
@@ -89,7 +89,7 @@ function onDetailsToggle(e: Event): void {
   requestUpdate();
 }
 
-function renderBody(hourly: boolean): TemplateResult {
+function renderBody(hourly: boolean, preset: string): TemplateResult {
   if (loading) return html`<div class="loading">${t("common.loading")}</div>`;
   if (errorMsg) return html`<div class="banner banner-error">${errorMsg}</div>`;
   if (!summary) return html`<div class="loading">${t("common.loading")}</div>`;
@@ -124,7 +124,7 @@ function renderBody(hourly: boolean): TemplateResult {
 
   const trendCard = html`<section class="card analytics-trend-card">
     <div class="analytics-card-heading"><div><h3>${t(hourly ? "analytics.chart.hourly_usage" : "analytics.chart.daily_usage")}</h3><p>${t(hourly ? "analytics.chart.hourly_usage.subtitle" : "analytics.chart.daily_usage.subtitle")}</p></div></div>
-    <div class="analytics-chart-container" id="chart-daily-usage" data-hourly=${String(hourly)}></div>
+    <div class="analytics-chart-container" id="chart-daily-usage" data-hourly=${String(hourly)} data-preset=${preset}></div>
   </section>`;
   const rankHead = html`<div class="analytics-rank-head">
     <span class="analytics-rank-head-label">${t("analytics.rank.label")}</span>
@@ -197,7 +197,7 @@ function renderAnalytics(): TemplateResult {
         </div>
       </div>
       ${renderAnalyticsToolbar(providerId, apiKeyId, modelId, preset, keyKind)}
-      ${renderBody(preset === "today")}
+      ${renderBody(isHourlyPreset(preset), preset)}
     </div>`;
 }
 
@@ -266,44 +266,33 @@ async function fetchAndApply(
     return true;
   };
   try {
-    // Shared by every `/usage/*` fetch; errors adds `limit=10` to cap the table.
-    // Ranking exclusions ride along on every aggregate.
+    // Single consolidated `/usage/dashboard` request (one DB reader acquisition
+    // instead of 10 concurrent `/usage/*` queries contending on the pool).
     const modelFilter = modelId ? { model_id: modelId } : {};
-    const usageQ = buildUsageQuery(queryPreset, providerId, apiKeyId, { ...dayBounds, ...modelFilter, ...keyKindExtra(keyKind), ...exclusionsExtra() });
-    const errorsQ = buildUsageQuery(queryPreset, providerId, apiKeyId, { limit: "10", ...dayBounds, ...modelFilter, ...keyKindExtra(keyKind), ...exclusionsExtra() });
+    const dashboardQ = buildUsageQuery(queryPreset, providerId, apiKeyId, {
+      granularity: isHourlyPreset(preset) ? "hour" : "day",
+      limit: "10",
+      ...dayBounds,
+      ...modelFilter,
+      ...keyKindExtra(keyKind),
+      ...exclusionsExtra(),
+    });
+    interface UsageDashboardPayload {
+      summary: UsageSummary;
+      by_model: ByModelRow[];
+      by_provider: ByProviderRow[];
+      monthly_by_provider: MonthlyByProviderRow[];
+      latency: LatencyPayload | null;
+      races: RaceStatsPayload | null;
+      by_day: ByDayRow[];
+      by_status: ByStatusRow[];
+      by_combo: ByComboRow[];
+      errors: ErrorRow[];
+    }
     const [
-      summaryResp, byModelResp, byProviderResp, monthlyByProviderResp, latencyResp, racesResp,
-      byDayResp, byStatusResp, byComboResp, errorsResp, providersResp, apiKeysResp, kindsResp,
+      dashboardResp, providersResp, apiKeysResp, kindsResp,
     ] = await Promise.all([
-      api(`/usage/summary${usageQ}`) as Promise<UsageSummary>,
-      api(`/usage/by-model${usageQ}`) as Promise<ByModelRow[]>,
-      // Analytics-scope keys: by-provider collapses onto the same public
-      // names as by-model, so the redundant list (and its fetch) is skipped.
-      isFullAdmin()
-        ? (api(`/usage/by-provider${usageQ}`) as Promise<ByProviderRow[]>)
-        : Promise.resolve([] as ByProviderRow[]),
-      // Operator-only telemetry. A customer key is not allowed on these
-      // routes at all, so it must not request them: an unlisted route answers
-      // 403 and would turn a healthy dashboard into an error banner.
-      isFullAdmin()
-        ? (api(`/usage/monthly-by-provider${usageQ}`) as Promise<MonthlyByProviderRow[]>)
-        : Promise.resolve([] as MonthlyByProviderRow[]),
-      isFullAdmin()
-        ? (api(`/usage/latency${usageQ}`) as Promise<LatencyPayload>)
-        : Promise.resolve(null as LatencyPayload | null),
-      isFullAdmin()
-        ? (api(`/usage/races${usageQ}`) as Promise<RaceStatsPayload>)
-        : Promise.resolve(null as RaceStatsPayload | null),
-      api(`${usageTrendPath(preset)}${usageQ}`) as Promise<ByDayRow[]>,
-      isFullAdmin()
-        ? (api(`/usage/by-status${usageQ}`) as Promise<ByStatusRow[]>)
-        : Promise.resolve([] as ByStatusRow[]),
-      isFullAdmin()
-        ? (api(`/usage/by-combo${usageQ}`) as Promise<ByComboRow[]>)
-        : Promise.resolve([] as ByComboRow[]),
-      isFullAdmin()
-        ? (api(`/usage/errors${errorsQ}`) as Promise<ErrorRow[]>)
-        : Promise.resolve([] as ErrorRow[]),
+      api(`/usage/dashboard${dashboardQ}`) as Promise<UsageDashboardPayload>,
       // Prefer the bg-poll's cache; fall back to a direct fetch on a cold paint.
       // Non-admin keys cannot access /providers or /keys (they are strictly forbidden).
       isFullAdmin()
@@ -341,17 +330,17 @@ async function fetchAndApply(
     }));
 
     setViewState({
-      summary: summaryResp,
-      byModel: byModelResp,
-      byProvider: byProviderResp,
-      monthlyByProvider: monthlyByProviderResp,
-      latency: latencyResp,
-      races: racesResp,
-      byDay: byDayResp,
+      summary: dashboardResp.summary,
+      byModel: dashboardResp.by_model ?? [],
+      byProvider: isFullAdmin() ? (dashboardResp.by_provider ?? []) : [],
+      monthlyByProvider: isFullAdmin() ? (dashboardResp.monthly_by_provider ?? []) : [],
+      latency: isFullAdmin() ? (dashboardResp.latency ?? null) : null,
+      races: isFullAdmin() ? (dashboardResp.races ?? null) : null,
+      byDay: dashboardResp.by_day ?? [],
       usageSnapshotTime: snapshot,
-      byStatus: byStatusResp,
-      byCombo: byComboResp,
-      errors: errorsResp,
+      byStatus: isFullAdmin() ? (dashboardResp.by_status ?? []) : [],
+      byCombo: isFullAdmin() ? (dashboardResp.by_combo ?? []) : [],
+      errors: isFullAdmin() ? (dashboardResp.errors ?? []) : [],
       providers: providersResp,
       apiKeys: keysScoped,
       loading: false,

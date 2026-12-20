@@ -1,14 +1,16 @@
 import type { UsagePreset } from "../lib/types/api.js";
 
 export const PRESETS: readonly UsagePreset[] = [
-  "today", "7d", "30d", "this_month", "last_month", "last_6_months", "ytd", "custom",
+  "today", "7d", "30d", "this_month", "last_month", "last_6_months", "ytd", "all_time",
 ];
 const STORAGE_KEY = "openproxy-analytics-range";
 const CHANGE_EVENT = "openproxy:analytics-range";
 let fallback: UsagePreset = "this_month";
 
 export function validAnalyticsRange(raw: string | null): UsagePreset | undefined {
-  return raw && (PRESETS as readonly string[]).includes(raw) ? raw as UsagePreset : undefined;
+  if (!raw) return undefined;
+  if (raw === "custom") return "custom";
+  return (PRESETS as readonly string[]).includes(raw) ? raw as UsagePreset : undefined;
 }
 
 export function getAnalyticsRange(): UsagePreset {

@@ -501,3 +501,56 @@ fn update_rejects_unknown_and_read_scopes() {
     let persisted = get_by_id(&conn, key.id).expect("get").expect("present");
     assert_eq!(persisted.scopes, vec!["chat".to_string()]);
 }
+
+
+#[test]
+fn usage_summary_includes_daily_and_monthly_rollups() {
+    let (conn, _p) = fresh_pool();
+    let (key, _) = create(&conn, make_input("rollup-key"), "test").unwrap();
+    let key_id = key.id;
+
+    // Insert 3 rows spanning cold (>180d -> monthly), warm (>7d -> daily), and hot (recent).
+    for (req_id, created_at, status, cost) in [
+        ("req-cold", "2025-01-15 10:00:00", 200, 1.25_f64),
+        ("req-warm", "2026-12-01 10:00:00", 500, 0.0_f64),
+        ("req-hot", "2026-12-19 10:00:00", 200, 0.75_f64),
+    ] {
+        conn.execute(
+            "INSERT INTO usage (
+                request_id, trace_id, provider_id, upstream_model_id,
+                prompt_tokens, completion_tokens, cost_usd, status_code,
+                created_at, api_key_id
+             ) VALUES (?1, ?1, 'openai', 'gpt-4o', 100, 50, ?2, ?3, ?4, ?5)",
+            params![req_id, cost, status, created_at, key_id.0],
+        )
+        .unwrap();
+    }
+
+    let before = usage_summary(&conn, key_id).unwrap();
+    assert_eq!(before.total_rows, 3);
+    assert_eq!(before.unique_requests, 3);
+    assert_eq!(before.errors, 1);
+    assert!((before.total_cost_usd - 2.0).abs() < 1e-6);
+
+    let now = "2026-12-20T12:00:00Z";
+    openproxy_db::usage_rollups::rollup_and_prune_usage_rows_at(&conn, 7, now).unwrap();
+    openproxy_db::usage_rollups::compact_daily_to_monthly_at(&conn, 180, now).unwrap();
+
+    // Verify all 3 tiers are populated (1 hot, 1 daily, 1 monthly).
+    let hot: i64 = conn
+        .query_row("SELECT COUNT(*) FROM usage WHERE api_key_id = ?1", [key_id.0], |r| r.get(0))
+        .unwrap();
+    let daily: i64 = conn
+        .query_row("SELECT COUNT(*) FROM usage_daily_rollups WHERE api_key_id = ?1", [key_id.0], |r| r.get(0))
+        .unwrap();
+    let monthly: i64 = conn
+        .query_row("SELECT COUNT(*) FROM usage_monthly_rollups WHERE api_key_id = ?1", [key_id.0], |r| r.get(0))
+        .unwrap();
+    assert_eq!((hot, daily, monthly), (1, 1, 1));
+
+    let after = usage_summary(&conn, key_id).unwrap();
+    assert_eq!(after.total_rows, before.total_rows);
+    assert_eq!(after.unique_requests, before.unique_requests);
+    assert_eq!(after.errors, before.errors);
+    assert!((after.total_cost_usd - before.total_cost_usd).abs() < 1e-6);
+}
