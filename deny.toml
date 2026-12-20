@@ -61,6 +61,7 @@ skip = [
     { crate = "getrandom@0.3.4", reason = "transitive dependency transition between 0.2 and 0.3" },
     { crate = "hashbrown@0.14.5", reason = "transitive dependency from dashmap/indexmap" },
     { crate = "hashbrown@0.16.1", reason = "transitive dependency from dashmap/indexmap" },
+    { crate = "miniz_oxide@0.8.9", reason = "image 0.25 -> png 0.18 pulls miniz_oxide 0.8 while flate2 1.1 and workspace use 0.9" },
     { crate = "r-efi@5.3.0", reason = "transitive dependency from rustls" },
     { crate = "rand@0.9.5", reason = "transitive dependency from governor/axum" },
     { crate = "rand_core@0.9.5", reason = "transitive dependency from rand 0.9" },

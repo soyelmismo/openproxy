@@ -269,7 +269,7 @@ fi
 #      — token con permiso Zone.Cache Purge sobre la zona del panel.
 CF_ZONE_DOMAIN="${CF_ZONE_DOMAIN:-listo.click}"
 purge_token="${CLOUDFLARE_API_TOKEN:-}"
-purge_token_file="${CF_PURGE_TOKEN_FILE:-$HOME/.config/cloudflare/purge-token}"
+purge_token_file="${CF_PURGE_TOKEN_FILE:-${HOME:-/root}/.config/cloudflare/purge-token}"
 if [[ -z "$purge_token" && -f "$purge_token_file" ]]; then
   read -r purge_token < "$purge_token_file" || purge_token=""
   purge_token="${purge_token//[[:space:]]/}"
