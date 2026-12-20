@@ -12,7 +12,19 @@
 //! `expired` with its remaining recorded as what died (no refunds).
 
 use openproxy_types::CoreError;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rusqlite::{Connection, OptionalExtension, params};
+
+static LEDGER_SPEND_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter bumped whenever [`record_spend`] debits units.
+/// Consumers caching spend snapshots (e.g. `api_key_quotas`) compare against
+/// this epoch to invalidate stale entries immediately on spend.
+#[must_use]
+pub fn spend_epoch() -> u64 {
+    LEDGER_SPEND_EPOCH.load(Ordering::Acquire)
+}
 use serde::Serialize;
 
 /// Distinct sold identities: every `customer` key is one registration
@@ -90,43 +102,39 @@ pub fn record_spend(
         return Ok(0);
     }
     crate::immediate_transaction(conn, |tx| {
-        // Fetch active lots in a single query (one evaluation of `datetime('now')`)
-        // and derive the live balance from their saturated sum, eliminating any
-        // TOCTOU window where a lot expires between a balance check and lot fetch.
-        let lots: Vec<(i64, i64)> =
-            {
-                let mut stmt = tx
+        // Fetch ALL active, unexpired lots (including negative `adjust` clawback
+        // rows) in one query so the net balance matches `balance_units` exactly,
+        // with saturated arithmetic to avoid overflow on extreme values.
+        let lots: Vec<(i64, i64)> = {
+            let mut stmt = tx
                 .prepare_cached(concat!(
                     "SELECT id, remaining_units FROM credit_transactions WHERE ",
                     active_lot_where!(),
-                    " AND remaining_units > 0 ORDER BY (expires_at IS NULL), expires_at ASC, id ASC"
+                    " AND remaining_units != 0 ORDER BY (expires_at IS NULL), expires_at ASC, id ASC"
                 ))
                 .map_err(crate::error::map_db_error_ctx("fetch active credit lots for spend"))?;
-                let rows = stmt
-                    .query_map(
-                        params![api_key_id],
-                        |row| crate::map_row_tuple!(row => ((0, i64), (1, i64))),
-                    )
-                    .map_err(crate::error::map_db_error_ctx(
-                        "fetch active credit lots for spend",
-                    ))?;
-                rows.map(|r| {
-                    r.map_err(crate::error::map_db_error_ctx(
-                        "fetch active credit lots for spend",
-                    ))
-                })
-                .collect::<openproxy_types::Result<Vec<_>>>()?
-            };
+            let rows = stmt
+                .query_map(
+                    params![api_key_id],
+                    |row| crate::map_row_tuple!(row => ((0, i64), (1, i64))),
+                )
+                .map_err(crate::error::map_db_error_ctx(
+                    "fetch active credit lots for spend",
+                ))?;
+            rows.map(|r| {
+                r.map_err(crate::error::map_db_error_ctx(
+                    "fetch active credit lots for spend",
+                ))
+            })
+            .collect::<openproxy_types::Result<Vec<_>>>()?
+        };
 
-        let balance: i64 = lots.iter().fold(0i64, |acc, &(_, remaining)| {
-            acc.saturating_add(remaining.max(0))
-        });
+        let balance: i64 = lots
+            .iter()
+            .fold(0i64, |acc, &(_, remaining)| acc.saturating_add(remaining));
 
-        // LAST-DRAW: charge whatever the plan still holds instead of failing. The
-        // gate admits requests while the balance is positive, so a request whose
-        // real cost exceeds the balance pays with the remainder and the plan
-        // closes at exactly 0; the middleware refuses everything after that. A
-        // concurrent sibling may have drained it first: charge nothing, close.
+        // LAST-DRAW: charge whatever positive net balance the key still holds
+        // after accounting for any negative clawback lots.
         let cost_units = cost_units.min(balance.max(0));
         if cost_units <= 0 {
             return Ok(0);
@@ -141,6 +149,9 @@ pub fn record_spend(
         for (id, remaining) in lots {
             if need == 0 {
                 break;
+            }
+            if remaining <= 0 {
+                continue;
             }
             let take = remaining.min(need);
             let new_remaining = remaining - take;
@@ -160,6 +171,7 @@ pub fn record_spend(
                 balance_usd: balance as f64 / 1_000_000.0,
             });
         }
+        LEDGER_SPEND_EPOCH.fetch_add(1, Ordering::Release);
         Ok(cost_units)
     })
 }

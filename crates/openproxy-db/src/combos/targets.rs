@@ -96,10 +96,39 @@ fn validate_sub_combo_target(conn: &Connection, combo_id: ComboId, sub_id: Combo
     check_sub_combo_cycle(conn, combo_id, sub_id)
 }
 
+fn validate_account_belongs_to_provider(
+    conn: &Connection,
+    aid: AccountId,
+    provider_id: &ProviderId,
+) -> Result<()> {
+    let account_provider: String = conn
+        .query_row(
+            "SELECT provider_id FROM accounts WHERE id = ?1",
+            params![aid.0],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => CoreError::AccountNotFound(aid.0),
+            other => {
+                crate::error::map_db_error_ctx(format!("read account {} provider_id", aid.0))(other)
+            }
+        })?;
+
+    if account_provider != provider_id.as_str() {
+        return Err(CoreError::Validation(format!(
+            "account {} belongs to provider '{}', not '{}'",
+            aid.0, account_provider, provider_id
+        )));
+    }
+    Ok(())
+}
+
 fn validate_account(
     conn: &Connection,
     account_id: Option<AccountId>,
+    selected_accounts: Option<&[AccountId]>,
     model_row_id: Option<ModelRowId>,
+    provider_id: &ProviderId,
 ) -> Result<()> {
     if let Some(aid) = account_id {
         if model_row_id.is_none() {
@@ -107,14 +136,12 @@ fn validate_account(
                 "account_id is only valid on flat (model) targets".into(),
             ));
         }
-        let account_exists = crate::db_exists!(
-            conn,
-            "accounts",
-            WHERE id = aid.0,
-            format!("check account {} exists", aid.0)
-        )?;
-        if !account_exists {
-            return Err(CoreError::AccountNotFound(aid.0));
+        validate_account_belongs_to_provider(conn, aid, provider_id)?;
+    }
+
+    if let Some(selected) = selected_accounts {
+        for &aid in selected {
+            validate_account_belongs_to_provider(conn, aid, provider_id)?;
         }
     }
 
@@ -207,7 +234,13 @@ fn validate_add_target(conn: &Connection, input: &AddTargetInput) -> Result<()> 
         validate_sub_combo_target(conn, input.combo_id, sub_id)?;
     }
 
-    validate_account(conn, input.account_id, input.model_row_id)?;
+    validate_account(
+        conn,
+        input.account_id,
+        input.selected_accounts.as_deref(),
+        input.model_row_id,
+        &input.provider_id,
+    )?;
     check_duplicate_target(conn, input)
 }
 
@@ -577,3 +610,7 @@ pub use super::prefixes::{
     create_target_system_prefix, delete_target_system_prefix, list_active_target_system_prefixes,
     list_target_system_prefixes, update_target_system_prefix,
 };
+
+#[cfg(test)]
+#[path = "../../tests/unit/combos__targets__cross_provider_tests.rs"]
+mod cross_provider_tests;

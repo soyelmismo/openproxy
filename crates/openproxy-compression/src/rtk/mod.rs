@@ -56,7 +56,11 @@ fn is_protected_rtk_content(content_str: &str) -> bool {
     false
 }
 
-fn compress_rtk_content(content_str: &str, techniques: &mut Vec<String>) -> Option<String> {
+fn compress_rtk_content(
+    content_str: &str,
+    is_tool: bool,
+    techniques: &mut Vec<String>,
+) -> Option<String> {
     if content_str.len() < 20
         || content_str.trim().is_empty()
         || is_protected_rtk_content(content_str)
@@ -72,15 +76,30 @@ fn compress_rtk_content(content_str: &str, techniques: &mut Vec<String>) -> Opti
         return Some(filtered);
     }
 
-    compress_with_filter(content_str, get_generic_filter(), techniques)
+    if is_tool {
+        return compress_with_filter(content_str, get_generic_filter(), techniques);
+    }
+
+    // For free-form user prompts that did not match a known CLI output, never run
+    // the generic truncating filter; only strip raw ANSI escape sequences if present.
+    if let Cow::Owned(cleaned) = crate::text_search::strip_ansi_csi(content_str) {
+        techniques.push(String::from("rtk:generic:strip_ansi"));
+        return Some(cleaned);
+    }
+
+    None
 }
 
 fn process_rtk_message(msg: &mut OpenAIMessage, all_techniques: &mut Vec<String>) {
-    if msg.role != "user" && msg.role != "tool" {
-        return;
-    }
+    let is_tool = match msg.role.as_str() {
+        "tool" => true,
+        "user" => false,
+        _ => return,
+    };
 
-    mutate_message_text(msg, |text| compress_rtk_content(text, all_techniques));
+    mutate_message_text(msg, |text| {
+        compress_rtk_content(text, is_tool, all_techniques)
+    });
 }
 
 pub(crate) fn apply_rtk_skipping(msgs: &mut [OpenAIMessage], skip: &[bool]) -> Vec<String> {

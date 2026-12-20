@@ -157,6 +157,18 @@ fn is_evm_address(s: &str) -> bool {
 /// Returns `None` if `url` is not a valid absolute HTTP(S) URI without userinfo,
 /// fragments, backslashes, or whitespace.
 #[must_use]
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 pub fn canonical_rpc_url_key(url: &str) -> Option<String> {
     if url.contains(['#', '\\']) || url.chars().any(char::is_whitespace) {
         return None;
@@ -178,6 +190,9 @@ pub fn canonical_rpc_url_key(url: &str) -> Option<String> {
         return None;
     }
     let host = raw_host.to_ascii_lowercase();
+    if scheme == "http" && !is_loopback_host(&host) {
+        return None;
+    }
     let port_suffix = match (scheme.as_str(), authority.port_u16()) {
         ("https", Some(443)) | ("http", Some(80)) | (_, None) => String::new(),
         (_, Some(port)) => format!(":{port}"),
@@ -207,7 +222,10 @@ impl CreditsConfig {
     /// Returns a human-readable message naming the offending field.
     pub fn validate(&self) -> Result<(), String> {
         let Some(primary_key) = canonical_rpc_url_key(&self.rpc_url) else {
-            return Err("credits.rpc_url must be an absolute HTTP(S) URI with a host".into());
+            return Err(
+                "credits.rpc_url must be an absolute HTTPS URI (or loopback HTTP) with a host"
+                    .into(),
+            );
         };
         if self.rpc_fallbacks.len() > 8 {
             return Err("credits.rpc_fallbacks accepts at most 8 entries".into());

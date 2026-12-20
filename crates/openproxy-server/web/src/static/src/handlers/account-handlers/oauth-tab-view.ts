@@ -29,6 +29,7 @@ export interface OAuthViewProps {
   } | null;
   manualCallbackUrl: string;
   currentAuthUrl: string;
+  captchaFrameUrl: string | null;
   onStartPkce: () => void;
   onStartDeviceCode: () => void;
   onStartManualPaste: () => void;
@@ -73,16 +74,16 @@ export function renderOAuthContent(p: OAuthViewProps): TemplateResult {
               <p style="font-size: var(--fs-xs); color: var(--color-text-muted); margin-bottom: var(--space-4);">
                 Complete the verification slider below to authorize your Z.ai / AutoClaw session.
               </p>
-              <div id="captcha-container" style="display: flex; flex-direction: column; justify-content: center; align-items: center; min-height: 50px; margin: var(--space-3) 0; gap: var(--space-2);">
-                <div id="captcha-element"></div>
-                <button
-                  id="captcha-trigger"
-                  type="button"
-                  class="primary small"
-                  style="margin-top: var(--space-2);"
-                >
-                  Click to open slider
-                </button>
+              <div id="captcha-container" style="display: flex; flex-direction: column; justify-content: center; align-items: center; min-height: 360px; margin: var(--space-3) 0; gap: var(--space-2);">
+                ${p.captchaFrameUrl
+                  ? html`<iframe
+                      id="zai-captcha-frame"
+                      src=${p.captchaFrameUrl}
+                      sandbox="allow-scripts"
+                      title="Z.ai Security Verification"
+                      style="width: 100%; min-height: 360px; border: 0; border-radius: var(--radius-sm); background: transparent;"
+                    ></iframe>`
+                  : html`<div style="font-size: var(--fs-xs); color: var(--color-text-muted);">Loading verification frame...</div>`}
               </div>
               <div style="margin-top: var(--space-3); border-top: 1px solid var(--color-border); padding-top: var(--space-2);">
                 <button type="button" class="btn-secondary small" @click=${p.onResetToIdle}>Cancel verification</button>

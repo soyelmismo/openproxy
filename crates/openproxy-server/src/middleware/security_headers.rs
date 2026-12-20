@@ -41,26 +41,31 @@ use axum::{
 use crate::state::AppState;
 
 /// Policy directives that do not depend on the request.
+/// Strict admin SPA CSP: no `'unsafe-eval'`, no third-party script CDNs, and
+/// no inline `<style>` elements. The Z.ai / AutoClaw Aliyun Captcha SDK is
+/// isolated on `/admin/zai-captcha.html` inside a sandboxed opaque-origin iframe.
 const CSP_STATIC_PREFIX_FRAME_DENY: &str = "default-src 'self'; \
-script-src 'self' 'unsafe-eval' https://o.alicdn.com https://g.alicdn.com; \
+script-src 'self'; \
 object-src 'none'; \
 base-uri 'self'; \
+frame-src 'self'; \
 frame-ancestors 'none'; \
-img-src 'self' data: blob: https://www.google.com https://*.gstatic.com https://icons.duckduckgo.com https://*.alicdn.com https://*.aliyuncs.com; \
-style-src 'self' 'unsafe-inline' https://*.alicdn.com; \
-style-src-elem 'self' 'unsafe-inline' https://*.alicdn.com; \
+img-src 'self' data: blob: https://www.google.com https://*.gstatic.com https://icons.duckduckgo.com; \
+style-src 'self' 'unsafe-inline'; \
+style-src-elem 'self'; \
 style-src-attr 'unsafe-inline'; \
 media-src 'self' blob:";
 
 /// Policy directives for embedded same-origin framing (used exclusively by `/admin/panel`).
 const CSP_STATIC_PREFIX_FRAME_SELF: &str = "default-src 'self'; \
-script-src 'self' 'unsafe-eval' https://o.alicdn.com https://g.alicdn.com; \
+script-src 'self'; \
 object-src 'none'; \
 base-uri 'self'; \
+frame-src 'self'; \
 frame-ancestors 'self'; \
-img-src 'self' data: blob: https://www.google.com https://*.gstatic.com https://icons.duckduckgo.com https://*.alicdn.com https://*.aliyuncs.com; \
-style-src 'self' 'unsafe-inline' https://*.alicdn.com; \
-style-src-elem 'self' 'unsafe-inline' https://*.alicdn.com; \
+img-src 'self' data: blob: https://www.google.com https://*.gstatic.com https://icons.duckduckgo.com; \
+style-src 'self' 'unsafe-inline'; \
+style-src-elem 'self'; \
 style-src-attr 'unsafe-inline'; \
 media-src 'self' blob:";
 
@@ -115,17 +120,33 @@ fn build_csp_internal(host: Option<&str>, allow_same_origin_framing: bool) -> St
         CSP_STATIC_PREFIX_FRAME_DENY
     };
     match host {
-        Some(h) => format!(
-            "{prefix}; connect-src 'self' https://*.alicdn.com https://*.alibaba.com https://*.aliyuncs.com ws://{h} wss://{h};"
-        ),
-        None => format!(
-            "{prefix}; connect-src 'self' https://*.alicdn.com https://*.alibaba.com https://*.aliyuncs.com;"
-        ),
+        Some(h) => format!("{prefix}; connect-src 'self' ws://{h} wss://{h};"),
+        None => format!("{prefix}; connect-src 'self';"),
     }
+}
+
+/// Route-scoped CSP exclusively for `/admin/zai-captcha.html`, which runs
+/// inside `<iframe sandbox="allow-scripts">` (opaque origin) so Aliyun Captcha
+/// scripts cannot access the dashboard's `localStorage` or DOM.
+/// Includes `http://{h} https://{h}` in `script-src` when a sanitized `Host`
+/// header is present because `'self'` does not match same-host assets from an
+/// opaque sandboxed iframe origin.
+pub(crate) fn build_zai_captcha_csp(host: Option<&str>) -> String {
+    let self_origin = match host {
+        Some(h) => format!("'self' http://{h} https://{h}"),
+        None => "'self'".to_string(),
+    };
+    format!(
+        "default-src 'none'; script-src {self_origin} 'unsafe-eval' https://o.alicdn.com https://g.alicdn.com; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; font-src 'self' data:; img-src 'self' data: blob: https://*.alicdn.com https://*.aliyuncs.com; style-src 'self' 'unsafe-inline' https://*.alicdn.com; style-src-elem 'self' 'unsafe-inline' https://*.alicdn.com; style-src-attr 'unsafe-inline'; connect-src https://*.alicdn.com https://*.alibaba.com https://*.aliyuncs.com;"
+    )
 }
 
 fn is_panel_path(path: &str) -> bool {
     path == "/admin/panel" || path == "/admin/panel/"
+}
+
+fn is_zai_captcha_path(path: &str) -> bool {
+    path == "/admin/zai-captcha.html"
 }
 
 /// Whether the path belongs to the public, anonymous money surface.
@@ -136,10 +157,17 @@ fn is_public_money_surface(path: &str) -> bool {
 /// Axum middleware fn: see module docs.
 pub async fn security_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    let allow_frame_self = is_panel_path(path);
+    let zai_captcha_surface = is_zai_captcha_path(path);
+    let allow_frame_self = is_panel_path(path) || zai_captcha_surface;
     let public_money_surface = is_public_money_surface(path);
     let csp_value = if public_money_surface {
         HeaderValue::from_static(CSP_PUBLIC_MONEY_SURFACE)
+    } else if zai_captcha_surface {
+        let csp = build_zai_captcha_csp(sanitized_host(&req));
+        HeaderValue::from_str(&csp).unwrap_or_else(|_| {
+            HeaderValue::from_str(&build_zai_captcha_csp(None))
+                .unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'"))
+        })
     } else {
         let csp = if allow_frame_self {
             build_csp_with_frame_ancestors_self(sanitized_host(&req))

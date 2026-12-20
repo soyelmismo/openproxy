@@ -311,14 +311,15 @@ pub fn start(
             }
 
             // 3. Sleep until the next scheduled provider run or DB check
-            let earliest = items
-                .iter()
-                .map(|i| i.next_run)
-                .min()
-                .unwrap_or_else(|| current_now + Duration::from_secs(60));
-            let sleep_dur = earliest
-                .saturating_duration_since(current_now)
-                .min(db_check_interval);
+            let sleep_dur = {
+                let guard = in_flight.lock();
+                compute_coordinator_sleep_duration(
+                    items.iter().map(|i| (&i.id, i.next_run)),
+                    &guard,
+                    current_now,
+                    db_check_interval,
+                )
+            };
 
             tokio::select! {
                 biased;
@@ -333,6 +334,41 @@ pub fn start(
         cancel: parent_cancel,
         task_count,
         handles: Arc::new(tokio::sync::Mutex::new(handles)),
+    }
+}
+
+/// Minimum sleep floor when due providers are already in flight, preventing a
+/// 100% CPU busy-loop while waiting for an active discovery run to complete.
+const IN_FLIGHT_DUE_POLL_FLOOR: Duration = Duration::from_millis(250);
+
+fn compute_coordinator_sleep_duration<'a>(
+    items: impl IntoIterator<Item = (&'a ProviderId, tokio::time::Instant)>,
+    in_flight: &HashSet<ProviderId>,
+    current_now: tokio::time::Instant,
+    db_check_interval: Duration,
+) -> Duration {
+    let mut earliest_idle: Option<tokio::time::Instant> = None;
+    let mut has_due_in_flight = false;
+
+    for (id, next_run) in items {
+        if in_flight.contains(id) && next_run <= current_now {
+            has_due_in_flight = true;
+            continue;
+        }
+        earliest_idle = Some(match earliest_idle {
+            Some(prev) => prev.min(next_run),
+            None => next_run,
+        });
+    }
+
+    if let Some(earliest) = earliest_idle {
+        earliest
+            .saturating_duration_since(current_now)
+            .min(db_check_interval)
+    } else if has_due_in_flight {
+        IN_FLIGHT_DUE_POLL_FLOOR.min(db_check_interval)
+    } else {
+        Duration::from_secs(60).min(db_check_interval)
     }
 }
 

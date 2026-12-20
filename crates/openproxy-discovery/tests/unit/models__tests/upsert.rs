@@ -317,8 +317,11 @@ fn upsert_many_with_empty_discovered_deletes_all_non_custom() {
         0
     );
     let rem = list_all(&conn).unwrap();
-    assert_eq!(rem.len(), 1);
-    assert_eq!(rem[0].model_id.as_str(), "hand-curated");
+    assert_eq!(
+        rem.len(),
+        3,
+        "empty discovery must abort prune and preserve existing catalog"
+    );
 }
 
 #[test]
@@ -338,7 +341,8 @@ fn upsert_many_does_not_duplicate_notifications_on_rediscovery() {
         .unwrap()
     };
     assert_eq!(count(&conn), 1);
-    upsert_many(&conn, &provider, &[], Duration::from_hours(1)).unwrap();
+    let other = [discovered("m_other", TargetFormat::Openai)];
+    upsert_many(&conn, &provider, &other, Duration::from_hours(1)).unwrap();
     upsert_many(&conn, &provider, &d, Duration::from_hours(1)).unwrap();
     assert_eq!(count(&conn), 1);
 }

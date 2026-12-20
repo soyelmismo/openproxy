@@ -717,3 +717,119 @@ async fn test_image_edits_not_found_returns_404() {
 
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn test_callback_html_uses_external_script_and_no_inline_script_or_style() {
+    let app = build_router(make_state().await);
+
+    let html_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/callback.html")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let csp = html_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("script-src 'self';"), "{csp}");
+    assert!(!csp.contains("unsafe-eval"), "{csp}");
+    assert!(!csp.contains("alicdn"), "{csp}");
+    let body = html_resp.into_body().collect().await.unwrap().to_bytes();
+    let html = std::str::from_utf8(&body).unwrap();
+    assert!(
+        html.contains(r#"<script src="/admin/callback.js"></script>"#),
+        "{html}"
+    );
+    assert!(
+        !html.contains("<script>"),
+        "callback.html must not contain inline <script>"
+    );
+    assert!(
+        !html.contains("<style>"),
+        "callback.html must not contain inline <style>"
+    );
+
+    let js_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/admin/callback.js")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js_resp.status(), StatusCode::OK);
+    assert!(
+        js_resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+}
+
+#[tokio::test]
+async fn test_zai_captcha_iframe_route_has_isolated_csp() {
+    let app = build_router(make_state().await);
+
+    let html_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/admin/zai-captcha.html")
+                .header("host", "listo.click")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_resp.headers().get("x-frame-options").unwrap(),
+        "SAMEORIGIN"
+    );
+    let csp = html_resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("frame-ancestors 'self';"), "{csp}");
+    assert!(csp.contains("https://o.alicdn.com"), "{csp}");
+    assert!(
+        csp.contains("http://listo.click https://listo.click"),
+        "{csp}"
+    );
+
+    let js_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/admin/zai-captcha.js")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js_resp.status(), StatusCode::OK);
+    assert!(
+        js_resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+}

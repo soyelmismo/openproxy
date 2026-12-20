@@ -393,3 +393,70 @@ fn identity_covers_every_routing_input() {
     assert!(!pre.matches_request("model", None, Some("provider"), None));
     assert!(!pre.matches_request("model", None, None, Some(AccountId(1))));
 }
+
+#[tokio::test]
+async fn whitelisted_combo_still_enforces_blacklisted_providers() {
+    let f = fixture(unrestricted()).await;
+    let combo_id = f.combo_id.0;
+    let (_, key_partial) = f
+        .state
+        .db_pool()
+        .spawn_write(move |conn| {
+            api_keys::create(
+                conn,
+                CreateApiKeyInput {
+                    allowed_combos: Some(vec![combo_id]),
+                    blacklisted_providers: Some(vec!["prov-a".into()]),
+                    ..unrestricted()
+                },
+                "routing-test",
+            )
+        })
+        .await
+        .unwrap();
+    let (status, body) = response(
+        router(&f.state),
+        request(&key_partial, "combo:reuse-combo", &[]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let got: Vec<&str> = body["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["provider"].as_str())
+        .collect();
+    assert_eq!(
+        got,
+        vec!["prov-b"],
+        "blacklisted prov-a must be stripped even when combo is in allowed_combos: {body}"
+    );
+
+    let (_, key_all_blocked) = f
+        .state
+        .db_pool()
+        .spawn_write(move |conn| {
+            api_keys::create(
+                conn,
+                CreateApiKeyInput {
+                    allowed_combos: Some(vec![combo_id]),
+                    blacklisted_providers: Some(vec!["prov-a".into(), "prov-b".into()]),
+                    ..unrestricted()
+                },
+                "routing-test",
+            )
+        })
+        .await
+        .unwrap();
+    let (status, body) = response(
+        router(&f.state),
+        request(&key_all_blocked, "combo:reuse-combo", &[]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "all blacklisted providers in allowed_combos must fail closed: {body}"
+    );
+    f.state.shutdown_usage_worker().await.unwrap();
+}

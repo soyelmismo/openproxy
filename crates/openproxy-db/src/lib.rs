@@ -48,6 +48,12 @@ pub mod credits_ledger {
     pub fn expire_due(_conn: &Connection) -> Result<usize> {
         Ok(0)
     }
+
+    /// No spend epoch changes without payments.
+    #[must_use]
+    pub fn spend_epoch() -> u64 {
+        0
+    }
 }
 pub mod pricing;
 pub mod providers;

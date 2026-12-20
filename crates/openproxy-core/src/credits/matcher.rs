@@ -588,19 +588,13 @@ fn settle_payment(
     }
     let key_id = ApiKeyId(final_key_id);
 
-    if let Some(tier) = &tier {
-        let previous: Option<i64> = conn
-            .query_row(
-                "SELECT tier_id FROM api_keys WHERE id = ?1",
-                [key_id.0],
-                |r| r.get(0),
-            )
-            .map_err(openproxy_db::error::map_db_error)?;
+    if tier.is_some() {
+        // Expire only prior promotional/plan `grant` lots; never destroy
+        // paid `topup` or manual `adjust` lots when purchasing or switching tiers.
         conn.execute(
             "UPDATE credit_transactions SET status = 'expired' \
-             WHERE api_key_id = ?1 AND status = 'active' \
-               AND (kind = 'grant' OR ?2 IS NOT ?3)",
-            rusqlite::params![key_id.0, previous, tier.id],
+             WHERE api_key_id = ?1 AND status = 'active' AND kind = 'grant'",
+            [key_id.0],
         )
         .map_err(openproxy_db::error::map_db_error)?;
     }

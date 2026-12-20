@@ -20,6 +20,7 @@
 #   ./scripts/rebuild-and-restart.sh --no-restart       # solo build
 #   ./scripts/rebuild-and-restart.sh --project /path    # override proyecto
 #   ./scripts/rebuild-and-restart.sh --features "..."   # features extra (override manual)
+#   ./scripts/rebuild-and-restart.sh --allow-dirty      # permitir build con árbol git sucio
 
 set -euo pipefail
 
@@ -44,15 +45,17 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # runs the paid product while the public repo ships without it.
 FEATURES=""
 DO_RESTART=1
+ALLOW_DIRTY=0
 LOG_PREFIX="[rebuild]"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --no-restart) DO_RESTART=0; shift ;;
-    --project)    PROJECT_DIR="$2"; shift 2 ;;
-    --features)   FEATURES="$2"; shift 2 ;;
+    --no-restart)  DO_RESTART=0; shift ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    --project)     PROJECT_DIR="$2"; shift 2 ;;
+    --features)    FEATURES="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,22p' "$0"
+      sed -n '2,23p' "$0"
       exit 0 ;;
     *)
       echo "$LOG_PREFIX argumento desconocido: $1" >&2
@@ -69,6 +72,13 @@ if [[ -z "$FEATURES" ]]; then
   FEATURES="--features openproxy-server/payments"
 fi
 
+# Security guard (OP-20): production deploy script must NEVER build with
+# dev-auth-bypass or --all-features (which enables dev-auth-bypass).
+if [[ "$FEATURES" == *dev-auth-bypass* || "$FEATURES" == *--all-features* ]]; then
+  echo "$LOG_PREFIX ERROR: forbidden feature/flag in --features ($FEATURES): dev-auth-bypass and --all-features are blocked in production builds" >&2
+  exit 1
+fi
+
 log() { echo "$LOG_PREFIX $(date +%H:%M:%S) $*"; }
 die() { echo "$LOG_PREFIX ERROR: $*" >&2; exit 1; }
 
@@ -80,7 +90,11 @@ log "pwd=$(pwd)  features=$FEATURES  restart=$DO_RESTART"
 
 # Cabecera: qué vamos a compilar
 log "git: $(git rev-parse --short HEAD) on $(git branch --show-current)"
-log "working tree: $(git status --porcelain | wc -l) cambios sucios"
+dirty_count=$(git status --porcelain | wc -l | tr -d ' ')
+log "working tree: ${dirty_count} cambios sucios"
+if [[ "$dirty_count" -gt 0 && "$ALLOW_DIRTY" -ne 1 ]]; then
+  die "árbol git sucio (${dirty_count} cambios). Haz commit/stash antes de desplegar o pasa --allow-dirty explícitamente."
+fi
 
 # --- Build ---------------------------------------------------------------
 # 1) Frontend TS bundle: el frontend vive en
@@ -136,6 +150,33 @@ else
   log "saltando frontend TS: $WEB_DIR no existe o no tiene package.json"
 fi
 
+BIN_PATH="$PROJECT_DIR/target/release/openproxy"
+DEPLOY_BIN="$BIN_PATH"
+BACKUP_BIN=""
+if [[ "$DO_RESTART" -eq 1 ]] && command -v systemctl >/dev/null; then
+  EXEC_BIN=$(sudo systemctl cat openproxy.service 2>/dev/null \
+    | sed -n 's/^ExecStart=//p' | awk '{print $1}')
+  EXEC_BIN=$(printf '%s' "$EXEC_BIN" | sed 's/^[-+@!]*//')
+  if [[ -n "$EXEC_BIN" && -d "$(dirname "$EXEC_BIN")" ]]; then
+    DEPLOY_BIN="$EXEC_BIN"
+  fi
+  if [[ -x "$DEPLOY_BIN" ]]; then
+    BACKUP_BIN="${DEPLOY_BIN}.prev"
+    log "respaldando binario actual: $DEPLOY_BIN -> $BACKUP_BIN"
+    sudo cp -f "$DEPLOY_BIN" "$BACKUP_BIN"
+  fi
+fi
+
+rollback_if_available() {
+  local reason="$1"
+  if [[ -n "$BACKUP_BIN" && -x "$BACKUP_BIN" ]]; then
+    log "ROLLBACK: $reason — restaurando $BACKUP_BIN -> $DEPLOY_BIN"
+    sudo install -m 755 "$BACKUP_BIN" "$DEPLOY_BIN" || true
+    sudo systemctl restart openproxy.service || true
+  fi
+  die "$reason"
+}
+
 # 2) Build del binario. --workspace cubre todo; el servicio sólo arranca
 #    openproxy, pero el resto de las crates del workspace debe compilar
 #    (core, server, api-client, types, db, compression, adapters, pipeline).
@@ -143,7 +184,6 @@ log "cargo build --workspace $FEATURES --release"
 cargo build --workspace $FEATURES --release
 
 # Sanity check: el binario que systemctl va a arrancar existe.
-BIN_PATH="$PROJECT_DIR/target/release/openproxy"
 [[ -x "$BIN_PATH" ]] || die "binario esperado no existe o no es ejecutable: $BIN_PATH"
 log "bin OK: $BIN_PATH ($(stat -c %s "$BIN_PATH") bytes, mtime $(stat -c %y "$BIN_PATH" | cut -d. -f1))"
 
@@ -152,14 +192,9 @@ log "bin OK: $BIN_PATH ($(stat -c %s "$BIN_PATH") bytes, mtime $(stat -c %y "$BI
 # canónico) distinto de $PROJECT_DIR. Si ExecStart no apunta al binario que
 # acabamos de compilar, lo instalamos ahí antes del restart: reiniciar sin
 # instalar levantaría la build vieja creyendo que deployamos la nueva.
-if [[ "$DO_RESTART" -eq 1 ]] && command -v systemctl >/dev/null; then
-  EXEC_BIN=$(sudo systemctl cat openproxy.service 2>/dev/null \
-    | sed -n 's/^ExecStart=//p' | awk '{print $1}')
-  EXEC_BIN=$(printf '%s' "$EXEC_BIN" | sed 's/^[-+@!]*//')
-  if [[ -n "$EXEC_BIN" && "$EXEC_BIN" != "$BIN_PATH" && -d "$(dirname "$EXEC_BIN")" ]]; then
-    log "instalando binario: $BIN_PATH -> $EXEC_BIN"
-    sudo install -m 755 "$BIN_PATH" "$EXEC_BIN"
-  fi
+if [[ "$DO_RESTART" -eq 1 && -n "$DEPLOY_BIN" && "$DEPLOY_BIN" != "$BIN_PATH" && -d "$(dirname "$DEPLOY_BIN")" ]]; then
+  log "instalando binario: $BIN_PATH -> $DEPLOY_BIN"
+  sudo install -m 755 "$BIN_PATH" "$DEPLOY_BIN"
 fi
 
 # --- Restart -------------------------------------------------------------
@@ -186,7 +221,7 @@ sudo systemctl --no-pager --full status openproxy.service | sed -n '1,5p' || tru
 svc_active=$(sudo systemctl is-active openproxy.service || true)
 log "is-active: openproxy=$svc_active"
 
-[[ "$svc_active" == "active" ]] || die "openproxy no quedó active (=$svc_active). Revisa: journalctl -u openproxy -n 50"
+[[ "$svc_active" == "active" ]] || rollback_if_available "openproxy no quedó active (=$svc_active). Revisa: journalctl -u openproxy -n 50"
 
 # Sonda de disponibilidad HTTP: asegura que el puerto 8787 esté activo y sirva el dashboard
 log "verificando respuesta HTTP del dashboard admin (/admin)..."
@@ -203,7 +238,7 @@ done
 
 if [[ "$ready" -ne 1 ]]; then
   sudo journalctl -u openproxy -n 50 --no-pager
-  die "el dashboard admin no respondió en http://127.0.0.1:8787/admin tras 15 segundos"
+  rollback_if_available "el dashboard admin no respondió en http://127.0.0.1:8787/admin tras 15 segundos"
 fi
 
 # Warm the local Laya worker. Use a provider-qualified model: bare names only resolve combos.

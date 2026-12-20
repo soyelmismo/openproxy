@@ -392,19 +392,29 @@ fn resolve_target_candidate_accounts(
         // is dropped too: pinning selects the account, it does not override
         // the park (dispatching it anyway re-hit the upstream wall on every
         // request; the dashboard Reset clears the window immediately).
-        let row: Option<(bool, bool)> = conn
+        let row: Option<(String, bool, bool)> = conn
             .query_row(
-                "SELECT active = 1, rate_limited_until IS NOT NULL \
+                "SELECT provider_id, active = 1, rate_limited_until IS NOT NULL \
                  AND datetime(rate_limited_until) > datetime('now') \
                  FROM accounts WHERE id = ?1",
                 rusqlite::params![aid.0],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok();
-        let Some((is_active, is_parked)) = row else {
+        let Some((account_provider, is_active, is_parked)) = row else {
             // Unknown account id: keep the historical permissive behavior.
             return Ok(Some(vec![aid]));
         };
+        if account_provider != provider_id.as_str() {
+            tracing::warn!(
+                target: "openproxy::security",
+                account_id = aid.0,
+                account_provider = account_provider.as_str(),
+                target_provider = provider_id.as_str(),
+                "skipping combo target: pinned account belongs to a different provider"
+            );
+            return Ok(None);
+        }
         if !is_active {
             return Ok(None);
         }

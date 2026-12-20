@@ -162,22 +162,20 @@ pub fn prune_obsolete_models(
         return Ok(());
     }
 
+    // Guard against transient empty upstream discovery responses wiping the
+    // entire non-custom catalog for this provider.
     if discovered.is_empty() {
-        tx.execute(
-            "DELETE FROM models WHERE provider_id = ?1 AND custom = 0",
-            params![provider.as_str()],
-        )
-        .map_err(map_db_error)?;
-    } else {
-        let discovered_ids: Vec<&str> = discovered.iter().map(|d| d.model_id.as_str()).collect();
-        let discovered_json =
-            serde_json::to_string(&discovered_ids).unwrap_or_else(|_| "[]".to_string());
-        let sql = "DELETE FROM models \
-             WHERE provider_id = ? AND custom = 0 \
-               AND model_id NOT IN (SELECT value FROM json_each(?))";
-        tx.execute(sql, params![provider.as_str(), discovered_json])
-            .map_err(map_db_error)?;
+        return Ok(());
     }
+
+    let discovered_ids: Vec<&str> = discovered.iter().map(|d| d.model_id.as_str()).collect();
+    let discovered_json =
+        serde_json::to_string(&discovered_ids).unwrap_or_else(|_| "[]".to_string());
+    let sql = "DELETE FROM models \
+         WHERE provider_id = ? AND custom = 0 \
+           AND model_id NOT IN (SELECT value FROM json_each(?))";
+    tx.execute(sql, params![provider.as_str(), discovered_json])
+        .map_err(map_db_error)?;
     Ok(())
 }
 

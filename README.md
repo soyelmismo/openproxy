@@ -113,10 +113,10 @@ location / {
 }
 ```
 
-Loopback proxies (`127.0.0.0/8`, `::1`) are trusted automatically. If your proxy resides in a Docker bridge or private subnet, configure `server.trusted_proxies` in `config.toml`:
+Reverse proxies (including loopback `127.0.0.1` / `::1`) are **not** trusted automatically — `server.trusted_proxies` starts empty by default. Configure `server.trusted_proxies` explicitly in `config.toml` for your local reverse proxy, Docker bridge, or private subnet:
 ```toml
 [server]
-trusted_proxies = ["172.16.0.0/12", "10.0.0.0/8"]
+trusted_proxies = ["127.0.0.1/32", "::1/128", "172.16.0.0/12", "10.0.0.0/8"]
 ```
 
 ---

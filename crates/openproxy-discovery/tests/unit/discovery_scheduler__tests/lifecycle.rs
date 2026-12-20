@@ -43,6 +43,8 @@ async fn scheduler_upserts_models_after_a_few_ticks() {
         if counter.load(Ordering::SeqCst) >= 2 {
             break;
         }
+        // Allow SQLite `spawn_blocking` work to complete on OS threads while Tokio time is paused.
+        std::thread::sleep(Duration::from_millis(2));
     }
 
     let calls = counter.load(Ordering::SeqCst);

@@ -79,6 +79,44 @@ pub async fn callback_html() -> Html<&'static str> {
     Html(include_str!("../web/src/static/callback.html"))
 }
 
+/// External script for `/admin/callback.html` (and root `/callback`).
+/// Kept external so the strict admin CSP (`script-src 'self'` without
+/// `'unsafe-inline'`) allows the OAuth callback bridge to execute.
+pub async fn callback_js() -> impl IntoResponse {
+    (
+        [
+            ("cache-control", "no-cache"),
+            ("content-type", "application/javascript; charset=utf-8"),
+        ],
+        include_str!("../web/src/static/callback.js"),
+    )
+}
+
+/// Isolated Aliyun Captcha page for Z.ai / AutoClaw OAuth.
+/// Rendered inside a sandboxed `<iframe sandbox="allow-scripts">` (opaque origin)
+/// so third-party CDN scripts (`o.alicdn.com`) never run in the admin dashboard
+/// origin or access `localStorage` tokens.
+pub async fn zai_captcha_html() -> impl IntoResponse {
+    (
+        [
+            ("cache-control", "no-store"),
+            ("content-type", "text/html; charset=utf-8"),
+        ],
+        include_str!("../web/src/static/zai-captcha.html"),
+    )
+}
+
+/// External bootstrap script for `/admin/zai-captcha.html`.
+pub async fn zai_captcha_js() -> impl IntoResponse {
+    (
+        [
+            ("cache-control", "no-store"),
+            ("content-type", "application/javascript; charset=utf-8"),
+        ],
+        include_str!("../web/src/static/zai-captcha.js"),
+    )
+}
+
 /// The terms content: ONE source of truth (`terms-body.html`), injected
 /// natively into the checkout modal by `checkout_html` and wrapped in a
 /// standalone page by `terms_html`. No iframes, no fetches, no second URL

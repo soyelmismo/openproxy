@@ -7,7 +7,7 @@
 #   OPENPROXY_MASTER_KEY   master encryption key for the DB. If unset, a random
 #                          one is generated for this run and stored in
 #                          .openproxy.env so restarts keep the same DB usable.
-#   OPENPROXY_BIND         server bind (default 0.0.0.0:8787)
+#   OPENPROXY_BIND         server bind (default 127.0.0.1:8787)
 #   OPENPROXY_DATA_DIR     where the SQLite DB lives (default ~/.openproxy)
 #
 # The openproxy binary now serves BOTH the OpenAI-compatible API (/v1/*,
@@ -54,14 +54,20 @@ export OPENPROXY_MASTER_KEY
 
 # --- Paths --------------------------------------------------------------------
 BIN_SERVER="$ROOT_DIR/target/release/openproxy"
-SERVER_BIND="0.0.0.0:8787"
+SERVER_BIND="${OPENPROXY_BIND:-127.0.0.1:8787}"
+export OPENPROXY_BIND="$SERVER_BIND"
 
 # --- Stop already running instances (idempotent) -----------------------------
 if [ -f "$SERVER_PID_FILE" ]; then
   old_pid="$(cat "$SERVER_PID_FILE" 2>/dev/null || true)"
-  if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-    echo "[run-dev] stopping previous process from $SERVER_PID_FILE (pid=$old_pid)"
-    kill "$old_pid" 2>/dev/null || true
+  if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
+    old_cmdline="$(tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null || ps -p "$old_pid" -o args= 2>/dev/null || true)"
+    if [[ "$old_cmdline" == *openproxy* ]]; then
+      echo "[run-dev] stopping previous openproxy process from $SERVER_PID_FILE (pid=$old_pid)"
+      kill "$old_pid" 2>/dev/null || true
+    else
+      echo "[run-dev] warning: pid=$old_pid in $SERVER_PID_FILE is not openproxy ($old_cmdline); skipping kill" >&2
+    fi
   fi
   rm -f "$SERVER_PID_FILE"
 fi

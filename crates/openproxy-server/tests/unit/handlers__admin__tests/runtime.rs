@@ -562,3 +562,27 @@ async fn put_concurrency_caps_rejects_zero() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn auth_bypass_sentinel_1_rejects_missing_remote_addr() {
+    let tmp = tempdir();
+    let (state, _key) = make_state_with_key(tmp.path()).await;
+    {
+        let w = state.db_pool().writer();
+        w.execute("DELETE FROM api_keys", []).expect("delete keys");
+    }
+    let headers = HeaderMap::new();
+    let lock_guard = AUTH_BYPASS_TEST_LOCK.lock().await;
+    let _env_guard = EnvVarGuard::set(&lock_guard, "OPENPROXY_DASHBOARD_AUTH_BYPASS", "1");
+
+    let result = std::panic::AssertUnwindSafe(async {
+        authenticate_admin_ws(&state, &headers, None, None).await
+    })
+    .catch_unwind()
+    .await;
+    let result = result.expect("authenticate_admin_ws should not panic");
+    assert!(
+        result.is_err(),
+        "OPENPROXY_DASHBOARD_AUTH_BYPASS=1 must fail closed when remote_addr is None"
+    );
+}

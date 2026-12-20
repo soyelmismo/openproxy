@@ -242,3 +242,53 @@ fn non_native_sdk_headers_do_not_override_provider_profile() {
         assert_eq!(headers, expected);
     }
 }
+
+#[test]
+fn sensitive_identity_and_forwarding_headers_are_blocked() {
+    for blocked in [
+        "cookie",
+        "x-cookie-session",
+        "x-tenant-id",
+        "host",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-real-ip",
+    ] {
+        assert!(
+            super::is_credential_header_name(blocked),
+            "expected {blocked} to be blocked"
+        );
+    }
+    assert!(!super::is_credential_header_name("x-stainless-os"));
+    assert!(!super::is_credential_header_name("anthropic-version"));
+}
+
+#[test]
+fn dangerous_direct_browser_access_requires_native_cli() {
+    let mut non_native_req = std::collections::BTreeMap::new();
+    non_native_req.insert(
+        "anthropic-dangerous-direct-browser-access".to_string(),
+        "true".to_string(),
+    );
+
+    let mut non_native_headers = Vec::new();
+    super::propagate_claude_headers(&mut non_native_headers, &non_native_req);
+    assert!(
+        non_native_headers.is_empty(),
+        "non-native client must not inject anthropic-dangerous-direct-browser-access"
+    );
+
+    let mut native_req = std::collections::BTreeMap::new();
+    native_req.insert("user-agent".to_string(), "claude-cli/1.0.0".to_string());
+    native_req.insert("x-app".to_string(), "cli".to_string());
+    native_req.insert(
+        "anthropic-dangerous-direct-browser-access".to_string(),
+        "true".to_string(),
+    );
+
+    let mut native_headers = Vec::new();
+    super::propagate_claude_headers(&mut native_headers, &native_req);
+    assert!(native_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("anthropic-dangerous-direct-browser-access") && v == "true"
+    }));
+}

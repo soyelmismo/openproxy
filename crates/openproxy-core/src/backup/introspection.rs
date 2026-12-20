@@ -26,7 +26,35 @@ pub const TABLE_BLACKLIST: &[&str] = &[
     "credit_reservations",
     "credits_watcher_state",
     "api_key_quotas",
+    "credit_tiers",
+    "credit_packages",
+    "combo_rate_limit_counters",
+    "proxy_quarantine",
 ];
+
+/// Explicit allowlist of non-core configuration tables permitted in `extra_tables`
+/// on both export and restore. Any table not listed here (including future
+/// financial, telemetry, or ephemeral tables) is excluded by default (fail-closed).
+pub const EXTRA_TABLE_ALLOWLIST: &[&str] = &[
+    "analytics_pricing_references",
+    "combo_rate_limits",
+    "combo_target_system_prefixes",
+];
+
+fn is_extra_table_allowed(table_name: &str) -> bool {
+    let lower = table_name.to_ascii_lowercase();
+    if lower.starts_with("sqlite_")
+        || TABLE_BLACKLIST
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&lower))
+        || CORE_TABLES.iter().any(|t| t.eq_ignore_ascii_case(&lower))
+    {
+        return false;
+    }
+    EXTRA_TABLE_ALLOWLIST
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(&lower))
+}
 
 /// Known core tables that have structured Backup structs.
 pub const CORE_TABLES: &[&str] = &[
@@ -144,6 +172,30 @@ pub const PROTECTED_EXTRA_COLUMNS: &[&str] = &[
     "oauth_provider_specific",
     "key_hash",
     "allow_loopback",
+    "scopes",
+    "scopes_json",
+    "base_url",
+    "proxy_url",
+    "is_active",
+    "revoked_at",
+    "expires_at",
+    "zdr",
+    "only_whitelisted",
+    "allowed_models_json",
+    "allowed_models",
+    "allowed_combos_json",
+    "allowed_combos",
+    "allowed_providers_json",
+    "allowed_providers",
+    "blacklisted_providers_json",
+    "blacklisted_providers",
+    "blacklisted_models_json",
+    "blacklisted_models",
+    "auth_type",
+    "provider_id",
+    "api_key",
+    "access_token",
+    "refresh_token",
 ];
 
 /// Cached column set for restoring extra columns across all rows of one table.
@@ -204,7 +256,11 @@ pub fn restore_extra_columns(
     let safe_pk = pk_col.replace('"', "\"\"");
     for (col_name, json_val) in extra_fields {
         // Never allow extra_fields to overwrite primary keys, encrypted credentials, or SSRF flags
-        if col_name == pk_col || PROTECTED_EXTRA_COLUMNS.contains(&col_name.as_str()) {
+        if col_name.eq_ignore_ascii_case(pk_col)
+            || PROTECTED_EXTRA_COLUMNS
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(col_name))
+        {
             continue;
         }
         // Only attempt to set if the column actually exists in the local database schema
@@ -262,13 +318,7 @@ pub fn restore_extra_tables(
         // a crafted or replayed bundle could write rows into tables that are
         // excluded by design (telemetry, ephemeral state, device tickets),
         // forging internal state. The restore honors the same policy.
-        let lower = table_name.to_ascii_lowercase();
-        if lower.starts_with("sqlite_")
-            || TABLE_BLACKLIST
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(&lower))
-            || CORE_TABLES.iter().any(|t| t.eq_ignore_ascii_case(&lower))
-        {
+        if !is_extra_table_allowed(table_name) {
             continue;
         }
         let cols = match get_table_columns(tx, table_name) {
@@ -385,13 +435,10 @@ pub fn export_extra_tables(conn: &Connection) -> Result<BTreeMap<String, Vec<ser
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(map_db_error)?;
 
-    let blacklist: HashSet<&str> = TABLE_BLACKLIST.iter().copied().collect();
-    let core_set: HashSet<&str> = CORE_TABLES.iter().copied().collect();
-
     let mut extra_tables = BTreeMap::new();
 
     for tbl in all_tables {
-        if blacklist.contains(tbl.as_str()) || core_set.contains(tbl.as_str()) {
+        if !is_extra_table_allowed(&tbl) {
             continue;
         }
 

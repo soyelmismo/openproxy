@@ -152,7 +152,13 @@ fn upsert_many_does_not_reconnect_wrong_model() {
     )
     .expect("insert target");
 
-    upsert_many(&conn, &provider, &[], Duration::from_hours(1)).expect("upsert empty");
+    upsert_many(
+        &conn,
+        &provider,
+        &[discovered("m_other", TargetFormat::Openai)],
+        Duration::from_hours(1),
+    )
+    .expect("drop target via non-empty refresh");
     let (orphan_fk, orphan_up) = read_target_row(&conn, combo_id);
     assert!(orphan_fk.is_none());
     assert_eq!(orphan_up.as_deref(), Some("m_a"));
@@ -204,7 +210,13 @@ fn upsert_many_atomic_orphan_reconnection() {
     )
     .expect("insert target");
 
-    upsert_many(&conn, &provider, &[], Duration::from_hours(1)).expect("upsert empty");
+    upsert_many(
+        &conn,
+        &provider,
+        &[discovered("m_other", TargetFormat::Openai)],
+        Duration::from_hours(1),
+    )
+    .expect("drop target via non-empty refresh");
     let (orphan_fk, _orphan_up) = read_target_row(&conn, combo_id);
     assert!(orphan_fk.is_none());
 

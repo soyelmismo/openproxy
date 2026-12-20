@@ -72,7 +72,7 @@ fn test_export_validate_restore_unencrypted_roundtrip() {
         .unwrap();
 
     // 1. Export without passphrase (plain JSON)
-    let bundle = export_backup(&src_conn, &master_key, None).unwrap();
+    let bundle = export_backup(&src_conn, &master_key, None, true).unwrap();
     assert!(!bundle.encrypted);
     let payload = bundle.payload.as_ref().unwrap();
     assert_eq!(payload.providers.len(), 1); // 'test_prov'
@@ -141,7 +141,7 @@ fn test_export_encrypted_with_passphrase_roundtrip() {
         )
         .unwrap();
 
-    let bundle = export_backup(&src_conn, &master_key, Some("passphrase-xyz")).unwrap();
+    let bundle = export_backup(&src_conn, &master_key, Some("passphrase-xyz"), false).unwrap();
     assert!(bundle.encrypted);
     assert!(bundle.payload.is_none());
     assert!(bundle.ciphertext.is_some());
@@ -181,14 +181,16 @@ fn test_automatic_backup_extra_columns_and_extra_tables() {
         )
         .unwrap();
 
-    // Simulate a new custom table not in core tables and not blacklisted
+    // Simulate an unlisted custom table AND an allowlisted extra config table
     src_conn
         .execute_batch(
             "CREATE TABLE custom_plugin_config (
                 plugin_id TEXT PRIMARY KEY,
                 config_json TEXT NOT NULL
             );
-            INSERT INTO custom_plugin_config VALUES ('my_plugin', '{\"enabled\": true}');",
+            INSERT INTO custom_plugin_config VALUES ('my_plugin', '{\"enabled\": true}');
+            INSERT OR REPLACE INTO analytics_pricing_references (route_provider_id, route_model_id, catalog_provider_id, catalog_model_id, note)
+            VALUES ('prov_route', 'ref-model-1', 'openai', 'gpt-4o', 'test ref');",
         )
         .unwrap();
 
@@ -200,7 +202,7 @@ fn test_automatic_backup_extra_columns_and_extra_tables() {
         )
         .unwrap();
 
-    let bundle = export_backup(&src_conn, &master_key, None).unwrap();
+    let bundle = export_backup(&src_conn, &master_key, None, true).unwrap();
     let payload = bundle.payload.as_ref().unwrap();
 
     // 1. Verify future_setting was captured automatically in extra_fields
@@ -214,8 +216,20 @@ fn test_automatic_backup_extra_columns_and_extra_tables() {
         Some(&serde_json::Value::String("custom_value_42".into()))
     );
 
-    // 2. Verify custom table was captured in extra_tables
-    assert!(payload.extra_tables.contains_key("custom_plugin_config"));
+    // 2. Verify allowlisted extra table is captured, while unlisted/financial tables are excluded
+    assert!(
+        payload
+            .extra_tables
+            .contains_key("analytics_pricing_references")
+    );
+    assert!(
+        !payload.extra_tables.contains_key("custom_plugin_config"),
+        "unlisted tables must be excluded by EXTRA_TABLE_ALLOWLIST"
+    );
+    assert!(
+        !payload.extra_tables.contains_key("credit_tiers"),
+        "credit_tiers must never be exported in extra_tables"
+    );
 
     // 3. Restore into a destination DB that also has the schema
     let mut dst_conn = setup_test_db();
@@ -250,15 +264,15 @@ fn test_automatic_backup_extra_columns_and_extra_tables() {
         .unwrap();
     assert_eq!(restored_val, "custom_value_42");
 
-    // Verify extra table was restored
-    let custom_cfg: String = dst_conn
+    // Verify allowlisted extra table was restored
+    let ref_note: String = dst_conn
         .query_row(
-            "SELECT config_json FROM custom_plugin_config WHERE plugin_id = 'my_plugin'",
+            "SELECT note FROM analytics_pricing_references WHERE route_provider_id = 'prov_route' AND route_model_id = 'ref-model-1'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(custom_cfg, "{\"enabled\": true}");
+    assert_eq!(ref_note, "test ref");
 }
 
 /// VULN (audit, fix/security-audit): `restore_extra_tables` ignored
@@ -365,7 +379,7 @@ fn test_backup_restore_preserves_api_key_zdr() {
         )
         .unwrap();
 
-    let bundle = export_backup(&src_conn, &master_key, None).unwrap();
+    let bundle = export_backup(&src_conn, &master_key, None, true).unwrap();
     let payload = bundle.payload.as_ref().unwrap();
     assert_eq!(payload.api_keys.len(), 2);
     assert!(!payload.api_keys[0].zdr);

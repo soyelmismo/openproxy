@@ -42,9 +42,10 @@ pub fn grant_plan(conn: &Connection, key: ApiKeyId, tier: &tiers::CreditTier) ->
         if live {
             return Ok(false);
         }
+        // Expire only prior `grant` lots; preserve active paid `topup` / `adjust` lots.
         conn.execute(
             "UPDATE credit_transactions SET status = 'expired' \
-            WHERE api_key_id = ?1 AND status = 'active'",
+            WHERE api_key_id = ?1 AND status = 'active' AND kind = 'grant'",
             [key.0],
         )
         .map_err(map_db_error)?;

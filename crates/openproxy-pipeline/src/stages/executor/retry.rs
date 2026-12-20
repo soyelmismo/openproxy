@@ -68,13 +68,16 @@ pub(super) fn should_retry_target(
     if !RetryPolicy::is_retryable(err, idle_chunk_retryable) {
         return false;
     }
+    const MAX_PROXY_ROTATED_ATTEMPTS: u8 = 12;
     let max_attempts = if err.is_proxy_rotated() {
-        policy.max_attempts.max(150)
+        policy.max_attempts.max(MAX_PROXY_ROTATED_ATTEMPTS)
     } else {
         policy.max_attempts
     };
     retry_count < max_attempts
 }
+
+const MIN_PROXY_ROTATED_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 fn resolve_base_retry_delay(
     policy: &RetryPolicy,
@@ -83,7 +86,7 @@ fn resolve_base_retry_delay(
 ) -> Option<std::time::Duration> {
     policy
         .delay_after_attempt(retry_count)
-        .or_else(|| is_proxy_rotated.then_some(std::time::Duration::ZERO))
+        .or_else(|| is_proxy_rotated.then_some(MIN_PROXY_ROTATED_DELAY))
 }
 
 fn calculate_upstream_delay(
@@ -99,7 +102,7 @@ fn calculate_upstream_delay(
             status: 429,
             is_proxy_rotated: true,
             ..
-        } => std::time::Duration::ZERO,
+        } => MIN_PROXY_ROTATED_DELAY,
         CoreError::RateLimited {
             retry_after_ms,
             is_proxy_rotated: false,
@@ -159,6 +162,11 @@ async fn compute_and_wait_retry_delay(
         target,
     )?;
 
+    let logged_error = if ctx.req.zdr {
+        openproxy_types::zdr::zdr_sanitized_error_summary(err)
+    } else {
+        err.to_string()
+    };
     tracing::debug!(
         combo_id = combo.id.0,
         target_id = target.target.id.0,
@@ -167,7 +175,7 @@ async fn compute_and_wait_retry_delay(
         next_attempt = state.target_local_retry_count + 1,
         overall_attempt = *overall_attempt,
         delay_ms = delay.as_millis() as u64,
-        error = %err,
+        error = %logged_error,
         is_proxy_rotated = err.is_proxy_rotated(),
         "target failed retryably; retrying same target"
     );

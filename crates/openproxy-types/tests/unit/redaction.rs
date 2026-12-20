@@ -84,3 +84,46 @@ fn redacts_url_userinfo_with_and_without_password() {
         assert_eq!(&redact_secrets(input), expected, "input: {input}");
     }
 }
+
+#[test]
+fn redacts_json_api_key_cookies_cloud_tokens_and_pem_blocks() {
+    assert_eq!(
+        redact_secrets(r#"{"api_key": "super_secret_value_123"}"#),
+        "{api-key: [REDACTED]}"
+    );
+    let cookie_out = redact_secrets("Cookie: session=abc123; csrftoken=xyz987\nnext");
+    assert!(
+        !cookie_out.contains("abc123"),
+        "cookie leaked: {cookie_out}"
+    );
+    assert!(
+        !cookie_out.contains("xyz987"),
+        "cookie leaked: {cookie_out}"
+    );
+    assert!(cookie_out.contains("cookie: [REDACTED]"));
+
+    let set_cookie_out = redact_secrets("Set-Cookie: sid=deadbeef123456; HttpOnly");
+    assert!(
+        !set_cookie_out.contains("deadbeef123456"),
+        "set-cookie leaked: {set_cookie_out}"
+    );
+
+    for token in [
+        "ghp_1234567890abcdefghij1234567890abcd",
+        "AKIAIOSFODNN7EXAMPLE",
+        "xoxb-1234567890-abcdef123456",
+    ] {
+        let out = redact_secrets(&format!("upstream rejected {token} on auth"));
+        assert!(!out.contains(token), "token leaked: {out}");
+        assert!(out.contains("[REDACTED_TOKEN]"), "missing marker: {out}");
+    }
+
+    let pem = "err: -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234\n-----END RSA PRIVATE KEY----- tail";
+    let pem_out = redact_secrets(pem);
+    assert!(
+        !pem_out.contains("MIIEpAIBAAKCAQEA1234"),
+        "pem leaked: {pem_out}"
+    );
+    assert!(pem_out.contains("[REDACTED_PRIVATE_KEY]"));
+    assert!(pem_out.ends_with(" tail"));
+}

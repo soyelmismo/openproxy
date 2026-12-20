@@ -200,3 +200,33 @@ fn expired_lots_are_excluded_and_last_draw_caps_at_live_balance() {
         "expired lot must remain untouched while active lots exhaust to zero"
     );
 }
+
+#[test]
+fn record_spend_accounts_for_negative_clawback_lots() {
+    let conn = db();
+    // +100 topup and -80 negative adjust (clawback) => net balance is +20.
+    conn.execute(
+        "INSERT INTO credit_transactions (api_key_id, kind, amount_units, remaining_units, status) \
+         VALUES (1, 'topup', 100, 100, 'active')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO credit_transactions (api_key_id, kind, amount_units, remaining_units, status) \
+         VALUES (1, 'adjust', -80, -80, 'active')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 20);
+
+    // Attempting to spend 50 must clamp to the net positive balance (20), not 50.
+    let charged = crate::credits_ledger::record_spend(&conn, 1, 50).unwrap();
+    assert_eq!(charged, 20);
+    assert_eq!(crate::credits_ledger::balance_units(&conn, 1).unwrap(), 0);
+
+    // Further spend with 0 net balance charges nothing even though the positive lot still has 80.
+    assert_eq!(
+        crate::credits_ledger::record_spend(&conn, 1, 10).unwrap(),
+        0
+    );
+}

@@ -137,17 +137,27 @@ fn check_dev_auth_bypass(
             "dev bypass not available behind a proxy".into(),
         )));
     }
-    if let Some(addr) = remote_addr
-        && !addr.ip().is_loopback()
-    {
-        tracing::error!(
-            target: "openproxy::security",
-            ip = %addr.ip(),
-            "attempted to use OPENPROXY_DASHBOARD_AUTH_BYPASS from non-loopback IP"
-        );
-        return Err(ApiError(CoreError::Auth(
-            "unauthorized IP for dev bypass".into(),
-        )));
+    match remote_addr {
+        Some(addr) if addr.ip().is_loopback() => {}
+        Some(addr) => {
+            tracing::error!(
+                target: "openproxy::security",
+                ip = %addr.ip(),
+                "attempted to use OPENPROXY_DASHBOARD_AUTH_BYPASS from non-loopback IP"
+            );
+            return Err(ApiError(CoreError::Auth(
+                "unauthorized IP for dev bypass".into(),
+            )));
+        }
+        None => {
+            tracing::error!(
+                target: "openproxy::security",
+                "attempted to use OPENPROXY_DASHBOARD_AUTH_BYPASS without a peer IP address"
+            );
+            return Err(ApiError(CoreError::Auth(
+                "unauthorized IP for dev bypass".into(),
+            )));
+        }
     }
     tracing::warn!(
         target: "openproxy::security",

@@ -192,6 +192,9 @@ fn build_admin_router(state: &AppState) -> Router<AppState> {
             "/callback.html",
             get(admin_ui::callback_html).post(admin_ui::callback_html),
         )
+        .route("/callback.js", get(admin_ui::callback_js))
+        .route("/zai-captcha.html", get(admin_ui::zai_captcha_html))
+        .route("/zai-captcha.js", get(admin_ui::zai_captcha_js))
         .route("/health", get(handlers::admin::runtime::admin_health))
         // Public build fingerprint: lets a long-lived tab notice that a deploy
         // replaced the bundle and reload itself. Content hash only, no auth.

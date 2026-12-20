@@ -301,7 +301,7 @@ fn make_cargo_test_filter() -> CompiledFilter {
         match_output: [{
             re: r"test result:.*ok\b",
             msg: "✓ all tests passed",
-            unless: r"FAILED",
+            unless: r"(?:FAILED|error\[|panicked at)",
         }],
         strip: [
             r"^\s*$",

@@ -492,3 +492,33 @@ fn test_update_proxy_source_input_patch_field_json_roundtrip() {
         PatchField::Set("socks5".to_string())
     );
 }
+
+#[test]
+fn free_proxy_serialization_omits_password() {
+    let proxy = crate::free_proxies::FreeProxy {
+        id: "p-secret".to_string(),
+        source: "custom".to_string(),
+        host: "203.0.113.10".to_string(),
+        port: 8080,
+        r#type: "http".to_string(),
+        country_code: Some("US".to_string()),
+        status: "alive".to_string(),
+        latency_ms: Some(42),
+        last_validated: None,
+        username: Some("proxyuser".to_string()),
+        password: Some("super-secret-pass".to_string()),
+        priority: 0,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    let json = serde_json::to_string(&proxy).expect("serialize FreeProxy");
+    assert!(
+        !json.contains("super-secret-pass"),
+        "password value must not be serialized: {json}"
+    );
+    assert!(
+        !json.contains("\"password\""),
+        "password key must not be serialized: {json}"
+    );
+    assert!(json.contains("proxyuser"), "username may remain visible");
+}

@@ -12,7 +12,7 @@ fn test_export_missing_table_preserves_sqlite_failure_downcast() {
     let master_key = MasterKey::generate().unwrap();
     let conn = Connection::open_in_memory().unwrap();
 
-    let err = export_backup(&conn, &master_key, None).unwrap_err();
+    let err = export_backup(&conn, &master_key, None, true).unwrap_err();
     let CoreError::Database { message, source } = err else {
         panic!("expected CoreError::Database, got {err:?}");
     };
@@ -49,7 +49,7 @@ fn test_export_row_conversion_failure_preserves_from_sql_error() {
     )
     .unwrap();
 
-    let err = export_backup(&conn, &master_key, None).unwrap_err();
+    let err = export_backup(&conn, &master_key, None, true).unwrap_err();
     let CoreError::Database { message, source } = err else {
         panic!("expected CoreError::Database, got {err:?}");
     };

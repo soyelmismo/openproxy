@@ -70,6 +70,8 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
   } | null = null;
   let manualCallbackUrl = "";
   let currentAuthUrl = "";
+  let captchaFrameUrl: string | null = null;
+  let captchaCleanupListener: (() => void) | null = null;
   let devicePoller: DeviceCodePollerHandle | null = null;
   let oauthBc: BroadcastChannel | null = null;
   let oauthCleanupListeners: (() => void) | null = null;
@@ -89,6 +91,11 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
       oauthCleanupListeners();
       oauthCleanupListeners = null;
     }
+    if (captchaCleanupListener) {
+      captchaCleanupListener();
+      captchaCleanupListener = null;
+    }
+    captchaFrameUrl = null;
     OAuthLogin.cancelOAuth();
   };
 
@@ -216,6 +223,13 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
     }
   };
 
+  const generateCaptchaNonce = (): string => {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+    return Math.random().toString(36).slice(2) + Date.now().toString(36);
+  };
+
   const startZaiCaptchaFlow = async (): Promise<void> => {
     stop();
     error = null;
@@ -237,131 +251,139 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
         throw new Error("Captcha is not enabled or configuration failed to load");
       }
 
+      const nonce = generateCaptchaNonce();
+      const frameParams = new URLSearchParams({
+        region: captchaData.region || "ga",
+        prefix: captchaData.prefix || "sq51tr",
+        scene_id: captchaData.scene_id || "18vhnjxl",
+        nonce,
+      });
+      captchaFrameUrl = `/admin/zai-captcha.html?${frameParams.toString()}`;
       status = "captcha_waiting";
       requestRender();
 
-      // Ensure AliyunCaptcha script is loaded
-      if (typeof (window as unknown as { initAliyunCaptcha?: unknown }).initAliyunCaptcha !== "function") {
-        await new Promise<void>((resolve, reject) => {
-          const script = document.createElement("script");
-          script.src = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js";
-          script.onload = () => resolve();
-          script.onerror = () => reject(new Error("Failed to load Aliyun Captcha SDK"));
-          document.head.appendChild(script);
-        });
-      }
-
-      (window as unknown as { AliyunCaptchaConfig?: { region: string; prefix: string } }).AliyunCaptchaConfig = {
-        region: captchaData.region || "ga",
-        prefix: captchaData.prefix || "sq51tr",
-      };
-
       await new Promise<void>((resolve, reject) => {
-        let initialized = false;
-        const initFn = (window as unknown as {
-          initAliyunCaptcha: (opts: Record<string, unknown>) => void;
-        }).initAliyunCaptcha;
+        let settled = false;
+        const finish = (err?: unknown): void => {
+          if (settled) return;
+          settled = true;
+          if (captchaCleanupListener) {
+            captchaCleanupListener();
+            captchaCleanupListener = null;
+          }
+          captchaFrameUrl = null;
+          if (err !== undefined) {
+            reject(err);
+          } else {
+            resolve();
+          }
+        };
 
-        if (typeof initFn !== "function") {
-          reject(new Error("initAliyunCaptcha is not available"));
-          return;
-        }
+        const onMessage = (event: MessageEvent): void => {
+          const frame = document.getElementById("zai-captcha-frame") as HTMLIFrameElement | null;
+          if (!frame || event.source !== frame.contentWindow) return;
+          const data = event.data as {
+            type?: string;
+            nonce?: string;
+            verifyParam?: unknown;
+            message?: string;
+          } | null;
+          if (!data || data.nonce !== nonce) return;
 
-        initFn({
-          SceneId: captchaData.scene_id || "18vhnjxl",
-          mode: "popup",
-          element: "#captcha-element",
-          button: "#captcha-trigger",
-          slideStyle: { width: 320, height: 40 },
-          language: "cn",
-          captchaVerifyCallback: (verifyValue: unknown) => {
-            return new Promise((resolveCaptcha) => {
-              (async () => {
-                try {
-                  status = "submitting";
-                  requestRender();
-                  const authState = Math.random().toString(36).substring(2);
-                  const verifyResp = (await api("/oauth/autoclaw/verify-captcha", {
-                    method: "POST",
-                    body: JSON.stringify({
-                      verify_param: verifyValue,
-                      state: authState,
-                    }),
-                  })) as {
-                    code?: number;
-                    msg?: string;
-                    data?: { oauth_url?: string };
-                  };
+          if (data.type === "zai_captcha_error") {
+            finish(new Error(data.message || "Aliyun Captcha SDK initialization error"));
+            return;
+          }
 
-                  if (verifyResp?.code !== 0 || !verifyResp?.data?.oauth_url) {
-                    resolveCaptcha({ captchaResult: false, bizResult: false });
-                    throw new Error(verifyResp?.msg || "Captcha verification failed on server");
-                  }
+          if (data.type === "zai_captcha_verify") {
+            void (async () => {
+              try {
+                status = "submitting";
+                requestRender();
+                const authState = generateCaptchaNonce();
+                const verifyResp = (await api("/oauth/autoclaw/verify-captcha", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    verify_param: data.verifyParam,
+                    state: authState,
+                  }),
+                })) as {
+                  code?: number;
+                  msg?: string;
+                  data?: { oauth_url?: string };
+                };
 
-                  resolveCaptcha({ captchaResult: true, bizResult: true });
-
-                  const oauthUrl = verifyResp.data.oauth_url;
-                  currentAuthUrl = oauthUrl;
-                  const forceManual =
-                    (window as Window & typeof globalThis & { force_manual?: boolean })
-                      .force_manual === true;
-                  const isLocal =
-                    !forceManual &&
-                    (window.location.hostname === "localhost" ||
-                      window.location.hostname === "127.0.0.1");
-
-                  if (isLocal) {
-                    status = "authorizing_popup";
-                    requestRender();
-                    await runPkcePopup(
-                      oauthUrl,
-                      "http://localhost:18432/auth/callback-zai",
-                      "",
-                      authState,
-                    );
-                  } else {
-                    manualAuthData = {
-                      authorizationUrl: oauthUrl,
-                      redirectUri: "http://localhost:18432/auth/callback-zai",
-                      codeVerifier: "",
-                      state: authState,
-                    };
-                    const safeManualOAuthUrl = safeOAuthUrl(oauthUrl);
-                    if (!safeManualOAuthUrl) throw new Error("Invalid OAuth authorization URL");
-                    status = "manual_paste";
-                    window.open(safeManualOAuthUrl, "_blank", "noopener,noreferrer");
-                    setupAutoCallbackDetection();
-                    requestRender();
-                  }
-                  resolve();
-                } catch (err: unknown) {
-                  resolveCaptcha({ captchaResult: false, bizResult: false });
-                  const msg = err instanceof Error ? err.message : String(err);
-                  error = msg;
-                  status = "idle";
-                  requestRender();
-                  reject(err);
+                if (verifyResp?.code !== 0 || !verifyResp?.data?.oauth_url) {
+                  frame.contentWindow?.postMessage(
+                    { type: "zai_captcha_result", nonce, ok: false },
+                    "*",
+                  );
+                  throw new Error(verifyResp?.msg || "Captcha verification failed on server");
                 }
-              })();
-            });
-          },
-          getInstance: (_instance: unknown) => {
-            initialized = true;
-            // En modo popup de Aliyun, el disparador se activa programáticamente
-            setTimeout(() => {
-              const trigger = document.getElementById("captcha-trigger");
-              if (trigger) {
-                trigger.click();
+
+                frame.contentWindow?.postMessage(
+                  { type: "zai_captcha_result", nonce, ok: true },
+                  "*",
+                );
+
+                const oauthUrl = verifyResp.data.oauth_url;
+                currentAuthUrl = oauthUrl;
+                const forceManual =
+                  (window as Window & typeof globalThis & { force_manual?: boolean })
+                    .force_manual === true;
+                const isLocal =
+                  !forceManual &&
+                  (window.location.hostname === "localhost" ||
+                    window.location.hostname === "127.0.0.1");
+
+                finish();
+
+                if (isLocal) {
+                  status = "authorizing_popup";
+                  requestRender();
+                  await runPkcePopup(
+                    oauthUrl,
+                    "http://localhost:18432/auth/callback-zai",
+                    "",
+                    authState,
+                  );
+                } else {
+                  manualAuthData = {
+                    authorizationUrl: oauthUrl,
+                    redirectUri: "http://localhost:18432/auth/callback-zai",
+                    codeVerifier: "",
+                    state: authState,
+                  };
+                  const safeManualOAuthUrl = safeOAuthUrl(oauthUrl);
+                  if (!safeManualOAuthUrl) throw new Error("Invalid OAuth authorization URL");
+                  status = "manual_paste";
+                  window.open(safeManualOAuthUrl, "_blank", "noopener,noreferrer");
+                  setupAutoCallbackDetection();
+                  requestRender();
+                }
+              } catch (err: unknown) {
+                if (isClosed()) return;
+                error = err instanceof Error ? err.message : String(err);
+                status = "idle";
+                requestRender();
+                finish(err);
               }
-            }, 50);
-          },
-          onError: () => {
-            if (!initialized) reject(new Error("Aliyun Captcha SDK initialization error"));
-          },
-        });
+            })();
+          }
+        };
+
+        window.addEventListener("message", onMessage);
+        captchaCleanupListener = () => {
+          window.removeEventListener("message", onMessage);
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
       });
     } catch (err: unknown) {
       if (isClosed()) return;
+      captchaFrameUrl = null;
       status = "idle";
       error = err instanceof Error ? err.message : String(err);
       requestRender();
@@ -591,6 +613,7 @@ export function createOAuthTabHandler(ctx: OAuthTabContext): OAuthTabHandler {
     manualAuthData,
     manualCallbackUrl,
     currentAuthUrl,
+    captchaFrameUrl,
     onStartPkce: () => void startPkceFlow(),
     onStartDeviceCode: () => void startDeviceCodeFlow(),
     onStartManualPaste: () => void startManualPasteFlow(),

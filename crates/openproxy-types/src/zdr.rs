@@ -289,17 +289,126 @@ pub fn zeroize_image_generation_response(resp: &mut crate::ImageGenerationRespon
     resp.data = Box::new([]);
 }
 
+const MAX_ZDR_META_TOKEN_LEN: usize = 64;
+
+fn is_safe_zdr_token(s: &str) -> bool {
+    if s.is_empty() || s.len() > MAX_ZDR_META_TOKEN_LEN {
+        return false;
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    !lower.starts_with("sk-")
+        && !lower.starts_with("op_live_")
+        && !lower.starts_with("aiza")
+        && !lower.starts_with("ghp_")
+        && !lower.starts_with("github_pat_")
+        && !lower.starts_with("akia")
+        && !lower.starts_with("xox")
+}
+
+fn extract_zdr_upstream_metadata(body: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let (obj, from_nested_error) = match val.get("error").and_then(serde_json::Value::as_object) {
+        Some(err_obj) => (err_obj, true),
+        None => match val.as_object() {
+            Some(root) => (root, false),
+            None => return Vec::new(),
+        },
+    };
+
+    let mut parts = Vec::new();
+    if let Some(ty) = obj.get("type").and_then(serde_json::Value::as_str)
+        && (from_nested_error || ty != "error")
+        && is_safe_zdr_token(ty)
+    {
+        parts.push(format!("type={ty}"));
+    }
+    if let Some(code_val) = obj.get("code") {
+        if let Some(s) = code_val.as_str() {
+            if is_safe_zdr_token(s) {
+                parts.push(format!("code={s}"));
+            }
+        } else if let Some(n) = code_val.as_i64() {
+            parts.push(format!("code={n}"));
+        } else if let Some(n) = code_val.as_u64() {
+            parts.push(format!("code={n}"));
+        }
+    }
+    if let Some(st) = obj.get("status").and_then(serde_json::Value::as_str)
+        && is_safe_zdr_token(st)
+    {
+        parts.push(format!("status={st}"));
+    }
+    if let Some(param) = obj.get("param").and_then(serde_json::Value::as_str)
+        && is_safe_zdr_token(param)
+    {
+        parts.push(format!("param={param}"));
+    }
+    parts
+}
+
 /// Returns a metadata-only error summary safe to record under ZDR.
 ///
-/// Only includes HTTP status codes and static error categories — never
-/// upstream response bodies, provider strings, or free-form messages that
-/// could reflect user prompts or model responses.
+/// Includes HTTP status codes, static error categories, and strictly
+/// allowlisted structural identifiers (`error.type`, `error.code`,
+/// `error.status`, `error.param`, timeout phase/ms, retry-after) so operators
+/// can troubleshoot ZDR failures without ever storing upstream `message`
+/// text, provider strings, secrets, or user prompt/response payloads.
 #[must_use]
 pub fn zdr_sanitized_error_summary(err: &crate::CoreError) -> String {
     match err {
-        crate::CoreError::UpstreamError { status, .. }
-        | crate::CoreError::MaskedUpstream { status, .. } => {
+        crate::CoreError::UpstreamError {
+            status,
+            body,
+            is_proxy_rotated,
+            ..
+        } => {
+            let mut parts = extract_zdr_upstream_metadata(body);
+            if *is_proxy_rotated {
+                parts.push("proxy_rotated=true".to_string());
+            }
+            if parts.is_empty() {
+                format!("zdr:upstream_http_{status}")
+            } else {
+                format!("zdr:upstream_http_{status} ({})", parts.join(", "))
+            }
+        }
+        crate::CoreError::MaskedUpstream {
+            status,
+            retry_after_ms: Some(ms),
+            ..
+        } => {
+            format!("zdr:upstream_http_{status} (retry_after_ms={ms})")
+        }
+        crate::CoreError::MaskedUpstream { status, .. } => {
             format!("zdr:upstream_http_{status}")
+        }
+        crate::CoreError::RateLimited {
+            retry_after_ms,
+            is_proxy_rotated,
+            ..
+        } => {
+            if *is_proxy_rotated {
+                format!(
+                    "zdr:rate_limited_http_429 (retry_after_ms={retry_after_ms}, proxy_rotated=true)"
+                )
+            } else {
+                format!("zdr:rate_limited_http_429 (retry_after_ms={retry_after_ms})")
+            }
+        }
+        crate::CoreError::UpstreamTimeout { phase, ms } => {
+            if is_safe_zdr_token(phase) {
+                format!("zdr:upstream_timeout_http_504 (phase={phase}, ms={ms})")
+            } else {
+                format!("zdr:upstream_timeout_http_504 (ms={ms})")
+            }
         }
         other => {
             let code = other.code();

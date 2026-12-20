@@ -28,11 +28,6 @@ pub(crate) fn parse_optional_json<T: serde::de::DeserializeOwned>(
     }
 }
 
-pub(crate) fn parse_json_filter(raw: Option<String>) -> Option<Vec<String>> {
-    raw.filter(|s| !s.is_empty())
-        .and_then(|s| serde_json::from_str(&s).ok())
-}
-
 pub(crate) fn row_to_api_key(row: &Row<'_>) -> rusqlite::Result<ApiKey> {
     let id: i64 = row.get(0)?;
     let key_hash: String = row.get(1)?;
@@ -56,9 +51,12 @@ pub(crate) fn row_to_api_key(row: &Row<'_>) -> rusqlite::Result<ApiKey> {
     let scopes: Vec<String> = parse_required_json(&scopes_json, 4, "scopes_json")?;
     let allowed_models = parse_optional_json(allowed_models_json, 5, "allowed_models_json")?;
     let allowed_combos = parse_optional_json(allowed_combos_json, 6, "allowed_combos_json")?;
-    let blacklisted_providers = parse_json_filter(blacklisted_providers_json);
-    let allowed_providers = parse_json_filter(allowed_providers_json);
-    let blacklisted_models = parse_json_filter(blacklisted_models_json);
+    let blacklisted_providers =
+        parse_optional_json(blacklisted_providers_json, 13, "blacklisted_providers_json")?;
+    let blacklisted_models =
+        parse_optional_json(blacklisted_models_json, 14, "blacklisted_models_json")?;
+    let allowed_providers =
+        parse_optional_json(allowed_providers_json, 16, "allowed_providers_json")?;
 
     Ok(ApiKey {
         id: ApiKeyId(id),
@@ -90,3 +88,7 @@ impl std::fmt::Display for SimpleErr {
     }
 }
 impl std::error::Error for SimpleErr {}
+
+#[cfg(test)]
+#[path = "../../tests/unit/api_keys__mapping__tests.rs"]
+mod tests;

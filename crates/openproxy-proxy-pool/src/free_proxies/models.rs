@@ -12,6 +12,8 @@ pub struct FreeProxy {
     pub latency_ms: Option<i64>,
     pub last_validated: Option<String>,
     pub username: Option<String>,
+    /// Never expose proxy passwords in serialized API responses.
+    #[serde(skip_serializing)]
     pub password: Option<String>,
     pub priority: i32,
     pub created_at: String,

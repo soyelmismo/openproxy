@@ -320,3 +320,74 @@ fn zdr_zeroize_f32_slice_and_on_drop_as_mut() {
     let taken = guard.take().expect("take disarms guard");
     assert_eq!(taken, vec!["a".to_string(), "b".to_string()]);
 }
+
+#[test]
+fn test_unary_combo_rejects_missing_api_key_fail_closed() {
+    let (pool, _path) = open_test_pool();
+    {
+        let conn = pool.writer();
+        conn.execute_batch(
+            "INSERT INTO providers (id, name, base_url, auth_type, format) VALUES
+                ('p_s2', 'S2 Prov', 'https://example.com', 'bearer', 'openai');
+             INSERT INTO models (id, provider_id, model_id, target_format, active) VALUES
+                (501, 'p_s2', 'embed-s2', 'openai', 1);
+             INSERT INTO accounts (id, provider_id, label, health_status, priority, api_key_encrypted) VALUES
+                (11, 'p_s2', 'acc', 'healthy', 1, X'010203');
+             INSERT INTO combos (id, name, strategy) VALUES (101, 's2-combo', 'priority');
+             INSERT INTO combo_targets (id, combo_id, provider_id, account_id, model_row_id, priority_order) VALUES
+                (1001, 101, 'p_s2', 11, 501, 1);",
+        )
+        .unwrap();
+    }
+
+    let plan = routing::resolve(&pool.reader(), "combo:s2-combo").unwrap();
+    let err = resolve_unary_targets(
+        &pool,
+        plan,
+        "combo:s2-combo",
+        EndpointKind::Embedding,
+        Some(ApiKeyId(999_999)),
+        Instant::now(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Auth(_)),
+        "missing api_key_id must fail closed with CoreError::Auth, got {err:?}"
+    );
+}
+
+#[test]
+fn test_unary_combo_skips_cross_provider_account() {
+    let (pool, _path) = open_test_pool();
+    {
+        let conn = pool.writer();
+        conn.execute_batch(
+            "INSERT INTO providers (id, name, base_url, auth_type, format) VALUES
+                ('p_a', 'Prov A', 'https://a.example', 'bearer', 'openai'),
+                ('p_b', 'Prov B', 'https://b.example', 'bearer', 'openai');
+             INSERT INTO models (id, provider_id, model_id, target_format, active) VALUES
+                (502, 'p_a', 'embed-a', 'openai', 1);
+             INSERT INTO accounts (id, provider_id, label, health_status, priority, api_key_encrypted) VALUES
+                (22, 'p_b', 'acc-b', 'healthy', 1, X'010203');
+             INSERT INTO combos (id, name, strategy) VALUES (102, 's1-cross', 'priority');
+             INSERT INTO combo_targets (id, combo_id, provider_id, account_id, model_row_id, priority_order) VALUES
+                (1002, 102, 'p_a', 22, 502, 1);",
+        )
+        .unwrap();
+    }
+
+    let plan = routing::resolve(&pool.reader(), "combo:s1-cross").unwrap();
+    let err = resolve_unary_targets(
+        &pool,
+        plan,
+        "combo:s1-cross",
+        EndpointKind::Embedding,
+        None,
+        Instant::now(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CoreError::Validation(_)),
+        "cross-provider account must be skipped leaving no permitted target, got {err:?}"
+    );
+}

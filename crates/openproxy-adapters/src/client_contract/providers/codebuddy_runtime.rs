@@ -42,10 +42,11 @@ use serde::{Deserialize, Serialize};
 
 use super::PackageCommitCorrespondence;
 #[cfg(test)]
+use super::codebuddy::{CODEBUDDY_DEPLOYMENT_TYPE, CODEBUDDY_PLATFORM};
 use super::codebuddy::{
-    CODEBUDDY_DEPLOYMENT_TYPE, CODEBUDDY_ENDPOINT, CODEBUDDY_PLATFORM, CODEBUDDY_STAGING_ENDPOINT,
+    CODEBUDDY_ENDPOINT, CODEBUDDY_PACKAGE, CODEBUDDY_STAGING_ENDPOINT, CODEBUDDY_VERSION,
+    CodeBuddyCatalog, CodeBuddyContract,
 };
-use super::codebuddy::{CODEBUDDY_PACKAGE, CODEBUDDY_VERSION, CodeBuddyCatalog, CodeBuddyContract};
 use super::codex_runtime::acquirer::{AcquirerCore, ReleaseInfra};
 pub use crate::client_contract::refresh::AcquiredSource as Acquired;
 use crate::client_contract::refresh::source_step;
@@ -294,10 +295,20 @@ impl CodeBuddyReleaseDriver {
         pin: &ResolvedCodeBuddyPin,
     ) -> Result<Candidate<CodeBuddyProfile>, ContractError> {
         let version = pin.pinned_version.clone();
+        let integrity = pin
+            .announced_integrity
+            .as_deref()
+            .filter(|v| v.starts_with("sha512-") && v.len() > "sha512-".len())
+            .ok_or_else(|| {
+                ContractError::Rejected(
+                    "registry/latest sin `dist.integrity` SHA-512 válido".to_string(),
+                )
+            })?;
+        let metadata_digest_input = format!("{}|{}", pin.announced_version, integrity);
         let mut sources: Vec<SourceRef> = vec![SourceRef::pinned(
             CODEBUDDY_REGISTRY_LATEST_URL,
             pin.announced_version.clone(),
-            hex_digest(pin.announced_version.as_bytes()),
+            hex_digest(metadata_digest_input.as_bytes()),
             EvidenceKind::ReleaseMetadata,
         )];
 
@@ -355,6 +366,14 @@ impl CodeBuddyReleaseDriver {
             });
         }
         let document = parse_product_document(&product_unit.body)?;
+        if document.endpoint != CODEBUDDY_ENDPOINT
+            || document.staging_endpoint != CODEBUDDY_STAGING_ENDPOINT
+        {
+            return Err(ContractError::Rejected(format!(
+                "product.json del pin alteró endpoints (endpoint={:?}, staging={:?})",
+                document.endpoint, document.staging_endpoint
+            )));
+        }
         sources.push(product_unit.source_ref());
 
         // Correspondencia derivada de la evidencia (no del payload): sin

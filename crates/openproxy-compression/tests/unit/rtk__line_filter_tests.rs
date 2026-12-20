@@ -111,3 +111,23 @@ fn test_rtk_rules_unified() {
         }
     }
 }
+
+#[test]
+fn test_cargo_test_filter_does_not_report_ok_when_workspace_has_compile_error_or_panic() {
+    let filter = get_builtin_filter("cargo-test").unwrap();
+
+    let compile_err_output = "running 2 tests\ntest result: ok. 2 passed; 0 failed\nerror[E0308]: mismatched types\n --> src/lib.rs:10:5\n";
+    let (out_err, _) = apply_line_filter(compile_err_output, filter);
+    assert!(
+        !out_err.contains("✓ all tests passed"),
+        "must not claim all tests passed on compile error: {out_err}"
+    );
+    assert!(out_err.contains("error[E0308]"));
+
+    let panic_output = "running 1 test\ntest result: ok. 1 passed; 0 failed\nthread 'main' panicked at src/main.rs:42:5\n";
+    let (out_panic, _) = apply_line_filter(panic_output, filter);
+    assert!(
+        !out_panic.contains("✓ all tests passed"),
+        "must not claim all tests passed on panic: {out_panic}"
+    );
+}

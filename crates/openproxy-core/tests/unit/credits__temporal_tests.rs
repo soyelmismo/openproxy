@@ -374,3 +374,48 @@ fn invalid_money_and_lifetimes_are_rejected_before_checkout() {
     assert_eq!(super::usd_to_units(4.99), Some(4_990_000));
     assert_eq!(super::units_to_usd_str(i64::MIN), "-9223372036854.775808");
 }
+
+#[test]
+fn tier_purchase_and_grant_preserve_active_paid_topups() {
+    let conn = db();
+    let kid = key(&conn);
+    let master = MasterKey::generate().unwrap();
+
+    // Seed an active paid top-up before the key has any tier.
+    let prior_order = orders::create_order(&conn, Some(kid), None, 5_000_000, 1, None).unwrap();
+    matcher::apply_payment(
+        &conn,
+        &master,
+        matcher::PaymentTransfer::now("prior-topup-tx", 0, 100, prior_order.amount_units, None),
+        250_000,
+    )
+    .unwrap();
+    let topup_balance = ledger::balance_units(&conn, kid).unwrap();
+    assert!(topup_balance > 0);
+
+    // Purchasing a tier must NOT expire the existing paid top-up.
+    let tier_a = plan(&conn, "tier-a", tiers::TierConfig::default());
+    let order_a =
+        orders::create_order(&conn, Some(kid), None, 5_000_000, 1, Some(tier_a.id)).unwrap();
+    matcher::apply_payment(
+        &conn,
+        &master,
+        matcher::PaymentTransfer::now("tier-a-tx", 0, 101, order_a.amount_units, None),
+        250_000,
+    )
+    .unwrap();
+    assert_eq!(
+        ledger::balance_units(&conn, kid).unwrap(),
+        topup_balance + 5_000_000,
+        "buying first tier must preserve prior paid top-up"
+    );
+
+    // Granting a different tier must expire only prior `grant` lots, keeping both paid top-ups.
+    let tier_b = plan(&conn, "tier-b", tiers::TierConfig::default());
+    assert!(tiers::grant_plan(&conn, kid, &tier_b).unwrap());
+    assert_eq!(
+        ledger::balance_units(&conn, kid).unwrap(),
+        topup_balance + 5_000_000 + 5_000_000,
+        "granting a new tier must preserve active paid top-ups"
+    );
+}

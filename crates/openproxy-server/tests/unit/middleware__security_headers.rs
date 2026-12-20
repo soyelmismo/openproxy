@@ -134,3 +134,49 @@ async fn security_headers_test_shim(req: Request, next: Next) -> Response {
     }
     response
 }
+
+#[test]
+fn admin_csp_excludes_unsafe_eval_and_third_party_cdns() {
+    for csp in [
+        build_csp(Some("listo.click")),
+        build_csp_with_frame_ancestors_self(Some("listo.click")),
+        build_csp(None),
+    ] {
+        assert!(csp.contains("script-src 'self';"), "{csp}");
+        assert!(csp.contains("style-src-elem 'self';"), "{csp}");
+        assert!(csp.contains("frame-src 'self';"), "{csp}");
+        assert!(
+            !csp.contains("unsafe-eval"),
+            "admin CSP must not allow unsafe-eval: {csp}"
+        );
+        assert!(
+            !csp.contains("alicdn"),
+            "admin CSP must not allow alicdn: {csp}"
+        );
+        assert!(
+            !csp.contains("alibaba"),
+            "admin CSP must not allow alibaba: {csp}"
+        );
+        assert!(
+            !csp.contains("aliyuncs"),
+            "admin CSP must not allow aliyuncs: {csp}"
+        );
+    }
+}
+
+#[test]
+fn zai_captcha_csp_is_strictly_scoped_to_iframe_route() {
+    assert!(is_zai_captcha_path("/admin/zai-captcha.html"));
+    assert!(!is_zai_captcha_path("/admin"));
+    assert!(!is_zai_captcha_path("/admin/callback.html"));
+    assert!(!is_zai_captcha_path("/admin/zai-captcha.js"));
+
+    let csp = build_zai_captcha_csp(Some("listo.click"));
+    assert!(csp.contains("frame-ancestors 'self';"), "{csp}");
+    assert!(csp.contains("https://o.alicdn.com"), "{csp}");
+    assert!(
+        csp.contains("http://listo.click https://listo.click"),
+        "{csp}"
+    );
+    assert!(csp.contains("default-src 'none';"), "{csp}");
+}

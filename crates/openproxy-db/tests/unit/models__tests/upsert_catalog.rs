@@ -113,8 +113,8 @@ fn test_custom_model_survives_empty_pruning() {
         )
         .expect("query exists");
     assert!(
-        !has_std && has_cust,
-        "standard must be pruned, custom must survive"
+        has_std && has_cust,
+        "empty discovery must abort prune and preserve both standard and custom models"
     );
 }
 

@@ -143,3 +143,78 @@ fn restore_extra_columns_never_overwrites_protected_columns() {
     assert_eq!(hash, "original-hash", "key_hash must stay intact");
     assert_eq!(safe_extra, "updated", "non-protected extra column updates");
 }
+
+#[test]
+fn restore_extra_columns_blocks_security_and_permission_columns() {
+    let mut conn = Connection::open_in_memory().expect("open");
+    conn.execute_batch(
+        "CREATE TABLE api_keys (
+            id INTEGER PRIMARY KEY,
+            scopes_json TEXT,
+            is_active INTEGER,
+            revoked_at TEXT,
+            zdr INTEGER,
+            allowed_providers_json TEXT,
+            blacklisted_providers_json TEXT,
+            base_url TEXT,
+            proxy_url TEXT,
+            safe_note TEXT
+        );
+        INSERT INTO api_keys (id, scopes_json, is_active, revoked_at, zdr, allowed_providers_json, blacklisted_providers_json, base_url, proxy_url, safe_note)
+        VALUES (1, '[\"chat\"]', 0, '2026-01-01', 1, '[\"openai\"]', '[\"evil\"]', 'https://safe.example', NULL, 'before');",
+    )
+    .expect("schema");
+
+    let existing: HashSet<String> = get_table_columns(&conn, "api_keys")
+        .expect("cols")
+        .into_iter()
+        .collect();
+    let tx = conn.transaction().expect("tx");
+    let mut extra = BTreeMap::new();
+    extra.insert("scopes_json".to_string(), serde_json::json!(r#"["admin"]"#));
+    extra.insert("is_active".to_string(), serde_json::json!(1));
+    extra.insert("revoked_at".to_string(), serde_json::Value::Null);
+    extra.insert("zdr".to_string(), serde_json::json!(0));
+    extra.insert(
+        "allowed_providers_json".to_string(),
+        serde_json::Value::Null,
+    );
+    extra.insert(
+        "blacklisted_providers_json".to_string(),
+        serde_json::Value::Null,
+    );
+    extra.insert(
+        "base_url".to_string(),
+        serde_json::json!("http://169.254.169.254"),
+    );
+    extra.insert(
+        "proxy_url".to_string(),
+        serde_json::json!("http://attacker:8080"),
+    );
+    extra.insert("safe_note".to_string(), serde_json::json!("after"));
+
+    restore_extra_columns(
+        &tx,
+        "api_keys",
+        "id",
+        &rusqlite::types::ToSqlOutput::from(1i64),
+        &extra,
+        &existing,
+    )
+    .expect("restore_extra_columns");
+    tx.commit().expect("commit");
+
+    let (scopes, active, revoked, zdr, base_url, note): (String, i64, Option<String>, i64, String, String) = conn
+        .query_row(
+            "SELECT scopes_json, is_active, revoked_at, zdr, base_url, safe_note FROM api_keys WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .expect("read");
+    assert_eq!(scopes, r#"["chat"]"#);
+    assert_eq!(active, 0);
+    assert_eq!(revoked.as_deref(), Some("2026-01-01"));
+    assert_eq!(zdr, 1);
+    assert_eq!(base_url, "https://safe.example");
+    assert_eq!(note, "after");
+}

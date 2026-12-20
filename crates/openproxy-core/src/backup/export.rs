@@ -19,8 +19,8 @@ use settings::{export_api_keys, export_app_config, export_proxy_sources};
 
 use super::crypto::encrypt_bundle_payload;
 use openproxy_db::MasterKey;
-use openproxy_types::Result;
 use openproxy_types::backup::{BACKUP_FORMAT_VERSION, BackupBundle, BackupPayload};
+use openproxy_types::{CoreError, Result};
 use rusqlite::Connection;
 
 fn parse_backup_enum<T, E>(
@@ -44,7 +44,22 @@ pub fn export_backup(
     conn: &Connection,
     master_key: &MasterKey,
     passphrase: Option<&str>,
+    allow_plaintext: bool,
 ) -> Result<BackupBundle> {
+    match passphrase {
+        Some(p) if p.trim().is_empty() => {
+            return Err(CoreError::Validation(
+                "backup passphrase must not be empty or whitespace".into(),
+            ));
+        }
+        None if !allow_plaintext => {
+            return Err(CoreError::Validation(
+                "unencrypted backup export requires explicit allow_plaintext=true".into(),
+            ));
+        }
+        _ => {}
+    }
+
     let providers = export_providers(conn)?;
     let accounts = export_accounts(conn, master_key)?;
     let models = export_models(conn)?;
@@ -67,9 +82,7 @@ pub fn export_backup(
         extra_tables,
     };
 
-    if let Some(passphrase) = passphrase
-        && !passphrase.trim().is_empty()
-    {
+    if let Some(passphrase) = passphrase {
         encrypt_bundle_payload(&payload, passphrase)
     } else {
         Ok(BackupBundle {

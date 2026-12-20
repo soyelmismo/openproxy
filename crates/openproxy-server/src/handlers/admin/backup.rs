@@ -124,9 +124,15 @@ pub async fn export_backup_handler(
     let pool = Arc::clone(s.db_pool());
     let master_key = Arc::clone(s.master_key());
 
+    let allow_plaintext = q.plaintext.as_deref() == Some("confirmed");
     let bundle = tokio::task::spawn_blocking(move || {
         let r = pool.reader();
-        openproxy_core::backup::export_backup(&r, master_key.as_ref(), passphrase.as_deref())
+        openproxy_core::backup::export_backup(
+            &r,
+            master_key.as_ref(),
+            passphrase.as_deref(),
+            allow_plaintext,
+        )
     })
     .await
     .map_err(|e| ApiError::from(CoreError::Internal(format!("export task join failed: {e}"))))??;

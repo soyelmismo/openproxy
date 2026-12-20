@@ -493,3 +493,31 @@ fn clear_removes_the_row_and_unlimits() {
     // Clearing an uncapped key is a no-op, not an error.
     clear(&conn, ApiIdAlias(key)).expect("clear again");
 }
+
+#[cfg(feature = "payments")]
+#[test]
+fn quota_check_counts_in_flight_credit_reservations() {
+    let conn = fresh_conn();
+    let key = make_key(&conn, "inflight-quota");
+    let caps = QuotaCaps {
+        weekly_usd_cap: Some(1.00),
+        five_hour_usd_cap: Some(1.00),
+    };
+    upsert(&conn, ApiIdAlias(key), &caps).unwrap();
+    anchor_five_hour_window(&conn, ApiIdAlias(key)).unwrap();
+
+    // Hold $1.00 in an active in-flight reservation before usage is recorded.
+    openproxy_db::reservations::hold(&conn, key, "req-inflight-1", 1, 1_000_000, true).unwrap();
+
+    match check(&conn, ApiIdAlias(key)).unwrap() {
+        QuotaCheck::Violated(v) => {
+            assert!(
+                v.spent_usd >= 1.0,
+                "expected in-flight hold to count toward cap: {v:?}"
+            );
+        }
+        other => {
+            panic!("expected QuotaCheck::Violated due to in-flight reservation, got {other:?}")
+        }
+    }
+}

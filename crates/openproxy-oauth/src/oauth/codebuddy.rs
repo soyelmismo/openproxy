@@ -483,14 +483,6 @@ impl OAuthProvider for CodeBuddyOAuthProvider {
             );
         }
         meta.insert(
-            "credit_balance".to_string(),
-            serde_json::Value::Number(100.into()),
-        );
-        meta.insert(
-            "total_credits".to_string(),
-            serde_json::Value::Number(100.into()),
-        );
-        meta.insert(
             "provider".to_string(),
             serde_json::Value::String("codebuddy".to_string()),
         );

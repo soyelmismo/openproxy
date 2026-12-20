@@ -83,7 +83,10 @@ fn is_target_allowed(
     model: &str,
 ) -> bool {
     let Some(key) = key else { return true };
-    if combo_id.0 != routing::SYNTHETIC_COMBO_ID && key.is_combo_allowed(combo_id.0) {
+    if combo_id.0 != routing::SYNTHETIC_COMBO_ID
+        && key.is_combo_allowed(combo_id.0)
+        && !key.is_provider_blacklisted(provider)
+    {
         return true;
     }
     if key.is_provider_allowed(provider) {
@@ -119,6 +122,27 @@ fn resolve_single_target(
         (target.provider_id.clone(), req_model.to_string(), None)
     };
 
+    if let Some(aid) = target.account_id {
+        let account_provider: Option<String> = r
+            .query_row(
+                "SELECT provider_id FROM accounts WHERE id = ?1",
+                rusqlite::params![aid.0],
+                |row| row.get::<_, String>(0),
+            )
+            .ok();
+        if account_provider.as_deref() != Some(provider.as_str()) {
+            tracing::warn!(
+                target: "openproxy::security",
+                account_id = aid.0,
+                account_provider = ?account_provider,
+                target_provider = provider.as_str(),
+                combo_id = combo_id.0,
+                "skipping unary combo target: account provider mismatch"
+            );
+            return None;
+        }
+    }
+
     if !is_target_allowed(maybe_key, combo_id, provider.as_str(), &upstream_model) {
         return None;
     }
@@ -147,8 +171,15 @@ fn resolve_combo_plan(
     let targets = routing::expand_account_rotation(r, targets)
         .map_err(|e| CoreError::Validation(format!("expand_account_rotation failed: {e}")))?;
 
-    let maybe_key =
-        api_key_id.and_then(|key_id| crate::api_keys::get_by_id(r, key_id).ok().flatten());
+    let maybe_key = match api_key_id {
+        Some(key_id) => match crate::api_keys::get_by_id(r, key_id)? {
+            Some(key) => Some(key),
+            None => {
+                return Err(CoreError::Auth(format!("api key {} not found", key_id.0)));
+            }
+        },
+        None => None,
+    };
 
     let unary_targets: Vec<UnaryTarget> = targets
         .into_iter()

@@ -237,25 +237,24 @@ fn filter_combo_targets_by_auth(
             })
             .map(|m| auth.is_model_allowed(m.model_id.as_str(), Some(target.provider_id.as_str())));
 
+        let prov_blacklisted = auth.key.blacklisted_providers.as_deref().is_some_and(|bp| {
+            bp.iter()
+                .any(|p| p == target.provider_id.as_str() || p == "*")
+        });
+
         // If the combo itself was explicitly whitelisted on this key, its member targets
         // are allowed to route to their respective providers even if allowed_providers
-        // restricts direct model calls.
+        // restricts direct model calls — EXCEPT `blacklisted_providers`, which remains
+        // an absolute deny.
         if is_whitelisted_combo {
-            return true;
+            return !prov_blacklisted;
         }
 
         match model_allowed {
             Some(allowed) => allowed,
             // No resolvable model row: the allowlist cannot be evaluated, so
             // fall back to the provider rules and still honour the blacklist.
-            None => {
-                let prov_blacklisted =
-                    auth.key.blacklisted_providers.as_deref().is_some_and(|bp| {
-                        bp.iter()
-                            .any(|p| p == target.provider_id.as_str() || p == "*")
-                    });
-                !prov_blacklisted && auth.is_provider_allowed(target.provider_id.as_str())
-            }
+            None => !prov_blacklisted && auth.is_provider_allowed(target.provider_id.as_str()),
         }
     });
 

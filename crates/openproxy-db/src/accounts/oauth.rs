@@ -26,7 +26,7 @@ crate::def_table_select!(
 crate::def_table_select!(
     account_meta_select,
     "accounts",
-    "id, api_key_encrypted, label, access_token_encrypted, refresh_token_encrypted, expires_at, oauth_provider_specific, email, extra_config_json"
+    "id, provider_id, api_key_encrypted, label, access_token_encrypted, refresh_token_encrypted, expires_at, oauth_provider_specific, email, extra_config_json"
 );
 
 crate::def_table_select!(
@@ -318,6 +318,7 @@ pub fn list_oauth_account_ids(conn: &Connection) -> Result<Vec<i64>> {
 }
 
 pub struct RawAccount {
+    pub provider_id: Box<str>,
     pub api_key_encrypted: Option<Box<[u8]>>,
     pub label: Option<Box<str>>,
     pub access_token_encrypted: Option<Box<[u8]>>,
@@ -400,6 +401,7 @@ fn extract_kiro_meta(extra_json: Option<&str>) -> Option<KiroMeta> {
 
 type AccountRowTuple = (
     i64,
+    Box<str>,
     Option<Box<[u8]>>,
     Option<Box<str>>,
     Option<Box<[u8]>>,
@@ -414,7 +416,19 @@ fn populate_account_meta_maps(rows: Vec<AccountRowTuple>) -> AccountsMetaMaps {
     let mut raw_map = std::collections::HashMap::with_capacity(rows.len());
     let mut kiro_map = std::collections::HashMap::new();
 
-    for (id_val, api_key, label, access, refresh, expires, oauth_prov, _email, extra_json) in rows {
+    for (
+        id_val,
+        provider_id,
+        api_key,
+        label,
+        access,
+        refresh,
+        expires,
+        oauth_prov,
+        _email,
+        extra_json,
+    ) in rows
+    {
         if let Some(kiro) = extract_kiro_meta(extra_json.as_deref()) {
             kiro_map.insert(id_val, kiro);
         }
@@ -422,6 +436,7 @@ fn populate_account_meta_maps(rows: Vec<AccountRowTuple>) -> AccountsMetaMaps {
         raw_map.insert(
             id_val,
             RawAccount {
+                provider_id,
                 api_key_encrypted: api_key,
                 label,
                 access_token_encrypted: access,
@@ -466,14 +481,15 @@ pub fn get_accounts_meta(conn: &Connection, account_ids: &[AccountId]) -> Result
         |r| {
             Ok((
                 r.get(0)?,
-                r.get::<_, Option<Vec<u8>>>(1)?.map(Vec::into_boxed_slice),
-                r.get::<_, Option<String>>(2)?.map(String::into_boxed_str),
-                r.get::<_, Option<Vec<u8>>>(3)?.map(Vec::into_boxed_slice),
+                r.get::<_, String>(1)?.into_boxed_str(),
+                r.get::<_, Option<Vec<u8>>>(2)?.map(Vec::into_boxed_slice),
+                r.get::<_, Option<String>>(3)?.map(String::into_boxed_str),
                 r.get::<_, Option<Vec<u8>>>(4)?.map(Vec::into_boxed_slice),
-                r.get::<_, Option<String>>(5)?.map(String::into_boxed_str),
+                r.get::<_, Option<Vec<u8>>>(5)?.map(Vec::into_boxed_slice),
                 r.get::<_, Option<String>>(6)?.map(String::into_boxed_str),
                 r.get::<_, Option<String>>(7)?.map(String::into_boxed_str),
                 r.get::<_, Option<String>>(8)?.map(String::into_boxed_str),
+                r.get::<_, Option<String>>(9)?.map(String::into_boxed_str),
             ))
         },
     )

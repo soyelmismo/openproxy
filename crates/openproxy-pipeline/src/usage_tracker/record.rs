@@ -432,19 +432,18 @@ fn resolve_recorded_request_body(
     if !recording {
         return None;
     }
-    if has_pii
-        && redact_logs
-        && let Some(msgs) = prepared_msgs
-    {
+    if has_pii && redact_logs {
+        // Fail closed when PII redaction is required: never fall through to
+        // recording the unredacted raw request body if prepared messages are
+        // unavailable or serialization fails.
+        let msgs = prepared_msgs?;
         let view = openproxy_types::OpenAIRequestView::new(
             openai_req,
             &openai_req.model,
             msgs,
             openai_req.stream,
         );
-        if let Ok(vec) = serde_json::to_vec(&view) {
-            return Some(bytes::Bytes::from(vec));
-        }
+        return serde_json::to_vec(&view).ok().map(bytes::Bytes::from);
     }
     req_body.or_else(|| serde_json::to_vec(openai_req).ok().map(bytes::Bytes::from))
 }
@@ -643,3 +642,7 @@ impl<'a> UsageRecordBuilder<'a> {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/usage_tracker__record__tests.rs"]
+mod tests;

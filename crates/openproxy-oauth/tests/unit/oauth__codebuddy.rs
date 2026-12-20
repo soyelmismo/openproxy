@@ -54,3 +54,25 @@ fn parse_codebuddy_token_response_handles_camel_snake_fallback_and_ttl_clamp() {
     assert_eq!(tok_min.expires_in, Some(CODEBUDDY_MAX_EXPIRES_IN_SECS));
     assert_eq!(tok_min.token_type, "Bearer");
 }
+
+#[test]
+fn provider_specific_from_token_omits_synthetic_credits() {
+    let provider = CodeBuddyOAuthProvider::new();
+    let token = crate::oauth::TokenResponse {
+        access_token: "cb-access".into(),
+        token_type: "Bearer".into(),
+        expires_in: Some(3600),
+        refresh_token: None,
+        scope: None,
+        id_token: None,
+    };
+    let raw = crate::oauth::OAuthProvider::provider_specific_from_token(&provider, &token)
+        .expect("metadata json");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+    assert!(parsed.get("credit_balance").is_none());
+    assert!(parsed.get("total_credits").is_none());
+    assert_eq!(
+        parsed.get("provider").and_then(|v| v.as_str()),
+        Some("codebuddy")
+    );
+}

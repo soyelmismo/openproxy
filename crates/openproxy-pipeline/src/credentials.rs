@@ -404,6 +404,17 @@ fn resolve_account_credentials(
         None
     })?;
 
+    if raw_account.provider_id.as_ref() != t.provider_id.as_str() {
+        tracing::warn!(
+            target: "openproxy::security",
+            account_id = account_id,
+            account_provider = raw_account.provider_id.as_ref(),
+            target_provider = t.provider_id.as_str(),
+            "refusing to decrypt credentials for cross-provider account"
+        );
+        return None;
+    }
+
     let (key, has_api_key) = match &raw_account.api_key_encrypted {
         Some(b) => match master_key.decrypt(b) {
             Ok(k) => (k, true),

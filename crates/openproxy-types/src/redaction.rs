@@ -25,7 +25,7 @@ pub const SANITIZED_MESSAGE_MAX_BYTES: usize = 2048;
 const PAT_SK: &str = r"sk-[A-Za-z0-9_\-]{10,}";
 const PAT_OP_LIVE: &str = r"op_live_[A-Za-z0-9]{16,}";
 const PAT_XAPIKEY: &str = r#"(?i)"?x-api-key"?\s*:\s*"?[^\s",}]+"?"#;
-const PAT_APIKEY: &str = r#"(?i)"?api-key"?\s*:\s*"?[^\s",}]+"?"#;
+const PAT_APIKEY: &str = r#"(?i)"?api[_-]key"?\s*:\s*"?[^\s",}]+"?"#;
 const PAT_AUTH_BEARER: &str = r#"(?i)"?authorization"?\s*:\s*"?bearer\s+[^\s",}]+"?"#;
 const PAT_AUTH_SCHEME: &str =
     r#"(?i)"?authorization"?\s*:\s*"?(basic|token|digest|mutual)\s+[^\s",}]+"?"#;
@@ -36,6 +36,10 @@ const PAT_GOOGLE_KEY: &str = r"AIza[0-9A-Za-z_-]{30,}";
 const PAT_URL_USERINFO: &str = r"(?i)(https?|socks[45][ah]?)://[^/\s@]+@";
 const PAT_QUERY_SECRET: &str =
     r#"(?i)([?&](?:api[_-]?key|key|access[_-]?token|token|secret)=)[^&\s"'<>]+"#;
+const PAT_COOKIE: &str = r#"(?i)"?(?:set-)?cookie"?\s*:\s*"?[^\r\n"}\]]+"?"#;
+const PAT_CLOUD_TOKEN: &str = r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b";
+const PAT_PEM_KEY: &str =
+    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)";
 
 static RE_SK: LazyLock<regex::Regex> = LazyLock::new(|| crate::static_regex!(PAT_SK));
 static RE_OP_LIVE: LazyLock<regex::Regex> = LazyLock::new(|| crate::static_regex!(PAT_OP_LIVE));
@@ -55,6 +59,10 @@ static RE_URL_USERINFO: LazyLock<regex::Regex> =
     LazyLock::new(|| crate::static_regex!(PAT_URL_USERINFO));
 static RE_QUERY_SECRET: LazyLock<regex::Regex> =
     LazyLock::new(|| crate::static_regex!(PAT_QUERY_SECRET));
+static RE_COOKIE: LazyLock<regex::Regex> = LazyLock::new(|| crate::static_regex!(PAT_COOKIE));
+static RE_CLOUD_TOKEN: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex!(PAT_CLOUD_TOKEN));
+static RE_PEM_KEY: LazyLock<regex::Regex> = LazyLock::new(|| crate::static_regex!(PAT_PEM_KEY));
 
 /// Single-pass prefilter matching the exact indices of [`PATTERNS`].
 static PATTERN_SET: LazyLock<regex::RegexSet> = LazyLock::new(|| {
@@ -71,6 +79,9 @@ static PATTERN_SET: LazyLock<regex::RegexSet> = LazyLock::new(|| {
         PAT_GOOGLE_KEY,
         PAT_URL_USERINFO,
         PAT_QUERY_SECRET,
+        PAT_COOKIE,
+        PAT_CLOUD_TOKEN,
+        PAT_PEM_KEY,
     ]) {
         Ok(set) => set,
         Err(e) => panic!("literal redaction regex set must compile: {e}"),
@@ -108,6 +119,9 @@ static PATTERNS: &[(&LazyLock<regex::Regex>, &str)] = &[
     (&RE_GOOGLE_KEY, "AIza…[REDACTED]"),
     (&RE_URL_USERINFO, "$1://[REDACTED]@"),
     (&RE_QUERY_SECRET, "${1}[REDACTED]"),
+    (&RE_COOKIE, "cookie: [REDACTED]"),
+    (&RE_CLOUD_TOKEN, "[REDACTED_TOKEN]"),
+    (&RE_PEM_KEY, "[REDACTED_PRIVATE_KEY]"),
 ];
 
 fn redact_secrets_cow(text: &str) -> Cow<'_, str> {

@@ -338,13 +338,14 @@ type QuotaRow = (Option<f64>, Option<f64>, Option<String>, i64);
 
 const MAX_SPEND_CACHE_ENTRIES: usize = 4096;
 const SPEND_CACHE_EVICT_BATCH: usize = 512;
-const SPEND_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const SPEND_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct CachedQuotaSpend {
     week_start: Option<String>,
     anchor_ts: Option<String>,
     week_spent: f64,
     five_hour_spent: f64,
+    spend_epoch: u64,
     loaded_at: Instant,
 }
 
@@ -521,10 +522,12 @@ pub fn check(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaCheck> {
         None
     };
 
+    let current_epoch = openproxy_db::credits_ledger::spend_epoch();
     let cache_key = cache_key_for_conn(conn, key_id);
     let cached = cache_key.and_then(|ck| {
         let entry = SPEND_CACHE.get(&ck)?;
         if entry.loaded_at.elapsed() < SPEND_CACHE_TTL
+            && entry.spend_epoch == current_epoch
             && entry.week_start == week_start
             && entry.anchor_ts == live_anchor
         {
@@ -534,7 +537,7 @@ pub fn check(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaCheck> {
         }
     });
 
-    let (week_spent, five_hour_spent) = if let Some(pair) = cached {
+    let (base_week_spent, base_five_hour_spent) = if let Some(pair) = cached {
         pair
     } else {
         let (ws_spent, fh_spent) =
@@ -547,12 +550,22 @@ pub fn check(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaCheck> {
                     anchor_ts: live_anchor.clone(),
                     week_spent: ws_spent,
                     five_hour_spent: fh_spent,
+                    spend_epoch: current_epoch,
                     loaded_at: Instant::now(),
                 },
             );
         }
         (ws_spent, fh_spent)
     };
+
+    // Include live in-flight credit reservations (uncached) so concurrent
+    // requests cannot overshoot the weekly or 5h cap before usage settles.
+    let reserved_usd = openproxy_db::reservations::reserved_units(conn, key_id.0)
+        .unwrap_or(0)
+        .max(0) as f64
+        / 1_000_000.0;
+    let week_spent = base_week_spent + reserved_usd;
+    let five_hour_spent = base_five_hour_spent + reserved_usd;
 
     if let Some(cap) = weekly_usd_cap
         && week_spent >= cap

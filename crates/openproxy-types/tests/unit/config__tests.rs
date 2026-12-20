@@ -401,3 +401,13 @@ fn test_credits_config_validation_bounds() {
     cfg.ignored_transfer_senders.pop();
     assert!(cfg.validate().is_ok());
 }
+
+#[test]
+fn test_credits_rpc_url_rejects_non_loopback_http() {
+    assert!(credits::canonical_rpc_url_key("https://rpc.example.com/v1").is_some());
+    assert!(credits::canonical_rpc_url_key("http://127.0.0.1:8545/rpc").is_some());
+    assert!(credits::canonical_rpc_url_key("http://[::1]:8545/rpc").is_some());
+    assert!(credits::canonical_rpc_url_key("http://localhost:8545/rpc").is_some());
+    assert!(credits::canonical_rpc_url_key("http://rpc.example.com/v1").is_none());
+    assert!(credits::canonical_rpc_url_key("http://10.0.0.5:8545/rpc").is_none());
+}

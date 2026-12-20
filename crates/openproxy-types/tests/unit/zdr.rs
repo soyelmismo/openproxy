@@ -535,3 +535,66 @@ fn zdr_sanitized_error_summary_never_leaks_upstream_or_message_payloads() {
         "zdr:client_disconnected_http_499"
     );
 }
+
+#[test]
+fn zdr_sanitized_error_summary_includes_safe_structured_metadata_without_leaking_messages() {
+    let secret = "TOP_SECRET_USER_PROMPT_FRAGMENT_98765";
+
+    let openai_json = format!(
+        r#"{{"error":{{"type":"invalid_request_error","code":"context_length_exceeded","param":"max_tokens","message":"prompt rejected: {secret}"}}}}"#
+    );
+    let upstream_openai = CoreError::upstream(400, "openai", "gpt-4o", openai_json);
+    let summary_openai = zdr_sanitized_error_summary(&upstream_openai);
+    assert_eq!(
+        summary_openai,
+        "zdr:upstream_http_400 (type=invalid_request_error, code=context_length_exceeded, param=max_tokens)"
+    );
+    assert!(!summary_openai.contains(secret));
+    assert!(!summary_openai.contains("openai"));
+
+    let gemini_json = format!(
+        r#"{{"error":{{"code":429,"status":"RESOURCE_EXHAUSTED","message":"quota hit for {secret}"}}}}"#
+    );
+    let upstream_gemini = CoreError::UpstreamError {
+        status: 429,
+        provider: "gemini".to_string(),
+        model: "gemini-2.5-pro".to_string(),
+        body: gemini_json,
+        is_proxy_rotated: true,
+        class: crate::UpstreamErrorClass::default(),
+        is_hard_skip: false,
+    };
+    let summary_gemini = zdr_sanitized_error_summary(&upstream_gemini);
+    assert_eq!(
+        summary_gemini,
+        "zdr:upstream_http_429 (code=429, status=RESOURCE_EXHAUSTED, proxy_rotated=true)"
+    );
+    assert!(!summary_gemini.contains(secret));
+
+    // Unsafe tokens (spaces, secrets, overly long strings) are dropped silently.
+    let unsafe_json = r#"{"error":{"type":"invalid request with spaces","code":"sk-1234567890abcdef","param":"ok_param","message":"secret body"}}"#;
+    let upstream_unsafe = CoreError::upstream(400, "openai", "gpt-4o", unsafe_json);
+    assert_eq!(
+        zdr_sanitized_error_summary(&upstream_unsafe),
+        "zdr:upstream_http_400 (param=ok_param)"
+    );
+
+    let rl = CoreError::RateLimited {
+        provider: "anthropic".to_string(),
+        retry_after_ms: 1500,
+        is_proxy_rotated: true,
+    };
+    assert_eq!(
+        zdr_sanitized_error_summary(&rl),
+        "zdr:rate_limited_http_429 (retry_after_ms=1500, proxy_rotated=true)"
+    );
+
+    let timeout = CoreError::UpstreamTimeout {
+        phase: "ttft".to_string(),
+        ms: 30_000,
+    };
+    assert_eq!(
+        zdr_sanitized_error_summary(&timeout),
+        "zdr:upstream_timeout_http_504 (phase=ttft, ms=30000)"
+    );
+}

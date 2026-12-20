@@ -52,7 +52,8 @@ pub fn claude_code_account_matches(
         }
     }
 
-    account.email.is_none() && discovered.email.is_none()
+    // Never match two distinct accounts solely because both lack an email.
+    false
 }
 
 /// Matches an OpenProxy account against a discovered local CLI credential for Antigravity.
@@ -60,8 +61,7 @@ pub fn antigravity_account_matches(
     account: &crate::accounts::Account,
     discovered: &DiscoveredAccount,
 ) -> bool {
-    match_non_empty_emails(account.email.as_deref(), discovered.email.as_deref())
-        .unwrap_or_else(|| account.email.is_none() && discovered.email.is_none())
+    match_non_empty_emails(account.email.as_deref(), discovered.email.as_deref()).unwrap_or(false)
 }
 
 fn tokens_differ(
@@ -235,3 +235,7 @@ pub fn sync_to_local_cli_if_active(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/account_scanner__local_sync__tests.rs"]
+mod tests;

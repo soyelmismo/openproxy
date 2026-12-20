@@ -198,3 +198,24 @@ fn the_product_document_fields_come_from_the_fixture() {
     assert_eq!(document.deployment_type, CODEBUDDY_DEPLOYMENT_TYPE);
     assert_eq!(document.platform, CODEBUDDY_PLATFORM);
 }
+
+#[tokio::test]
+async fn refresh_rejects_missing_or_non_sha512_integrity() {
+    for registry_body in [
+        format!(r#"{{"name":"{CODEBUDDY_PACKAGE}","version":"{CODEBUDDY_VERSION}","dist":{{}}}}"#),
+        format!(
+            r#"{{"name":"{CODEBUDDY_PACKAGE}","version":"{CODEBUDDY_VERSION}","dist":{{"integrity":"sha256-deadbeef"}}}}"#
+        ),
+    ] {
+        let map = pin_map(CODEBUDDY_VERSION);
+        map.set(
+            CODEBUDDY_REGISTRY_LATEST_URL.to_string(),
+            ok_json(registry_body.as_bytes()),
+        );
+        let err = driver(map)
+            .refresh()
+            .await
+            .expect_err("missing or non-sha512 integrity must be rejected");
+        assert!(matches!(err, ContractError::Rejected(_)));
+    }
+}

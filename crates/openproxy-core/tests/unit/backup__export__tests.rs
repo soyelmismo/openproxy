@@ -185,11 +185,20 @@ fn test_settings_sources_keys_config_order() {
 fn test_export_backup_coordination() {
     let master_key = MasterKey::generate().unwrap();
     let conn = setup_test_db();
-    let plain_bundle = export_backup(&conn, &master_key, None).unwrap();
+
+    // Plaintext export requires explicit opt-in
+    assert!(export_backup(&conn, &master_key, None, false).is_err());
+
+    // Empty or whitespace passphrases must be rejected instead of falling back to plaintext
+    assert!(export_backup(&conn, &master_key, Some(""), true).is_err());
+    assert!(export_backup(&conn, &master_key, Some("   "), true).is_err());
+    assert!(export_backup(&conn, &master_key, Some(""), false).is_err());
+
+    let plain_bundle = export_backup(&conn, &master_key, None, true).unwrap();
     assert!(!plain_bundle.encrypted);
     assert!(plain_bundle.payload.is_some());
 
-    let enc_bundle = export_backup(&conn, &master_key, Some("passphrase123")).unwrap();
+    let enc_bundle = export_backup(&conn, &master_key, Some("passphrase123"), false).unwrap();
     assert!(enc_bundle.encrypted);
     assert!(enc_bundle.ciphertext.is_some());
 }

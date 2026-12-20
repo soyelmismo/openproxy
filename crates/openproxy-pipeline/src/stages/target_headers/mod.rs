@@ -43,6 +43,11 @@ fn is_credential_header_name(name: &str) -> bool {
         || name.contains("auth")
         || name.contains("password")
         || name.contains("credential")
+        || name.contains("cookie")
+        || name.contains("tenant")
+        || name == "host"
+        || name.starts_with("x-forwarded-")
+        || name == "x-real-ip"
 }
 
 fn propagate_matching_headers<P>(
@@ -446,9 +451,11 @@ pub fn propagate_claude_headers(
         let lk = k.to_ascii_lowercase();
         if lk == "x-claude-code-session-id"
             || lk == "x-client-request-id"
-            || lk == "anthropic-dangerous-direct-browser-access"
             || (native_cli
-                && (lk == "x-app" || lk.starts_with("x-stainless-") || lk == "anthropic-version"))
+                && (lk == "x-app"
+                    || lk == "anthropic-dangerous-direct-browser-access"
+                    || lk.starts_with("x-stainless-")
+                    || lk == "anthropic-version"))
         {
             upsert_header(headers, k, v.clone());
         } else if lk == "user-agent" && native_cli {

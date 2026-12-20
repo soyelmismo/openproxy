@@ -97,3 +97,22 @@ fn test_rtk_preserves_fenced_code_block_with_error_keyword() {
         prompt
     );
 }
+
+#[test]
+fn test_rtk_does_not_truncate_long_plain_user_prompt() {
+    let long_user_prompt = (0..180)
+        .map(|i| format!("Paragraph line {i}: please keep all my instructions intact."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut msgs = vec![msg("user", &long_user_prompt)];
+
+    let techniques = apply_rtk(&mut msgs);
+    assert!(
+        techniques.is_empty(),
+        "user plain prompt must not be altered by generic RTK filter: {techniques:?}"
+    );
+    assert_eq!(
+        msgs[0].content.as_ref().and_then(|c| c.as_str()).unwrap(),
+        long_user_prompt
+    );
+}

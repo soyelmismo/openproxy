@@ -196,6 +196,24 @@ pub async fn resolve_test_credentials(
         .ok()
         .flatten();
 
+        let Some(ref acc) = raw_account else {
+            return Err(test_error_result(
+                model_row_id,
+                404,
+                &format!("account {} not found", aid.0),
+            ));
+        };
+        if acc.provider_id != model.provider_id {
+            return Err(test_error_result(
+                model_row_id,
+                400,
+                &format!(
+                    "account {} belongs to provider '{}', not '{}'",
+                    aid.0, acc.provider_id, model.provider_id
+                ),
+            ));
+        }
+
         let api_key = decrypt_test_account_key(
             s,
             model_row_id,

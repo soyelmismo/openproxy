@@ -2,6 +2,7 @@ use super::*;
 
 fn raw_with_meta(raw: Option<&str>) -> RawAccount {
     RawAccount {
+        provider_id: "antigravity".into(),
         api_key_encrypted: None,
         label: None,
         access_token_encrypted: None,
