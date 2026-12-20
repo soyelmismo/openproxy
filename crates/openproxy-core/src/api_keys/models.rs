@@ -48,6 +48,10 @@ pub struct ApiKey {
     /// sensitive buffers in memory when enabled.
     #[serde(default)]
     pub zdr: bool,
+    /// Opt-in PAYG overflow flag: when enabled on a subscription key, traffic
+    /// falls back to non-expiring PAYG credits if a plan quota window fills.
+    #[serde(default)]
+    pub payg_overflow_enabled: bool,
     pub is_active: bool,
     pub revoked_at: Option<String>,
     pub expires_at: Option<String>,

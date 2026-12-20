@@ -68,6 +68,8 @@ export interface Combo {
   pricing_output_per_1m?: number | null;
   /** Combo list price, USD per 1M cached input tokens. Only valid with the pair. */
   pricing_cached_per_1m?: number | null;
+  /** Percentage discount in [0, 100) applied to the combo's official list price. */
+  pricing_discount_pct?: number;
   /** Optional peak/off-peak schedule. `null`/missing keeps the flat price. */
   pricing_schedule?: PricingSchedule | null;
 }
@@ -158,6 +160,7 @@ export interface CreateComboInput {
   pricing_input_per_1m?: number;
   pricing_output_per_1m?: number;
   pricing_cached_per_1m?: number | null;
+  pricing_discount_pct?: number;
   /** Optional peak/off-peak schedule; omit to keep the legacy flat price. */
   pricing_schedule?: PricingSchedule | null;
 }

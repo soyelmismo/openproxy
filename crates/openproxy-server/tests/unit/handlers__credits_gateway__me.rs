@@ -255,3 +255,86 @@ async fn me_buy_plan_overrides_body_key_id_and_mint_new_key_to_bearer_owner() {
         "POST /me/plan must override body key_id/mint_new_key to the Bearer owner"
     );
 }
+
+#[tokio::test]
+async fn me_overflow_toggle_and_payg_order_work_for_bearer_owner() {
+    let (state, app, _dir) = make_credits_app().await;
+    let owner_key = "op_live_payg_owner_key_test";
+    let owner_id = seed_chat_key(&state, owner_key);
+
+    // 1. Default GET /me/plan reports overflow=false and payg_balance_usd=0.0
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/me/plan")
+                .header("authorization", format!("Bearer {owner_key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["payg_overflow_enabled"], false);
+    assert_eq!(json["payg_balance_usd"], 0.0);
+
+    // 2. PATCH /me/overflow toggles payg_overflow_enabled=true
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/me/overflow")
+                .header("authorization", format!("Bearer {owner_key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["payg_overflow_enabled"], true);
+
+    // 3. GET /me/plan reflects persisted payg_overflow_enabled=true
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/me/plan")
+                .header("authorization", format!("Bearer {owner_key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["payg_overflow_enabled"], true);
+
+    // 4. POST /me/plan with amount_usd creates a PAYG order for owner_id
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/me/plan")
+                .header("authorization", format!("Bearer {owner_key}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"amount_usd":15}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["api_key_id"], owner_id);
+    assert_eq!(json["base_usd"], 15.0);
+}

@@ -392,6 +392,7 @@ async fn translate_plan_to_targets(
                     pricing_input_per_1m: None,
                     pricing_output_per_1m: None,
                     pricing_cached_per_1m: None,
+            pricing_discount_pct: 0.0,
                     pricing_schedule: None,
                     timeout_overrides: None,
                 };

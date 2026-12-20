@@ -230,3 +230,147 @@ fn record_spend_accounts_for_negative_clawback_lots() {
         0
     );
 }
+
+#[test]
+fn payg_balance_and_overflow_flag_and_fefo_consumption() {
+    let conn = crate::testing::open_in_memory();
+    conn.execute(
+        "INSERT INTO api_keys (key_hash, label) VALUES ('hash_payg_157', 'hybrid-key')",
+        [],
+    )
+    .unwrap();
+    let key_id = conn.last_insert_rowid();
+
+    assert!(!crate::credits_ledger::payg_overflow_enabled(&conn, key_id).unwrap());
+    assert!(crate::credits_ledger::set_payg_overflow_enabled(&conn, key_id, true).unwrap());
+    assert!(crate::credits_ledger::payg_overflow_enabled(&conn, key_id).unwrap());
+    assert!(!crate::credits_ledger::set_payg_overflow_enabled(&conn, 999_999, true).unwrap());
+
+    // Insert one expiring plan lot ($5.00) and one non-expiring PAYG lot ($10.00).
+    conn.execute(
+        "INSERT INTO credit_transactions (api_key_id, kind, amount_units, remaining_units, status, expires_at)          VALUES (?1, 'grant', 5000000, 5000000, 'active', datetime('now', '+30 days'))",
+        [key_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO credit_transactions (api_key_id, kind, amount_units, remaining_units, status, expires_at)          VALUES (?1, 'topup', 10000000, 10000000, 'active', NULL)",
+        [key_id],
+    )
+    .unwrap();
+
+    assert_eq!(crate::credits_ledger::balance_units(&conn, key_id).unwrap(), 15_000_000);
+    assert_eq!(crate::credits_ledger::payg_balance_units(&conn, key_id).unwrap(), 10_000_000);
+
+    // Spending $6.00 consumes the $5.00 expiring lot first, then $1.00 from PAYG.
+    let spent = crate::credits_ledger::record_spend(&conn, key_id, 6_000_000).unwrap();
+    assert_eq!(spent, 6_000_000);
+    assert_eq!(crate::credits_ledger::balance_units(&conn, key_id).unwrap(), 9_000_000);
+    assert_eq!(crate::credits_ledger::payg_balance_units(&conn, key_id).unwrap(), 9_000_000);
+}
+
+#[test]
+fn spendable_balance_in_quota_overflow_excludes_locked_plan_balance() {
+    let conn = crate::testing::open_in_memory();
+    conn.execute(
+        "INSERT INTO credit_tiers (name, price_usd, credit_usd, ttl_days, five_hour_usd_cap, active)          VALUES ('pro', 10.0, 20.0, 30, 1.0, 1)",
+        [],
+    )
+    .unwrap();
+    let tier_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO api_keys (key_hash, label, tier_id, payg_overflow_enabled)          VALUES ('hash_ovf_cap', 'ovf-cap', ?1, 1)",
+        [tier_id],
+    )
+    .unwrap();
+    let key_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO api_key_quotas (api_key_id, five_hour_usd_cap, five_hour_started_at)          VALUES (?1, 1.0, datetime('now', '-1 hour'))",
+        [key_id],
+    )
+    .unwrap();
+    // $20 active expiring plan lot + $0.05 non-expiring PAYG lot.
+    conn.execute(
+        "INSERT INTO credit_transactions (api_key_id, kind, amount_units, remaining_units, status, expires_at)          VALUES (?1, 'topup', 20000000, 20000000, 'active', datetime('now', '+20 days'))",
+        [key_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO credit_transactions (api_key_id, kind, amount_units, remaining_units, status, expires_at)          VALUES (?1, 'topup', 50000, 50000, 'active', NULL)",
+        [key_id],
+    )
+    .unwrap();
+
+    // Before 5h cap is hit, full balance ($20.05) is spendable.
+    assert_eq!(
+        crate::credits_ledger::spendable_balance_units(&conn, key_id).unwrap(),
+        20_050_000
+    );
+
+    // Hit the $1.00 5h cap with a plan usage row.
+    conn.execute(
+        "INSERT INTO usage (request_id, trace_id, provider_id, upstream_model_id, attempt, status_code, total_ms, race_total, race_lost, api_key_id, client_response, cost_usd, billing_source, created_at)          VALUES ('req-cap-1', 'tr-cap-1', 'openai', 'gpt-4o', 1, 200, 100, 1, 0, ?1, 1, 1.0, 'plan', datetime('now', '-5 minutes'))",
+        [key_id],
+    )
+    .unwrap();
+
+    // Now the 5h window is exhausted: spendable_balance_units MUST return ONLY PAYG ($0.05),
+    // never counting the $20.00 locked plan balance.
+    assert_eq!(
+        crate::credits_ledger::spendable_balance_units(&conn, key_id).unwrap(),
+        50_000
+    );
+}
+
+#[test]
+fn expired_plan_key_can_spend_payg_topup_even_when_overflow_disabled() {
+    let conn = crate::testing::open_in_memory();
+    conn.execute(
+        "INSERT INTO credit_tiers (name, price_usd, credit_usd, ttl_days, active)          VALUES ('starter-exp', 10.0, 15.0, 30, 1)",
+        [],
+    )
+    .unwrap();
+    let tier_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO api_keys (key_hash, label, tier_id, payg_overflow_enabled)          VALUES ('hash_exp_payg', 'exp-payg', ?1, 0)",
+        [tier_id],
+    )
+    .unwrap();
+    let key_id = conn.last_insert_rowid();
+
+    // Old plan lot already expired in the past.
+    conn.execute(
+        "INSERT INTO credit_transactions (api_key_id, kind, amount_units, remaining_units, status, expires_at)          VALUES (?1, 'topup', 15000000, 5000000, 'expired', datetime('now', '-2 days'))",
+        [key_id],
+    )
+    .unwrap();
+    // Fresh non-expiring PAYG top-up ($10.00).
+    conn.execute(
+        "INSERT INTO credit_transactions (api_key_id, kind, amount_units, remaining_units, status, expires_at)          VALUES (?1, 'topup', 10000000, 10000000, 'active', NULL)",
+        [key_id],
+    )
+    .unwrap();
+
+    // Because the plan cycle expired, PAYG is spendable even with payg_overflow_enabled = 0.
+    assert_eq!(
+        crate::credits_ledger::spendable_balance_units(&conn, key_id).unwrap(),
+        10_000_000
+    );
+
+    // Bill a $1.00 usage row: it debits PAYG and records billing_source = 'payg'.
+    conn.execute(
+        "INSERT INTO usage (request_id, trace_id, provider_id, upstream_model_id, attempt, status_code, total_ms, race_total, race_lost, api_key_id, client_response, cost_usd)          VALUES ('req-exp-1', 'tr-exp-1', 'openai', 'gpt-4o', 1, 200, 100, 1, 0, ?1, 1, 1.0)",
+        [key_id],
+    )
+    .unwrap();
+    let usage_id = conn.last_insert_rowid();
+    let charged = crate::credits_billing::debit_usage(&conn, usage_id).unwrap();
+    assert_eq!(charged, Some(1_000_000));
+    assert_eq!(
+        crate::cost::get_usage_billing_source(&conn, usage_id).unwrap(),
+        Some(openproxy_types::BillingSource::Payg)
+    );
+    assert_eq!(
+        crate::credits_ledger::payg_balance_units(&conn, key_id).unwrap(),
+        9_000_000
+    );
+}

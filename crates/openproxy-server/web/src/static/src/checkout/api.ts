@@ -16,6 +16,12 @@ export interface ModelPricing {
   pricing_input_per_1m: number | null;
   pricing_output_per_1m: number | null;
   pricing_cached_per_1m: number | null;
+  /** Optional combo discount percentage in (0, 100). */
+  pricing_discount_pct?: number;
+  /** Official pre-discount rates when `pricing_discount_pct > 0`. */
+  official_pricing_input_per_1m?: number | null;
+  official_pricing_output_per_1m?: number | null;
+  official_pricing_cached_per_1m?: number | null;
   /** Time-of-day tariff of the combo. The shape is the shared schedule
    *  contract (`lib/pricing-schedule.ts`: ISO weekdays 1=Mon…7=Sun, half-open
    *  UTC windows, "YYYY-MM-DD" off-peak dates); the checkout normalises it
@@ -42,9 +48,17 @@ export interface PlanOffer {
   model_pricing?: ModelPricing[];
 }
 
+export interface PaygOffer {
+  enabled: boolean;
+  min_usd: number;
+  max_usd: number;
+  presets: number[];
+}
+
 export interface PlansResponse {
   enabled: boolean;
   plans: PlanOffer[];
+  payg?: PaygOffer;
 }
 
 export interface CheckoutOrder {
@@ -68,7 +82,7 @@ export interface CheckoutOrder {
   api_key_id?: number | null;
 }
 
-/** GET /v1/credits/me/plan — the key's plan (null: no plan assigned). */
+/** GET /v1/credits/me/plan — the key's plan + PAYG balance and overflow toggle. */
 export interface MyPlanResponse {
   plan: {
     name: string;
@@ -76,6 +90,15 @@ export interface MyPlanResponse {
     balance_usd: number;
     expires_at: string | null;
   } | null;
+  balance_usd?: number;
+  plan_balance_usd?: number;
+  payg_balance_usd?: number;
+  payg_overflow_enabled?: boolean;
+}
+
+/** PATCH/POST /v1/credits/me/overflow */
+export interface OverflowResponse {
+  payg_overflow_enabled: boolean;
 }
 
 /// POST /v1/credits/me/rotate: the new plaintext rides once in this response
@@ -137,6 +160,19 @@ export async function postJson<T>(
 ): Promise<ApiResult<T>> {
   return requestJson<T>(url, {
     method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+/** PATCH JSON → { ok, status, body } envelope. */
+export async function patchJson<T>(
+  url: string,
+  body: unknown,
+  headers?: Record<string, string>,
+): Promise<ApiResult<T>> {
+  return requestJson<T>(url, {
+    method: "PATCH",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
   });

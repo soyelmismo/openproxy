@@ -54,6 +54,35 @@ pub mod credits_ledger {
     pub fn spend_epoch() -> u64 {
         0
     }
+
+    /// No PAYG balance exists without payments.
+    pub fn payg_balance_units(_conn: &Connection, _api_key_id: i64) -> Result<i64> {
+        Ok(0)
+    }
+
+    /// No expiring plan balance exists without payments.
+    pub fn plan_balance_units(_conn: &Connection, _api_key_id: i64) -> Result<i64> {
+        Ok(0)
+    }
+
+    /// Never consulted when [`is_credit_based`] answers false.
+    pub fn spendable_balance_units(_conn: &Connection, _api_key_id: i64) -> Result<i64> {
+        Ok(i64::MAX)
+    }
+
+    /// Overflow is disabled without payments.
+    pub fn payg_overflow_enabled(_conn: &Connection, _api_key_id: i64) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Updating overflow is a no-op without payments.
+    pub fn set_payg_overflow_enabled(
+        _conn: &Connection,
+        _api_key_id: i64,
+        _enabled: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 pub mod pricing;
 pub mod providers;

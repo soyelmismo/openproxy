@@ -159,10 +159,19 @@ async function patchComboPricingFromBar(bar: HTMLElement | null): Promise<void> 
   const inEl = bar.querySelector<HTMLInputElement>("input[data-rate='input']");
   const outEl = bar.querySelector<HTMLInputElement>("input[data-rate='output']");
   const cachedEl = bar.querySelector<HTMLInputElement>("input[data-rate='cached']");
+  const discEl = bar.querySelector<HTMLInputElement>("input[data-rate='discount']");
   if (!inEl || !outEl || !cachedEl) return;
   const inRaw = inEl.value.trim();
   const outRaw = outEl.value.trim();
   const cachedRaw = cachedEl.value.trim();
+  const discRaw = discEl ? discEl.value.trim() : "";
+  const discountPct = discRaw === "" ? 0 : parseFloat(discRaw);
+  const discValid = Number.isFinite(discountPct) && discountPct >= 0 && discountPct < 100;
+  if (discEl) discEl.toggleAttribute("aria-invalid", !discValid);
+  if (!discValid) {
+    showToast("Discount must be between 0 and 99.99%", "error");
+    return;
+  }
   if (inRaw === "" && outRaw === "") {
     if (cachedRaw !== "") {
       cachedEl.toggleAttribute("aria-invalid", true);
@@ -175,6 +184,7 @@ async function patchComboPricingFromBar(bar: HTMLElement | null): Promise<void> 
       pricing_input_per_1m: null,
       pricing_output_per_1m: null,
       pricing_cached_per_1m: null,
+      pricing_discount_pct: discountPct,
     });
     return;
   }
@@ -200,6 +210,7 @@ async function patchComboPricingFromBar(bar: HTMLElement | null): Promise<void> 
     pricing_input_per_1m: priceIn,
     pricing_output_per_1m: priceOut,
     pricing_cached_per_1m: priceCached,
+    pricing_discount_pct: discountPct,
   });
 }
 

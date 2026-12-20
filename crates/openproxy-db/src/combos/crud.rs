@@ -195,8 +195,8 @@ pub fn clone_combo(
             preventive_rate_limit, decision_model, decision_timeout_ms,
             modality_gate, sanitize_response, real_model_id, purge_reasoning,
             pricing_input_per_1m, pricing_output_per_1m, pricing_cached_per_1m,
-            pricing_schedule, timeout_overrides
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+            pricing_discount_pct, pricing_schedule, timeout_overrides
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             new_name,
             source_combo.strategy.as_str(),
@@ -220,6 +220,7 @@ pub fn clone_combo(
             source_combo.pricing_input_per_1m,
             source_combo.pricing_output_per_1m,
             source_combo.pricing_cached_per_1m,
+            source_combo.pricing_discount_pct,
             schedule_json,
             timeout_overrides_json,
         ],

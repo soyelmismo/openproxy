@@ -68,7 +68,7 @@ fn create_order_rejects_non_whole_dollar_base() {
     let key = seed_key(&conn, "jit2");
     assert!(orders::create_order(&conn, Some(key), None, 10 * USD + 1, 15, None).is_err());
     assert!(orders::create_order(&conn, Some(key), None, 0, 15, None).is_err());
-    assert!(orders::create_order(&conn, Some(key), None, 10 * USD, 0, None).is_err());
+    assert!(orders::create_order(&conn, Some(key), None, 10 * USD, -1, None).is_err());
 }
 
 #[test]
@@ -566,4 +566,173 @@ fn expired_order_within_grace_still_holds_its_seat() {
         0,
         "past the grace the seat is really free"
     );
+}
+
+#[test]
+fn payg_topup_ttl_zero_creates_non_expiring_lot_and_preserves_plan_tier() {
+    let conn = test_conn();
+    let key = seed_key(&conn, "hybrid-payg");
+    let tier = crate::credits::tiers::create(
+        &conn,
+        "Pro",
+        &crate::credits::TierConfig {
+            weekly_usd_cap: Some(10.0),
+            five_hour_usd_cap: Some(2.0),
+            allowed_models: None,
+            allowed_providers: None,
+            allowed_combos: None,
+            only_whitelisted: None,
+        },
+        &crate::credits::PlanCommerce {
+            stock: None,
+            price_usd: Some(20.0),
+            credit_usd: Some(20.0),
+            ttl_days: 30,
+        },
+    )
+    .expect("create tier");
+    let master = mk();
+    let plan_order = orders::create_order(&conn, Some(key), None, 20 * USD, 30, Some(tier.id))
+        .expect("plan order");
+    let out = matcher::apply_payment(
+        &conn,
+        &master,
+        matcher::PaymentTransfer::now("0xplan1", 0, 100, plan_order.amount_units, None),
+        0,
+    )
+    .expect("settle plan");
+    assert!(matches!(out, PaymentOutcome::Credited { .. }));
+
+    // Now buy a non-expiring PAYG top-up (ttl_days = 0, tier_id = None) on the SAME key
+    let payg_order =
+        orders::create_order(&conn, Some(key), None, 5 * USD, 0, None).expect("payg order");
+    assert_eq!(payg_order.ttl_days, 0);
+    let out2 = matcher::apply_payment(
+        &conn,
+        &master,
+        matcher::PaymentTransfer::now("0xpayg1", 0, 101, payg_order.amount_units, None),
+        0,
+    )
+    .expect("settle payg");
+    assert!(matches!(out2, PaymentOutcome::Credited { .. }));
+
+    // Tier linkage and quota caps must remain intact
+    let current_tier: Option<i64> = conn
+        .query_row("SELECT tier_id FROM api_keys WHERE id = ?1", [key.0], |r| r.get(0))
+        .expect("tier_id");
+    assert_eq!(current_tier, Some(tier.id));
+    let caps = crate::api_key_quotas::get_caps(&conn, key).expect("caps").expect("some");
+    assert_eq!(caps.five_hour_usd_cap, Some(2.0));
+    assert_eq!(caps.weekly_usd_cap, Some(10.0));
+
+    // BalanceView separates expiring plan vs non-expiring PAYG accurately
+    let bv = ledger::balance_view(&conn, key).expect("balance_view");
+    assert!((bv.balance_usd - 25.0).abs() < 1e-6);
+    assert!((bv.plan_balance_usd - 20.0).abs() < 1e-6);
+    assert!((bv.payg_balance_usd - 5.0).abs() < 1e-6);
+    assert!(!bv.payg_overflow_enabled);
+    // Overflow OFF -> spendable balance only exposes the plan's $20, protecting $5 PAYG
+    assert_eq!(ledger::spendable_balance_units(&conn, key).expect("spendable"), 20 * USD);
+
+    // Enabling overflow exposes the full $25 spendable balance
+    assert!(ledger::set_payg_overflow_enabled(&conn, key, true).expect("enable"));
+    assert_eq!(ledger::spendable_balance_units(&conn, key).expect("spendable"), 25 * USD);
+}
+
+#[test]
+fn payg_overflow_quota_and_debit_isolation() {
+    let conn = test_conn();
+    let key = seed_key(&conn, "overflow-iso");
+    let tier = crate::credits::tiers::create(
+        &conn,
+        "Starter",
+        &crate::credits::TierConfig {
+            weekly_usd_cap: Some(10.0),
+            five_hour_usd_cap: Some(2.0),
+            allowed_models: None,
+            allowed_providers: None,
+            allowed_combos: None,
+            only_whitelisted: None,
+        },
+        &crate::credits::PlanCommerce {
+            stock: None,
+            price_usd: Some(10.0),
+            credit_usd: Some(10.0),
+            ttl_days: 30,
+        },
+    )
+    .expect("create tier");
+    let master = mk();
+    let plan_order = orders::create_order(&conn, Some(key), None, 10 * USD, 30, Some(tier.id))
+        .expect("plan order");
+    matcher::apply_payment(
+        &conn,
+        &master,
+        matcher::PaymentTransfer::now("0xplan_iso", 0, 200, plan_order.amount_units, None),
+        0,
+    )
+    .expect("settle plan");
+    let payg_order =
+        orders::create_order(&conn, Some(key), None, 5 * USD, 0, None).expect("payg order");
+    matcher::apply_payment(
+        &conn,
+        &master,
+        matcher::PaymentTransfer::now("0xpayg_iso", 0, 201, payg_order.amount_units, None),
+        0,
+    )
+    .expect("settle payg");
+
+    // Anchor 5h window and record $2.00 plan spend (exhausting the 5h cap)
+    crate::api_key_quotas::anchor_five_hour_window(&conn, key).expect("anchor");
+    conn.execute(
+        "INSERT INTO usage (request_id, trace_id, attempt, combo_target_id, provider_id, upstream_model_id, status_code, api_key_id, cost_usd, client_response, credits_debited, created_at)
+         VALUES ('req-plan-1', 'req-plan-1', 0, 0, 'openai', 'gpt-4', 200, ?1, 2.0, 0, 0, datetime('now'))",
+        [key.0],
+    )
+    .expect("insert usage 1");
+    let u1_id = conn.last_insert_rowid();
+    openproxy_db::cost::mark_winner_usage_row(&conn, "req-plan-1", 0, openproxy_types::ids::ComboTargetId(0))
+        .expect("mark winner 1");
+    assert_eq!(
+        openproxy_db::cost::get_usage_billing_source(&conn, u1_id).expect("src1"),
+        Some(openproxy_types::BillingSource::Plan)
+    );
+    assert_eq!(ledger::plan_balance_units(&conn, key).expect("plan bal"), 8 * USD);
+    assert_eq!(ledger::payg_balance_units(&conn, key).expect("payg bal"), 5 * USD);
+
+    // 5h cap is now exhausted -> Violated when overflow=OFF
+    assert!(matches!(
+        crate::api_key_quotas::check(&conn, key).expect("check off"),
+        crate::api_key_quotas::QuotaCheck::Violated(_)
+    ));
+
+    // Turn overflow ON -> quota check now returns AllowPaygOverflow
+    ledger::set_payg_overflow_enabled(&conn, key, true).expect("enable overflow");
+    assert!(matches!(
+        crate::api_key_quotas::check(&conn, key).expect("check on"),
+        crate::api_key_quotas::QuotaCheck::AllowPaygOverflow
+    ));
+
+    // Record an overflow request ($1.50): MUST debit ONLY from PAYG ($5 -> $3.50),
+    // leaving plan balance untouched at $8.00, and tag billing_source = 'payg_overflow'
+    conn.execute(
+        "INSERT INTO usage (request_id, trace_id, attempt, combo_target_id, provider_id, upstream_model_id, status_code, api_key_id, cost_usd, client_response, credits_debited, created_at)
+         VALUES ('req-ovf-1', 'req-ovf-1', 0, 0, 'openai', 'gpt-4', 200, ?1, 1.5, 0, 0, datetime('now'))",
+        [key.0],
+    )
+    .expect("insert usage 2");
+    let u2_id = conn.last_insert_rowid();
+    openproxy_db::cost::mark_winner_usage_row(&conn, "req-ovf-1", 0, openproxy_types::ids::ComboTargetId(0))
+        .expect("mark winner 2");
+    assert_eq!(
+        openproxy_db::cost::get_usage_billing_source(&conn, u2_id).expect("src2"),
+        Some(openproxy_types::BillingSource::PaygOverflow)
+    );
+    assert_eq!(ledger::plan_balance_units(&conn, key).expect("plan untouched"), 8 * USD);
+    assert_eq!(ledger::payg_balance_units(&conn, key).expect("payg debited"), 3_500_000);
+
+    // Weekly plan spend must NOT include the $1.50 payg_overflow row (stays $2.00, not $3.50)
+    let st = crate::api_key_quotas::status(&conn, key).expect("status");
+    assert!((st.week.spent_usd - 2.0).abs() < 1e-6);
+    assert!((st.five_hours.spent_usd - 2.0).abs() < 1e-6);
 }

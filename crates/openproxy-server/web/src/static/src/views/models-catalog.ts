@@ -42,6 +42,10 @@ interface CatalogEntry {
   pricing_input_per_1m?: number | null;
   pricing_output_per_1m?: number | null;
   pricing_cached_per_1m?: number | null;
+  pricing_discount_pct?: number | null;
+  official_pricing_input_per_1m?: number | null;
+  official_pricing_output_per_1m?: number | null;
+  official_pricing_cached_per_1m?: number | null;
   /** Present when the entry has a peak/off-peak schedule. */
   pricing_schedule?: unknown;
   /** Server epoch seconds the pricing_* fields were computed at. */
@@ -60,6 +64,10 @@ interface RowPricing {
   input: number | null;
   output: number | null;
   cached: number | null;
+  discountPct: number;
+  officialInput: number | null;
+  officialOutput: number | null;
+  officialCached: number | null;
   /** Absolute epoch ms in the schedule's clock, null when no transition. */
   nextTransitionMs: number | null;
   nextBand: PricingBand | null;
@@ -204,17 +212,31 @@ function isPriceSort(key: SortKey): boolean {
   return key === 'price_in' || key === 'price_cached' || key === 'price_out';
 }
 
+function validDiscountPct(raw: number | null | undefined): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 && raw < 100 ? raw : 0;
+}
+
+function applyDiscountRate(rate: number | null, discountPct: number): number | null {
+  if (rate == null || discountPct <= 0) return rate;
+  return rate * (1 - discountPct / 100);
+}
+
 /** Pricing for one entry at `nowMs`, honouring its schedule when present. */
 function pricingFor(entry: CatalogEntry, idx: number, nowMs: number): RowPricing {
+  const discountPct = validDiscountPct(entry.pricing_discount_pct);
   const schedule = schedules[idx] ?? null;
   if (schedule) {
     const clock = nowMs + (clockOffsets[idx] ?? 0);
     const resolved = resolvePricing(schedule, clock);
     return {
       band: resolved.band,
-      input: resolved.rates.input_per_1m,
-      output: resolved.rates.output_per_1m,
-      cached: resolved.rates.cached_per_1m,
+      input: applyDiscountRate(resolved.rates.input_per_1m, discountPct),
+      output: applyDiscountRate(resolved.rates.output_per_1m, discountPct),
+      cached: applyDiscountRate(resolved.rates.cached_per_1m, discountPct),
+      discountPct,
+      officialInput: discountPct > 0 ? resolved.rates.input_per_1m : null,
+      officialOutput: discountPct > 0 ? resolved.rates.output_per_1m : null,
+      officialCached: discountPct > 0 ? resolved.rates.cached_per_1m : null,
       nextTransitionMs: resolved.nextTransitionMs,
       nextBand: resolved.nextBand,
       unavailable: false,
@@ -227,6 +249,10 @@ function pricingFor(entry: CatalogEntry, idx: number, nowMs: number): RowPricing
     input: entry.pricing_input_per_1m ?? null,
     output: entry.pricing_output_per_1m ?? null,
     cached: entry.pricing_cached_per_1m ?? null,
+    discountPct,
+    officialInput: discountPct > 0 ? (entry.official_pricing_input_per_1m ?? null) : null,
+    officialOutput: discountPct > 0 ? (entry.official_pricing_output_per_1m ?? null) : null,
+    officialCached: discountPct > 0 ? (entry.official_pricing_cached_per_1m ?? null) : null,
     nextTransitionMs: null,
     nextBand: null,
     unavailable: unavailable[idx] === true,
@@ -308,19 +334,30 @@ function bandCell(p: RowPricing): string {
   return `<span class="mc-band ${isPeak ? 'is-peak' : 'is-offpeak'}" data-band${tip}><span class="mc-band-dot" aria-hidden="true"></span><span data-band-label>${label}</span></span>${meta}${scheduleLine}`;
 }
 
+function fmtPriceCell(effective: number | null, official: number | null, isUnavailable: boolean): string {
+  if (isUnavailable) return '—';
+  if (official != null && effective != null) {
+    return `<span class="mc-price-official" style="text-decoration:line-through;opacity:0.6;margin-right:4px;font-size:0.85em">${fmtPrice(official)}</span>${fmtPrice(effective)}`;
+  }
+  return fmtPrice(effective);
+}
+
 function rowHtml(row: Row): string {
   const e = row.entry;
   const p = row.pricing;
+  const discBadge = p.discountPct > 0
+    ? ` <span class="mc-discount-badge" style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(34,197,94,0.14);color:var(--color-success,#22c55e);font-weight:600">-${Number.isInteger(p.discountPct) ? p.discountPct : p.discountPct.toFixed(1)}%</span>`
+    : '';
   const sub = e.display_name && e.display_name !== e.id
     ? `<span class="mc-sub">${escapeHtml(e.display_name)}</span>`
     : '';
   return `<tr class="mc-row" data-mc-idx="${row.idx}">
-    <td data-l="Model" class="mc-model"><span class="mc-id">${escapeHtml(e.id)}</span>${sub}</td>
+    <td data-l="Model" class="mc-model"><span class="mc-id">${escapeHtml(e.id)}${discBadge}</span>${sub}</td>
     <td data-l="Context" class="num">${fmtTokens(e.context_length)}</td>
     <td data-l="Max out" class="num">${fmtTokens(e.max_output_tokens)}</td>
-    <td data-l="$ in /M" class="num" data-price="in">${p.unavailable ? '—' : fmtPrice(p.input)}</td>
-    <td data-l="$ cached /M" class="num" data-price="cached">${p.unavailable ? '—' : fmtPrice(p.cached)}</td>
-    <td data-l="$ out /M" class="num" data-price="out">${p.unavailable ? '—' : fmtPrice(p.output)}</td>
+    <td data-l="$ in /M" class="num" data-price="in">${fmtPriceCell(p.input, p.officialInput, p.unavailable)}</td>
+    <td data-l="$ cached /M" class="num" data-price="cached">${fmtPriceCell(p.cached, p.officialCached, p.unavailable)}</td>
+    <td data-l="$ out /M" class="num" data-price="out">${fmtPriceCell(p.output, p.officialOutput, p.unavailable)}</td>
     <td data-l="Band" class="mc-band-cell">${bandCell(p)}</td>
   </tr>`;
 }
@@ -372,9 +409,9 @@ function renderBody(): void {
   syncLastBands(rows);
 }
 
-function setCellText(rowEl: HTMLElement, key: string, text: string): void {
+function setCellHtml(rowEl: HTMLElement, key: string, html: string): void {
   const el = rowEl.querySelector<HTMLElement>(`[data-price="${key}"]`);
-  if (el) el.textContent = text;
+  if (el) el.innerHTML = html;
 }
 
 /** One tick for every scheduled row: update cells in place. A band flip on a
@@ -394,9 +431,10 @@ function tick(): void {
       lastBands[idx] = resolved.band;
       bandChanged = true;
     }
-    setCellText(rowEl, 'in', fmtPrice(resolved.rates.input_per_1m));
-    setCellText(rowEl, 'out', fmtPrice(resolved.rates.output_per_1m));
-    setCellText(rowEl, 'cached', fmtPrice(resolved.rates.cached_per_1m));
+    const disc = validDiscountPct(entries[idx]?.pricing_discount_pct);
+    setCellHtml(rowEl, 'in', fmtPriceCell(applyDiscountRate(resolved.rates.input_per_1m, disc), disc > 0 ? resolved.rates.input_per_1m : null, false));
+    setCellHtml(rowEl, 'out', fmtPriceCell(applyDiscountRate(resolved.rates.output_per_1m, disc), disc > 0 ? resolved.rates.output_per_1m : null, false));
+    setCellHtml(rowEl, 'cached', fmtPriceCell(applyDiscountRate(resolved.rates.cached_per_1m, disc), disc > 0 ? resolved.rates.cached_per_1m : null, false));
 
     const bandEl = rowEl.querySelector<HTMLElement>('[data-band]');
     if (bandEl) {

@@ -129,7 +129,7 @@ async fn enforce_key_quota_and_balance(state: &AppState, key_id: ApiKeyId) -> Re
         .spawn_read(move |r| {
             let quota = api_key_quotas::check(r, key_id)?;
             let balance = if openproxy_db::credits_ledger::is_credit_based(r, key_id.0)? {
-                Some(openproxy_db::credits_ledger::balance_units(r, key_id.0)?)
+                Some(openproxy_db::credits_ledger::spendable_balance_units(r, key_id.0)?)
             } else {
                 None
             };

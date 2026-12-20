@@ -99,6 +99,11 @@ pub struct Combo {
     /// rate, never at a percentage of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_cached_per_1m: Option<f64>,
+    /// Percentage discount in `[0.0, 100.0)` applied to the combo's official
+    /// list price (flat `pricing_*` trio or resolved `pricing_schedule` band)
+    /// to obtain the effective billed rate. `0.0` means no discount.
+    #[serde(default)]
+    pub pricing_discount_pct: f64,
     /// Time-of-day tariff for this combo. When present it wins over the flat
     /// `pricing_*` trio above — even when those are unset — and every request
     /// bills the band that covers its billing instant (see
@@ -253,6 +258,7 @@ impl Default for Combo {
             pricing_input_per_1m: None,
             pricing_output_per_1m: None,
             pricing_cached_per_1m: None,
+            pricing_discount_pct: 0.0,
             pricing_schedule: None,
             timeout_overrides: None,
         }
@@ -418,3 +424,42 @@ impl ComboTarget {
 #[cfg(test)]
 #[path = "../tests/unit/combos.rs"]
 mod tests;
+
+/// Validates a combo percentage discount. Must be finite and in `[0.0, 100.0)`.
+/// Normalizes `-0.0` to `0.0`.
+///
+/// # Errors
+/// Returns [`crate::CoreError::Validation`] if the value is non-finite, negative,
+/// or `>= 100.0`.
+pub fn validate_pricing_discount_pct(discount_pct: f64) -> crate::Result<f64> {
+    if !discount_pct.is_finite() || !(0.0..100.0).contains(&discount_pct) {
+        return Err(crate::CoreError::Validation(format!(
+            "pricing_discount_pct must be finite and in [0, 100), got {discount_pct}"
+        )));
+    }
+    Ok(if discount_pct == 0.0 { 0.0 } else { discount_pct })
+}
+
+/// Applies a percentage discount in `[0.0, 100.0)` to a non-negative list rate.
+///
+/// Invalid or out-of-range discounts are clamped safely (non-finite or `<= 0.0`
+/// yields `list_rate`; `>= 100.0` is never expected after validation and returns
+/// `0.0`). Non-finite or non-positive list rates return `0.0`.
+#[must_use]
+pub fn apply_pricing_discount(list_rate: f64, discount_pct: f64) -> f64 {
+    if !list_rate.is_finite() || list_rate <= 0.0 {
+        return 0.0;
+    }
+    if !discount_pct.is_finite() || discount_pct <= 0.0 {
+        return list_rate;
+    }
+    if discount_pct >= 100.0 {
+        return 0.0;
+    }
+    let effective = list_rate * (1.0 - discount_pct / 100.0);
+    if effective.is_finite() && effective > 0.0 {
+        effective
+    } else {
+        0.0
+    }
+}

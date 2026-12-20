@@ -59,7 +59,13 @@ pub struct ExpiringLot {
 pub struct BalanceView {
     pub credit_based: bool,
     pub balance_usd: f64,
-    /// Active lots ordered by expiry (soonest first).
+    /// Active expiring plan balance in USD.
+    pub plan_balance_usd: f64,
+    /// Active non-expiring PAYG balance in USD (`expires_at IS NULL`).
+    pub payg_balance_usd: f64,
+    /// Whether this key has opted in to PAYG overflow when plan quotas exhaust.
+    pub payg_overflow_enabled: bool,
+    /// Active expiring lots ordered by expiry (soonest first).
     pub lots: Vec<ExpiringLot>,
 }
 
@@ -87,6 +93,31 @@ pub fn balance_units(conn: &Connection, key_id: ApiKeyId) -> Result<i64> {
     openproxy_db::credits_ledger::balance_units(conn, key_id.0)
 }
 
+/// Active non-expiring (`expires_at IS NULL`) PAYG balance in micro-USDC.
+pub fn payg_balance_units(conn: &Connection, key_id: ApiKeyId) -> Result<i64> {
+    openproxy_db::credits_ledger::payg_balance_units(conn, key_id.0)
+}
+
+/// Active expiring (`expires_at IS NOT NULL`) plan balance in micro-USDC.
+pub fn plan_balance_units(conn: &Connection, key_id: ApiKeyId) -> Result<i64> {
+    openproxy_db::credits_ledger::plan_balance_units(conn, key_id.0)
+}
+
+/// Pre-flight spendable balance in micro-USDC (respecting `payg_overflow_enabled`).
+pub fn spendable_balance_units(conn: &Connection, key_id: ApiKeyId) -> Result<i64> {
+    openproxy_db::credits_ledger::spendable_balance_units(conn, key_id.0)
+}
+
+/// Whether `key_id` has opted in to PAYG overflow when a subscription quota exhausts.
+pub fn payg_overflow_enabled(conn: &Connection, key_id: ApiKeyId) -> Result<bool> {
+    openproxy_db::credits_ledger::payg_overflow_enabled(conn, key_id.0)
+}
+
+/// Updates `payg_overflow_enabled` for `key_id`.
+pub fn set_payg_overflow_enabled(conn: &Connection, key_id: ApiKeyId, enabled: bool) -> Result<bool> {
+    openproxy_db::credits_ledger::set_payg_overflow_enabled(conn, key_id.0, enabled)
+}
+
 /// Balance view for the portal.
 ///
 /// # Errors
@@ -94,6 +125,9 @@ pub fn balance_units(conn: &Connection, key_id: ApiKeyId) -> Result<i64> {
 pub fn balance_view(conn: &Connection, key_id: ApiKeyId) -> Result<BalanceView> {
     let credit_based = is_credit_based(conn, key_id)?;
     let units = balance_units(conn, key_id)?;
+    let payg_units = payg_balance_units(conn, key_id)?;
+    let plan_units = plan_balance_units(conn, key_id)?;
+    let overflow = payg_overflow_enabled(conn, key_id)?;
     let mut stmt = conn
         .prepare(
             "SELECT amount_units, remaining_units, expires_at FROM credit_transactions \
@@ -116,6 +150,9 @@ pub fn balance_view(conn: &Connection, key_id: ApiKeyId) -> Result<BalanceView> 
     Ok(BalanceView {
         credit_based,
         balance_usd: units as f64 / UNITS_PER_USD as f64,
+        plan_balance_usd: plan_units as f64 / UNITS_PER_USD as f64,
+        payg_balance_usd: payg_units as f64 / UNITS_PER_USD as f64,
+        payg_overflow_enabled: overflow,
         lots,
     })
 }
@@ -132,21 +169,33 @@ pub fn credit_topup(
     ttl_days: i64,
     tx_hash: &str,
 ) -> Result<i64> {
-    conn.execute(
-        "INSERT INTO credit_transactions \
-             (api_key_id, order_id, kind, amount_units, remaining_units, tx_hash, status, \
-              expires_at) \
-         VALUES (?1, ?2, 'topup', ?3, ?3, ?4, 'active', \
-                 datetime('now', ?5))",
-        params![
-            key_id.0,
-            order_id,
-            base_units,
-            tx_hash,
-            format!("+{ttl_days} days"),
-        ],
-    )
-    .map_err(openproxy_db::error::map_db_error)?;
+    if ttl_days <= 0 {
+        // Non-expiring PAYG top-up (`expires_at = NULL`).
+        conn.execute(
+            "INSERT INTO credit_transactions \
+                 (api_key_id, order_id, kind, amount_units, remaining_units, tx_hash, status, \
+                  expires_at) \
+             VALUES (?1, ?2, 'topup', ?3, ?3, ?4, 'active', NULL)",
+            params![key_id.0, order_id, base_units, tx_hash],
+        )
+        .map_err(openproxy_db::error::map_db_error)?;
+    } else {
+        conn.execute(
+            "INSERT INTO credit_transactions \
+                 (api_key_id, order_id, kind, amount_units, remaining_units, tx_hash, status, \
+                  expires_at) \
+             VALUES (?1, ?2, 'topup', ?3, ?3, ?4, 'active', \
+                     datetime('now', ?5))",
+            params![
+                key_id.0,
+                order_id,
+                base_units,
+                tx_hash,
+                format!("+{ttl_days} days"),
+            ],
+        )
+        .map_err(openproxy_db::error::map_db_error)?;
+    }
     Ok(conn.last_insert_rowid())
 }
 

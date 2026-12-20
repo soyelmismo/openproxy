@@ -38,6 +38,28 @@ pub struct Price {
     pub audio_per_hour: Option<f64>,
 }
 
+impl Price {
+    /// Returns a discounted copy of this price using `discount_pct` in `[0.0, 100.0)`.
+    /// `0.0` (or non-positive) returns `*self` unchanged.
+    #[must_use]
+    pub fn apply_discount(self, discount_pct: f64) -> Self {
+        if !discount_pct.is_finite() || discount_pct <= 0.0 {
+            return self;
+        }
+        Self {
+            input_per_1m: openproxy_types::apply_pricing_discount(self.input_per_1m, discount_pct),
+            output_per_1m: openproxy_types::apply_pricing_discount(self.output_per_1m, discount_pct),
+            cached_per_1m: self
+                .cached_per_1m
+                .map(|r| openproxy_types::apply_pricing_discount(r, discount_pct)),
+            kind: self.kind,
+            audio_per_hour: self
+                .audio_per_hour
+                .map(|r| openproxy_types::apply_pricing_discount(r, discount_pct)),
+        }
+    }
+}
+
 const fn catalog_price(input_per_1m: f64, output_per_1m: f64, kind: PriceKind) -> Price {
     Price {
         input_per_1m,
@@ -313,7 +335,7 @@ pub fn lookup_with_db(conn: &Connection, provider: &str, model: &str) -> Option<
 /// carries a schedule is still priced.
 pub use schedule::lookup_combo_price;
 pub use schedule::{
-    combo_is_scheduled, lookup_combo_price_at, lookup_combo_price_conservative, lookup_for_request,
+    combo_is_scheduled, lookup_combo_discount_pct, lookup_combo_price_at, lookup_combo_price_conservative, lookup_for_request,
     lookup_for_request_at, lookup_for_request_conservative, lookup_for_usage_at,
     parse_usage_timestamp,
 };

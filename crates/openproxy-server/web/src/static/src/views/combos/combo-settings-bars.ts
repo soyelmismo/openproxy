@@ -38,18 +38,22 @@ export function formatTokens(n: number): string {
  *  again. */
 export function renderPricingBar(combo: Combo, deps: ComboSettingsBarDeps): TemplateResult {
   const hasPrice = combo.pricing_input_per_1m != null && combo.pricing_output_per_1m != null;
+  const discountPct = combo.pricing_discount_pct ?? 0;
+  const hasDiscount = Number.isFinite(discountPct) && discountPct > 0 && discountPct < 100;
+  const eff = (v: number): number => v * (1 - discountPct / 100);
   const rate = (v: number | null | undefined): string => (v != null ? String(v) : "");
+  const discountVal = discountPct > 0 ? String(discountPct) : "";
   return html`<div class="combo-settings-bar combo-settings-field combo-pricing-bar">
     <span class="combo-field-label"><abbr title=${t("combos.detail.pricing_hint")}>${t("combos.detail.pricing")}</abbr></span>
     <label class="combo-field-subfield">
-      <abbr title="USD per 1M input tokens">${t("combos.detail.pricing_in")}</abbr>
+      <abbr title="Official list USD per 1M input tokens">${t("combos.detail.pricing_in")}</abbr>
       <input type="number" min="0" step="0.0001" data-rate="input" class="cw-input"
         .value=${rate(combo.pricing_input_per_1m)}
         placeholder=${t("combos.detail.pricing_inherit")}
         @change=${(e: Event) => void deps.patchComboPricingFromBar((e.target as HTMLElement).closest(".combo-pricing-bar"))}>
     </label>
     <label class="combo-field-subfield">
-      <abbr title="USD per 1M output tokens">${t("combos.detail.pricing_out")}</abbr>
+      <abbr title="Official list USD per 1M output tokens">${t("combos.detail.pricing_out")}</abbr>
       <input type="number" min="0" step="0.0001" data-rate="output" class="cw-input"
         .value=${rate(combo.pricing_output_per_1m)}
         placeholder=${t("combos.detail.pricing_inherit")}
@@ -62,7 +66,20 @@ export function renderPricingBar(combo: Combo, deps: ComboSettingsBarDeps): Temp
         placeholder=${t("combos.detail.pricing_cached_default")}
         @change=${(e: Event) => void deps.patchComboPricingFromBar((e.target as HTMLElement).closest(".combo-pricing-bar"))}>
     </label>
-    ${hasPrice ? html`<span class="muted">${t("combos.detail.pricing_own")}</span>` : html`<span class="muted">${t("combos.detail.pricing_inherit")}</span>`}
+    <label class="combo-field-subfield">
+      <abbr title="Percentage discount [0, 100) applied to official list price for billing, models catalog, and checkout">Disc %</abbr>
+      <input type="number" min="0" max="99.99" step="0.1" data-rate="discount" class="cw-input"
+        .value=${discountVal}
+        placeholder="0"
+        @change=${(e: Event) => void deps.patchComboPricingFromBar((e.target as HTMLElement).closest(".combo-pricing-bar"))}>
+    </label>
+    ${hasPrice && hasDiscount
+      ? html`<span class="muted">Effective: ${fmtRate(eff(combo.pricing_input_per_1m!))} / ${fmtRate(eff(combo.pricing_output_per_1m!))} (-${discountPct}%)</span>`
+      : hasPrice
+        ? html`<span class="muted">${t("combos.detail.pricing_own")}</span>`
+        : hasDiscount
+          ? html`<span class="muted">-${discountPct}% off active price</span>`
+          : html`<span class="muted">${t("combos.detail.pricing_inherit")}</span>`}
   </div>`;
 }
 

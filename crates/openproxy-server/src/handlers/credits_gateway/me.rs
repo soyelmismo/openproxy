@@ -76,22 +76,63 @@ pub(super) async fn me_rotate_key(State(state): State<AppState>, headers: Header
     .into_response()
 }
 
-/// The key's current plan: name, leveraged credit, remaining balance and the
-/// lot's expiry. `plan` is null when the key has no tier assigned.
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct OverflowBody {
+    enabled: bool,
+}
+
+/// The key's current plan, split balances (plan vs PAYG), and overflow flag.
+/// `plan` is null when the key has no tier assigned.
 pub(super) async fn me_plan(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let key_id = match me_key_id(&state, &headers).await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let plan = match state
+    let (plan, balance) = match state
         .db_pool()
-        .spawn_read(move |r| openproxy_core::api_key_quotas::plan_status(r, key_id))
+        .spawn_read(move |r| {
+            let plan = openproxy_core::api_key_quotas::plan_status(r, key_id)?;
+            let balance = openproxy_core::credits::ledger::balance_view(r, key_id)?;
+            Ok::<_, openproxy_types::CoreError>((plan, balance))
+        })
         .await
     {
-        Ok(p) => p,
+        Ok(v) => v,
         Err(e) => return core_failure("me_plan", e),
     };
-    Json(json!({ "plan": plan })).into_response()
+    Json(json!({
+        "plan": plan,
+        "balance_usd": balance.balance_usd,
+        "plan_balance_usd": balance.plan_balance_usd,
+        "payg_balance_usd": balance.payg_balance_usd,
+        "payg_overflow_enabled": balance.payg_overflow_enabled,
+    }))
+    .into_response()
+}
+
+/// PATCH / POST /v1/credits/me/overflow — self-service opt-in toggle allowing
+/// a subscription key to fall back to its PAYG balance when plan quotas fill.
+pub(super) async fn me_set_overflow(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<OverflowBody>,
+) -> Response {
+    let key_id = match me_key_id(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let enabled = body.enabled;
+    match state
+        .db_pool()
+        .spawn_write(move |w| {
+            openproxy_core::credits::ledger::set_payg_overflow_enabled(w, key_id, enabled)
+        })
+        .await
+    {
+        Ok(true) => Json(json!({ "payg_overflow_enabled": enabled })).into_response(),
+        Ok(false) => gateway_error(StatusCode::NOT_FOUND, "unknown_key", "api key not found"),
+        Err(e) => core_failure("me.overflow", e),
+    }
 }
 
 /// Buy (or renew) a plan for the calling key.

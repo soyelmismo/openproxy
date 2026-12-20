@@ -554,3 +554,42 @@ pub fn record_no_healthy_targets_row(
 #[cfg(test)]
 #[path = "../tests/unit/cost__tests/mod.rs"]
 mod tests;
+
+/// Records the immutable [`openproxy_types::BillingSource`] on a `usage` row.
+/// Returns `Ok(true)` if the row existed and was updated.
+///
+/// # Errors
+/// Propagates DB failures.
+pub fn set_usage_billing_source(
+    conn: &Connection,
+    usage_id: i64,
+    source: openproxy_types::BillingSource,
+) -> openproxy_types::Result<bool> {
+    let mut stmt = conn
+        .prepare_cached("UPDATE usage SET billing_source = ?2 WHERE id = ?1")
+        .map_err(crate::error::map_db_error_ctx("set usage billing_source"))?;
+    let rows = stmt
+        .execute(params![usage_id, source.as_str()])
+        .map_err(crate::error::map_db_error_ctx("set usage billing_source"))?;
+    Ok(rows == 1)
+}
+
+/// Reads the persisted [`openproxy_types::BillingSource`] for a `usage` row, if set.
+///
+/// # Errors
+/// Propagates DB failures.
+pub fn get_usage_billing_source(
+    conn: &Connection,
+    usage_id: i64,
+) -> openproxy_types::Result<Option<openproxy_types::BillingSource>> {
+    use rusqlite::OptionalExtension;
+    let mut stmt = conn
+        .prepare_cached("SELECT billing_source FROM usage WHERE id = ?1")
+        .map_err(crate::error::map_db_error_ctx("get usage billing_source"))?;
+    let raw: Option<String> = stmt
+        .query_row(params![usage_id], |row| row.get(0))
+        .optional()
+        .map_err(crate::error::map_db_error_ctx("get usage billing_source"))?
+        .flatten();
+    Ok(raw.as_deref().and_then(openproxy_types::BillingSource::from_db_str))
+}

@@ -92,6 +92,7 @@ fn test_combo_target_cooldown_disabled() {
         pricing_input_per_1m: None,
         pricing_output_per_1m: None,
         pricing_cached_per_1m: None,
+            pricing_discount_pct: 0.0,
         pricing_schedule: None,
         timeout_overrides: None,
     };
@@ -160,4 +161,40 @@ fn test_target_execution_id() {
         ..ComboTarget::default()
     };
     assert!(!exec_id.matches_target(&mism_account_target));
+}
+
+#[test]
+fn pricing_discount_validation_and_application() {
+    use crate::{BillingSource, apply_pricing_discount, validate_pricing_discount_pct};
+    use std::str::FromStr;
+
+    assert_eq!(validate_pricing_discount_pct(0.0).unwrap(), 0.0);
+    assert_eq!(validate_pricing_discount_pct(-0.0).unwrap(), 0.0);
+    assert!(!validate_pricing_discount_pct(-0.0).unwrap().is_sign_negative());
+    assert_eq!(validate_pricing_discount_pct(25.5).unwrap(), 25.5);
+    assert_eq!(validate_pricing_discount_pct(99.99).unwrap(), 99.99);
+
+    for bad in [-0.01, -10.0, 100.0, 120.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(validate_pricing_discount_pct(bad).is_err(), "expected error for {bad}");
+    }
+
+    assert!((apply_pricing_discount(10.0, 0.0) - 10.0).abs() < 1e-12);
+    assert!((apply_pricing_discount(10.0, 20.0) - 8.0).abs() < 1e-12);
+    assert!((apply_pricing_discount(3.0, 50.0) - 1.5).abs() < 1e-12);
+    assert_eq!(apply_pricing_discount(0.0, 20.0), 0.0);
+    assert_eq!(apply_pricing_discount(-5.0, 20.0), 0.0);
+
+    for (src, expected) in [
+        (BillingSource::Plan, "plan"),
+        (BillingSource::Payg, "payg"),
+        (BillingSource::PaygOverflow, "payg_overflow"),
+    ] {
+        assert_eq!(src.as_str(), expected);
+        assert_eq!(BillingSource::from_db_str(expected), Some(src));
+        assert_eq!(BillingSource::from_str(expected).unwrap(), src);
+        let json = serde_json::to_string(&src).unwrap();
+        assert_eq!(json, format!("\"{expected}\""));
+        assert_eq!(serde_json::from_str::<BillingSource>(&json).unwrap(), src);
+    }
+    assert!(BillingSource::from_str("unknown").is_err());
 }

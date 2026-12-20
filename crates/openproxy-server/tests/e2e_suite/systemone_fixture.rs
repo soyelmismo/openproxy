@@ -26,6 +26,7 @@ pub(super) fn priority_combo(name: &str, decision: Option<(String, u64)>) -> Cre
         pricing_output_per_1m: None,
         pricing_cached_per_1m: None,
         pricing_schedule: None,
+        pricing_discount_pct: None,
         timeout_overrides: None,
         cooldown_mode: None,
         cooldown_base_secs: None,

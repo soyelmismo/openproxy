@@ -104,15 +104,33 @@ pub async fn catalog(
             }
             for c in &combo_rows {
                 let mut entry = crate::handlers::models::build_enriched_combo_entry(&s, c);
+                let discount_pct = c.pricing_discount_pct;
+                let has_discount = discount_pct.is_finite() && discount_pct > 0.0;
+                if has_discount {
+                    entry["pricing_discount_pct"] = serde_json::json!(discount_pct);
+                }
                 // A combo with its own price is billed at that rate, so the
                 // catalog shows it instead of leaving the row unpriced.
                 if let (Some(input), Some(output)) =
                     (c.pricing_input_per_1m, c.pricing_output_per_1m)
                 {
-                    entry["pricing_input_per_1m"] = serde_json::json!(input);
-                    entry["pricing_output_per_1m"] = serde_json::json!(output);
+                    if has_discount {
+                        entry["official_pricing_input_per_1m"] = serde_json::json!(input);
+                        entry["official_pricing_output_per_1m"] = serde_json::json!(output);
+                        if let Some(cached) = c.pricing_cached_per_1m {
+                            entry["official_pricing_cached_per_1m"] = serde_json::json!(cached);
+                        }
+                    }
+                    entry["pricing_input_per_1m"] = serde_json::json!(
+                        openproxy_types::apply_pricing_discount(input, discount_pct)
+                    );
+                    entry["pricing_output_per_1m"] = serde_json::json!(
+                        openproxy_types::apply_pricing_discount(output, discount_pct)
+                    );
                     if let Some(cached) = c.pricing_cached_per_1m {
-                        entry["pricing_cached_per_1m"] = serde_json::json!(cached);
+                        entry["pricing_cached_per_1m"] = serde_json::json!(
+                            openproxy_types::apply_pricing_discount(cached, discount_pct)
+                        );
                     }
                 }
                 // A time-of-day combo has no single rate, so publishing the flat
@@ -124,10 +142,26 @@ pub async fn catalog(
                     let as_of = chrono::Utc::now();
                     let rate = schedule.rate_at(as_of);
                     entry["pricing_schedule"] = serde_json::json!(schedule);
-                    entry["pricing_input_per_1m"] = serde_json::json!(rate.input_per_1m);
-                    entry["pricing_output_per_1m"] = serde_json::json!(rate.output_per_1m);
+                    if has_discount {
+                        entry["official_pricing_input_per_1m"] =
+                            serde_json::json!(rate.input_per_1m);
+                        entry["official_pricing_output_per_1m"] =
+                            serde_json::json!(rate.output_per_1m);
+                        entry["official_pricing_cached_per_1m"] = match rate.cached_per_1m {
+                            Some(cached) => serde_json::json!(cached),
+                            None => serde_json::Value::Null,
+                        };
+                    }
+                    entry["pricing_input_per_1m"] = serde_json::json!(
+                        openproxy_types::apply_pricing_discount(rate.input_per_1m, discount_pct)
+                    );
+                    entry["pricing_output_per_1m"] = serde_json::json!(
+                        openproxy_types::apply_pricing_discount(rate.output_per_1m, discount_pct)
+                    );
                     entry["pricing_cached_per_1m"] = match rate.cached_per_1m {
-                        Some(cached) => serde_json::json!(cached),
+                        Some(cached) => serde_json::json!(
+                            openproxy_types::apply_pricing_discount(cached, discount_pct)
+                        ),
                         // `null` means "cache reads bill at the input rate".
                         None => serde_json::Value::Null,
                     };

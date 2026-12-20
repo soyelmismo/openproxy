@@ -288,6 +288,17 @@ fn apply_combo_general_updates(
         };
         core_combos::update_combo_pricing(w, id, input_per_1m, output_per_1m, cached_per_1m)?;
     }
+    if let Some(raw_discount) = body.get("pricing_discount_pct") {
+        let pct = match raw_discount {
+            serde_json::Value::Null => 0.0,
+            v => v.as_f64().ok_or_else(|| {
+                ApiError(CoreError::Validation(
+                    "pricing_discount_pct must be a number in [0, 100) or null".into(),
+                ))
+            })?,
+        };
+        core_admin::update_combo_pricing_discount(w, id, pct)?;
+    }
     Ok(())
 }
 

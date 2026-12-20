@@ -39,8 +39,15 @@ export function initBuy(): void {
       btn.disabled = false;
       return;
     }
+    const parsed = parseSelection(selection);
+    if (Object.keys(parsed).length === 0) {
+      err("buy-err", "Enter a valid whole USD amount ($1–$10,000) or pick a plan.");
+      btn.disabled = false;
+      endCreate();
+      return;
+    }
     const body = {
-      ...parseSelection(selection),
+      ...parsed,
       mint_new_key: true,
     };
     postJson<CheckoutOrder>("v1/credits/order", body, {

@@ -305,6 +305,7 @@ pub async fn update_api_key(
     reject_quota_unsupported(&body)?;
 
     let zdr = parse_optional_bool(&body, "zdr")?;
+    let payg_overflow_enabled = parse_optional_bool(&body, "payg_overflow_enabled")?;
     let access = parse_access_fields(&body)?;
     #[cfg(feature = "payments")]
     let has_access_fields = access.is_present();
@@ -399,6 +400,10 @@ pub async fn update_api_key(
                 zdr,
             },
         )?;
+        if let Some(overflow) = payg_overflow_enabled {
+            let w = s.db_pool().writer();
+            openproxy_db::credits_ledger::set_payg_overflow_enabled(&w, id, overflow)?;
+        }
         s.invalidate_api_key_cache(None);
         Ok(())
     })

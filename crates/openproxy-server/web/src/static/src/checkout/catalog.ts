@@ -12,7 +12,7 @@
 // popover on hover/focus/tap (model-estimate-popover.ts).
 
 import { $, err, hide } from "./dom.js";
-import { getJson, type ModelPricing, type PlansResponse } from "./api.js";
+import { getJson, type ModelPricing, type PaygOffer, type PlansResponse } from "./api.js";
 import { buildModelEstimate } from "./token-estimate.js";
 import { attachModelEstimate, closeModelEstimate } from "./model-estimate-popover.js";
 
@@ -73,6 +73,15 @@ function modelChip(
   badge.className = "plan-est-badge";
   badge.textContent = estimate.badge;
   pill.appendChild(label);
+  if (estimate.discountLabel) {
+    const disc = document.createElement("span");
+    disc.className = "plan-disc-badge";
+    disc.style.color = "var(--color-success, #22c55e)";
+    disc.style.fontWeight = "600";
+    disc.style.marginLeft = "4px";
+    disc.textContent = estimate.discountLabel;
+    pill.appendChild(disc);
+  }
   pill.appendChild(badge);
   attachModelEstimate(pill, estimate.popover);
   return pill;
@@ -206,11 +215,157 @@ function planCard(plan: PlansResponse["plans"][number], radioName: string): HTML
   return card;
 }
 
+function paygCard(payg: PaygOffer, radioName: string): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "plan-card payg-card";
+
+  const presets = payg.presets && payg.presets.length > 0 ? payg.presets : [5, 15, 50, 100];
+  let chosen = presets[1] ?? presets[0] ?? 15;
+
+  const input = document.createElement("input");
+  input.type = "radio";
+  input.name = radioName;
+  input.value = "payg:" + chosen;
+  input.id = "plan-" + radioName + "-payg";
+
+  const syncSelected = (): void => {
+    for (const other of card.parentElement?.querySelectorAll<HTMLInputElement>("input[type=radio]") ?? []) {
+      other.closest(".plan-card")?.classList.toggle("selected", other.checked);
+    }
+  };
+  input.addEventListener("change", syncSelected);
+  card.appendChild(input);
+
+  const select = document.createElement("label");
+  select.className = "plan-card-select";
+  select.htmlFor = input.id;
+
+  const head = document.createElement("div");
+  head.className = "plan-head";
+  const dot = document.createElement("span");
+  dot.className = "plan-radio";
+  dot.setAttribute("aria-hidden", "true");
+  head.appendChild(dot);
+  const name = document.createElement("h3");
+  name.className = "plan-name";
+  name.textContent = "Pay-As-You-Go";
+  head.appendChild(name);
+  const tag = document.createElement("span");
+  tag.className = "plan-multiplier";
+  tag.textContent = "No expiry";
+  head.appendChild(tag);
+  select.appendChild(head);
+
+  const priceRow = document.createElement("div");
+  priceRow.className = "plan-price-row";
+  const price = document.createElement("span");
+  price.className = "plan-price";
+  price.textContent = formatUsd(chosen);
+  const per = document.createElement("span");
+  per.className = "plan-per";
+  per.textContent = "1:1 USD · never expires";
+  priceRow.appendChild(price);
+  priceRow.appendChild(per);
+  select.appendChild(priceRow);
+
+  const stats = document.createElement("dl");
+  stats.className = "plan-stats";
+  const creditStat = document.createElement("div");
+  creditStat.className = "plan-stat";
+  const creditDt = document.createElement("dt");
+  creditDt.textContent = "Credit";
+  const creditDd = document.createElement("dd");
+  creditDd.className = "plan-credit";
+  creditDd.textContent = "Exact USD top-up";
+  creditStat.appendChild(creditDt);
+  creditStat.appendChild(creditDd);
+  stats.appendChild(creditStat);
+  const ttlStat = document.createElement("div");
+  ttlStat.className = "plan-stat";
+  const ttlDt = document.createElement("dt");
+  ttlDt.textContent = "Validity";
+  const ttlDd = document.createElement("dd");
+  ttlDd.className = "plan-ttl";
+  ttlDd.textContent = "Never expires";
+  ttlStat.appendChild(ttlDt);
+  ttlStat.appendChild(ttlDd);
+  stats.appendChild(ttlStat);
+  select.appendChild(stats);
+  card.appendChild(select);
+
+  // Interactive amount selector (outside <label> so buttons/input don't conflict)
+  const controls = document.createElement("div");
+  controls.className = "plan-access";
+  const label = document.createElement("div");
+  label.className = "plan-access-label";
+  label.textContent = "Choose amount (USD) — preserves active plan";
+  controls.appendChild(label);
+
+  const row = document.createElement("div");
+  row.className = "plan-models";
+  row.style.gap = "6px";
+  row.style.alignItems = "center";
+
+  const customInput = document.createElement("input");
+  customInput.type = "number";
+  customInput.min = String(payg.min_usd || 1);
+  customInput.max = String(payg.max_usd || 10000);
+  customInput.step = "1";
+  customInput.value = String(chosen);
+  customInput.placeholder = "USD";
+  customInput.ariaLabel = "Pay-As-You-Go amount in USD";
+  customInput.style.width = "84px";
+  customInput.style.padding = "4px 8px";
+  customInput.style.fontSize = "13px";
+
+  const setAmount = (v: number): void => {
+    chosen = v;
+    input.value = Number.isInteger(v) && v >= (payg.min_usd || 1) && v <= (payg.max_usd || 10000)
+      ? "payg:" + v
+      : "payg:invalid";
+    price.textContent = Number.isFinite(v) && v > 0 ? formatUsd(v) : "$—";
+    if (!input.checked) {
+      input.checked = true;
+      syncSelected();
+    }
+  };
+
+  for (const preset of presets) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip plan-model plan-model-priced";
+    btn.textContent = "$" + preset;
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      customInput.value = String(preset);
+      setAmount(preset);
+    });
+    row.appendChild(btn);
+  }
+
+  customInput.addEventListener("input", () => {
+    const parsed = Number(customInput.value);
+    setAmount(parsed);
+  });
+  customInput.addEventListener("focus", () => {
+    if (!input.checked) {
+      input.checked = true;
+      syncSelected();
+    }
+  });
+  row.appendChild(customInput);
+  controls.appendChild(row);
+  card.appendChild(controls);
+
+  return card;
+}
+
 function renderCards(
   containerId: string,
   radioName: string,
   plans: PlansResponse["plans"],
   allowSoldOut: boolean,
+  payg?: PaygOffer,
 ): void {
   const el = $<HTMLDivElement>(containerId);
   // The cards own the pills' popovers: dropping the DOM must drop the panel
@@ -238,6 +393,15 @@ function renderCards(
     }
     el.appendChild(card);
   });
+  if (payg?.enabled) {
+    const pCard = paygCard(payg, radioName);
+    const pInput = pCard.querySelector<HTMLInputElement>("input[type=radio]");
+    if (firstSelectable === -1 && pInput) {
+      pInput.checked = true;
+      pCard.classList.add("selected");
+    }
+    el.appendChild(pCard);
+  }
 }
 
 export function loadCatalog(): void {
@@ -251,12 +415,12 @@ export function loadCatalog(): void {
       // The gateway returns tiers in arbitrary order; the checkout presents
       // them cheapest-first so the default selection is the entry tier.
       const plans = (p.plans || []).slice().sort((a, b) => a.usd - b.usd);
-      if (plans.length === 0) {
+      if (plans.length === 0 && !p.payg?.enabled) {
         throw new Error("no plans are available right now");
       }
-      renderCards("usd", "plan-buy", plans, false);
-      renderCards("my-usd", "plan-renew", plans, true);
-      if (plans.every((plan) => plan.seats_left === 0)) {
+      renderCards("usd", "plan-buy", plans, false, p.payg);
+      renderCards("my-usd", "plan-renew", plans, true, p.payg);
+      if (plans.length > 0 && plans.every((plan) => plan.seats_left === 0) && !p.payg?.enabled) {
         err("page-err", "All plans are sold out right now — new signups are closed.");
       }
     })
@@ -266,16 +430,21 @@ export function loadCatalog(): void {
     });
 }
 
-/** Value ("tier:N") of the checked plan radio inside a plan-grid container. */
+/** Value ("tier:N" or "payg:N") of the checked radio inside a plan-grid container. */
 export function selectedPlanValue(containerId: string): string {
   const checked = $<HTMLDivElement>(containerId)
     .querySelector<HTMLInputElement>('input[type="radio"]:checked');
   return checked ? checked.value : "";
 }
 
-/** "tier:12" → the POST body the gateway expects. */
+/** "tier:12" or "payg:25" → the POST body the gateway expects. */
 export function parseSelection(value: string): Record<string, unknown> {
-  return value.indexOf("tier:") === 0
-    ? { tier_id: parseInt(value.slice(5), 10) }
-    : {};
+  if (value.indexOf("tier:") === 0) {
+    return { tier_id: parseInt(value.slice(5), 10) };
+  }
+  if (value.indexOf("payg:") === 0) {
+    const usd = parseInt(value.slice(5), 10);
+    return Number.isFinite(usd) && usd > 0 ? { amount_usd: usd } : {};
+  }
+  return {};
 }

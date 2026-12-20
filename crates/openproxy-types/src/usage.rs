@@ -2,6 +2,57 @@ use crate::endpoint::EndpointKind;
 use crate::ids::{AccountId, ApiKeyId, ComboId, ComboTargetId, ModelRowId, ProviderId, RequestId};
 use serde::{Deserialize, Serialize};
 
+/// Immutable audit classification for how a billable usage row was funded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingSource {
+    /// Funded by an active subscription plan quota window.
+    Plan,
+    /// Funded directly by a pay-as-you-go (PAYG) credit balance.
+    Payg,
+    /// Funded by PAYG credit balance after a subscription plan quota window was exhausted.
+    PaygOverflow,
+}
+
+impl BillingSource {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Payg => "payg",
+            Self::PaygOverflow => "payg_overflow",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "plan" => Some(Self::Plan),
+            "payg" => Some(Self::Payg),
+            "payg_overflow" => Some(Self::PaygOverflow),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for BillingSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for BillingSource {
+    type Err = crate::CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_db_str(s).ok_or_else(|| {
+            crate::CoreError::Validation(format!(
+                "invalid billing_source '{s}' (expected plan, payg, or payg_overflow)"
+            ))
+        })
+    }
+}
+
 // Usage boolean flags packed into u8
 pub const USAGE_FLAG_RACE_LOST: u8 = 1 << 0;
 pub const USAGE_FLAG_IS_STREAMING: u8 = 1 << 1;

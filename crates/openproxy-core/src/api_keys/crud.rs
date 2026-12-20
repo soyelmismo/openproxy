@@ -85,7 +85,7 @@ pub fn get_by_id(conn: &Connection, id: ApiKeyId) -> Result<Option<ApiKey>> {
                     allowed_models_json, allowed_combos_json, is_active, \
                     revoked_at, expires_at, last_used_at, created_at, created_by, \
                     blacklisted_providers_json, blacklisted_models_json, \
-                    only_whitelisted, allowed_providers_json, zdr \
+                    only_whitelisted, allowed_providers_json, zdr, COALESCE(payg_overflow_enabled, 0) \
              FROM api_keys WHERE id = ?1",
             params![id.0],
             row_to_api_key,
@@ -103,7 +103,7 @@ pub fn get_by_hash(conn: &Connection, key_hash: &str) -> Result<Option<ApiKey>> 
                     allowed_models_json, allowed_combos_json, is_active, \
                     revoked_at, expires_at, last_used_at, created_at, created_by, \
                     blacklisted_providers_json, blacklisted_models_json, \
-                    only_whitelisted, allowed_providers_json, zdr \
+                    only_whitelisted, allowed_providers_json, zdr, COALESCE(payg_overflow_enabled, 0) \
              FROM api_keys WHERE key_hash = ?1",
             params![key_hash],
             row_to_api_key,
@@ -133,7 +133,7 @@ pub fn list(conn: &Connection) -> Result<Vec<ApiKey>> {
                     allowed_models_json, allowed_combos_json, is_active, \
                     revoked_at, expires_at, last_used_at, created_at, created_by, \
                     blacklisted_providers_json, blacklisted_models_json, \
-                    only_whitelisted, allowed_providers_json, zdr \
+                    only_whitelisted, allowed_providers_json, zdr, COALESCE(payg_overflow_enabled, 0) \
              FROM api_keys ORDER BY id DESC",
         )
         .map_err(openproxy_db::error::map_db_error)?;

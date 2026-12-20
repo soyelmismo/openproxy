@@ -101,7 +101,7 @@ impl CreditGateDb for Pipeline {
     }
 
     async fn balance(&self, key: i64) -> openproxy_types::Result<i64> {
-        self.read_db(move |conn| openproxy_db::credits_ledger::balance_units(conn, key))
+        self.read_db(move |conn| openproxy_db::credits_ledger::spendable_balance_units(conn, key))
             .await
     }
 
@@ -143,7 +143,7 @@ impl CreditGateDb for DbPool {
     }
 
     async fn balance(&self, key: i64) -> openproxy_types::Result<i64> {
-        self.spawn_read(move |conn| openproxy_db::credits_ledger::balance_units(conn, key))
+        self.spawn_read(move |conn| openproxy_db::credits_ledger::spendable_balance_units(conn, key))
             .await
     }
 

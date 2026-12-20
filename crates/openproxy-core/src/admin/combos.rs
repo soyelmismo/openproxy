@@ -64,6 +64,10 @@ pub struct CreateComboInput {
     /// its billing instant. Absent means "flat price only".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_schedule: Option<openproxy_types::pricing_schedule::PricingSchedule>,
+    /// Percentage discount `[0.0, 100.0)` applied to this combo's official list
+    /// price (flat rates or resolved `pricing_schedule` band). Default `0.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_discount_pct: Option<f64>,
     /// Per-combo phased timeout overrides, in milliseconds. Each configured
     /// phase replaces the inherited global/model deadline for every request
     /// routed through this combo; absent or `{}` inherits every phase.
@@ -155,6 +159,9 @@ fn apply_combo_overrides(
         // rest of the overrides.
         combos::update_combo_pricing_schedule(conn, combo_id, Some(schedule))?;
     }
+    if let Some(discount_pct) = input.pricing_discount_pct {
+        combos::update_combo_pricing_discount(conn, combo_id, discount_pct)?;
+    }
     if let Some(overrides) = input.timeout_overrides.as_ref().filter(|o| !o.is_empty()) {
         // Validated already by `create_combo`; an empty object means "inherit
         // every phase" and is skipped instead of writing a pointless NULL.
@@ -173,6 +180,9 @@ pub fn create_combo(conn: &Connection, input: &CreateComboInput) -> Result<Combo
     // not leave a half-created combo behind for the operator to find and clean.
     if let Some(schedule) = input.pricing_schedule.as_ref() {
         schedule.validate()?;
+    }
+    if let Some(discount_pct) = input.pricing_discount_pct {
+        openproxy_types::validate_pricing_discount_pct(discount_pct)?;
     }
     // Same rule for timeouts: reject an out-of-range phase before the row is
     // created, instead of leaving a combo whose override write failed.
@@ -380,4 +390,14 @@ pub fn clear_combo_target_cooldown(
     // target, so clear the cooldown explicitly
     ensure_target_in_combo(conn, combo_id, target_id)?;
     openproxy_db::cooldowns::clear_cooldown(conn, target_id)
+}
+
+/// Update a combo's percentage discount `[0.0, 100.0)` applied to its official
+/// list price.
+pub fn update_combo_pricing_discount(
+    conn: &Connection,
+    combo_id: ComboId,
+    discount_pct: f64,
+) -> Result<()> {
+    combos::update_combo_pricing_discount(conn, combo_id, discount_pct)
 }

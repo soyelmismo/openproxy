@@ -6,6 +6,10 @@ use openproxy_types::{Model, Result, combos::Combo};
 use rusqlite::Connection;
 use serde::Serialize;
 
+fn is_zero_discount(v: &f64) -> bool {
+    !v.is_finite() || *v <= 0.0
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct ModelPricing {
     name: String,
@@ -13,6 +17,14 @@ pub(super) struct ModelPricing {
     pricing_input_per_1m: Option<f64>,
     pricing_output_per_1m: Option<f64>,
     pricing_cached_per_1m: Option<f64>,
+    #[serde(skip_serializing_if = "is_zero_discount")]
+    pricing_discount_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    official_pricing_input_per_1m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    official_pricing_output_per_1m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    official_pricing_cached_per_1m: Option<f64>,
     pricing_schedule: Option<serde_json::Value>,
 }
 
@@ -60,6 +72,15 @@ impl PlanCatalog {
             self.model_price(conn, name)
         }
         .filter(valid_token_price);
+        let discount_pct = matched_combo.map_or(0.0, |c| c.pricing_discount_pct);
+        let has_discount = discount_pct.is_finite() && discount_pct > 0.0;
+        let effective = price.map(|p| {
+            if has_discount {
+                p.apply_discount(discount_pct)
+            } else {
+                p
+            }
+        });
         let schedule = matched_combo
             .and_then(|c| c.pricing_schedule.as_ref())
             .map(serde_json::to_value)
@@ -68,9 +89,25 @@ impl PlanCatalog {
         Ok(ModelPricing {
             name: name.to_string(),
             combo,
-            pricing_input_per_1m: price.map(|p| p.input_per_1m),
-            pricing_output_per_1m: price.map(|p| p.output_per_1m),
-            pricing_cached_per_1m: price.and_then(|p| p.cached_per_1m),
+            pricing_input_per_1m: effective.map(|p| p.input_per_1m),
+            pricing_output_per_1m: effective.map(|p| p.output_per_1m),
+            pricing_cached_per_1m: effective.and_then(|p| p.cached_per_1m),
+            pricing_discount_pct: if has_discount { discount_pct } else { 0.0 },
+            official_pricing_input_per_1m: if has_discount {
+                price.map(|p| p.input_per_1m)
+            } else {
+                None
+            },
+            official_pricing_output_per_1m: if has_discount {
+                price.map(|p| p.output_per_1m)
+            } else {
+                None
+            },
+            official_pricing_cached_per_1m: if has_discount {
+                price.and_then(|p| p.cached_per_1m)
+            } else {
+                None
+            },
             pricing_schedule: schedule,
         })
     }

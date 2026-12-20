@@ -43,6 +43,7 @@ struct ComboPricingRow {
     input_per_1m: Option<f64>,
     output_per_1m: Option<f64>,
     cached_per_1m: Option<f64>,
+    discount_pct: f64,
     schedule: ComboSchedule,
 }
 
@@ -88,13 +89,17 @@ impl ComboPricingRow {
 
     /// The price that governs `at`. A schedule always wins, even when the flat
     /// columns are unset: the schedule *is* the combo's price.
+    fn apply_discount(&self, price: Price) -> Price {
+        price.apply_discount(self.discount_pct)
+    }
+
     fn resolve_at(&self, at: DateTime<Utc>) -> ComboPrice {
         match &self.schedule {
             ComboSchedule::Valid(schedule) => {
-                ComboPrice::Priced(price_of_rate(schedule.rate_at(at)))
+                ComboPrice::Priced(self.apply_discount(price_of_rate(schedule.rate_at(at))))
             }
             ComboSchedule::Unreadable => ComboPrice::Unresolvable,
-            ComboSchedule::Absent => self.flat_or_unpriced(),
+            ComboSchedule::Absent => self.flat_or_unpriced_discounted(),
         }
     }
 
@@ -102,11 +107,11 @@ impl ComboPricingRow {
     /// billing instant is known.
     fn resolve_conservative(&self) -> ComboPrice {
         match &self.schedule {
-            ComboSchedule::Valid(schedule) => {
-                ComboPrice::Priced(price_of_rate(&schedule.conservative_rate()))
-            }
+            ComboSchedule::Valid(schedule) => ComboPrice::Priced(
+                self.apply_discount(price_of_rate(&schedule.conservative_rate())),
+            ),
             ComboSchedule::Unreadable => ComboPrice::Unresolvable,
-            ComboSchedule::Absent => self.flat_or_unpriced(),
+            ComboSchedule::Absent => self.flat_or_unpriced_discounted(),
         }
     }
 
@@ -115,17 +120,20 @@ impl ComboPricingRow {
     fn resolve_historical(&self, billed_at: Option<DateTime<Utc>>) -> ComboPrice {
         match &self.schedule {
             ComboSchedule::Valid(schedule) => match billed_at {
-                Some(at) => ComboPrice::Priced(price_of_rate(schedule.rate_at(at))),
+                Some(at) => {
+                    ComboPrice::Priced(self.apply_discount(price_of_rate(schedule.rate_at(at))))
+                }
                 None => ComboPrice::Unresolvable,
             },
             ComboSchedule::Unreadable => ComboPrice::Unresolvable,
-            ComboSchedule::Absent => self.flat_or_unpriced(),
+            ComboSchedule::Absent => self.flat_or_unpriced_discounted(),
         }
     }
 
-    fn flat_or_unpriced(&self) -> ComboPrice {
-        self.flat_price()
-            .map_or(ComboPrice::Unpriced, ComboPrice::Priced)
+    fn flat_or_unpriced_discounted(&self) -> ComboPrice {
+        self.flat_price().map_or(ComboPrice::Unpriced, |p| {
+            ComboPrice::Priced(self.apply_discount(p))
+        })
     }
 
     /// Whether the combo bills through a schedule at all (valid or broken).
@@ -144,7 +152,7 @@ fn price_of_rate(rate: &PricingRate) -> Price {
 }
 
 const COMBO_PRICING_ROW_SQL: &str = "SELECT pricing_input_per_1m, pricing_output_per_1m, \
-    pricing_cached_per_1m, pricing_schedule FROM combos WHERE id = ?1";
+    pricing_cached_per_1m, pricing_schedule, COALESCE(pricing_discount_pct, 0.0) FROM combos WHERE id = ?1";
 
 fn combo_pricing_row(conn: &Connection, combo_id: i64) -> Option<ComboPricingRow> {
     use rusqlite::OptionalExtension;
@@ -170,10 +178,12 @@ fn combo_pricing_row(conn: &Connection, combo_id: i64) -> Option<ComboPricingRow
                 }
             },
         };
+        let discount_pct: f64 = row.get(4)?;
         Ok(ComboPricingRow {
             input_per_1m,
             output_per_1m,
             cached_per_1m,
+            discount_pct,
             schedule,
         })
     })
@@ -203,7 +213,12 @@ fn resolve(
     lookup_with_db(conn, provider, model)
 }
 
-/// The combo's price at `at`, honouring its schedule.
+/// The combo's percentage discount (`[0.0, 100.0)`), or `None` if the combo does not exist.
+pub fn lookup_combo_discount_pct(conn: &Connection, combo_id: i64) -> Option<f64> {
+    combo_pricing_row(conn, combo_id).map(|row| row.discount_pct)
+}
+
+/// The combo's effective price at `at`, honouring its schedule and percentage discount.
 pub fn lookup_combo_price_at(conn: &Connection, combo_id: i64, at: DateTime<Utc>) -> Option<Price> {
     match combo_pricing_row(conn, combo_id)?.resolve_at(at) {
         ComboPrice::Priced(price) => Some(price),

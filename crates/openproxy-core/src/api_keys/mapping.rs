@@ -47,6 +47,7 @@ pub(crate) fn row_to_api_key(row: &Row<'_>) -> rusqlite::Result<ApiKey> {
     let only_whitelisted: i64 = row.get(15)?;
     let allowed_providers_json: Option<String> = row.get(16)?;
     let zdr: i64 = row.get(17)?;
+    let payg_overflow_enabled: i64 = row.get(18)?;
 
     let scopes: Vec<String> = parse_required_json(&scopes_json, 4, "scopes_json")?;
     let allowed_models = parse_optional_json(allowed_models_json, 5, "allowed_models_json")?;
@@ -71,6 +72,7 @@ pub(crate) fn row_to_api_key(row: &Row<'_>) -> rusqlite::Result<ApiKey> {
         blacklisted_models,
         only_whitelisted: only_whitelisted != 0,
         zdr: zdr != 0,
+        payg_overflow_enabled: payg_overflow_enabled != 0,
         is_active: is_active != 0,
         revoked_at,
         expires_at,

@@ -246,6 +246,7 @@ fn dummy_key(id: i64, hash: &str) -> openproxy_core::api_keys::ApiKey {
         created_at: "2024-01-01".into(),
         created_by: None,
         zdr: false,
+        payg_overflow_enabled: false,
     }
 }
 

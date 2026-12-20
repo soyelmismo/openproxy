@@ -227,7 +227,7 @@ pub fn plan_status(conn: &Connection, key_id: ApiKeyId) -> Result<Option<PlanSta
     let Some((name, credit_usd, key_expires_at, lot_expires_at)) = row else {
         return Ok(None);
     };
-    let balance_units = crate::credits::ledger::balance_units(conn, key_id)?;
+    let balance_units = crate::credits::ledger::plan_balance_units(conn, key_id)?;
     let balance_usd = balance_units as f64 / 1_000_000.0;
     Ok(Some(PlanStatus {
         name,
@@ -260,13 +260,14 @@ pub fn status(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaStatus> {
         conn.query_row(
             "SELECT \
                COALESCE((SELECT SUM(u.cost_usd) FROM usage u \
-                  WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2), 0.0), \
+                  WHERE u.api_key_id = ?1 AND u.client_response = 1 AND (u.billing_source IS NULL OR u.billing_source != 'payg_overflow') AND u.created_at >= ?2), 0.0), \
                (SELECT five_hour_started_at FROM api_key_quotas WHERE api_key_id = ?1), \
                (SELECT five_hour_started_at IS NOT NULL \
                        AND five_hour_started_at > datetime('now', '-5 hours') \
                   FROM api_key_quotas WHERE api_key_id = ?1), \
                (SELECT MIN(u.created_at) FROM usage u \
                   WHERE u.api_key_id = ?1 AND u.client_response = 1 \
+                    AND (u.billing_source IS NULL OR u.billing_source != 'payg_overflow') \
                     AND u.cost_usd > 0 AND u.created_at >= \
                     (SELECT five_hour_started_at FROM api_key_quotas WHERE api_key_id = ?1))",
             params![key_id.0, b.week_start],
@@ -288,7 +289,7 @@ pub fn status(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaStatus> {
             let spent = conn
                 .query_row(
                     "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u \
-                     WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+                     WHERE u.api_key_id = ?1 AND u.client_response = 1 AND (u.billing_source IS NULL OR u.billing_source != 'payg_overflow') AND u.created_at >= ?2",
                     params![key_id.0, anchor_ts],
                     |row| row.get::<_, f64>(0),
                 )
@@ -325,6 +326,10 @@ pub fn status(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaStatus> {
 pub enum QuotaCheck {
     /// Every enabled window has headroom: dispatch.
     Allow,
+    /// A plan quota window reached its cap, but the key has opted in to PAYG
+    /// overflow (`payg_overflow_enabled = 1`) and holds positive non-expiring
+    /// PAYG credits (`expires_at IS NULL`): dispatch and bill from PAYG.
+    AllowPaygOverflow,
     /// The 5h window has no anchor or its fixed window already expired. The
     /// caller must run [`anchor_five_hour_window`] (a write) and check again:
     /// the fresh window opens at that moment with zero spend.
@@ -445,7 +450,7 @@ fn query_window_spend(
             if anc >= ws {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT COALESCE(SUM(u.cost_usd), 0.0),                                 COALESCE(SUM(CASE WHEN u.created_at >= ?3 THEN u.cost_usd ELSE 0.0 END), 0.0)                          FROM usage u                          WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+                        "SELECT COALESCE(SUM(u.cost_usd), 0.0),                                 COALESCE(SUM(CASE WHEN u.created_at >= ?3 THEN u.cost_usd ELSE 0.0 END), 0.0)                          FROM usage u                          WHERE u.api_key_id = ?1 AND u.client_response = 1 AND (u.billing_source IS NULL OR u.billing_source != 'payg_overflow') AND u.created_at >= ?2",
                     )
                     .map_err(openproxy_db::error::map_db_error)?;
                 stmt.query_row(params![key_id.0, ws, anc], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -453,7 +458,7 @@ fn query_window_spend(
             } else {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT COALESCE(SUM(CASE WHEN u.created_at >= ?3 THEN u.cost_usd ELSE 0.0 END), 0.0),                                 COALESCE(SUM(u.cost_usd), 0.0)                          FROM usage u                          WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+                        "SELECT COALESCE(SUM(CASE WHEN u.created_at >= ?3 THEN u.cost_usd ELSE 0.0 END), 0.0),                                 COALESCE(SUM(u.cost_usd), 0.0)                          FROM usage u                          WHERE u.api_key_id = ?1 AND u.client_response = 1 AND (u.billing_source IS NULL OR u.billing_source != 'payg_overflow') AND u.created_at >= ?2",
                     )
                     .map_err(openproxy_db::error::map_db_error)?;
                 stmt.query_row(params![key_id.0, anc, ws], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -463,7 +468,7 @@ fn query_window_spend(
         (Some(ws), None) => {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u                      WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+                    "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u                      WHERE u.api_key_id = ?1 AND u.client_response = 1 AND (u.billing_source IS NULL OR u.billing_source != 'payg_overflow') AND u.created_at >= ?2",
                 )
                 .map_err(openproxy_db::error::map_db_error)?;
             let week_spent: f64 = stmt
@@ -474,7 +479,7 @@ fn query_window_spend(
         (None, Some(anc)) => {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u                      WHERE u.api_key_id = ?1 AND u.client_response = 1 AND u.created_at >= ?2",
+                    "SELECT COALESCE(SUM(u.cost_usd), 0.0) FROM usage u                      WHERE u.api_key_id = ?1 AND u.client_response = 1 AND (u.billing_source IS NULL OR u.billing_source != 'payg_overflow') AND u.created_at >= ?2",
                 )
                 .map_err(openproxy_db::error::map_db_error)?;
             let five_hour_spent: f64 = stmt
@@ -570,6 +575,11 @@ pub fn check(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaCheck> {
     if let Some(cap) = weekly_usd_cap
         && week_spent >= cap
     {
+        if openproxy_db::credits_ledger::payg_overflow_enabled(conn, key_id.0)?
+            && openproxy_db::credits_ledger::payg_balance_units(conn, key_id.0)? > 0
+        {
+            return Ok(QuotaCheck::AllowPaygOverflow);
+        }
         let next_monday =
             (today + Duration::days(7 - days_from_monday)).and_time(chrono::NaiveTime::MIN);
         return Ok(QuotaCheck::Violated(Box::new(QuotaViolation {
@@ -585,6 +595,11 @@ pub fn check(conn: &Connection, key_id: ApiKeyId) -> Result<QuotaCheck> {
             return Ok(QuotaCheck::ReanchorNeeded);
         };
         if five_hour_spent >= cap {
+            if openproxy_db::credits_ledger::payg_overflow_enabled(conn, key_id.0)?
+                && openproxy_db::credits_ledger::payg_balance_units(conn, key_id.0)? > 0
+            {
+                return Ok(QuotaCheck::AllowPaygOverflow);
+            }
             let reset = chrono::NaiveDateTime::parse_from_str(&anchor_ts, "%Y-%m-%d %H:%M:%S")
                 .map_or_else(
                     |_| iso_ts(&(Utc::now().naive_utc() + Duration::hours(5))),

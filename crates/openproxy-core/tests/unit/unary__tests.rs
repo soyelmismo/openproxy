@@ -158,6 +158,8 @@ fn test_is_target_allowed_for_whitelisted_combo_and_strict_model() {
         blacklisted_models: None,
         only_whitelisted: true,
         zdr: false,
+
+        payg_overflow_enabled: false,
         is_active: true,
         revoked_at: None,
         expires_at: None,

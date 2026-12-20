@@ -137,6 +137,7 @@ fn api_key_model_filtering_logic() {
         created_at: "2024-01-01".into(),
         created_by: None,
         zdr: false,
+        payg_overflow_enabled: false,
     };
 
     let m1 = empty_model(); // provider: openrouter, model: openai/gpt-4o
@@ -184,6 +185,7 @@ fn strict_key_with_combo_allowlist_lists_its_combos() {
         created_at: "2024-01-01".into(),
         created_by: None,
         zdr: false,
+        payg_overflow_enabled: false,
     };
     let combo = |id: i64, name: &str| openproxy_types::Combo {
         id: openproxy_types::ComboId(id),
@@ -210,6 +212,7 @@ fn strict_key_with_combo_allowlist_lists_its_combos() {
         pricing_input_per_1m: None,
         pricing_output_per_1m: None,
         pricing_cached_per_1m: None,
+            pricing_discount_pct: 0.0,
         pricing_schedule: None,
         timeout_overrides: None,
     };
@@ -246,6 +249,7 @@ fn strict_key_without_combo_allowlist_lists_no_combos() {
         created_at: "2024-01-01".into(),
         created_by: None,
         zdr: false,
+        payg_overflow_enabled: false,
     };
     let combo = openproxy_types::Combo {
         id: openproxy_types::ComboId(607),
@@ -272,6 +276,7 @@ fn strict_key_without_combo_allowlist_lists_no_combos() {
         pricing_input_per_1m: None,
         pricing_output_per_1m: None,
         pricing_cached_per_1m: None,
+            pricing_discount_pct: 0.0,
         pricing_schedule: None,
         timeout_overrides: None,
     };
@@ -357,6 +362,7 @@ fn test_combo_entry_reasoning_and_supported_parameters() {
         pricing_input_per_1m: None,
         pricing_output_per_1m: None,
         pricing_cached_per_1m: None,
+            pricing_discount_pct: 0.0,
         pricing_schedule: None,
         timeout_overrides: None,
     };

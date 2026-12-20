@@ -61,6 +61,8 @@ export interface EstimatePopover {
 export interface ModelEstimate {
   /** Pill suffix, e.g. "~285M tokens" or "—". */
   badge: string;
+  /** Optional discount badge label, e.g. "-20%". */
+  discountLabel?: string;
   popover: EstimatePopover;
 }
 
@@ -151,23 +153,46 @@ function unavailable(pricing: ModelPricing, note: string): ModelEstimate {
  * Badge + popover copy for one model of one plan. `creditUsd` is the plan's
  * credited balance, NOT what the buyer pays.
  */
+function discountPctOf(pricing: ModelPricing): number {
+  const raw = pricing.pricing_discount_pct;
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 && raw < 100 ? raw : 0;
+}
+
+function discountRates(rates: TokenRates, discountPct: number): TokenRates {
+  if (discountPct <= 0) return rates;
+  const f = 1 - discountPct / 100;
+  return {
+    input_per_1m: rates.input_per_1m * f,
+    output_per_1m: rates.output_per_1m * f,
+    cached_per_1m: rates.cached_per_1m == null ? null : rates.cached_per_1m * f,
+  };
+}
+
+function formatDiscountLabel(discountPct: number): string {
+  return "-" + (Number.isInteger(discountPct) ? String(discountPct) : discountPct.toFixed(1)) + "%";
+}
+
 export function buildModelEstimate(creditUsd: number, pricing: ModelPricing): ModelEstimate {
+  const discountPct = discountPctOf(pricing);
+  const discountLabel = discountPct > 0 ? formatDiscountLabel(discountPct) : undefined;
   const rawSchedule = pricing.pricing_schedule;
   if (rawSchedule != null) {
     const schedule = normalizePricingSchedule(rawSchedule);
     if (!schedule) {
       return unavailable(pricing, NOTE_UNAVAILABLE);
     }
-    const peakRates = toTokenRates(
+    const rawPeak = toTokenRates(
       schedule.peak.input_per_1m,
       schedule.peak.output_per_1m,
       schedule.peak.cached_per_1m,
     );
-    const offRates = toTokenRates(
+    const rawOff = toTokenRates(
       schedule.off_peak.input_per_1m,
       schedule.off_peak.output_per_1m,
       schedule.off_peak.cached_per_1m,
     );
+    const peakRates = rawPeak ? discountRates(rawPeak, discountPct) : null;
+    const offRates = rawOff ? discountRates(rawOff, discountPct) : null;
     const peak = peakRates ? estimateTotalTokens(creditUsd, peakRates) : null;
     const off = offRates ? estimateTotalTokens(creditUsd, offRates) : null;
     if (peak == null || off == null) {
@@ -175,16 +200,21 @@ export function buildModelEstimate(creditUsd: number, pricing: ModelPricing): Mo
     }
     const peakPhrase = formatEstimatedTokens(peak);
     const offPhrase = formatEstimatedTokens(off);
+    const rows: EstimateRow[] = [
+      { label: "Off-peak", value: offRates ? ratesSummary(offRates) : "—" },
+      { label: "Peak", value: peakRates ? ratesSummary(peakRates) : "—" },
+    ];
+    if (discountLabel) {
+      rows.push({ label: "Discount", value: discountLabel + " off official list" });
+    }
     return {
       // Ascending range: the cheap window is the lower bound of the spend.
       badge: "~" + magnitude(peakPhrase) + "–" + magnitude(offPhrase) + " tokens",
+      ...(discountLabel ? { discountLabel } : {}),
       popover: {
         title: pricing.name,
         headline: offPhrase + " in off-peak hours, " + peakPhrase + " in peak hours",
-        rows: [
-          { label: "Off-peak", value: offRates ? ratesSummary(offRates) : "—" },
-          { label: "Peak", value: peakRates ? ratesSummary(peakRates) : "—" },
-        ],
+        rows,
         note: NOTE_SCHEDULE,
       },
     };
@@ -199,12 +229,25 @@ export function buildModelEstimate(creditUsd: number, pricing: ModelPricing): Mo
   if (tokens == null || !rates) {
     return unavailable(pricing, NOTE_UNAVAILABLE);
   }
+  const rows: EstimateRow[] = [{ label: "Rates", value: ratesSummary(rates) }];
+  if (discountLabel) {
+    const officialRates = toTokenRates(
+      pricing.official_pricing_input_per_1m,
+      pricing.official_pricing_output_per_1m,
+      pricing.official_pricing_cached_per_1m,
+    );
+    if (officialRates) {
+      rows.push({ label: "Official list", value: ratesSummary(officialRates) });
+    }
+    rows.push({ label: "Discount", value: discountLabel + " off official list" });
+  }
   return {
     badge: formatEstimatedTokens(tokens),
+    ...(discountLabel ? { discountLabel } : {}),
     popover: {
       title: pricing.name,
       headline: formatEstimatedTokens(tokens),
-      rows: [{ label: "Rates", value: ratesSummary(rates) }],
+      rows,
       note: NOTE_SINGLE,
     },
   };

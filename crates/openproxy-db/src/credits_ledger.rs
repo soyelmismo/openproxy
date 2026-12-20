@@ -93,31 +93,79 @@ pub fn is_credit_based(conn: &Connection, api_key_id: i64) -> openproxy_types::R
 /// - [`CoreError::InsufficientCredits`] when the effective balance cannot
 ///   cover the cost (nothing is consumed).
 /// - Propagates DB failures.
+/// Which credit lot categories a debit may draw from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpendLotFilter {
+    /// FEFO across all active lots (expiring plan lots first, then non-expiring PAYG).
+    All,
+    /// Only expiring lots (`expires_at IS NOT NULL`): protects PAYG balance when
+    /// a subscription key has `payg_overflow_enabled = 0`.
+    ExpiringOnly,
+    /// Only non-expiring PAYG lots (`expires_at IS NULL`): prevents a key whose
+    /// 5h/weekly plan cap is exhausted from draining expiring plan lots during overflow.
+    PaygOnly,
+}
+
+/// Breakdown of units consumed by a filtered FEFO spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpendSplit {
+    pub total_units: i64,
+    pub expiring_units: i64,
+    pub payg_units: i64,
+}
+
 pub fn record_spend(
     conn: &Connection,
     api_key_id: i64,
     cost_units: i64,
 ) -> openproxy_types::Result<i64> {
+    record_spend_with_filter(conn, api_key_id, cost_units, SpendLotFilter::All)
+        .map(|split| split.total_units)
+}
+
+/// Consume `cost_units` from the key's active lots matching `filter`, FEFO by
+/// expiry, returning the exact split between expiring and non-expiring PAYG units.
+///
+/// # Errors
+/// - [`CoreError::InsufficientCredits`] if positive lots cannot satisfy the net debit.
+/// - Propagates DB failures.
+pub fn record_spend_with_filter(
+    conn: &Connection,
+    api_key_id: i64,
+    cost_units: i64,
+    filter: SpendLotFilter,
+) -> openproxy_types::Result<SpendSplit> {
     if cost_units <= 0 {
-        return Ok(0);
+        return Ok(SpendSplit::default());
     }
+    let sql = match filter {
+        SpendLotFilter::All => concat!(
+            "SELECT id, remaining_units, (expires_at IS NULL) FROM credit_transactions WHERE ",
+            active_lot_where!(),
+            " AND remaining_units != 0 ORDER BY (expires_at IS NULL), expires_at ASC, id ASC"
+        ),
+        SpendLotFilter::ExpiringOnly => concat!(
+            "SELECT id, remaining_units, 0 FROM credit_transactions WHERE ",
+            active_lot_where!(),
+            " AND expires_at IS NOT NULL AND remaining_units != 0 ORDER BY expires_at ASC, id ASC"
+        ),
+        SpendLotFilter::PaygOnly => concat!(
+            "SELECT id, remaining_units, 1 FROM credit_transactions WHERE ",
+            active_lot_where!(),
+            " AND expires_at IS NULL AND remaining_units != 0 ORDER BY id ASC"
+        ),
+    };
     crate::immediate_transaction(conn, |tx| {
-        // Fetch ALL active, unexpired lots (including negative `adjust` clawback
-        // rows) in one query so the net balance matches `balance_units` exactly,
-        // with saturated arithmetic to avoid overflow on extreme values.
-        let lots: Vec<(i64, i64)> = {
+        // Fetch ALL matching active, unexpired lots (including negative `adjust`
+        // clawback rows) in one query so the net balance matches the balance query.
+        let lots: Vec<(i64, i64, bool)> = {
             let mut stmt = tx
-                .prepare_cached(concat!(
-                    "SELECT id, remaining_units FROM credit_transactions WHERE ",
-                    active_lot_where!(),
-                    " AND remaining_units != 0 ORDER BY (expires_at IS NULL), expires_at ASC, id ASC"
-                ))
+                .prepare_cached(sql)
                 .map_err(crate::error::map_db_error_ctx("fetch active credit lots for spend"))?;
             let rows = stmt
-                .query_map(
-                    params![api_key_id],
-                    |row| crate::map_row_tuple!(row => ((0, i64), (1, i64))),
-                )
+                .query_map(params![api_key_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)? != 0))
+                })
                 .map_err(crate::error::map_db_error_ctx(
                     "fetch active credit lots for spend",
                 ))?;
@@ -131,13 +179,13 @@ pub fn record_spend(
 
         let balance: i64 = lots
             .iter()
-            .fold(0i64, |acc, &(_, remaining)| acc.saturating_add(remaining));
+            .fold(0i64, |acc, &(_, remaining, _)| acc.saturating_add(remaining));
 
         // LAST-DRAW: charge whatever positive net balance the key still holds
         // after accounting for any negative clawback lots.
         let cost_units = cost_units.min(balance.max(0));
         if cost_units <= 0 {
-            return Ok(0);
+            return Ok(SpendSplit::default());
         }
 
         let mut update_stmt = tx
@@ -146,7 +194,9 @@ pub fn record_spend(
             )
             .map_err(crate::error::map_db_error)?;
         let mut need = cost_units;
-        for (id, remaining) in lots {
+        let mut expiring_units = 0i64;
+        let mut payg_units = 0i64;
+        for (id, remaining, is_payg) in lots {
             if need == 0 {
                 break;
             }
@@ -163,6 +213,11 @@ pub fn record_spend(
             update_stmt
                 .execute(params![new_remaining, new_status, id])
                 .map_err(crate::error::map_db_error)?;
+            if is_payg {
+                payg_units = payg_units.saturating_add(take);
+            } else {
+                expiring_units = expiring_units.saturating_add(take);
+            }
             need -= take;
         }
 
@@ -172,7 +227,11 @@ pub fn record_spend(
             });
         }
         LEDGER_SPEND_EPOCH.fetch_add(1, Ordering::Release);
-        Ok(cost_units)
+        Ok(SpendSplit {
+            total_units: cost_units,
+            expiring_units,
+            payg_units,
+        })
     })
 }
 
@@ -530,4 +589,135 @@ pub fn active_lots(conn: &Connection, api_key_id: i64) -> openproxy_types::Resul
         },
         "list active credit lots"
     )
+}
+
+/// Active non-expiring (`expires_at IS NULL`) PAYG credit balance in micro-USDC.
+///
+/// Used by hybrid subscription + PAYG overflow admission to check how much
+/// non-expiring PAYG balance a key holds independently of expiring plan lots.
+///
+/// # Errors
+/// Propagates DB failures.
+pub fn payg_balance_units(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<i64> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT COALESCE(SUM(remaining_units), 0) FROM credit_transactions \
+             WHERE api_key_id = ?1 AND status = 'active' \
+               AND kind IN ('topup', 'adjust', 'grant') \
+               AND expires_at IS NULL",
+        )
+        .map_err(crate::error::map_db_error)?;
+    let sum: i64 = stmt
+        .query_row(params![api_key_id], |row| row.get(0))
+        .map_err(crate::error::map_db_error)?;
+    Ok(sum.max(0))
+}
+
+/// Whether `api_key_id` has opted in to PAYG overflow when a subscription quota
+/// window is exhausted. Returns `false` if the key does not exist.
+///
+/// # Errors
+/// Propagates DB failures.
+pub fn payg_overflow_enabled(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<bool> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT COALESCE(payg_overflow_enabled, 0) FROM api_keys WHERE id = ?1",
+        )
+        .map_err(crate::error::map_db_error)?;
+    let flag: i64 = stmt
+        .query_row(params![api_key_id], |row| row.get(0))
+        .optional()
+        .map_err(crate::error::map_db_error)?
+        .unwrap_or(0);
+    Ok(flag != 0)
+}
+
+/// Updates `api_keys.payg_overflow_enabled` for `api_key_id`.
+/// Returns `Ok(true)` if the key existed and was updated, `Ok(false)` otherwise.
+///
+/// # Errors
+/// Propagates DB failures.
+pub fn set_payg_overflow_enabled(
+    conn: &Connection,
+    api_key_id: i64,
+    enabled: bool,
+) -> openproxy_types::Result<bool> {
+    let mut stmt = conn
+        .prepare_cached("UPDATE api_keys SET payg_overflow_enabled = ?2 WHERE id = ?1")
+        .map_err(crate::error::map_db_error)?;
+    let rows = stmt
+        .execute(params![api_key_id, i64::from(enabled)])
+        .map_err(crate::error::map_db_error)?;
+    Ok(rows == 1)
+}
+
+/// Active expiring (`expires_at IS NOT NULL`) plan credit balance in micro-USDC.
+///
+/// # Errors
+/// Propagates DB failures.
+pub fn plan_balance_units(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<i64> {
+    let mut stmt = conn
+        .prepare_cached(concat!(
+            "SELECT COALESCE(SUM(remaining_units), 0) FROM credit_transactions WHERE ",
+            active_lot_where!(),
+            " AND expires_at IS NOT NULL"
+        ))
+        .map_err(crate::error::map_db_error)?;
+    let sum: i64 = stmt
+        .query_row(params![api_key_id], |row| row.get(0))
+        .map_err(crate::error::map_db_error)?;
+    Ok(sum.max(0))
+}
+
+/// Spendable credit balance in micro-USDC for pre-flight admission.
+///
+/// - Subscription keys with `payg_overflow_enabled = 0` may spend only their
+///   expiring plan balance (protecting non-expiring PAYG credits from surprise spend).
+/// - Pure PAYG keys (`tier_id IS NULL`) and subscription keys with
+///   `payg_overflow_enabled = 1` may spend their full active balance.
+///
+/// # Errors
+/// Propagates DB failures.
+/// Returns `true` when `api_key_id` is assigned to a subscription tier AND
+/// still has an unexpired plan cycle (`expires_at > datetime('now')`, even if
+/// its plan lot is already exhausted within the current cycle).
+///
+/// Once the plan cycle expires, subsequent PAYG top-ups become spendable even
+/// if `payg_overflow_enabled = 0`.
+pub(crate) fn has_active_plan_cycle(
+    conn: &Connection,
+    api_key_id: i64,
+) -> openproxy_types::Result<bool> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT EXISTS( \
+                SELECT 1 FROM api_keys k \
+                WHERE k.id = ?1 AND k.tier_id IS NOT NULL \
+                  AND EXISTS( \
+                      SELECT 1 FROM credit_transactions ct \
+                      WHERE ct.api_key_id = k.id \
+                        AND ct.kind IN ('topup', 'adjust', 'grant') \
+                        AND ct.expires_at IS NOT NULL \
+                        AND ct.expires_at > datetime('now') \
+                  ) \
+            )",
+        )
+        .map_err(crate::error::map_db_error)?;
+    let active: i64 = stmt
+        .query_row(params![api_key_id], |row| row.get(0))
+        .map_err(crate::error::map_db_error)?;
+    Ok(active != 0)
+}
+
+pub fn spendable_balance_units(conn: &Connection, api_key_id: i64) -> openproxy_types::Result<i64> {
+    if has_active_plan_cycle(conn, api_key_id)? {
+        let overflow_enabled = payg_overflow_enabled(conn, api_key_id)?;
+        if !overflow_enabled {
+            return plan_balance_units(conn, api_key_id);
+        }
+        if crate::credits_billing::plan_quota_window_exhausted(conn, api_key_id, -1)? {
+            return payg_balance_units(conn, api_key_id);
+        }
+    }
+    balance_units(conn, api_key_id)
 }

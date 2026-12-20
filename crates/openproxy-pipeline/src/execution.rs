@@ -537,6 +537,7 @@ impl Pipeline {
             pricing_input_per_1m: None,
             pricing_output_per_1m: None,
             pricing_cached_per_1m: None,
+            pricing_discount_pct: 0.0,
         };
 
         let cancel_tok = openproxy_adapters::upstream::CancellationToken::new();

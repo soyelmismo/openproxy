@@ -536,3 +536,105 @@ fn migration_000156_opencode_subq_savant_repairs_only_family_and_is_idempotent()
     conn.execute_batch(sql).unwrap();
     assert_eq!(conn.total_changes(), writes);
 }
+
+#[test]
+fn migration_157_payg_and_combo_discount_constraints_and_pricing() {
+    use chrono::Utc;
+    use openproxy_types::BillingSource;
+
+    let mut conn = crate::testing::open_in_memory();
+
+    // 1. Create a combo with flat list pricing and apply a 25% discount.
+    let combo_id = crate::combos::create_combo(
+        &conn,
+        "discounted-combo",
+        openproxy_types::combos::Strategy::Priority,
+        1,
+    )
+    .unwrap();
+    crate::combos::update_combo_pricing(&conn, combo_id, Some(4.0), Some(12.0), Some(1.0))
+        .unwrap();
+
+    // Default discount is 0.0.
+    assert_eq!(crate::pricing::lookup_combo_discount_pct(&conn, combo_id.0), Some(0.0));
+    crate::combos::update_combo_pricing_discount(&conn, combo_id, 25.0).unwrap();
+    assert_eq!(crate::pricing::lookup_combo_discount_pct(&conn, combo_id.0), Some(25.0));
+
+    // Invalid discounts are rejected both by Rust validator and SQLite CHECK constraint.
+    assert!(crate::combos::update_combo_pricing_discount(&conn, combo_id, -1.0).is_err());
+    assert!(crate::combos::update_combo_pricing_discount(&conn, combo_id, 100.0).is_err());
+    assert!(
+        conn.execute(
+            "UPDATE combos SET pricing_discount_pct = 100.0 WHERE id = ?1",
+            [combo_id.0],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE combos SET pricing_discount_pct = -0.5 WHERE id = ?1",
+            [combo_id.0],
+        )
+        .is_err()
+    );
+
+    // Official list price stays untouched; effective price applies the 25% discount.
+    let list_price = crate::pricing::lookup_combo_price(&conn, combo_id.0).unwrap();
+    assert!((list_price.input_per_1m - 4.0).abs() < 1e-12);
+    assert!((list_price.output_per_1m - 12.0).abs() < 1e-12);
+    assert!((list_price.cached_per_1m.unwrap() - 1.0).abs() < 1e-12);
+
+    let eff_price = crate::pricing::lookup_combo_price_at(&conn, combo_id.0, Utc::now()).unwrap();
+    assert!((eff_price.input_per_1m - 3.0).abs() < 1e-12);
+    assert!((eff_price.output_per_1m - 9.0).abs() < 1e-12);
+    assert!((eff_price.cached_per_1m.unwrap() - 0.75).abs() < 1e-12);
+
+    // Cloning preserves pricing_discount_pct.
+    let cloned_id = crate::combos::clone_combo(&mut conn, combo_id, Some("discounted-combo-copy")).unwrap();
+    let cloned = crate::combos::get_combo(&conn, cloned_id).unwrap().unwrap();
+    assert!((cloned.pricing_discount_pct - 25.0).abs() < 1e-12);
+
+    // 2. api_keys.payg_overflow_enabled defaults to 0 and enforces CHECK (IN (0, 1)).
+    conn.execute(
+        "INSERT INTO api_keys (key_hash, label) VALUES ('hash_157', 'k1')",
+        [],
+    )
+    .unwrap();
+    let key_id = conn.last_insert_rowid();
+    let default_flag: i64 = conn
+        .query_row(
+            "SELECT payg_overflow_enabled FROM api_keys WHERE id = ?1",
+            [key_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(default_flag, 0);
+    assert!(
+        conn.execute(
+            "UPDATE api_keys SET payg_overflow_enabled = 2 WHERE id = ?1",
+            [key_id],
+        )
+        .is_err()
+    );
+
+    // 3. usage.billing_source accepts NULL, 'plan', 'payg', 'payg_overflow' and rejects others.
+    conn.execute(
+        "INSERT INTO usage (request_id, trace_id, provider_id, upstream_model_id, attempt, status_code, total_ms, race_total, race_lost, api_key_id)          VALUES ('req-157', 'tr-157', 'openai', 'gpt-4o', 1, 200, 100, 1, 0, ?1)",
+        [key_id],
+    )
+    .unwrap();
+    let usage_id = conn.last_insert_rowid();
+    assert_eq!(crate::cost::get_usage_billing_source(&conn, usage_id).unwrap(), None);
+
+    for src in [BillingSource::Plan, BillingSource::Payg, BillingSource::PaygOverflow] {
+        assert!(crate::cost::set_usage_billing_source(&conn, usage_id, src).unwrap());
+        assert_eq!(crate::cost::get_usage_billing_source(&conn, usage_id).unwrap(), Some(src));
+    }
+    assert!(
+        conn.execute(
+            "UPDATE usage SET billing_source = 'invalid' WHERE id = ?1",
+            [usage_id],
+        )
+        .is_err()
+    );
+}

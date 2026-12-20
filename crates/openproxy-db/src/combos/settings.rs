@@ -260,3 +260,32 @@ pub fn update_selection_window(
 ) -> Result<()> {
     raw_update_combo_selection_window(conn, id, window_secs.map(|v| v as i64))
 }
+
+/// Set or clear (`0.0`) the combo's percentage discount over its official list
+/// price (flat `pricing_*` trio or resolved `pricing_schedule` band).
+///
+/// # Errors
+/// Returns [`CoreError::Validation`] if `discount_pct` is not finite or outside
+/// `[0.0, 100.0)`, [`CoreError::NotFound`] if the combo does not exist, or
+/// propagates DB failures.
+pub fn update_combo_pricing_discount(
+    conn: &Connection,
+    id: ComboId,
+    discount_pct: f64,
+) -> Result<()> {
+    let normalized = openproxy_types::validate_pricing_discount_pct(discount_pct)?;
+    let changed = conn
+        .execute(
+            "UPDATE combos SET pricing_discount_pct = ?1 WHERE id = ?2",
+            params![normalized, id.0],
+        )
+        .map_err(crate::error::map_db_error_ctx("update combo pricing_discount_pct"))?;
+    if changed == 0 {
+        return Err(CoreError::NotFound {
+            what: "combo".into(),
+            id: id.0.to_string(),
+        });
+    }
+    crate::conn::bump_routing_config_epoch();
+    Ok(())
+}

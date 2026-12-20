@@ -2,7 +2,7 @@
 // one for it, authenticated with the buyer's own key (Bearer).
 
 import { $, err, hide, show } from "./dom.js";
-import { getAuth, postJson, type CheckoutOrder, type MyPlanResponse, type RotationResponse } from "./api.js";
+import { getAuth, patchJson, postJson, type CheckoutOrder, type MyPlanResponse, type OverflowResponse, type RotationResponse } from "./api.js";
 import { enterOrder } from "./pay-step.js";
 import { parseSelection, selectedPlanValue } from "./catalog.js";
 import { clearKey, endCreate, parseUtc, prepareCreate } from "./session.js";
@@ -34,9 +34,22 @@ export function initMyKey(): void {
       .then((res) => {
         $("mykey-data").classList.remove("hidden");
         const plan = res.plan;
+        const paygUsd = typeof res.payg_balance_usd === "number" ? res.payg_balance_usd : 0;
+        const paygEl = document.getElementById("my-payg-balance");
+        if (paygEl) {
+          paygEl.textContent = "Pay-As-You-Go balance: USDC " + paygUsd.toFixed(2) + " (never expires)";
+        }
+        const overflowToggle = document.getElementById("my-overflow-toggle") as HTMLInputElement | null;
+        if (overflowToggle) {
+          overflowToggle.checked = Boolean(res.payg_overflow_enabled);
+        }
+        const overflowStatus = document.getElementById("my-overflow-status");
+        if (overflowStatus) overflowStatus.classList.add("hidden");
         if (!plan) {
-          $("my-plan-name").textContent = "No plan on this key";
-          $("my-plan-credit").textContent = "Pick a plan below to activate it.";
+          $("my-plan-name").textContent = paygUsd > 0 ? "Pay-As-You-Go" : "No plan on this key";
+          $("my-plan-credit").textContent = paygUsd > 0
+            ? "No subscription plan assigned. Spending from Pay-As-You-Go balance."
+            : "Pick a plan or Pay-As-You-Go top-up below to activate it.";
           $("my-plan-expiry").textContent = "";
           return;
         }
@@ -54,6 +67,41 @@ export function initMyKey(): void {
         btn.disabled = false;
       });
   });
+
+  // Self-service Pay-As-You-Go overflow toggle (PATCH /v1/credits/me/overflow)
+  const overflowCb = document.getElementById("my-overflow-toggle") as HTMLInputElement | null;
+  if (overflowCb) {
+    overflowCb.addEventListener("change", () => {
+      const key = keyOf();
+      if (!key) return;
+      const desired = overflowCb.checked;
+      overflowCb.disabled = true;
+      err("mykey-err", "");
+      patchJson<OverflowResponse>("v1/credits/me/overflow", { enabled: desired }, {
+        Authorization: "Bearer " + key,
+      })
+        .then((res) => {
+          if (!res.ok) {
+            overflowCb.checked = !desired;
+            throw new Error(res.body.error?.message || "could not update overflow setting");
+          }
+          overflowCb.checked = Boolean(res.body.payg_overflow_enabled);
+          const st = document.getElementById("my-overflow-status");
+          if (st) {
+            st.textContent = overflowCb.checked
+              ? "Pay-As-You-Go overflow enabled."
+              : "Pay-As-You-Go overflow disabled.";
+            st.classList.remove("hidden");
+          }
+        })
+        .catch((e: unknown) => {
+          err("mykey-err", e instanceof Error ? e.message : String(e));
+        })
+        .finally(() => {
+          overflowCb.disabled = false;
+        });
+    });
+  }
 
   // Self-service rotation (POST /v1/credits/me/rotate): for a leaked key.
   // The old plaintext dies server-side the instant the new one is generated;
@@ -119,6 +167,12 @@ export function initMyKey(): void {
       return;
     }
     const payload = parseSelection(selection);
+    if (Object.keys(payload).length === 0) {
+      err("mykey-err", "Enter a valid whole USD amount ($1–$10,000) or pick a plan.");
+      btn.disabled = false;
+      endCreate();
+      return;
+    }
     postJson<CheckoutOrder>("v1/credits/me/plan", payload, {
       Authorization: "Bearer " + key,
       "Idempotency-Key": prep.receipt,

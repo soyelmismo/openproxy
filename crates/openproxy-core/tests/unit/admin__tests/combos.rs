@@ -27,6 +27,7 @@ fn ci(name: &str, strategy: &str) -> CreateComboInput {
         pricing_output_per_1m: None,
         pricing_cached_per_1m: None,
         pricing_schedule: None,
+        pricing_discount_pct: None,
         timeout_overrides: None,
     }
 }

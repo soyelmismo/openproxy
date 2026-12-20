@@ -44,6 +44,7 @@ pub mod notifications;
 pub use notifications::{NotificationEvent, publish_notification};
 pub mod usage;
 pub use usage::{
+    BillingSource,
     RecentUsageRow, StageEvent, USAGE_FLAG_CLIENT_RESPONSE, USAGE_FLAG_COMPLETION_ESTIMATED,
     USAGE_FLAG_IS_STREAMING, USAGE_FLAG_PROMPT_ESTIMATED, USAGE_FLAG_PROXY_ROTATED,
     USAGE_FLAG_RACE_LOST, USAGE_FLAG_STREAM_COMPLETE, UsageInput, publish_stage_event,
@@ -93,6 +94,7 @@ pub use capabilities::{
     resolve_effective_model_type,
 };
 pub use combos::{
+    apply_pricing_discount, validate_pricing_discount_pct,
     AddTargetInput, Combo, ComboTarget, ComboTargetSystemPrefix, ComboTargetWithModel,
     ComboTimeoutOverrides, CreateSystemPrefixInput, MAX_SUB_COMBO_DEPTH, MAX_TIMEOUT_OVERRIDE_MS,
     MIN_TIMEOUT_OVERRIDE_MS, PriorityMode, Strategy, TargetExecutionId, UpdateSystemPrefixInput,

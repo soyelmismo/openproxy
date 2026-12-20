@@ -270,4 +270,38 @@ describe("buildModelEstimate", () => {
     expect(AGENT_CACHE_HIT_RATIO).toBe(0.891);
     expect(AGENT_OUTPUT_RATIO).toBeCloseTo(0.0075677, 6);
   });
+
+  it("exposes discountLabel and official list row when pricing_discount_pct > 0", () => {
+    const est = buildModelEstimate(
+      100,
+      pricing({
+        pricing_input_per_1m: 1.6,
+        pricing_output_per_1m: 8.0,
+        pricing_cached_per_1m: 0.4,
+        pricing_discount_pct: 20,
+        official_pricing_input_per_1m: 2.0,
+        official_pricing_output_per_1m: 10.0,
+        official_pricing_cached_per_1m: 0.5,
+      }),
+    );
+    expect(est.discountLabel).toBe("-20%");
+    expect(est.popover.rows.some((r) => r.label === "Official list")).toBe(true);
+    expect(est.popover.rows.some((r) => r.label === "Discount" && r.value.includes("-20%"))).toBe(true);
+  });
+
+  it("applies pricing_discount_pct to scheduled peak and off-peak rates", () => {
+    const schedule = {
+      timezone: "UTC" as const,
+      peak: { input_per_1m: 10, output_per_1m: 20, cached_per_1m: 2 },
+      off_peak: { input_per_1m: 5, output_per_1m: 10, cached_per_1m: 1 },
+      peak_windows: [{ days: [1, 2, 3, 4, 5], start: "13:00", end: "21:00" }],
+      off_peak_dates: [],
+    };
+    const base = buildModelEstimate(100, pricing({ pricing_schedule: schedule }));
+    const disc = buildModelEstimate(100, pricing({ pricing_schedule: schedule, pricing_discount_pct: 50 }));
+    expect(disc.discountLabel).toBe("-50%");
+    expect(disc.badge).not.toBe(base.badge);
+    expect(disc.popover.rows.some((r) => r.label === "Peak" && r.value.includes("$5 in"))).toBe(true);
+    expect(disc.popover.rows.some((r) => r.label === "Off-peak" && r.value.includes("$2.5 in"))).toBe(true);
+  });
 });

@@ -30,7 +30,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -75,7 +75,7 @@ mod me;
 mod plan_catalog;
 pub use admission::CheckoutAdmission;
 use admission::checkout_admission_middleware;
-use me::{me_buy_plan, me_key_id, me_plan, me_rotate_key};
+use me::{me_buy_plan, me_key_id, me_plan, me_rotate_key, me_set_overflow};
 
 pub fn router(state: &AppState) -> Router<AppState> {
     Router::new()
@@ -88,6 +88,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         // read the current plan and buy/renew one, rotate a leaked credential.
         // Credit exists only as a plan; there is no prepaid balance to top up.
         .route("/me/plan", get(me_plan).post(me_buy_plan))
+        .route("/me/overflow", patch(me_set_overflow).post(me_set_overflow))
         .route("/me/rotate", post(me_rotate_key))
         // Admission control (root fix for the jitter-space exhaustion DoS):
         // strict per-IP budget on order creation, poll budget on the rest.
@@ -139,16 +140,35 @@ struct PlanOffer {
 }
 
 #[derive(Debug, Serialize)]
+struct PaygOffer {
+    enabled: bool,
+    min_usd: i64,
+    max_usd: i64,
+    presets: Vec<i64>,
+}
+
+#[derive(Debug, Serialize)]
 struct PlansResponse {
     enabled: bool,
     plans: Vec<PlanOffer>,
+    payg: PaygOffer,
 }
+
+const PAYG_MIN_USD: i64 = 1;
+const PAYG_MAX_USD: i64 = 10_000;
+const PAYG_PRESETS_USD: &[i64] = &[5, 15, 50, 100];
 
 async fn plans(State(state): State<AppState>) -> Response {
     if state.config().credits.is_none() {
         return Json(PlansResponse {
             enabled: false,
             plans: vec![],
+            payg: PaygOffer {
+                enabled: false,
+                min_usd: PAYG_MIN_USD,
+                max_usd: PAYG_MAX_USD,
+                presets: PAYG_PRESETS_USD.to_vec(),
+            },
         })
         .into_response();
     }
@@ -204,6 +224,12 @@ async fn plans(State(state): State<AppState>) -> Response {
     Json(PlansResponse {
         enabled: buying_open,
         plans: tiers,
+        payg: PaygOffer {
+            enabled: buying_open,
+            min_usd: PAYG_MIN_USD,
+            max_usd: PAYG_MAX_USD,
+            presets: PAYG_PRESETS_USD.to_vec(),
+        },
     })
     .into_response()
 }
@@ -228,6 +254,7 @@ async fn plans(State(state): State<AppState>) -> Response {
 #[derive(Debug, Deserialize)]
 pub(super) struct CheckoutOrderBody {
     tier_id: Option<i64>,
+    amount_usd: Option<f64>,
     pub(super) mint_new_key: Option<bool>,
     pub(super) key_id: Option<i64>,
 }
@@ -309,12 +336,37 @@ pub(super) async fn create_order_impl(
         // Fail closed: an unknown switch state must not sell anything.
         Err(e) => return core_failure("create_order.toggle", e),
     }
-    let Some(tid) = req.tier_id else {
-        return gateway_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_target",
-            "specify tier_id (every checkout buys a plan)",
-        );
+    let (tier_id, base_units) = match (req.tier_id, req.amount_usd) {
+        (Some(tid), None) => (Some(tid), 0_i64),
+        (None, Some(usd)) => {
+            if !usd.is_finite()
+                || usd.fract() != 0.0
+                || usd < PAYG_MIN_USD as f64
+                || usd > PAYG_MAX_USD as f64
+            {
+                return gateway_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_amount",
+                    "amount_usd must be a whole USD amount between 1 and 10000",
+                );
+            }
+            let units = (usd as i64) * openproxy_core::credits::UNITS_PER_USD;
+            (None, units)
+        }
+        (Some(_), Some(_)) => {
+            return gateway_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_target",
+                "specify either tier_id or amount_usd, not both",
+            );
+        }
+        (None, None) => {
+            return gateway_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_target",
+                "specify tier_id (plan) or amount_usd (pay-as-you-go top-up)",
+            );
+        }
     };
     // Exactly one target: mint a new anonymous key, or top one up.
     let api_key_id = match (req.mint_new_key.unwrap_or(false), req.key_id) {
@@ -380,9 +432,9 @@ pub(super) async fn create_order_impl(
                 CoreCreateOrder {
                     api_key_id,
                     payer_email: None,
-                    base_units: 0,
+                    base_units,
                     ttl_days: 0,
-                    tier_id: Some(tid),
+                    tier_id,
                 },
                 window_secs,
                 receipt,
@@ -396,9 +448,9 @@ pub(super) async fn create_order_impl(
                     w,
                     api_key_id,
                     None,
+                    base_units,
                     0,
-                    0,
-                    Some(tid),
+                    tier_id,
                     window_secs,
                 )
             })

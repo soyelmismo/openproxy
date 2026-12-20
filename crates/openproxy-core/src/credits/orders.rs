@@ -526,10 +526,14 @@ fn allocate_order(
             "base amount must be a whole number of USD in micro units, got {base_units}"
         )));
     }
-    if !(1..=36_500).contains(&ttl_days) {
-        return Err(crate::error::CoreError::Validation(
-            "ttl_days must be between 1 and 36500".into(),
-        ));
+    // Subscription tiers require a positive lifetime (1..=36500 days).
+    // Direct PAYG top-ups (`tier_id.is_none()`) allow `ttl_days == 0`, which
+    // credits a non-expiring PAYG lot (`expires_at = NULL`).
+    let min_ttl = if req.tier_id.is_some() { 1 } else { 0 };
+    if !(min_ttl..=36_500).contains(&ttl_days) {
+        return Err(crate::error::CoreError::Validation(format!(
+            "ttl_days must be between {min_ttl} and 36500"
+        )));
     }
 
     let mut last_err: Option<rusqlite::Error> = None;
