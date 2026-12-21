@@ -50,17 +50,19 @@ pub fn openai_to_anthropic(
         });
 
     let thinking = req.extra.get("thinking");
-    let (max_tokens_override, thinking_val, output_effort) = if is_fable(override_model) {
-        // Messages clients also arrive here via reasoning_effort. Do not turn
-        // an adaptive request back into a manual budget or inflate max_tokens.
-        let effort = effort_opt.or_else(|| req.extra.get("output_config")?.get("effort")?.as_str());
-        let (value, effort) = fable_thinking(thinking, effort);
-        (0, value, effort)
-    } else {
-        let (budget, value) = legacy_thinking(thinking, effort_opt);
-        let effort = effort_opt.filter(|e| matches!(*e, "low" | "medium" | "high" | "max"));
-        (budget, value, effort)
-    };
+    let (max_tokens_override, thinking_val, output_effort) =
+        if requires_adaptive_thinking(override_model) {
+            // Messages clients also arrive here via reasoning_effort. Do not turn
+            // an adaptive or between_tools request back into a manual budget or inflate max_tokens.
+            let effort =
+                effort_opt.or_else(|| req.extra.get("output_config")?.get("effort")?.as_str());
+            let (value, effort) = adaptive_thinking(thinking, effort);
+            (0, value, effort)
+        } else {
+            let (budget, value) = legacy_thinking(thinking, effort_opt);
+            let effort = effort_opt.filter(|e| matches!(*e, "low" | "medium" | "high" | "max"));
+            (budget, value, effort)
+        };
 
     let thinking_active = thinking_val.is_some();
     if let Some(tv) = thinking_val {
@@ -137,22 +139,36 @@ pub fn openai_to_anthropic(
 }
 
 /// Match the upstream model, not the incoming combo name. Provider prefixes,
-/// dotted versions and speed variants all share the Fable Messages dialect.
-fn is_fable(model: &str) -> bool {
+/// dotted versions and speed variants for Fable and Sonnet 5+ reject manual
+/// `thinking.type = "enabled"` budgets and require adaptive or `between_tools`
+/// thinking (or omitting `thinking`).
+fn requires_adaptive_thinking(model: &str) -> bool {
     model.rsplit('/').next().is_some_and(|id| {
-        id.get(.."claude-fable-".len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude-fable-"))
+        let lower = id.to_ascii_lowercase();
+        lower.starts_with("claude-fable-")
+            || lower == "claude-sonnet-5"
+            || lower.starts_with("claude-sonnet-5-")
+            || lower.starts_with("claude-sonnet-5.")
     })
 }
 
-fn fable_thinking<'a>(
+fn adaptive_thinking<'a>(
     thinking: Option<&serde_json::Value>,
     effort: Option<&'a str>,
 ) -> (Option<serde_json::Value>, Option<&'a str>) {
     let kind = thinking.and_then(|t| t.get("type")?.as_str());
-    if matches!(effort, Some("none" | "disabled" | "off"))
-        || (effort.is_none() && !matches!(kind, Some("enabled" | "adaptive")))
-    {
+    if matches!(effort, Some("none" | "disabled" | "off")) {
+        return (None, None);
+    }
+    if kind == Some("between_tools") {
+        let mapped_effort = match effort {
+            Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => Some(level),
+            Some("minimal") => Some("low"),
+            _ => None,
+        };
+        return (thinking.cloned(), mapped_effort);
+    }
+    if effort.is_none() && !matches!(kind, Some("enabled" | "adaptive")) {
         return (None, None);
     }
     let effort = match effort {

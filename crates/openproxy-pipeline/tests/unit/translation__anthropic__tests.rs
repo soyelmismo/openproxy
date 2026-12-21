@@ -242,6 +242,72 @@ fn fable_omits_inactive_thinking_and_does_not_change_legacy_targets() {
 }
 
 #[test]
+fn sonnet_5_5_requires_adaptive_or_between_tools_thinking() {
+    for (model, input, expected_thinking, expected_effort) in [
+        (
+            "claude-sonnet-5-5",
+            json!({"reasoning_effort": "high"}),
+            json!({"type": "adaptive"}),
+            Some("high"),
+        ),
+        (
+            "anthropic/claude-sonnet-5.5",
+            json!({"thinking": {"type": "enabled", "budget_tokens": 8192}}),
+            json!({"type": "adaptive"}),
+            Some("medium"),
+        ),
+        (
+            "claude-sonnet-5-5",
+            json!({"thinking": {"type": "adaptive", "display": "updates"}, "output_config": {"effort": "high"}}),
+            json!({"type": "adaptive", "display": "updates"}),
+            Some("high"),
+        ),
+        (
+            "claude-sonnet-5-5",
+            json!({"thinking": {"type": "between_tools"}}),
+            json!({"type": "between_tools"}),
+            None,
+        ),
+        (
+            "claude-sonnet-5-5",
+            json!({"thinking": {"type": "between_tools"}, "reasoning_effort": "low"}),
+            json!({"type": "between_tools"}),
+            Some("low"),
+        ),
+    ] {
+        let req = OpenAIRequest {
+            max_tokens: Some(512),
+            extra: input.as_object().unwrap().clone(),
+            ..Default::default()
+        };
+        let out = openai_to_anthropic(&req, model, &req.messages, false);
+        assert_eq!(out.extra["thinking"], expected_thinking, "{model}: {input}");
+        assert_eq!(
+            out.extra
+                .get("output_config")
+                .and_then(|v| v.get("effort"))
+                .and_then(|v| v.as_str()),
+            expected_effort,
+            "{model}: {input}"
+        );
+        assert_eq!(out.max_tokens, 512, "{model}: {input}");
+    }
+    for input in [
+        json!({}),
+        json!({"thinking": {"type": "disabled"}}),
+        json!({"reasoning_effort": "none"}),
+    ] {
+        let req = OpenAIRequest {
+            extra: input.as_object().unwrap().clone(),
+            ..Default::default()
+        };
+        let out = openai_to_anthropic(&req, "claude-sonnet-5-5", &req.messages, false);
+        assert!(!out.extra.contains_key("thinking"), "{input}");
+        assert!(!out.extra.contains_key("output_config"), "{input}");
+    }
+}
+
+#[test]
 fn test_anthropic_thinking_sampling_constraints_text_format_and_tools() {
     let mut extra = serde_json::Map::new();
     extra.insert("reasoning_effort".to_string(), serde_json::json!("high"));
