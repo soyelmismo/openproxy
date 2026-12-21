@@ -74,7 +74,9 @@ async fn delayed(first: &str, ceiling: u64, total: u64) -> (Option<CoreError>, V
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn responses_hidden_silence_survives_learned_gap_then_delivers_text_only() {
     let after_done = format!("{START}{END}");
-    for first in [START, after_done.as_str()] {
+    let created = "data: {\"type\":\"response.created\"}\n\n";
+    let in_progress = "data: {\"type\":\"response.in_progress\"}\n\n";
+    for first in [created, in_progress, START, after_done.as_str()] {
         let (error, bytes) = delayed(first, 2_000, 4_000).await;
         assert!(error.is_none(), "{error:?}");
         let wire = String::from_utf8(bytes).unwrap();
@@ -92,10 +94,10 @@ async fn responses_idle_timeout_reports_effective_phase_and_restores_normal_gap(
         (output_started.as_str(), 2_000, 4_000, "idle_chunk", 80),
         (
             "data: {\"type\":\"response.in_progress\"}\n\n",
-            2_000,
+            180,
             4_000,
             "idle_chunk",
-            80,
+            180,
         ),
         (START, 80, 4_000, "idle_chunk", 80),
         (

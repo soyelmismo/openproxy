@@ -335,7 +335,7 @@ impl ChunkProcessor<'_> {
         if ctx.target_format == openproxy_types::TargetFormat::Responses && parsed.is_ok() {
             let rp = &self.state.responses_sse_mut().reasoning;
             let normal_ms = ctx.resolved_timeouts.idle_chunk.as_millis() as u64;
-            let effective_ms = if rp.active {
+            let effective_ms = if rp.should_use_idle_ceiling() {
                 rp.idle_ceiling_ms.unwrap_or(normal_ms)
             } else {
                 normal_ms

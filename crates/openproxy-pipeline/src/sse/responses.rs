@@ -60,6 +60,15 @@ impl ResponsesReasoning {
         }
         self.output_started = true;
     }
+
+    /// Keep the idle-chunk ceiling active while reasoning is in progress or
+    /// before any non-reasoning output item/delta has started. Responses
+    /// backends (notably Codex) emit `response.created` / `response.in_progress`
+    /// right away and may then think silently server-side before emitting even
+    /// the first `response.output_item.added(reasoning)` event.
+    pub(crate) fn should_use_idle_ceiling(&self) -> bool {
+        self.active || !self.output_started
+    }
 }
 
 fn extract_function_call_ids(item: &serde_json::Value) -> (&str, &str) {
