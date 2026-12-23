@@ -92,6 +92,29 @@ impl Default for RiverOAuthProvider {
     }
 }
 
+/// River names each session after the computer that made or renewed it: its
+/// metadata offers token exchange, and the token endpoint refuses a sign-in
+/// or refresh without `device_name` ("device_name is required for outside
+/// River Pilot sign-in"). The native client sends the short hostname, the
+/// hostname up to its first dot.
+pub fn river_device_name() -> String {
+    let raw = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.trim().is_empty()));
+    raw.map_or_else(
+        || "openproxy".to_string(),
+        |name| {
+            let trimmed = name.trim();
+            trimmed
+                .split_once('.')
+                .map_or(trimmed, |(short, _)| short)
+                .to_string()
+        },
+    )
+}
+
 /// River allowlists only `http://127.0.0.1:<port>/auth/callback`. The server
 /// hands every provider its dashboard callback; keep the port and replace
 /// scheme-host-path with the single loopback form River accepts.
@@ -153,12 +176,14 @@ impl OAuthProvider for RiverOAuthProvider {
     ) -> Result<TokenResponse> {
         let (actual_code, _) = crate::oauth::util::parse_oauth_callback_input(code);
         let client_id = self.client_id();
+        let device = river_device_name();
         let params = [
             ("grant_type", "authorization_code"),
             ("code", actual_code.as_str()),
             ("client_id", client_id.as_str()),
             ("code_verifier", code_verifier),
             ("redirect_uri", redirect_uri),
+            ("device_name", device.as_str()),
         ];
         self.token_request(upstream_client, "token exchange", &params)
             .await
@@ -172,10 +197,12 @@ impl OAuthProvider for RiverOAuthProvider {
         _db: DbRef<'_>,
     ) -> Result<TokenResponse> {
         let client_id = self.client_id();
+        let device = river_device_name();
         let params = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("client_id", client_id.as_str()),
+            ("device_name", device.as_str()),
         ];
         self.token_request(upstream_client, "token refresh", &params)
             .await

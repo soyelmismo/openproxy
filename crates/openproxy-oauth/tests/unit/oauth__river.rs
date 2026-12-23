@@ -187,6 +187,14 @@ async fn spawn_mock_token_server(
     (format!("http://{addr}"), handle)
 }
 
+#[test]
+fn river_device_name_is_the_short_hostname() {
+    let device = river_device_name();
+    assert!(!device.trim().is_empty());
+    assert!(!device.contains('.'), "River gets the short hostname: {device}");
+    assert_eq!(device, device.trim());
+}
+
 #[tokio::test]
 async fn river_exchange_code_posts_form_encoded_grant_with_verifier() {
     let (base, handle) = spawn_mock_token_server(
@@ -222,6 +230,10 @@ async fn river_exchange_code_posts_form_encoded_grant_with_verifier() {
     assert!(request.contains("code_verifier=verifier-123"));
     assert!(request.contains("client_id=river-pilot"));
     assert!(request.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8787%2Fauth%2Fcallback"));
+    assert!(
+        request.contains(&format!("device_name={}", river_device_name())),
+        "River refuses a sign-in without the computer name: {request}"
+    );
 }
 
 #[tokio::test]
@@ -249,6 +261,10 @@ async fn river_refresh_token_posts_refresh_grant() {
     assert!(request.contains("grant_type=refresh_token"));
     assert!(request.contains("refresh_token=rt-old"));
     assert!(request.contains("client_id=river-pilot"));
+    assert!(
+        request.contains(&format!("device_name={}", river_device_name())),
+        "River refuses a renewal without the computer name: {request}"
+    );
 }
 
 #[tokio::test]
