@@ -311,8 +311,11 @@ pub fn parse_gemini_sse_line_with_sig(
     if let Some(inline_err) = super::parse_inline_sse_error(payload) {
         let provider = inline_err.provider.as_deref().unwrap_or("gemini");
         let message = inline_err.message.as_ref();
-        let class =
-            crate::error_classification::classify_upstream_error(inline_err.status_code, message);
+        let class = crate::error_classification::classify_upstream_error_for_provider(
+            Some(provider),
+            inline_err.status_code,
+            message,
+        );
         return Err(
             openproxy_types::error::CoreError::upstream_error_classified(
                 inline_err.status_code,

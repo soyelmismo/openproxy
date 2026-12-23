@@ -486,8 +486,11 @@ impl UpstreamDispatcher {
             }
             // El clasificador marca los errores de forma del request
             // para que el circuit breaker no los penalice.
-            let class =
-                crate::error_classification::classify_upstream_error(status_code, &body_str);
+            let class = crate::error_classification::classify_upstream_error_for_provider(
+                Some(target.provider_id.as_str()),
+                status_code,
+                &body_str,
+            );
             let is_hard_skip = class.is_hard_skip();
             if is_hard_skip {
                 tracing::debug!(

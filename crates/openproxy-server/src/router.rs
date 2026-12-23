@@ -98,6 +98,12 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
             "/callback",
             get(admin_ui::callback_html).post(admin_ui::callback_html),
         )
+        // River allowlists only `http://127.0.0.1:<port>/auth/callback`; the
+        // same bridge page as `/admin/callback.html` answers there.
+        .route(
+            "/auth/callback",
+            get(admin_ui::callback_html).post(admin_ui::callback_html),
+        )
         .nest("/admin", build_admin_router(state))
 }
 

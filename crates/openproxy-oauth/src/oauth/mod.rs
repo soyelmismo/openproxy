@@ -36,6 +36,7 @@ pub mod generic;
 pub mod kiro;
 pub mod minimax;
 pub mod nous;
+pub mod river;
 pub mod tickets;
 pub mod util;
 pub mod zai;
@@ -538,6 +539,7 @@ define_oauth_provider! {
             Kiro(self::kiro::KiroOAuthProvider),
             MiniMax(self::minimax::MiniMaxOAuthProvider),
             Nous(self::nous::NousOAuthProvider),
+            River(self::river::RiverOAuthProvider),
             Zai(self::zai::ZaiOAuthProvider),
         }
         custom {

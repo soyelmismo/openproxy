@@ -53,13 +53,13 @@ fn seeds_all_on_empty_db() {
     // `embed-engine` adds the native EmbeddingGemma adapter; core forwards
     // the flag to adapters, so it is a faithful proxy for the adapter count.
     let expected = if cfg!(feature = "embed-engine") {
-        26
+        27
     } else {
-        25
+        26
     };
     assert_eq!(n, expected, "first call inserts every builtin");
 
-    // all twenty-five present and reachable by id
+    // all twenty-six present and reachable by id
     for id in [
         "atomesus",
         "openrouter",
@@ -86,6 +86,7 @@ fn seeds_all_on_empty_db() {
         "claude-code",
         "eac",
         "devin",
+        "river",
     ] {
         let p = providers::get(&conn, &ProviderId::new(id))
             .expect("get")
@@ -102,9 +103,9 @@ fn second_call_is_a_no_op() {
     // `embed-engine` adds the native EmbeddingGemma adapter; core forwards
     // the flag to adapters, so it is a faithful proxy for the adapter count.
     let expected = if cfg!(feature = "embed-engine") {
-        26
+        27
     } else {
-        25
+        26
     };
     assert_eq!(first, expected);
 
@@ -138,9 +139,9 @@ fn partial_state_only_seeds_missing() {
 
     let n = seed_builtin_providers(&conn).expect("seed");
     let expected = if cfg!(feature = "embed-engine") {
-        26
+        27
     } else {
-        25
+        26
     };
     assert_eq!(n, expected - 1, "only the missing ones");
 
@@ -258,9 +259,9 @@ fn auth_and_format_match_table() {
 fn builtin_provider_ids_lists_all() {
     let ids = builtin_provider_ids();
     let expected = if cfg!(feature = "embed-engine") {
-        26
+        27
     } else {
-        25
+        26
     };
     assert_eq!(ids.len(), expected);
     assert!(ids.contains(&"claude-code"));

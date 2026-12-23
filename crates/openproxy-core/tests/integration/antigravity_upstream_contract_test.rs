@@ -191,7 +191,9 @@ fn test_antigravity_golden_contract_spec_parity() {
         find_content("user-agent"),
         Some(openproxy_adapters::antigravity_headers::hub_user_agent().as_str())
     );
-    assert_eq!(find_content("anthropic-beta"), Some("claude-code-20250219"));
+    // 5f9d1d5: a Claude-looking model name alone must not opt a route into
+    // Claude Code betas; identity only follows a native or explicit opt-in.
+    assert_eq!(find_content("anthropic-beta"), None);
     for removed in [
         "x-client-name",
         "x-client-version",

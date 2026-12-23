@@ -232,9 +232,9 @@ fn classify_zen_target_format_heuristic() {
 fn builtin_adapters_returns_all() {
     let v = builtin_adapters();
     let expected = if cfg!(feature = "embed-engine") {
-        26
+        27
     } else {
-        25
+        26
     };
     assert_eq!(v.len(), expected);
     let ids: Vec<&str> = v.iter().map(|a| a.id().as_str()).collect();
