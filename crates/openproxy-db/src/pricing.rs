@@ -39,6 +39,18 @@ pub struct Price {
 }
 
 impl Price {
+    /// Returns `true` when every configured rate on this price is zero (or unset).
+    ///
+    /// Used so `$0` free-tier or coding-plan catalog rows do not shadow a real
+    /// non-zero metered tariff for the underlying model.
+    #[must_use]
+    pub fn is_zero(self) -> bool {
+        self.input_per_1m <= 0.0
+            && self.output_per_1m <= 0.0
+            && self.cached_per_1m.unwrap_or(0.0) <= 0.0
+            && self.audio_per_hour.unwrap_or(0.0) <= 0.0
+    }
+
     /// Returns a discounted copy of this price using `discount_pct` in `[0.0, 100.0)`.
     /// `0.0` (or non-positive) returns `*self` unchanged.
     #[must_use]
@@ -48,7 +60,10 @@ impl Price {
         }
         Self {
             input_per_1m: openproxy_types::apply_pricing_discount(self.input_per_1m, discount_pct),
-            output_per_1m: openproxy_types::apply_pricing_discount(self.output_per_1m, discount_pct),
+            output_per_1m: openproxy_types::apply_pricing_discount(
+                self.output_per_1m,
+                discount_pct,
+            ),
             cached_per_1m: self
                 .cached_per_1m
                 .map(|r| openproxy_types::apply_pricing_discount(r, discount_pct)),
@@ -209,6 +224,13 @@ static PRICING_TABLE: LazyLock<HashMap<(&'static str, &'static str), Price>> =
             // z.ai GLM
             ("zenmux", "z-ai/glm-5.2") => (0.14, 0.28),
 
+            // Google Decisions API (System One) — $0.10 / 1M input, $0 output
+            ("google", "gemini-decision-1") => (0.10, 0.0),
+            ("google", "gemini-decision-2") => (0.10, 0.0),
+
+            // Inception Labs Decisions API (System One) — $0.02 / 1M input, $0 output
+            ("inceptionlabs", "mercury-decide") => (0.02, 0.0),
+
             // Vercel AI Gateway
             ("vercel-gateway", "zai/glm-5.2") => (0.0, 0.0),
             ("vercel-gateway", "zai/glm-5.2-fast") => (0.0, 0.0),
@@ -292,16 +314,92 @@ fn lookup_db_normalized_variants(conn: &Connection, provider: &str, model: &str)
     None
 }
 
-fn lookup_static_variants(provider: &str, model: &str) -> Option<Price> {
-    if let Some(p) = lookup(provider, model) {
-        return Some(p);
-    }
-    for stripped in candidate_normalized_forms(model) {
-        if let Some(p) = lookup(provider, stripped) {
-            return Some(p);
+/// Canonical catalog aliases for route/reseller model IDs whose naming does not
+/// match `models.dev` by punctuation folding alone. Matched against the leaf
+/// model ID (after the last `/`, stripped of free/tier suffixes, ASCII
+/// case-insensitive).
+const PRICING_MODEL_ALIASES: &[(&str, &str)] = &[
+    ("subq-savant-latest", "subq-savant-1.5"),
+    ("gemewni-4-carbon", "gemini-4-carbon"),
+    ("glmeow-5.3", "glm-5.3"),
+    (
+        "deepseek-v4.1-flash-1017-uncen",
+        "deepseek-v4.1-flash-1017-uncensored",
+    ),
+    ("grok-4.7-build-fast", "grok-4.7"),
+    ("nemotron-3.5-super", "nemotron-3.5-super-vl"),
+    ("nemotron-3.5-super-vl-120b-a12b", "nemotron-3.5-super-vl"),
+    ("nemotron-3.5-lightning-30b-a3b", "nemotron-3.5-lightning"),
+    (
+        "nemotron-3-nano-omni-30b-a3b-reasoning",
+        "nemotron-3-nano-omni-30b-tee",
+    ),
+    ("mistral-large-4-1t-a52b", "mistral-large-4"),
+];
+
+fn strip_ascii_suffixes_ci<'a>(mut s: &'a str, suffixes: &[&str]) -> &'a str {
+    loop {
+        let mut matched = None;
+        for suffix in suffixes {
+            if s.len() > suffix.len() {
+                let split = s.len() - suffix.len();
+                if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
+                    matched = Some(s[..split].trim_end());
+                    break;
+                }
+            }
+        }
+        match matched {
+            Some(rest) if !rest.is_empty() => s = rest,
+            _ => break,
         }
     }
-    None
+    s
+}
+
+fn lookup_canonical_alias(conn: &Connection, provider: &str, model: &str) -> Option<Price> {
+    const FREE_SUFFIXES: &[&str] = &["-free-trial", ":free", "-free", " free"];
+    let leaf = model.rsplit('/').next().unwrap_or(model).trim();
+    let stripped = strip_ascii_suffixes_ci(leaf, FREE_SUFFIXES);
+    let canonical = PRICING_MODEL_ALIASES
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(stripped))
+        .map(|(_, target)| *target)?;
+    lookup_catalog_alias(conn, provider, canonical)
+        .or_else(|| lookup_db_normalized_variants(conn, provider, canonical))
+}
+
+fn lookup_relaxed_suffix_variants(conn: &Connection, provider: &str, model: &str) -> Option<Price> {
+    const RELAXED_SUFFIXES: &[&str] = &[
+        "-free-trial",
+        ":free",
+        "-free",
+        " free",
+        "-preview",
+        ":preview",
+        "-latest",
+        ":latest",
+        "-economy",
+    ];
+    let stripped = strip_ascii_suffixes_ci(model.trim(), RELAXED_SUFFIXES);
+    if stripped.eq_ignore_ascii_case(model.trim()) {
+        return None;
+    }
+    lookup_catalog_alias(conn, provider, stripped)
+        .or_else(|| lookup_db_normalized_variants(conn, provider, stripped))
+}
+
+fn lookup_static_variants(provider: &str, model: &str) -> Option<Price> {
+    let mut zero_fallback = None;
+    for candidate in std::iter::once(model).chain(candidate_normalized_forms(model)) {
+        if let Some(p) = lookup(provider, candidate) {
+            if !p.is_zero() {
+                return Some(p);
+            }
+            zero_fallback.get_or_insert(p);
+        }
+    }
+    zero_fallback
 }
 
 pub fn lookup_with_db(conn: &Connection, provider: &str, model: &str) -> Option<Price> {
@@ -312,17 +410,50 @@ pub fn lookup_with_db(conn: &Connection, provider: &str, model: &str) -> Option<
     if let Some(price) = lookup_audio_price(model) {
         return Some(price);
     }
-    lookup_exact_in_db(conn, provider, model)
-        // Kilo Code uses the Kilo API, which models.dev catalogs as `kilo`.
-        // Keep this exact: a different route may carry a different tariff.
-        .or_else(|| match provider {
-            "kilocode" => lookup_exact_in_db(conn, "kilo", model),
-            _ => None,
-        })
-        .or_else(|| lookup_db_variants(conn, provider, model))
-        .or_else(|| lookup_catalog_alias(conn, provider, model))
-        .or_else(|| lookup_db_normalized_variants(conn, provider, model))
-        .or_else(|| lookup_static_variants(provider, model))
+
+    // Prefer any non-zero real catalog price over a `$0` free-tier or
+    // coding-plan row: `-free`/`:free` and zero-priced reseller routes still
+    // run the underlying model and should report its real metered tariff.
+    // Keep the first `$0` match only as a fallback when no non-zero tariff
+    // exists anywhere for the model (e.g. `kilo-auto/free`).
+    let mut zero_fallback: Option<Price> = None;
+    let mut consider = |candidate: Option<Price>| -> Option<Price> {
+        let p = candidate?;
+        if !p.is_zero() {
+            return Some(p);
+        }
+        zero_fallback.get_or_insert(p);
+        None
+    };
+
+    if let Some(p) = consider(lookup_exact_in_db(conn, provider, model)) {
+        return Some(p);
+    }
+    // Kilo Code uses the Kilo API, which models.dev catalogs as `kilo`.
+    if provider == "kilocode"
+        && let Some(p) = consider(lookup_exact_in_db(conn, "kilo", model))
+    {
+        return Some(p);
+    }
+    if let Some(p) = consider(lookup_db_variants(conn, provider, model)) {
+        return Some(p);
+    }
+    if let Some(p) = consider(lookup_catalog_alias(conn, provider, model)) {
+        return Some(p);
+    }
+    if let Some(p) = consider(lookup_db_normalized_variants(conn, provider, model)) {
+        return Some(p);
+    }
+    if let Some(p) = consider(lookup_canonical_alias(conn, provider, model)) {
+        return Some(p);
+    }
+    if let Some(p) = consider(lookup_relaxed_suffix_variants(conn, provider, model)) {
+        return Some(p);
+    }
+    if let Some(p) = consider(lookup_static_variants(provider, model)) {
+        return Some(p);
+    }
+    zero_fallback
 }
 
 /// The combo's flat list price, when the operator set one.
@@ -335,9 +466,9 @@ pub fn lookup_with_db(conn: &Connection, provider: &str, model: &str) -> Option<
 /// carries a schedule is still priced.
 pub use schedule::lookup_combo_price;
 pub use schedule::{
-    combo_is_scheduled, lookup_combo_discount_pct, lookup_combo_price_at, lookup_combo_price_conservative, lookup_for_request,
-    lookup_for_request_at, lookup_for_request_conservative, lookup_for_usage_at,
-    parse_usage_timestamp,
+    combo_is_scheduled, lookup_combo_discount_pct, lookup_combo_price_at,
+    lookup_combo_price_conservative, lookup_for_request, lookup_for_request_at,
+    lookup_for_request_conservative, lookup_for_usage_at, parse_usage_timestamp,
 };
 
 crate::def_table_select!(
@@ -378,7 +509,8 @@ macro_rules! catalog_key_sql {
             "  AND pricing_input_per_1m IS NOT NULL AND pricing_output_per_1m IS NOT NULL ",
             "  AND (provider_id = ?2 OR ((pricing_input_per_1m > 0 OR pricing_output_per_1m > 0) ",
             "       AND provider_id NOT LIKE '%-coding-plan%' AND provider_id NOT LIKE '%-token-plan-intl')) ",
-            "ORDER BY (provider_id = ?2) DESC, ",
+            "ORDER BY (pricing_input_per_1m = 0 AND pricing_output_per_1m = 0), ",
+            "         (provider_id = ?2) DESC, ",
             "         CASE provider_id ",
             "             WHEN 'google' THEN 0 WHEN 'anthropic' THEN 0 WHEN 'openai' THEN 0 ",
             "             WHEN 'deepseek' THEN 0 WHEN 'zai' THEN 0 WHEN 'zhipuai' THEN 0 ",
@@ -387,7 +519,6 @@ macro_rules! catalog_key_sql {
             "             WHEN 'merge-gateway' THEN 1 WHEN 'openrouter' THEN 2 ",
             "             ELSE CASE WHEN provider_id LIKE '%-plan%' THEN 4 ELSE 3 END ",
             "         END, ",
-            "         (pricing_input_per_1m = 0 AND pricing_output_per_1m = 0), ",
             "         provider_id, model_id ",
             "LIMIT 1"
         )

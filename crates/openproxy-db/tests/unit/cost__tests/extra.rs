@@ -450,3 +450,54 @@ fn analytics_reference_is_ignored_by_reservation_recording_and_backfill() {
         .unwrap();
     assert_eq!(accounting, (None, 17, 3));
 }
+
+#[test]
+fn backfill_usage_pricing_updates_daily_rollups_for_null_and_free_rows() {
+    let pool = DbPool::test_pool_with_prefix("openproxy-rollup-backfill").unwrap();
+    let conn = pool.writer();
+    conn.execute_batch(
+        "INSERT INTO model_capabilities_sync
+            (provider_id, model_id, pricing_input_per_1m, pricing_output_per_1m, pricing_cached_per_1m, pricing_model_key, model_id_normalized)
+         VALUES ('subq', 'subq-savant-1.5', 0.1, 0.5, 0.01, 'subqsavant15', 'subq-savant-1.5'),
+                ('opencode-go', 'subq-savant-1.4-free', 0.0, 0.0, 0.0, 'subqsavant14', 'subq-savant-1.4'),
+                ('subq', 'subq-savant-1.4', 0.1, 0.5, 0.01, 'subqsavant14', 'subq-savant-1.4');
+         INSERT INTO analytics_dim_dict (id, kind, val) VALUES
+            (1, 1, 'subq'),
+            (2, 1, 'opencode-go'),
+            (3, 2, 'subq-savant-latest'),
+            (4, 2, 'subq-savant-1.4-free');
+         INSERT INTO usage_daily_rollups
+            (day_num, api_key_id, provider_sym, model_sym, account_id, combo_id, model_row_id,
+             prompt_tokens, completion_tokens, cached_tokens, cost_micros, rows_with_null_pricing)
+         VALUES
+            (20440, 0, 1, 3, 0, 0, 0, 1000000, 100000, 500000, 0, 12),
+            (20440, 0, 2, 4, 0, 0, 0, 2000000, 200000, 0, 0, 0);",
+    )
+    .unwrap();
+
+    let updated = backfill_usage_pricing(&conn).unwrap();
+    assert_eq!(updated, 2);
+
+    // subq-savant-latest: 500k * 0.1 + 500k * 0.01 + 100k * 0.5 = 50_000 + 5_000 + 50_000 = 105_000 micros
+    let (c1, n1): (i64, i64) = conn
+        .query_row(
+            "SELECT cost_micros, rows_with_null_pricing FROM usage_daily_rollups WHERE provider_sym = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((c1, n1), (105_000, 0));
+
+    // opencode-go / subq-savant-1.4-free: 2M * 0.1 + 200k * 0.5 = 200_000 + 100_000 = 300_000 micros
+    let (c2, n2): (i64, i64) = conn
+        .query_row(
+            "SELECT cost_micros, rows_with_null_pricing FROM usage_daily_rollups WHERE provider_sym = 2",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((c2, n2), (300_000, 0));
+
+    // Idempotent on second pass.
+    assert_eq!(backfill_usage_pricing(&conn).unwrap(), 0);
+}

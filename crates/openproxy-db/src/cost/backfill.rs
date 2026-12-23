@@ -76,10 +76,15 @@ fn execute_priced_usage_update(
             (format!("combo_id = ?{next_idx}"), "")
         }
     };
+    let cost_cond = if price.is_zero() {
+        "cost_usd IS NULL"
+    } else {
+        "(cost_usd = 0.0 OR cost_usd IS NULL)"
+    };
     let sql = format!(
         "UPDATE usage SET cost_usd = {set_expr} \
          WHERE {scope_where} AND {metric_cond} \
-           AND (cost_usd = 0.0 OR cost_usd IS NULL) \
+           AND {cost_cond} \
            {BILLABLE_STATUS_SQL} {extra_guard}"
     );
     conn.execute(&sql, rusqlite::params_from_iter(all_params))
@@ -286,6 +291,83 @@ pub fn backfill_usage_pricing(conn: &Connection) -> openproxy_types::Result<usiz
     for (provider_id, upstream_model_id) in pairs {
         let price = pricing::lookup_with_db(conn, &provider_id, &upstream_model_id);
         total_updated += update_backfill_price(conn, &provider_id, &upstream_model_id, price)?;
+    }
+    total_updated += backfill_rollup_table(conn, "usage_daily_rollups")?;
+    total_updated += backfill_rollup_table(conn, "usage_monthly_rollups")?;
+    Ok(total_updated)
+}
+
+const ROLLUP_NOT_A_PRICED_COMBO: &str = "AND (combo_id = 0 OR combo_id NOT IN \
+     (SELECT id FROM combos WHERE (pricing_input_per_1m IS NOT NULL \
+        AND pricing_output_per_1m IS NOT NULL) OR pricing_schedule IS NOT NULL))";
+
+const ROLLUP_COST_MICROS_EXPR: &str = "CAST(ROUND(\
+     ((COALESCE(?1, 0.0) * MAX(0, prompt_tokens - MAX(0, MIN(prompt_tokens, cached_tokens))) \
+       + COALESCE(?3, ?1, 0.0) * MAX(0, MIN(prompt_tokens, cached_tokens))) \
+      + (COALESCE(?2, 0.0) * completion_tokens))\
+     ) AS INTEGER)";
+
+fn backfill_rollup_table(conn: &Connection, table: &str) -> openproxy_types::Result<usize> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT DISTINCT r.provider_sym, dp.val, r.model_sym, dm.val \
+             FROM {table} r \
+             JOIN analytics_dim_dict dp ON dp.id = r.provider_sym \
+             JOIN analytics_dim_dict dm ON dm.id = r.model_sym \
+             WHERE (r.rows_with_null_pricing > 0 \
+                    OR (r.cost_micros = 0 AND (r.prompt_tokens > 0 OR r.completion_tokens > 0))) \
+               {ROLLUP_NOT_A_PRICED_COMBO}"
+        ))
+        .map_err(crate::error::map_db_error)?;
+
+    let pairs: Vec<(i64, String, i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(crate::error::map_db_error)?
+        .filter_map(std::result::Result::ok)
+        .collect();
+
+    let mut total_updated = 0;
+    for (provider_sym, provider_id, model_sym, upstream_model_id) in pairs {
+        let Some(price) = pricing::lookup_with_db(conn, &provider_id, &upstream_model_id) else {
+            continue;
+        };
+        if price.kind == pricing::PriceKind::Audio {
+            continue;
+        }
+        let updated = if price.is_zero() {
+            conn.execute(
+                &format!(
+                    "UPDATE {table} \
+                     SET rows_with_null_pricing = 0 \
+                     WHERE provider_sym = ?1 AND model_sym = ?2 \
+                       AND rows_with_null_pricing > 0 \
+                       {ROLLUP_NOT_A_PRICED_COMBO}"
+                ),
+                params![provider_sym, model_sym],
+            )
+            .map_err(crate::error::map_db_error)?
+        } else {
+            conn.execute(
+                &format!(
+                    "UPDATE {table} \
+                     SET cost_micros = {ROLLUP_COST_MICROS_EXPR}, \
+                         rows_with_null_pricing = 0 \
+                     WHERE provider_sym = ?4 AND model_sym = ?5 \
+                       AND (rows_with_null_pricing > 0 \
+                            OR (cost_micros = 0 AND (prompt_tokens > 0 OR completion_tokens > 0))) \
+                       {ROLLUP_NOT_A_PRICED_COMBO}"
+                ),
+                params![
+                    price.input_per_1m,
+                    price.output_per_1m,
+                    price.cached_per_1m,
+                    provider_sym,
+                    model_sym
+                ],
+            )
+            .map_err(crate::error::map_db_error)?
+        };
+        total_updated += updated;
     }
     Ok(total_updated)
 }

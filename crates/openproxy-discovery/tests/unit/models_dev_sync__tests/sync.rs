@@ -116,8 +116,8 @@ fn lookup_with_db_fuzzy_free_suffix_fallback() {
     assert!(price.is_some());
     let p = price.unwrap();
     assert!(
-        (p.input_per_1m - 0.0).abs() < 1e-9,
-        "free model should be $0, got {}",
+        (p.input_per_1m - 0.14).abs() < 1e-9,
+        "free-tagged model should map to real model tariff $0.14, got {}",
         p.input_per_1m
     );
 
@@ -576,9 +576,10 @@ fn catalog_aliases_preserve_exact_rates_and_release_numbers() {
         0.30
     );
     assert_eq!(lookup("zai", "GLM-5.4").unwrap().input_per_1m, 1.19773);
+    // Zero-priced coding-plan rows do not shadow the real metered tariff.
     assert_eq!(
         lookup("zai-coding-plan", "glm-5.4").unwrap().input_per_1m,
-        0.0
+        1.19773
     );
     assert!(lookup("antseed", "uncatalogued-model:free").is_none());
 
@@ -756,4 +757,65 @@ fn enrich_custom_model_backfills_nulls_and_preserves_overrides() {
         Some("gpt-astra"),
         "NULL family should still be backfilled"
     );
+}
+
+#[test]
+fn free_tier_tags_and_aliases_resolve_to_real_metered_model_pricing() {
+    let conn = openproxy_db::testing::open_in_memory();
+    let json = serde_json::json!({
+        "opencode-go": {"models": {
+            "subq-savant-1.4-free": {"id": "subq-savant-1.4-free", "cost": {"input": 0.0, "output": 0.0, "cache_read": 0.0}}
+        }},
+        "subq": {"models": {
+            "subq-savant-1.4": {"id": "subq-savant-1.4", "cost": {"input": 0.1, "output": 0.5, "cache_read": 0.01}},
+            "subq-savant-1.5": {"id": "subq-savant-1.5", "cost": {"input": 0.1, "output": 0.5, "cache_read": 0.01}}
+        }},
+        "openrouter": {"models": {
+            "liquid/lfm-3-1.7b:free": {"id": "liquid/lfm-3-1.7b:free", "cost": {"input": 0.0, "output": 0.0}},
+            "liquid/lfm-3-1.7b": {"id": "liquid/lfm-3-1.7b", "cost": {"input": 0.08, "output": 0.2, "cache_read": 0.02}}
+        }},
+        "minimax": {"models": {
+            "MiniMax-M3.1-Flash": {"id": "MiniMax-M3.1-Flash", "cost": {"input": 0.15, "output": 0.6, "cache_read": 0.015}}
+        }},
+        "minimax-coding-plan": {"models": {
+            "MiniMax-M3.1-Flash-Preview": {"id": "MiniMax-M3.1-Flash-Preview", "cost": {"input": 0.0, "output": 0.0}}
+        }}
+    });
+    upsert_models_dev(json.to_string().as_bytes(), &conn).unwrap();
+    let lookup = |p, m| crate::pricing::lookup_with_db(&conn, p, m);
+
+    // `-free` route with $0 catalog row resolves to real non-zero model price.
+    let savant_free = lookup("opencode-go", "subq-savant-1.4-free").unwrap();
+    assert_eq!(
+        (savant_free.input_per_1m, savant_free.output_per_1m),
+        (0.1, 0.5)
+    );
+    assert_eq!(savant_free.cached_per_1m, Some(0.01));
+
+    // `:free` route on same provider resolves to paid counterpart.
+    let lfm_free = lookup("openrouter", "liquid/lfm-3-1.7b:free").unwrap();
+    assert_eq!((lfm_free.input_per_1m, lfm_free.output_per_1m), (0.08, 0.2));
+
+    // `-Preview` suffix strips cleanly to base model when exact match is $0/missing.
+    let mm_preview = lookup("minimax", "MiniMax-M3.1-Flash-Preview").unwrap();
+    assert_eq!(
+        (mm_preview.input_per_1m, mm_preview.output_per_1m),
+        (0.15, 0.6)
+    );
+    assert_eq!(mm_preview.cached_per_1m, Some(0.015));
+
+    // Canonical alias `subq-savant-latest` resolves to `subq-savant-1.5`.
+    let savant_latest = lookup("subq", "subq-savant-latest").unwrap();
+    assert_eq!(
+        (savant_latest.input_per_1m, savant_latest.output_per_1m),
+        (0.1, 0.5)
+    );
+
+    // Verified static decision model tariffs.
+    let dec1 = lookup("gemini", "gemini-decision-1").unwrap();
+    assert_eq!((dec1.input_per_1m, dec1.output_per_1m), (0.10, 0.0));
+    let dec2 = lookup("gemini", "gemini-decision-2").unwrap();
+    assert_eq!((dec2.input_per_1m, dec2.output_per_1m), (0.10, 0.0));
+    let mdec = lookup("inceptionlabs", "mercury-decide").unwrap();
+    assert_eq!((mdec.input_per_1m, mdec.output_per_1m), (0.02, 0.0));
 }
