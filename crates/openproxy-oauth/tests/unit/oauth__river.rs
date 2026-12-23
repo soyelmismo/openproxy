@@ -234,6 +234,12 @@ async fn river_exchange_code_posts_form_encoded_grant_with_verifier() {
         request.contains(&format!("device_name={}", river_device_name())),
         "River refuses a sign-in without the computer name: {request}"
     );
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains(&format!("user-agent: {}", river_user_agent()).to_ascii_lowercase()),
+        "River must see the River Pilot client user agent: {request}"
+    );
 }
 
 #[tokio::test]

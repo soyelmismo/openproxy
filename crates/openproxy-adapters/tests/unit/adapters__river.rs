@@ -135,6 +135,18 @@ fn river_sends_anthropic_version_only_for_anthropic_target() {
 }
 
 #[test]
+fn river_presents_the_river_pilot_client_user_agent() {
+    let adapter = RiverAdapter::new();
+    let model = ModelId::new("moonshotai/Kimi-K3.1-Pro");
+    for target in [TargetFormat::Responses, TargetFormat::Anthropic] {
+        let headers = adapter.build_headers("at_123", target, &model);
+        let ua = header_lookup(&headers, "user-agent").expect("user-agent");
+        assert!(ua.starts_with("river-pilot/"), "{ua}");
+        assert_eq!(ua, river_user_agent());
+    }
+}
+
+#[test]
 fn river_chat_url_never_doubles_the_separator() {
     let adapter = RiverAdapter::with_base_url("http://127.0.0.1:9/v1/");
     let model = ModelId::new("m");
@@ -217,4 +229,14 @@ connection: close
     assert_eq!(auth.len(), 1, "{request}");
     let value = auth[0].split_once(':').map(|(_, v)| v.trim());
     assert_eq!(value, Some("Bearer at_x"), "{request}");
+    let ua: Vec<&str> = request
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().starts_with("user-agent:"))
+        .collect();
+    assert_eq!(ua.len(), 1, "{request}");
+    assert_eq!(
+        ua[0].split_once(':').map(|(_, v)| v.trim()),
+        Some(river_user_agent().as_str()),
+        "{request}"
+    );
 }

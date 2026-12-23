@@ -164,6 +164,11 @@ fn bearer_request(
         http::header::ACCEPT,
         http::HeaderValue::from_static("application/json"),
     );
+    if let Ok(value) =
+        http::HeaderValue::from_str(&openproxy_adapters::adapters::river::river_user_agent())
+    {
+        req.headers.insert(http::header::USER_AGENT, value);
+    }
     if let Ok(value) = openproxy_adapters::upstream::bearer_header_value(token) {
         req.headers.insert(http::header::AUTHORIZATION, value);
     }

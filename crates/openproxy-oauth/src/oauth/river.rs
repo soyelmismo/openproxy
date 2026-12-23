@@ -13,6 +13,7 @@ use crate::error::{CoreError, Result};
 use crate::ids::AccountId;
 use crate::oauth::generic::{code_challenge_s256, generate_code_verifier, urlencoded_string};
 use crate::oauth::{DbRef, OAuthFlow, OAuthProvider, TokenResponse, call_oauth_checked};
+use openproxy_adapters::adapters::river::river_user_agent;
 use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use std::sync::Arc;
 
@@ -79,6 +80,9 @@ impl RiverOAuthProvider {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
+        if let Ok(value) = http::HeaderValue::from_str(&river_user_agent()) {
+            req.headers.insert(http::header::USER_AGENT, value);
+        }
         let op_name = format!("river {purpose}");
         let body = call_oauth_checked(upstream_client, req, RIVER_PROVIDER, &op_name).await?;
         serde_json::from_slice::<TokenResponse>(&body)

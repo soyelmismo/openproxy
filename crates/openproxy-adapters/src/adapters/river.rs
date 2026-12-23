@@ -18,6 +18,20 @@ pub const RIVER_DEFAULT_BASE_URL: &str = "https://services.river.ai/river-pilot/
 /// Anthropic `/messages` refuses requests without this header (HTTP 400).
 pub const RIVER_ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// The User-Agent the official River Pilot build sends to River's service
+/// (`river-pilot/<build id>`). River's launch offer is only for traffic from
+/// River Pilot, so OpenProxy presents the same client. Defaults to the build
+/// published on 2026-12-23; override with `OPENPROXY_RIVER_USER_AGENT` when
+/// River ships a newer build.
+pub const RIVER_DEFAULT_USER_AGENT: &str = "river-pilot/261223-df52972a";
+
+pub fn river_user_agent() -> String {
+    std::env::var("OPENPROXY_RIVER_USER_AGENT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| RIVER_DEFAULT_USER_AGENT.to_string())
+}
+
 /// Models River's launch offer advertises (`/v1/offer`). Kept static so the
 /// catalog shows them before the first authenticated `/models` listing.
 pub const RIVER_STATIC_MODELS: &[(&str, &str)] = &[
@@ -142,6 +156,7 @@ impl ProviderAdapter for RiverAdapter {
             headers.push(auth);
         }
         headers.push(("Content-Type".into(), "application/json".into()));
+        headers.push(("User-Agent".into(), river_user_agent()));
         if resolve_target_format(self.format(), target_format) == TargetFormat::Anthropic {
             headers.push(("anthropic-version".into(), RIVER_ANTHROPIC_VERSION.into()));
         }
@@ -176,10 +191,11 @@ impl ProviderAdapter for RiverAdapter {
         let token = api_key.trim();
         let token = token.strip_prefix("Bearer ").unwrap_or(token);
         let auth = crate::upstream::format_bearer(token);
+        let user_agent = river_user_agent();
         super::discovery::fetch_openai_compatible_models_with_mapper(
             &url,
             upstream_client,
-            &[("Authorization", &auth)],
+            &[("Authorization", &auth), ("User-Agent", &user_agent)],
             "data",
             "river-pilot",
             self.config.allow_loopback,
