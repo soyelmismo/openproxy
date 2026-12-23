@@ -26,6 +26,15 @@ pub enum ClientProfile {
 }
 
 impl ClientProfile {
+    pub fn validate_combo_override(self) -> crate::Result<Self> {
+        if self == Self::ClaudeCode {
+            return Err(crate::CoreError::Validation(
+                "Claude Code must be selected on the provider model, not a combo target".into(),
+            ));
+        }
+        Ok(self)
+    }
+
     pub const ALL: &'static [Self] = &[
         Self::ClaudeCode,
         Self::Codex,

@@ -246,7 +246,7 @@ pub fn hub_user_agent() -> String {
 /// Last-mile generation headers, after client/account overrides. OAuth and
 /// metadata keep their existing IDE contract. Content requests retain their
 /// project in the JSON envelope, never in Google's quota-project header.
-pub fn finalize_antigravity_content_headers(headers: &mut Vec<(String, String)>, model: &str) {
+pub fn finalize_antigravity_content_headers(headers: &mut Vec<(String, String)>, _model: &str) {
     headers.retain(|(key, _)| {
         let key = key.to_ascii_lowercase();
         !matches!(
@@ -267,13 +267,7 @@ pub fn finalize_antigravity_content_headers(headers: &mut Vec<(String, String)>,
             && !key.starts_with("cc_")
     });
     headers.push(("User-Agent".into(), hub_user_agent()));
-    if model.to_ascii_lowercase().contains("claude")
-        && !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
-    {
-        headers.push(("anthropic-beta".into(), "claude-code-20250219".into()));
-    }
+    // A model name alone must not opt a route into Claude Code betas.
 }
 
 /// `vscode/1.X.X (Antigravity/{version})`, the User-Agent Google's native

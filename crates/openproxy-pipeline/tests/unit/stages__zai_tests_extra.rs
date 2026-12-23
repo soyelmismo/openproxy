@@ -307,7 +307,7 @@ async fn dispatch_stage_zai_starter_depletion_falls_back_to_paid_with_cloaking()
     ]);
 
     let mut target = resolved_target(account_id, STARTER_MODEL);
-    target.target.client_profile = Some(openproxy_types::ClientProfile::ClaudeCode);
+    target.model.client_profile = Some(openproxy_types::ClientProfile::ClaudeCode);
 
     let mut prepared: ZaiPreparedRoute = prepare_zai_route(&pipeline, &target, &paid_base, None)
         .await

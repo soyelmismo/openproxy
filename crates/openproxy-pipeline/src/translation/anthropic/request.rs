@@ -1,5 +1,4 @@
 use super::diagnostics::log_anthropic_translation_diagnostics;
-use super::identity::normalize_claude_client_identity;
 use crate::translation::types::{AnthropicMessage, AnthropicRequest, DEFAULT_MAX_TOKENS};
 use openproxy_types::{OpenAIMessage, OpenAIRequest};
 use serde_json::json;
@@ -600,8 +599,7 @@ fn build_anthropic_conversation(
 
         match role {
             "system" | "developer" => {
-                let text = m.extract_text();
-                system_parts.push(normalize_claude_client_identity(&text).to_string());
+                system_parts.push(m.extract_text());
             }
             "assistant" => {
                 append_assistant_message(m, &mut conversation, &mut pending_assistant_text);

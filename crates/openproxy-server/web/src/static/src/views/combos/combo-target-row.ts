@@ -405,6 +405,7 @@ export function renderTargetRow(
   const profileCell = html`<td class="col-target-profile">
     ${renderClientProfileSelect({
       className: "combo-table-select-sm",
+      nativeClaude: target.provider_id === "claude-code",
       value: target.client_profile,
       inheritedProfile: target.model_client_profile,
       allowInherit: true,

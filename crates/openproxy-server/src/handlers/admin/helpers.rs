@@ -211,7 +211,15 @@ pub fn parse_combo_target_updates(body: &Value) -> Result<ComboTargetUpdates<'_>
         }
     };
 
-    let client_profile = parse_nullable_str(body, "client_profile")?;
+    let client_profile = match parse_nullable_str(body, "client_profile")? {
+        UpdateField::Set(value) => {
+            let profile = value
+                .parse::<openproxy_types::ClientProfile>()
+                .map_err(|e| ApiError(CoreError::Validation(e)))?;
+            UpdateField::Set(profile.validate_combo_override()?.as_str())
+        }
+        other => other,
+    };
 
     let updates = ComboTargetUpdates {
         priority_order,

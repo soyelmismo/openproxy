@@ -195,3 +195,20 @@ fn test_parse_combo_target_updates_reserve() {
     let bad_null = serde_json::json!({ "reserve": null });
     assert!(parse_combo_target_updates(&bad_null).is_err());
 }
+
+#[test]
+fn client_profile_combo_disallows_claude_aliases_but_allows_clear() {
+    for profile in ["claude-code", "claude", "claudecode"] {
+        assert!(parse_combo_target_updates(&json!({"weight":2,"client_profile":profile})).is_err());
+    }
+    let clear = json!({"client_profile":null});
+    assert_eq!(
+        parse_combo_target_updates(&clear).unwrap().client_profile,
+        UpdateField::Reset
+    );
+    let other = json!({"client_profile":"codex"});
+    assert_eq!(
+        parse_combo_target_updates(&other).unwrap().client_profile,
+        UpdateField::Set("codex")
+    );
+}

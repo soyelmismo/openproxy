@@ -292,3 +292,43 @@ fn dangerous_direct_browser_access_requires_native_cli() {
         k.eq_ignore_ascii_case("anthropic-dangerous-direct-browser-access") && v == "true"
     }));
 }
+
+#[test]
+fn client_profile_claude_headers_require_exact_provider_or_opt_in() {
+    let request = std::collections::BTreeMap::from([
+        ("x-app".into(), "cli".into()),
+        ("user-agent".into(), "claude-cli/1.0".into()),
+        ("anthropic-beta".into(), "claude-code-20250219".into()),
+        ("x-claude-code-session-id".into(), "session".into()),
+    ]);
+    for (provider, adapter, explicit, expected) in [
+        ("claude-code", "claude-code", false, true),
+        ("claude-code-copy", "claude-code-copy", false, false),
+        ("other", "claude-code", false, false),
+        ("apikeyfan3", "apikeyfan3", false, false),
+        ("apikeyfan3", "apikeyfan3", true, true),
+    ] {
+        let mut headers = vec![];
+        propagate_provider_target_headers_with_profile(
+            &mut headers,
+            provider,
+            adapter,
+            &request,
+            &openproxy_types::OpenAIRequest::default(),
+            None,
+            explicit.then_some(openproxy_types::ClientProfile::ClaudeCode),
+        );
+        for key in [
+            "x-app",
+            "anthropic-beta",
+            "x-claude-code-session-id",
+            "user-agent",
+        ] {
+            assert_eq!(
+                headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)),
+                expected,
+                "{provider} {key}"
+            );
+        }
+    }
+}

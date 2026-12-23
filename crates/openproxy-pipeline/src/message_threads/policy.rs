@@ -60,7 +60,7 @@ pub(crate) fn route_key(
         target.combo_id,
         target.model_row_id,
         model.model_id.as_str(),
-        target.client_profile.or(model.client_profile),
+        target.effective_client_profile(model),
         &target.thinking_effort,
     )
         .hash(&mut h);

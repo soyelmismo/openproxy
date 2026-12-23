@@ -10,6 +10,7 @@ export interface ClientProfileSelectProps {
   allowInherit?: boolean | undefined;
   inheritLabel?: string | undefined;
   noneLabel?: string | undefined;
+  nativeClaude?: boolean | undefined;
   disabled?: boolean | undefined;
   onChange: (newValue: ClientProfile | null) => void | Promise<void>;
 }
@@ -27,7 +28,8 @@ export function renderClientProfileSelect(props: ClientProfileSelectProps): Temp
     onChange,
   } = props;
 
-  const currentValue = value ?? '';
+  const native = props.nativeClaude === true;
+  const currentValue = native ? 'claude-code' : (allowInherit && value === 'claude-code' ? '' : value ?? '');
 
   let effectiveInheritLabel = inheritLabel;
   if (allowInherit && inheritedProfile) {
@@ -48,14 +50,14 @@ export function renderClientProfileSelect(props: ClientProfileSelectProps): Temp
       id=${id || ''}
       class=${className}
       .value=${currentValue}
-      ?disabled=${disabled}
-      title="Client profile spoofing preset"
+      ?disabled=${disabled || native}
+      title=${native ? 'Claude Code (native provider)' : allowInherit ? 'Claude Code is configured on the provider model' : 'Client profile spoofing preset'}
       @change=${handleChange}
     >
       ${allowInherit
         ? html`<option value="" ?selected=${!currentValue}>${effectiveInheritLabel}</option>`
         : html`<option value="" ?selected=${!currentValue}>${noneLabel}</option>`}
-      ${CLIENT_PROFILE_OPTIONS.map(
+      ${CLIENT_PROFILE_OPTIONS.filter(opt => !allowInherit || native || opt.id !== 'claude-code').map(
         (opt) => html`
           <option value=${opt.id} title=${opt.description} ?selected=${currentValue === opt.id}>
             ${opt.label}

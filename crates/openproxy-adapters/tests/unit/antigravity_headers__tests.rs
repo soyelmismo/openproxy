@@ -52,7 +52,7 @@ fn content_headers_use_hub_and_remove_foreign_fingerprints_case_insensitively() 
     assert_eq!(find("authorization")[0].1, "Bearer test");
     assert_eq!(find("content-type")[0].1, "application/json");
     assert_eq!(find("x-custom")[0].1, "retained");
-    assert_eq!(find("anthropic-beta")[0].1, "claude-code-20250219");
+    assert!(find("anthropic-beta").is_empty());
     let first = headers.clone();
     finalize_antigravity_content_headers(&mut headers, "claude-sonnet-4-6");
     assert_eq!(

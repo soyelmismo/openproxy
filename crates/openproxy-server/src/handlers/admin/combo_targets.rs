@@ -304,11 +304,7 @@ pub fn apply_target_db_updates(
     }
     match updates.client_profile {
         UpdateField::Set(v) => {
-            // Validate client profile
-            let profile: openproxy_types::ClientProfile = v
-                .parse()
-                .map_err(|e: String| ApiError(openproxy_types::CoreError::Validation(e)))?;
-            core_combos::update_target_client_profile(w, target_id, Some(profile.as_str()))?;
+            core_combos::update_target_client_profile(w, target_id, Some(v))?;
         }
         UpdateField::Reset => core_combos::update_target_client_profile(w, target_id, None)?,
         UpdateField::Ignore => {}

@@ -316,7 +316,7 @@ fn test_finalize_request_antigravity_delegates_to_content_headers() {
         find("user-agent"),
         Some(crate::antigravity_headers::hub_user_agent().as_str())
     );
-    assert_eq!(find("anthropic-beta"), Some("claude-code-20250219"));
+    assert_eq!(find("anthropic-beta"), None);
     assert_eq!(find("custom-header"), Some("kept"));
     assert_eq!(find("x-goog-user-project"), None);
     assert_eq!(find("x-stainless-retry-count"), None);

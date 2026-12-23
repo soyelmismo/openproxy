@@ -397,6 +397,22 @@ impl Combo {
 }
 
 impl ComboTarget {
+    /// Claude Code is opt-in on the specific provider/model, never via a combo.
+    /// A legacy target override cannot re-enable it after the model is cleared.
+    pub fn effective_client_profile(
+        &self,
+        model: &crate::models::Model,
+    ) -> Option<crate::ClientProfile> {
+        use crate::ClientProfile::ClaudeCode;
+        if self.provider_id.as_str() == "claude-code" {
+            return None; // the native adapter always applies its own identity
+        }
+        let profile = model
+            .client_profile
+            .filter(|p| *p != ClaudeCode || model.provider_id == self.provider_id);
+        self.client_profile.filter(|p| *p != ClaudeCode).or(profile)
+    }
+
     /// Returns `true` if this target explicitly forces cooldown to disabled.
     #[inline]
     pub fn is_cooldown_forced_disabled(&self) -> bool {

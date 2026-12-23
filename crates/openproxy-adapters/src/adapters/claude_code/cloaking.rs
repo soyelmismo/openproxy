@@ -14,6 +14,8 @@ use std::fmt::Write;
 pub use super::betas::*;
 pub use super::tool_names::*;
 
+pub const CLAUDE_AGENT_SDK_IDENTITY: &str =
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 pub const CLAUDE_CODE_CLI_IDENTITY: &str =
     "You are Claude Code, Anthropic's official CLI for Claude.";
 pub const FINGERPRINT_SALT: &str = "59cf53e54c78";
@@ -126,6 +128,7 @@ pub fn collect_caller_system_prompts(json: &serde_json::Value) -> Vec<String> {
         if !trimmed.is_empty()
             && !trimmed.starts_with("x-anthropic-billing-header:")
             && trimmed != CLAUDE_CODE_CLI_IDENTITY
+            && trimmed != CLAUDE_AGENT_SDK_IDENTITY
             && trimmed != CLAUDE_CODE_FABLE_REPORTING_OUTCOMES
         {
             prompts.push(trimmed.to_string());
@@ -139,6 +142,7 @@ pub fn collect_caller_system_prompts(json: &serde_json::Value) -> Vec<String> {
                 if !trimmed.is_empty()
                     && !trimmed.starts_with("x-anthropic-billing-header:")
                     && trimmed != CLAUDE_CODE_CLI_IDENTITY
+                    && trimmed != CLAUDE_AGENT_SDK_IDENTITY
                     && trimmed != CLAUDE_CODE_FABLE_REPORTING_OUTCOMES
                 {
                     prompts.push(trimmed.to_string());

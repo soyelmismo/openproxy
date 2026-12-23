@@ -43,6 +43,16 @@ describe('renderClientProfileSelect component', () => {
 
     const options = Array.from(container.querySelectorAll('option'));
     expect(options[0]?.textContent?.trim()).toBe('Inherit (Claude Code)');
+    expect(options.some(opt => opt.value === 'claude-code')).toBe(false);
+    expect(options.some(opt => opt.value === 'codex')).toBe(true);
+  });
+
+  it('shows the locked native identity instead of a switch that cannot disable it', () => {
+    const container = document.createElement('div');
+    render(renderClientProfileSelect({nativeClaude: true, allowInherit: true, onChange: vi.fn()}), container);
+    const select = container.querySelector('select')!;
+    expect(select.disabled).toBe(true);
+    expect(select.value).toBe('claude-code');
   });
 
   it('triggers onChange with parsed profile or null on clear', () => {

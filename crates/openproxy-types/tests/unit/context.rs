@@ -79,3 +79,24 @@ fn test_resolved_target_clone_and_debug() {
     assert!(!debug_str.contains("sk-testkey"));
     assert!(debug_str.contains("[REDACTED]"));
 }
+
+#[test]
+fn client_profile_claude_requires_the_provider_model_not_a_combo() {
+    use crate::ClientProfile::{ClaudeCode, Codex};
+    assert!(ClaudeCode.validate_combo_override().is_err());
+    assert_eq!(Codex.validate_combo_override().unwrap(), Codex);
+    let mut r = ResolvedTarget::test("apikeyfan3", "claude-fable-5-2");
+    assert_eq!(r.client_profile(), None);
+    r.target.client_profile = Some(ClaudeCode);
+    assert_eq!(r.client_profile(), None);
+    r.model.client_profile = Some(ClaudeCode);
+    assert_eq!(r.client_profile(), Some(ClaudeCode));
+    r.target.client_profile = None;
+    assert_eq!(r.client_profile(), Some(ClaudeCode));
+    r.target.provider_id = ProviderId::new("apikeyfan6");
+    assert_eq!(r.client_profile(), None);
+    r.target.client_profile = Some(Codex);
+    assert_eq!(r.client_profile(), Some(Codex));
+    r.target.provider_id = ProviderId::new("claude-code");
+    assert_eq!(r.client_profile(), None); // no second wrapper on the native adapter
+}

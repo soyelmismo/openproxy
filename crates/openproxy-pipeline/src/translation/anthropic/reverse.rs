@@ -1,7 +1,6 @@
 use super::diagnostics::{
     translate_anthropic_tool_choice_to_openai, translate_anthropic_tools_to_openai,
 };
-use super::identity::normalize_claude_client_identity;
 use crate::translation::types::{
     AnthropicMessage, AnthropicRequest, AnthropicResponse, AnthropicUsage, OpenAIResponse,
     OpenAIUsage,
@@ -10,7 +9,7 @@ use openproxy_types::{OpenAIMessage, OpenAIRequest};
 
 fn build_openai_system_message(sys: serde_json::Value) -> OpenAIMessage {
     let sys_str = if let Some(s) = sys.as_str() {
-        normalize_claude_client_identity(s).to_string()
+        s.to_string()
     } else if let Some(arr) = sys.as_array() {
         let mut combined = String::new();
         for v in arr {
@@ -18,7 +17,7 @@ fn build_openai_system_message(sys: serde_json::Value) -> OpenAIMessage {
                 if !combined.is_empty() {
                     combined.push('\n');
                 }
-                combined.push_str(normalize_claude_client_identity(t));
+                combined.push_str(t);
             }
         }
         combined

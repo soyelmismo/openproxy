@@ -387,7 +387,7 @@ pub fn propagate_provider_target_headers_with_profile(
         propagate_commandcode_headers(headers, req_headers);
     } else if matches("codebuddy") {
         propagate_codebuddy_headers(headers, req_headers, openai_req);
-    } else if matches("claude") {
+    } else if provider_id == "claude-code" || profile_str == "claude-code" {
         propagate_claude_headers(headers, req_headers);
     }
 

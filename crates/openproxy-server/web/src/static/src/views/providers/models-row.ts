@@ -245,6 +245,7 @@ export function renderModelConfigDrawer(m: Model): TemplateResult {
           <span>Client Profile</span>
           ${renderClientProfileSelect({
             className: 'model-format-select',
+            nativeClaude: m.provider_id === 'claude-code',
             value: m.client_profile,
             allowInherit: false,
             noneLabel: 'None (direct / default)',

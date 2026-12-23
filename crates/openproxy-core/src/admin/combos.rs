@@ -294,7 +294,10 @@ pub fn add_target_to_combo(
             description: input.description,
             selected_accounts: input.selected_accounts,
             reserve: input.reserve,
-            client_profile: input.client_profile,
+            client_profile: input
+                .client_profile
+                .map(openproxy_types::ClientProfile::validate_combo_override)
+                .transpose()?,
         },
     )
 }

@@ -105,8 +105,19 @@ pub struct UpdateModelInput {
     pub streaming: Option<Option<bool>>,
     #[serde(default)]
     pub capabilities_json: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "present_profile",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub client_profile: Option<Option<String>>,
+}
+
+// Only invoked for a present key. Missing keeps the profile, null clears it.
+fn present_profile<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 /// Create a hand-picked model row, returning the id of the new (or upserted) row.

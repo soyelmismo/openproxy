@@ -206,3 +206,39 @@ fn create_custom_model_inherits_static_catalog_and_preserves_overrides() {
         "manual capabilities_json override must be preserved on re-upsert"
     );
 }
+
+#[test]
+fn client_profile_patch_round_trips_set_omit_and_clear() {
+    let (pool, _path) = fresh_pool();
+    let conn = pool.writer();
+    seed_prov(&conn, "apikeyfan3");
+    let id = create_custom_model(
+        &conn,
+        CreateCustomModelInput {
+            provider_id: "apikeyfan3".into(),
+            model_id: "claude-fable-5-2".into(),
+            display_name: None,
+            target_format: "anthropic".into(),
+            ttl_seconds: 60,
+            model_type: None,
+        },
+    )
+    .unwrap();
+    for (payload, expected) in [
+        (r#"{"client_profile":"claude-code"}"#, Some("claude-code")),
+        (r#"{"display_name":"Fable"}"#, Some("claude-code")),
+        (r#"{"client_profile":null}"#, None),
+        (r#"{"client_profile":null}"#, None),
+        (r#"{"client_profile":"codex"}"#, Some("codex")),
+    ] {
+        let input: UpdateModelInput = serde_json::from_str(payload).unwrap();
+        let encoded = serde_json::to_value(&input).unwrap();
+        assert_eq!(
+            encoded.get("client_profile").is_some(),
+            payload.contains("client_profile")
+        );
+        update_model(&conn, id, input).unwrap();
+        let model = models::get_by_row_id(&conn, id).unwrap().unwrap();
+        assert_eq!(model.client_profile.map(|p| p.as_str()), expected);
+    }
+}

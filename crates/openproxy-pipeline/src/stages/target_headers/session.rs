@@ -280,7 +280,7 @@ pub fn resolve_session_translator(
         &KiroSessionTranslator
     } else if matches("antigravity") || provider_id == "agy" || adapter_id == "agy" {
         &AntigravitySessionTranslator
-    } else if matches("claude") {
+    } else if provider_id == "claude-code" {
         &ClaudeCodeSessionTranslator
     } else {
         &DefaultSessionTranslator

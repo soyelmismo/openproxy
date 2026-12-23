@@ -455,3 +455,36 @@ fn test_openai_response_to_anthropic_preserves_signed_thinking_array() {
     assert_eq!(anth.content[1]["type"], "text");
     assert_eq!(anth.content[1]["text"], "hello");
 }
+
+#[test]
+fn client_profile_sdk_identity_is_preserved_until_explicit_cloaking() {
+    use openproxy_types::{ClientProfile, ResolvedTarget, TargetFormat};
+    for system in [
+        json!(CLAUDE_AGENT_SDK_IDENTITY),
+        json!([{"type":"text", "text":CLAUDE_AGENT_SDK_IDENTITY}]),
+    ] {
+        let incoming = serde_json::from_value(json!({
+            "model":"claude-fable-5-2", "max_tokens":64,"system":system,
+            "messages":[{"role":"user","content":"hi"}]
+        }))
+        .unwrap();
+        let req = anthropic_request_to_openai(incoming);
+        assert_eq!(req.messages[0].extract_text(), CLAUDE_AGENT_SDK_IDENTITY);
+        let out = openai_to_anthropic(&req, "claude-fable-5-2", &req.messages, true);
+        let direct = serde_json::to_string(&out).unwrap();
+        assert!(direct.contains(CLAUDE_AGENT_SDK_IDENTITY));
+        assert!(!direct.contains(CLAUDE_CODE_CLI_IDENTITY));
+        let mut target = ResolvedTarget::test("apikeyfan3", "claude-fable-5-2");
+        target.model.client_profile = Some(ClientProfile::ClaudeCode);
+        let wrapped = crate::stages::profile_cloaking::wrap_profile_request_body(
+            direct.into(),
+            target.client_profile().unwrap(),
+            TargetFormat::Anthropic,
+            &target,
+        )
+        .unwrap();
+        let wire = std::str::from_utf8(&wrapped).unwrap();
+        assert!(wire.contains(CLAUDE_CODE_CLI_IDENTITY));
+        assert!(!wire.contains(CLAUDE_AGENT_SDK_IDENTITY));
+    }
+}

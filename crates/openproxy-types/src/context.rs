@@ -69,13 +69,10 @@ impl std::fmt::Debug for ResolvedTarget {
 }
 
 impl ResolvedTarget {
-    /// Returns the effective client profile for this target/model pair.
-    ///
-    /// ComboTarget's explicit `client_profile` takes precedence over the Model's
-    /// catalog `client_profile`.
+    /// Additional profile only. The native Claude Code adapter owns its identity.
     #[inline]
     pub fn client_profile(&self) -> Option<crate::ClientProfile> {
-        self.target.client_profile.or(self.model.client_profile)
+        self.target.effective_client_profile(&self.model)
     }
 
     pub fn test(
