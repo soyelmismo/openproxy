@@ -149,3 +149,60 @@ fn create_custom_model_wraps_validation() {
         Some(false)
     );
 }
+
+#[test]
+fn create_custom_model_inherits_static_catalog_and_preserves_overrides() {
+    let (pool, _path) = fresh_pool();
+    let conn = pool.writer();
+    seed_prov(&conn, "codex");
+
+    let input = CreateCustomModelInput {
+        provider_id: "codex".into(),
+        model_id: "gpt-6.3-astra".into(),
+        display_name: Some("GPT-6.3-Astra".into()),
+        target_format: "responses".into(),
+        ttl_seconds: 0,
+        model_type: Some("chat".into()),
+    };
+    let row_id = create_custom_model(&conn, input.clone()).expect("create custom codex model");
+    let m = models::get_by_row_id(&conn, row_id)
+        .unwrap()
+        .expect("present");
+    assert!(m.custom && m.active);
+    assert_eq!(m.context_length, Some(272_000));
+    assert_eq!(m.capabilities().and_then(|c| c.vision), Some(true));
+    assert!(
+        m.input_modalities_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("image"),
+        "expected image modality, got {:?}",
+        m.input_modalities_json
+    );
+
+    // Explicit manual override must survive a subsequent custom upsert.
+    update_model(
+        &conn,
+        row_id,
+        UpdateModelInput {
+            display_name: None,
+            model_type: None,
+            target_format: None,
+            streaming: None,
+            capabilities_json: Some(Some(r#"{"vision":false}"#.into())),
+            client_profile: None,
+        },
+    )
+    .expect("manual override");
+
+    let row_id2 = create_custom_model(&conn, input).expect("re-upsert custom model");
+    assert_eq!(row_id, row_id2);
+    let m2 = models::get_by_row_id(&conn, row_id2)
+        .unwrap()
+        .expect("present");
+    assert_eq!(
+        m2.capabilities().and_then(|c| c.vision),
+        Some(false),
+        "manual capabilities_json override must be preserved on re-upsert"
+    );
+}

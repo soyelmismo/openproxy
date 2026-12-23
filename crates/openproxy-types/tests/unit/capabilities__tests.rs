@@ -424,3 +424,25 @@ fn embedding_input_modalities_parse_into_the_typed_vocabulary() {
         }
     }
 }
+
+#[test]
+fn infer_vision_for_gpt5_gpt6_and_claude5() {
+    for id in [
+        "gpt-6.3-astra",
+        "codex/gpt-6.3-astra",
+        "gpt-5.4",
+        "claude-5-sonnet",
+        "claude-sonnet-5-5",
+        "claude-opus-4-5",
+        "claude-fable-1",
+    ] {
+        let caps = infer_capabilities(id);
+        assert_eq!(caps.vision, Some(true), "{id} should infer vision");
+        assert_eq!(caps.attachment, Some(true), "{id} should infer attachment");
+        let mods = infer_input_modalities_for_model(id, &caps);
+        assert!(
+            mods.contains(&"image"),
+            "{id} should include image modality, got {mods:?}"
+        );
+    }
+}

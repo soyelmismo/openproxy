@@ -655,3 +655,105 @@ fn recompute_missing_alias_uses_cache_and_leaves_existing_amounts() {
         0
     );
 }
+
+#[test]
+fn enrich_custom_model_backfills_nulls_and_preserves_overrides() {
+    use super::super::enrich::{enrich_models_from_sync, enrich_single_model_from_sync};
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE models (
+             id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+             provider_id         TEXT NOT NULL,
+             model_id            TEXT NOT NULL,
+             context_length      INTEGER,
+             max_output_tokens   INTEGER,
+             capabilities_json   TEXT,
+             family              TEXT,
+             input_modalities_json TEXT,
+             output_modalities_json TEXT,
+             model_type          TEXT NOT NULL DEFAULT 'chat',
+             target_format       TEXT NOT NULL DEFAULT 'openai',
+             custom              INTEGER NOT NULL DEFAULT 0,
+             model_id_normalized TEXT,
+             UNIQUE(provider_id, model_id)
+         );",
+    )
+    .unwrap();
+    create_sync_table(&conn);
+
+    conn.execute(
+        r#"INSERT INTO model_capabilities_sync (
+             provider_id, model_id, model_id_normalized,
+             context_length, max_output_tokens, vision, tool_call, reasoning,
+             modalities_input, modalities_output, family
+         ) VALUES (
+             'concentrate', 'gpt-6.3-astra', 'gpt-6.3-astra',
+             1050000, 128000, 1, 1, 1,
+             '["text","image"]', '["text"]', 'gpt-astra'
+         )"#,
+        [],
+    )
+    .unwrap();
+
+    // 1. Custom row with all NULL metadata -> should be backfilled by single-model enrich.
+    conn.execute(
+        "INSERT INTO models (provider_id, model_id, custom, model_id_normalized, model_type)
+         VALUES ('codex', 'gpt-6.3-astra', 1, 'gpt-6.3-astra', 'chat')",
+        [],
+    )
+    .unwrap();
+
+    // 2. Custom row with explicit manual override -> must NOT be overwritten.
+    conn.execute(
+        r#"INSERT INTO models (
+             provider_id, model_id, context_length, capabilities_json,
+             custom, model_id_normalized, model_type
+         ) VALUES (
+             'custom-prov', 'gpt-6.3-astra', 64000, '{"vision":false}',
+             1, 'gpt-6.3-astra', 'embedding'
+         )"#,
+        [],
+    )
+    .unwrap();
+
+    assert_eq!(
+        enrich_single_model_from_sync(&conn, "codex", "gpt-6.3-astra").unwrap(),
+        1
+    );
+
+    let (ctx, caps, in_mods): (Option<i64>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT context_length, capabilities_json, input_modalities_json
+             FROM models WHERE provider_id = 'codex' AND model_id = 'gpt-6.3-astra'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(ctx, Some(1050000));
+    assert!(caps.as_deref().unwrap_or("").contains(r#""vision":1"#));
+    assert_eq!(in_mods.as_deref(), Some(r#"["text","image"]"#));
+
+    // Bulk enrich fills remaining NULLs on custom-prov without overwriting explicit overrides or model_type.
+    let _ = enrich_models_from_sync(&conn).unwrap();
+    let (ctx2, caps2, mtype2, family2): (Option<i64>, Option<String>, String, Option<String>) =
+        conn.query_row(
+            "SELECT context_length, capabilities_json, model_type, family
+             FROM models WHERE provider_id = 'custom-prov' AND model_id = 'gpt-6.3-astra'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(ctx2, Some(64000), "manual context_length must be preserved");
+    assert_eq!(
+        caps2.as_deref(),
+        Some(r#"{"vision":false}"#),
+        "manual capabilities_json must be preserved"
+    );
+    assert_eq!(mtype2, "embedding", "manual model_type must be preserved");
+    assert_eq!(
+        family2.as_deref(),
+        Some("gpt-astra"),
+        "NULL family should still be backfilled"
+    );
+}

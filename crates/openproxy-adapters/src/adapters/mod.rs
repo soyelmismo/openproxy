@@ -130,3 +130,18 @@ define_provider_adapter! {
         }
     }
 }
+
+/// Return the bundled static/builtin model catalog for a canonical provider ID,
+/// or an empty `Vec` if the provider relies purely on upstream discovery.
+pub fn static_models_for_provider(provider_id: &str) -> Vec<openproxy_types::DiscoveredModel> {
+    match provider_id {
+        "claude-code" => claude_code::models::claude_code_builtin_models(),
+        "codebuddy" => codebuddy::models::codebuddy_static_models(),
+        "codex" => codex::models::codex_static_models(),
+        "devin" => devin::models::devin_builtin_models(),
+        "eac" => eac::models::eac_builtin_models(),
+        "minimax" => minimax::models::minimax_builtin_models(),
+        "zai" => zai::models::zai_builtin_models(),
+        _ => Vec::new(),
+    }
+}

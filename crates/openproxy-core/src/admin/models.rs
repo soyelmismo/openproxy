@@ -111,11 +111,90 @@ pub struct UpdateModelInput {
 
 /// Create a hand-picked model row, returning the id of the new (or upserted) row.
 /// See [`models::create_custom`] for the SQL semantics.
+fn lookup_static_provider_model(
+    provider_id: &str,
+    model_id: &str,
+) -> Option<openproxy_types::DiscoveredModel> {
+    let catalog = openproxy_adapters::static_models_for_provider(provider_id);
+    if catalog.is_empty() {
+        return None;
+    }
+    let target_norm = openproxy_types::model_normalize::normalize_model_id(model_id);
+    let mut normalized_match = None;
+    for m in catalog {
+        if m.model_id.as_str().eq_ignore_ascii_case(model_id) {
+            return Some(m);
+        }
+        if normalized_match.is_none()
+            && openproxy_types::model_normalize::normalize_model_id(m.model_id.as_str())
+                == target_norm
+        {
+            normalized_match = Some(m);
+        }
+    }
+    normalized_match
+}
+
+/// Populate `NULL` capability/metadata fields on a newly created custom model row
+/// from (1) the provider's bundled static catalog and (2) `model_capabilities_sync`.
+/// Never overwrites explicit manual overrides already present on the row.
+fn inherit_custom_model_metadata(
+    conn: &Connection,
+    row_id: ModelRowId,
+    provider: &ProviderId,
+    model: &ModelId,
+) {
+    if let Some(static_model) = lookup_static_provider_model(provider.as_str(), model.as_str()) {
+        let caps_json = static_model
+            .capabilities
+            .as_ref()
+            .and_then(|c| serde_json::to_string(c).ok());
+        let in_mods_json = static_model
+            .input_modalities
+            .as_ref()
+            .and_then(|m| serde_json::to_string(m).ok());
+        let out_mods_json = static_model
+            .output_modalities
+            .as_ref()
+            .and_then(|m| serde_json::to_string(m).ok());
+        if let Err(e) = openproxy_db::models::backfill_missing_metadata(
+            conn,
+            row_id,
+            static_model.context_length,
+            static_model.max_output_tokens,
+            caps_json.as_deref(),
+            static_model.family.as_deref(),
+            in_mods_json.as_deref(),
+            out_mods_json.as_deref(),
+        ) {
+            tracing::debug!(
+                provider = %provider,
+                model = %model,
+                error = %e,
+                "failed to backfill custom model metadata from static provider catalog"
+            );
+        }
+    }
+
+    if let Err(e) = openproxy_discovery::models_dev_sync::enrich::enrich_single_model_from_sync(
+        conn,
+        provider.as_str(),
+        model.as_str(),
+    ) {
+        tracing::debug!(
+            provider = %provider,
+            model = %model,
+            error = %e,
+            "failed to enrich custom model from model_capabilities_sync"
+        );
+    }
+}
+
 pub fn create_custom_model(conn: &Connection, input: CreateCustomModelInput) -> Result<ModelRowId> {
     let provider = ProviderId::new(input.provider_id);
     let model = ModelId::new(input.model_id);
     let target_format = models::TargetFormat::parse(&input.target_format)?;
-    models::create_custom(
+    let row_id = models::create_custom(
         conn,
         &provider,
         &model,
@@ -123,7 +202,9 @@ pub fn create_custom_model(conn: &Connection, input: CreateCustomModelInput) -> 
         target_format,
         input.ttl_seconds,
         input.model_type.as_deref(),
-    )
+    )?;
+    inherit_custom_model_metadata(conn, row_id, &provider, &model);
+    Ok(row_id)
 }
 
 /// Update display_name, model_type, target_format and capabilities on an existing model row.

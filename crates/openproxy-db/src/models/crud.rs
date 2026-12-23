@@ -262,6 +262,42 @@ pub fn create_custom(
     Ok(ModelRowId(row_id))
 }
 
+/// Backfill only `NULL` metadata and capability columns on a model row via
+/// `COALESCE`, preserving any explicit manual overrides already stored.
+#[allow(clippy::too_many_arguments)]
+pub fn backfill_missing_metadata(
+    conn: &Connection,
+    id: ModelRowId,
+    context_length: Option<i64>,
+    max_output_tokens: Option<i64>,
+    capabilities_json: Option<&str>,
+    family: Option<&str>,
+    input_modalities_json: Option<&str>,
+    output_modalities_json: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE models SET \
+            context_length = COALESCE(context_length, ?1), \
+            max_output_tokens = COALESCE(max_output_tokens, ?2), \
+            capabilities_json = COALESCE(capabilities_json, ?3), \
+            family = COALESCE(family, ?4), \
+            input_modalities_json = COALESCE(input_modalities_json, ?5), \
+            output_modalities_json = COALESCE(output_modalities_json, ?6) \
+         WHERE id = ?7",
+        params![
+            context_length,
+            max_output_tokens,
+            capabilities_json,
+            family,
+            input_modalities_json,
+            output_modalities_json,
+            id.0,
+        ],
+    )
+    .map_err(|e| map_db_error_ctx(format!("backfill_missing_metadata for model {}", id.0))(e))?;
+    Ok(())
+}
+
 pub fn update_model_type(conn: &Connection, id: ModelRowId, model_type: &str) -> Result<()> {
     crate::db_update_field!(
         conn,

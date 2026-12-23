@@ -17,8 +17,18 @@ pub(crate) fn infer_capabilities_lower(lower: &str) -> ModelCapabilities {
     const VISION_KW: &[&str] = &[
         "gpt-4o",
         "gpt-4-vision",
+        "gpt-5",
+        "gpt-6",
         "claude-3",
         "claude-4",
+        "claude-sonnet-4",
+        "claude-opus-4",
+        "claude-haiku-4",
+        "claude-5",
+        "claude-sonnet-5",
+        "claude-opus-5",
+        "claude-haiku-5",
+        "claude-fable",
         "gemini",
         "pixtral",
         "qwen-vl",
@@ -37,6 +47,8 @@ pub(crate) fn infer_capabilities_lower(lower: &str) -> ModelCapabilities {
         "nemotron",
     ];
     const REASONING_KW: &[&str] = &[
+        "gpt-5",
+        "gpt-6",
         "o1",
         "o3",
         "o4",

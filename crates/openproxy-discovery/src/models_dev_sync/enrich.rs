@@ -234,18 +234,8 @@ fn load_sync_index(conn: &Connection) -> Result<SyncIndex> {
         }
 
         if let Some(norm_key) = norm {
-            let cap = SyncCapRow {
-                provider_id,
-                context_length: row.get(3).map_err(openproxy_db::error::map_db_error)?,
-                max_output_tokens: row.get(4).map_err(openproxy_db::error::map_db_error)?,
-                vision: row.get(5).map_err(openproxy_db::error::map_db_error)?,
-                tool_call: row.get(6).map_err(openproxy_db::error::map_db_error)?,
-                reasoning: row.get(7).map_err(openproxy_db::error::map_db_error)?,
-                structured_output: row.get(8).map_err(openproxy_db::error::map_db_error)?,
-                modalities_input: row.get(9).map_err(openproxy_db::error::map_db_error)?,
-                modalities_output: row.get(10).map_err(openproxy_db::error::map_db_error)?,
-                family: row.get(11).map_err(openproxy_db::error::map_db_error)?,
-            };
+            let cap = row_to_sync_cap_row(row, provider_id, 3)
+                .map_err(openproxy_db::error::map_db_error)?;
             by_norm.entry(norm_key).or_default().push(cap);
         }
     }
@@ -253,35 +243,158 @@ fn load_sync_index(conn: &Connection) -> Result<SyncIndex> {
     Ok((by_norm, routing_by_exact))
 }
 
+const MODEL_ROW_SELECT: &str = "SELECT provider_id, model_id, custom, model_id_normalized, context_length, max_output_tokens, capabilities_json, family, input_modalities_json, output_modalities_json, model_type, target_format FROM models";
+
+fn row_to_sync_cap_row(
+    row: &rusqlite::Row<'_>,
+    provider_id: String,
+    offset: usize,
+) -> rusqlite::Result<SyncCapRow> {
+    Ok(SyncCapRow {
+        provider_id,
+        context_length: row.get(offset)?,
+        max_output_tokens: row.get(offset + 1)?,
+        vision: row.get(offset + 2)?,
+        tool_call: row.get(offset + 3)?,
+        reasoning: row.get(offset + 4)?,
+        structured_output: row.get(offset + 5)?,
+        modalities_input: row.get(offset + 6)?,
+        modalities_output: row.get(offset + 7)?,
+        family: row.get(offset + 8)?,
+    })
+}
+
+fn row_to_model_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModelRow> {
+    Ok(ModelRow {
+        provider_id: row.get(0)?,
+        model_id: row.get(1)?,
+        custom: row.get(2)?,
+        model_id_normalized: row.get(3)?,
+        context_length: row.get(4)?,
+        max_output_tokens: row.get(5)?,
+        capabilities_json: row.get(6)?,
+        family: row.get(7)?,
+        input_modalities_json: row.get(8)?,
+        output_modalities_json: row.get(9)?,
+        model_type: row.get(10)?,
+        target_format: row.get(11)?,
+    })
+}
+
 fn load_candidate_models(conn: &Connection) -> Result<Vec<ModelRow>> {
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT provider_id, model_id, custom, model_id_normalized,                     context_length, max_output_tokens, capabilities_json,                     family, input_modalities_json, output_modalities_json,                     model_type, target_format              FROM models              WHERE (custom = 0 AND model_id_normalized IS NOT NULL)                 OR provider_id IN ('opencode-zen', 'opencode-go')",
-        )
+        .prepare_cached(&format!("{MODEL_ROW_SELECT} WHERE model_id_normalized IS NOT NULL OR provider_id IN ('opencode-zen', 'opencode-go')"))
         .map_err(openproxy_db::error::map_db_error)?;
 
     let mut rows = stmt.query([]).map_err(openproxy_db::error::map_db_error)?;
     let mut out = Vec::new();
     while let Some(row) = rows.next().map_err(openproxy_db::error::map_db_error)? {
-        out.push(ModelRow {
-            provider_id: row.get(0).map_err(openproxy_db::error::map_db_error)?,
-            model_id: row.get(1).map_err(openproxy_db::error::map_db_error)?,
-            custom: row.get(2).map_err(openproxy_db::error::map_db_error)?,
-            model_id_normalized: row.get(3).map_err(openproxy_db::error::map_db_error)?,
-            context_length: row.get(4).map_err(openproxy_db::error::map_db_error)?,
-            max_output_tokens: row.get(5).map_err(openproxy_db::error::map_db_error)?,
-            capabilities_json: row.get(6).map_err(openproxy_db::error::map_db_error)?,
-            family: row.get(7).map_err(openproxy_db::error::map_db_error)?,
-            input_modalities_json: row.get(8).map_err(openproxy_db::error::map_db_error)?,
-            output_modalities_json: row.get(9).map_err(openproxy_db::error::map_db_error)?,
-            model_type: row.get(10).map_err(openproxy_db::error::map_db_error)?,
-            target_format: row.get(11).map_err(openproxy_db::error::map_db_error)?,
-        });
+        out.push(row_to_model_row(row).map_err(openproxy_db::error::map_db_error)?);
     }
     Ok(out)
 }
 
 const ENRICH_UPDATE_SQL: &str = "UPDATE models SET     context_length = ?1,     max_output_tokens = ?2,     capabilities_json = ?3,     family = ?4,     input_modalities_json = ?5,     output_modalities_json = ?6,     model_type = ?7,     target_format = ?8  WHERE provider_id = ?9 AND model_id = ?10    AND (context_length IS NOT ?1         OR max_output_tokens IS NOT ?2         OR capabilities_json IS NOT ?3         OR family IS NOT ?4         OR input_modalities_json IS NOT ?5         OR output_modalities_json IS NOT ?6         OR model_type IS NOT ?7         OR target_format IS NOT ?8)";
+
+/// Apply sync enrichment to a single model row.
+///
+/// Discovered rows (`custom == 0`) refresh all synced metadata fields.
+/// Manual rows (`custom != 0`) only backfill `NULL` metadata/capability columns
+/// and never overwrite explicit operator overrides or `model_type`.
+fn apply_enrichment_to_model(
+    m: &ModelRow,
+    sync_rows: Option<&[SyncCapRow]>,
+    routing_format: Option<&str>,
+    update_stmt: &mut rusqlite::CachedStatement<'_>,
+) -> Result<usize> {
+    let mut new_ctx = m.context_length;
+    let mut new_max_out = m.max_output_tokens;
+    let mut new_caps = m.capabilities_json.clone();
+    let mut new_family = m.family.clone();
+    let mut new_in_mods = m.input_modalities_json.clone();
+    let mut new_out_mods = m.output_modalities_json.clone();
+    let mut new_model_type = m.model_type.clone();
+    let mut new_target_format = m.target_format.clone();
+
+    let is_custom = m.custom != 0;
+
+    if let Some(norm) = m.model_id_normalized.as_deref()
+        && let Some(sync_rows) = sync_rows
+    {
+        if (!is_custom || new_ctx.is_none())
+            && let Some(best) = pick_best(sync_rows, &m.provider_id, |s| s.context_length.is_some())
+        {
+            new_ctx = best.context_length;
+        }
+        if (!is_custom || new_max_out.is_none())
+            && let Some(best) =
+                pick_best(sync_rows, &m.provider_id, |s| s.max_output_tokens.is_some())
+        {
+            new_max_out = best.max_output_tokens;
+        }
+        if (!is_custom || new_caps.is_none())
+            && let Some(best) = pick_best(sync_rows, &m.provider_id, has_any_capability)
+            && let Some(patched) = patch_capabilities_json(m, best)
+        {
+            new_caps = Some(patched);
+        }
+        if (!is_custom || new_family.is_none())
+            && let Some(best) = pick_best(sync_rows, &m.provider_id, |s| s.family.is_some())
+        {
+            new_family = best.family.clone();
+        }
+        if (!is_custom || new_in_mods.is_none())
+            && let Some(best) =
+                pick_best(sync_rows, &m.provider_id, |s| s.modalities_input.is_some())
+        {
+            new_in_mods = best.modalities_input.clone();
+        }
+        if !is_custom || new_out_mods.is_none() {
+            if contains_ci(norm, "embed") || contains_ci(norm, "bge-") {
+                new_out_mods = Some(r#"["embedding"]"#.to_string());
+            } else if let Some(best) =
+                pick_best(sync_rows, &m.provider_id, |s| s.modalities_output.is_some())
+            {
+                new_out_mods = best.modalities_output.clone();
+            }
+        }
+        if !is_custom {
+            new_model_type = infer_enriched_model_type(norm, sync_rows, &m.model_type);
+        }
+    }
+
+    if !is_custom && let Some(rf) = routing_format {
+        new_target_format = rf.to_string();
+    }
+
+    let changed = new_ctx != m.context_length
+        || new_max_out != m.max_output_tokens
+        || new_caps != m.capabilities_json
+        || new_family != m.family
+        || new_in_mods != m.input_modalities_json
+        || new_out_mods != m.output_modalities_json
+        || new_model_type != m.model_type
+        || new_target_format != m.target_format;
+
+    if !changed {
+        return Ok(0);
+    }
+
+    update_stmt
+        .execute(params![
+            new_ctx,
+            new_max_out,
+            new_caps,
+            new_family,
+            new_in_mods,
+            new_out_mods,
+            new_model_type,
+            new_target_format,
+            &m.provider_id,
+            &m.model_id,
+        ])
+        .map_err(openproxy_db::error::map_db_error)
+}
 
 fn run_enrich_inner(conn: &Connection) -> Result<usize> {
     let (by_norm, routing_by_exact) = load_sync_index(conn)?;
@@ -300,85 +413,89 @@ fn run_enrich_inner(conn: &Connection) -> Result<usize> {
     let mut touched = 0usize;
 
     for m in &models {
-        let mut new_ctx = m.context_length;
-        let mut new_max_out = m.max_output_tokens;
-        let mut new_caps = m.capabilities_json.clone();
-        let mut new_family = m.family.clone();
-        let mut new_in_mods = m.input_modalities_json.clone();
-        let mut new_out_mods = m.output_modalities_json.clone();
-        let mut new_model_type = m.model_type.clone();
-        let mut new_target_format = m.target_format.clone();
-
-        if m.custom == 0
-            && let Some(norm) = m.model_id_normalized.as_deref()
-            && let Some(sync_rows) = by_norm.get(norm)
-        {
-            if let Some(best) = pick_best(sync_rows, &m.provider_id, |s| s.context_length.is_some())
-            {
-                new_ctx = best.context_length;
-            }
-            if let Some(best) =
-                pick_best(sync_rows, &m.provider_id, |s| s.max_output_tokens.is_some())
-            {
-                new_max_out = best.max_output_tokens;
-            }
-            if let Some(best) = pick_best(sync_rows, &m.provider_id, has_any_capability)
-                && let Some(patched) = patch_capabilities_json(m, best)
-            {
-                new_caps = Some(patched);
-            }
-            if let Some(best) = pick_best(sync_rows, &m.provider_id, |s| s.family.is_some()) {
-                new_family = best.family.clone();
-            }
-            if let Some(best) =
-                pick_best(sync_rows, &m.provider_id, |s| s.modalities_input.is_some())
-            {
-                new_in_mods = best.modalities_input.clone();
-            }
-            if contains_ci(norm, "embed") || contains_ci(norm, "bge-") {
-                new_out_mods = Some(r#"["embedding"]"#.to_string());
-            } else if let Some(best) =
-                pick_best(sync_rows, &m.provider_id, |s| s.modalities_output.is_some())
-            {
-                new_out_mods = best.modalities_output.clone();
-            }
-            new_model_type = infer_enriched_model_type(norm, sync_rows, &m.model_type);
-        }
-
-        if matches!(m.provider_id.as_str(), "opencode-zen" | "opencode-go")
-            && let Some(rf) = routing_by_exact.get(&(m.provider_id.clone(), m.model_id.clone()))
-        {
-            new_target_format = rf.clone();
-        }
-
-        let changed = new_ctx != m.context_length
-            || new_max_out != m.max_output_tokens
-            || new_caps != m.capabilities_json
-            || new_family != m.family
-            || new_in_mods != m.input_modalities_json
-            || new_out_mods != m.output_modalities_json
-            || new_model_type != m.model_type
-            || new_target_format != m.target_format;
-
-        if changed {
-            touched += update_stmt
-                .execute(params![
-                    new_ctx,
-                    new_max_out,
-                    new_caps,
-                    new_family,
-                    new_in_mods,
-                    new_out_mods,
-                    new_model_type,
-                    new_target_format,
-                    &m.provider_id,
-                    &m.model_id,
-                ])
-                .map_err(openproxy_db::error::map_db_error)?;
-        }
+        let sync_rows = m
+            .model_id_normalized
+            .as_deref()
+            .and_then(|norm| by_norm.get(norm))
+            .map(Vec::as_slice);
+        let routing_format = if matches!(m.provider_id.as_str(), "opencode-zen" | "opencode-go") {
+            routing_by_exact
+                .get(&(m.provider_id.clone(), m.model_id.clone()))
+                .map(String::as_str)
+        } else {
+            None
+        };
+        touched += apply_enrichment_to_model(m, sync_rows, routing_format, &mut update_stmt)?;
     }
 
     Ok(touched)
+}
+
+/// Enrich a single `(provider_id, model_id)` row immediately from `model_capabilities_sync`
+/// without scanning the full `models` table. Safe to call when `model_capabilities_sync`
+/// does not exist yet (returns `Ok(0)`).
+pub fn enrich_single_model_from_sync(
+    conn: &Connection,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<usize> {
+    let mut model_stmt = conn
+        .prepare_cached(&format!(
+            "{MODEL_ROW_SELECT} WHERE provider_id = ?1 AND model_id = ?2"
+        ))
+        .map_err(openproxy_db::error::map_db_error)?;
+
+    let mut model_rows = model_stmt
+        .query(params![provider_id, model_id])
+        .map_err(openproxy_db::error::map_db_error)?;
+    let Some(row) = model_rows
+        .next()
+        .map_err(openproxy_db::error::map_db_error)?
+    else {
+        return Ok(0);
+    };
+    let model = row_to_model_row(row).map_err(openproxy_db::error::map_db_error)?;
+    drop(model_rows);
+
+    let Some(norm) = model.model_id_normalized.as_deref() else {
+        return Ok(0);
+    };
+
+    let sync_stmt = conn.prepare_cached(
+        "SELECT provider_id, context_length, max_output_tokens,                 vision, tool_call, reasoning, structured_output,                 modalities_input, modalities_output, family          FROM model_capabilities_sync          WHERE model_id_normalized = ?1",
+    );
+    let mut sync_stmt = match sync_stmt {
+        Ok(stmt) => stmt,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+            return Ok(0);
+        }
+        Err(e) => return Err(openproxy_db::error::map_db_error(e)),
+    };
+
+    let mut sync_rows_iter = sync_stmt
+        .query(params![norm])
+        .map_err(openproxy_db::error::map_db_error)?;
+    let mut sync_rows = Vec::new();
+    while let Some(r) = sync_rows_iter
+        .next()
+        .map_err(openproxy_db::error::map_db_error)?
+    {
+        let sync_provider_id: String = r.get(0).map_err(openproxy_db::error::map_db_error)?;
+        sync_rows.push(
+            row_to_sync_cap_row(r, sync_provider_id, 1)
+                .map_err(openproxy_db::error::map_db_error)?,
+        );
+    }
+    drop(sync_rows_iter);
+
+    if sync_rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut update_stmt = conn
+        .prepare_cached(ENRICH_UPDATE_SQL)
+        .map_err(openproxy_db::error::map_db_error)?;
+    apply_enrichment_to_model(&model, Some(&sync_rows), None, &mut update_stmt)
 }
 
 /// After a sync, refresh `models.context_length`, `max_output_tokens`,
