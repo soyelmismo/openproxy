@@ -86,7 +86,7 @@ fn seeds_all_on_empty_db() {
         "claude-code",
         "eac",
         "devin",
-        "river",
+        "river-pilot",
     ] {
         let p = providers::get(&conn, &ProviderId::new(id))
             .expect("get")

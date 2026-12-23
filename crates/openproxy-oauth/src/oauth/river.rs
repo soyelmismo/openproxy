@@ -16,7 +16,7 @@ use crate::oauth::{DbRef, OAuthFlow, OAuthProvider, TokenResponse, call_oauth_ch
 use openproxy_adapters::upstream::{UpstreamClient, UpstreamRequest};
 use std::sync::Arc;
 
-pub const RIVER_PROVIDER: &str = "river";
+pub const RIVER_PROVIDER: &str = "river-pilot";
 pub const RIVER_DEFAULT_BASE_URL: &str = "https://services.river.ai/river-pilot";
 pub const RIVER_AUTHORIZE_PATH: &str = "/oauth/authorize";
 pub const RIVER_TOKEN_PATH: &str = "/oauth/token";

@@ -204,14 +204,14 @@ fn river_structural_refusals_are_hard_skips() {
     ] {
         let body = format!(r#"{{"error":{{"code":"{code}","retryable":false}}}}"#);
         assert_eq!(
-            classify_upstream_error_for_provider(Some("river"), 403, &body),
+            classify_upstream_error_for_provider(Some("river-pilot"), 403, &body),
             UpstreamErrorClass::PermissionDenied,
             "{code}"
         );
     }
     assert_eq!(
         classify_upstream_error_for_provider(
-            Some("river"),
+            Some("river-pilot"),
             429,
             r#"{"error":{"code":"quota_exhausted"}}"#,
         ),
@@ -219,7 +219,7 @@ fn river_structural_refusals_are_hard_skips() {
     );
     assert_eq!(
         classify_upstream_error_for_provider(
-            Some("river"),
+            Some("river-pilot"),
             429,
             r#"{"error":{"code":"capacity_busy"}}"#,
         ),
@@ -257,11 +257,11 @@ fn river_codes_are_scoped_to_river_provider() {
 fn river_provider_match_is_case_insensitive() {
     let body = r#"{"error":{"code":"blocked"}}"#;
     assert_eq!(
-        classify_upstream_error_for_provider(Some("River"), 403, body),
+        classify_upstream_error_for_provider(Some("River-Pilot"), 403, body),
         UpstreamErrorClass::PermissionDenied
     );
     assert_eq!(
-        classify_upstream_error_for_provider(Some("RIVER"), 403, body),
+        classify_upstream_error_for_provider(Some("RIVER-PILOT"), 403, body),
         UpstreamErrorClass::PermissionDenied
     );
 }
@@ -270,12 +270,12 @@ fn river_provider_match_is_case_insensitive() {
 fn river_codes_are_status_gated() {
     // 500 with a river code stays Generic (no hard skip).
     assert_eq!(
-        classify_upstream_error_for_provider(Some("river"), 500, r#"{"error":{"code":"blocked"}}"#,),
+        classify_upstream_error_for_provider(Some("river-pilot"), 500, r#"{"error":{"code":"blocked"}}"#,),
         UpstreamErrorClass::Generic
     );
     assert_eq!(
         classify_upstream_error_for_provider(
-            Some("river"),
+            Some("river-pilot"),
             503,
             r#"{"error":{"code":"quota_exhausted"}}"#,
         ),
@@ -284,7 +284,7 @@ fn river_codes_are_status_gated() {
     // 400 with a request-shape problem is claimed by the request branch first.
     assert_eq!(
         classify_upstream_error_for_provider(
-            Some("river"),
+            Some("river-pilot"),
             400,
             r#"{"error":{"code":"blocked","message":"Invalid value for max_tokens"}}"#,
         ),
@@ -293,7 +293,7 @@ fn river_codes_are_status_gated() {
     // 400 with just a river code still classifies.
     assert_eq!(
         classify_upstream_error_for_provider(
-            Some("river"),
+            Some("river-pilot"),
             400,
             r#"{"error":{"code":"sharing_required"}}"#,
         ),
@@ -304,7 +304,7 @@ fn river_codes_are_status_gated() {
 #[test]
 fn is_hard_skip_error_uses_provider_from_core_error() {
     let river =
-        CoreError::upstream_error(403, "river", "m", r#"{"error":{"code":"blocked"}}"#, false);
+        CoreError::upstream_error(403, "river-pilot", "m", r#"{"error":{"code":"blocked"}}"#, false);
     assert!(is_hard_skip_error(&river));
     let zai = CoreError::upstream_error(403, "zai", "m", r#"{"error":{"code":"blocked"}}"#, false);
     assert!(!is_hard_skip_error(&zai));

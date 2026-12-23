@@ -4,7 +4,7 @@ use super::*;
 fn river_config_is_oauth_mixed_and_points_at_services() {
     let adapter = RiverAdapter::new();
     let cfg = adapter.config();
-    assert_eq!(cfg.id.as_str(), "river");
+    assert_eq!(cfg.id.as_str(), "river-pilot");
     assert_eq!(cfg.name, "River");
     assert_eq!(cfg.base_url, RIVER_DEFAULT_BASE_URL);
     assert_eq!(cfg.auth_type, AdapterAuthType::OAuth);

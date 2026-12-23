@@ -37,7 +37,7 @@ impl RiverAdapter {
     pub fn new() -> Self {
         Self {
             config: ProviderAdapterConfig {
-                id: ProviderId::new("river"),
+                id: ProviderId::new("river-pilot"),
                 name: "River".into(),
                 anonymous_fallback: false,
                 rate_limit_scope: "account".into(),
@@ -181,7 +181,7 @@ impl ProviderAdapter for RiverAdapter {
             upstream_client,
             &[("Authorization", &auth)],
             "data",
-            "river",
+            "river-pilot",
             self.config.allow_loopback,
             |m| {
                 let entry: RiverModelEntry = serde::Deserialize::deserialize(m).ok()?;
@@ -196,7 +196,7 @@ impl ProviderAdapter for RiverAdapter {
             },
         )
         .await
-        .ctx_parse("river /models")
+        .ctx_parse("river-pilot /models")
     }
 }
 

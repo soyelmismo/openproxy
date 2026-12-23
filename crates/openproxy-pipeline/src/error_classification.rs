@@ -108,7 +108,7 @@ pub fn classify_upstream_error_for_provider(
     // accept updated terms, or be allowed in. Scoped to River so other
     // providers returning `{"error":{"code":"blocked"}}` or
     // `{"error":{"code":"quota_exhausted"}}` are not hijacked.
-    if provider.is_some_and(|p| p.eq_ignore_ascii_case("river"))
+    if provider.is_some_and(|p| p.eq_ignore_ascii_case("river-pilot"))
         && matches!(status, 400 | 402 | 403 | 429)
         && let Some(code) = openproxy_adapters::adapters::river::parse_river_error_code(body)
     {

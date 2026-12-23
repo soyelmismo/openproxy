@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn river_provider_identity_and_flow() {
     let p = RiverOAuthProvider::new();
-    assert_eq!(p.name(), "river");
+    assert_eq!(p.name(), "river-pilot");
     assert_eq!(p.flow(), OAuthFlow::AuthorizationCodePkce);
 }
 
@@ -15,7 +15,7 @@ fn river_enum_delegates_refresh_and_expiry_capabilities() {
     use crate::oauth::OAuthProviderEnum;
     let river = OAuthProviderEnum::builtin_providers()
         .into_iter()
-        .find(|p| p.name() == "river")
+        .find(|p| p.name() == "river-pilot")
         .expect("river builtin provider registered");
     assert!(river.supports_refresh(), "river must support refresh");
     assert!(river.access_tokens_expire(), "river access tokens expire");
@@ -278,7 +278,7 @@ async fn river_exchange_surfaces_upstream_refusal() {
             ..
         } => {
             assert_eq!(*status, 400, "err={err:?}");
-            assert_eq!(provider.as_str(), "river", "err={err:?}");
+            assert_eq!(provider.as_str(), "river-pilot", "err={err:?}");
             assert!(
                 body.contains("invalid_grant"),
                 "body must carry the upstream error: {body}"

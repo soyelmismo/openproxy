@@ -120,7 +120,7 @@ define_provider_adapter! {
             "opencode-go" => OpenCodeGo(opencode_common, OpenCodeGoAdapter),
             "opencode-zen" => OpenCodeZen(opencode_common, OpenCodeZenAdapter),
             "openrouter" => OpenRouter(openrouter, OpenRouterAdapter),
-            "river" => River(river, RiverAdapter),
+            "river-pilot" => River(river, RiverAdapter),
             "typesafe" => TypeSafe(typesafe, TypeSafeAdapter),
             "vercel-gateway" => VercelGateway(vercel_gateway, VercelGatewayAdapter),
             "zai" => Zai(zai, ZaiAdapter),
@@ -144,7 +144,7 @@ pub fn static_models_for_provider(provider_id: &str) -> Vec<openproxy_types::Dis
         "eac" => eac::models::eac_builtin_models(),
         "minimax" => minimax::models::minimax_builtin_models(),
         "zai" => zai::models::zai_builtin_models(),
-        "river" => river::river_static_models(),
+        "river-pilot" => river::river_static_models(),
         _ => Vec::new(),
     }
 }
