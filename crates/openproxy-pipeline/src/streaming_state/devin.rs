@@ -63,11 +63,7 @@ impl ChunkProcessor<'_> {
         payload: &[u8],
     ) -> Result<ChunkEvent, CoreError> {
         if let Some((status, msg)) = wire::parse_devin_trailer_error(payload) {
-            let class = crate::error_classification::classify_upstream_error_for_provider(
-                Some(ctx.target.provider_id.as_str()),
-                status,
-                &msg,
-            );
+            let class = crate::error_classification::classify_upstream_error(status, &msg);
             let err = CoreError::UpstreamError {
                 status,
                 provider: ctx.target.provider_id.to_string(),

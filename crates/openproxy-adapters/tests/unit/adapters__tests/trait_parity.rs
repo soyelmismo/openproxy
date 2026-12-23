@@ -29,9 +29,9 @@ fn mutate_via_trait<A: ProviderAdapter>(adapter: &mut A, k: &str, v: &str) -> bo
 fn test_trait_parity_metadata_and_canonical_ids_all_adapters() {
     let mut adapters = builtin_adapters();
     let expected = if cfg!(feature = "embed-engine") {
-        27
-    } else {
         26
+    } else {
+        25
     };
     assert_eq!(adapters.len(), expected);
     adapters.push(make_custom_enum());

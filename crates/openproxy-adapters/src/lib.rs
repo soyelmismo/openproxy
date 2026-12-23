@@ -40,8 +40,8 @@ pub use adapters::{
     laya::LayaAdapter, minimax::MiniMaxAdapter, nous_research::NousResearchAdapter,
     nvidia_nim::NvidiaNimAdapter, ollama_cloud::OllamaCloudAdapter,
     opencode_common::OpenCodeGoAdapter, opencode_common::OpenCodeZenAdapter,
-    openrouter::OpenRouterAdapter, river::RiverAdapter, static_models_for_provider,
-    typesafe::TypeSafeAdapter, zai::ZaiAdapter,
+    openrouter::OpenRouterAdapter, static_models_for_provider, typesafe::TypeSafeAdapter,
+    zai::ZaiAdapter,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use upstream::load_upstream_source;

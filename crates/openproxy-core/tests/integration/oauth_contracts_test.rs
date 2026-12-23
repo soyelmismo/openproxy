@@ -557,7 +557,6 @@ fn test_oauth_registry_and_refresh_lead_times() {
             OAuthFlow::AuthorizationCode,
         ),
         ("cline", "cline", OAuthFlow::AuthorizationCode),
-        ("river-pilot", "river-pilot", OAuthFlow::AuthorizationCodePkce),
         ("codex", "codex", OAuthFlow::DeviceCode),
         ("minimax", "minimax", OAuthFlow::DeviceCode),
         ("minimax-coding", "minimax", OAuthFlow::DeviceCode),

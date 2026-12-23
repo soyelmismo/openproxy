@@ -36,7 +36,6 @@ pub mod generic;
 pub mod kiro;
 pub mod minimax;
 pub mod nous;
-pub mod river;
 pub mod tickets;
 pub mod util;
 pub mod zai;
@@ -317,13 +316,6 @@ pub trait OAuthProvider: Send + Sync {
         async move { Ok(()) }
     }
 
-    /// Where a signed-in account answers its data-sharing state, when the
-    /// provider's hosted offer gates inference on it (River Pilot). The
-    /// default is `None`: the provider has no such setting to offer.
-    fn sharing_url(&self) -> Option<String> {
-        None
-    }
-
     /// Whether this provider supports token refresh via a refresh token.
     ///
     /// Providers that do not support token refresh (e.g. Z.ai / ZCode where
@@ -505,12 +497,6 @@ macro_rules! define_oauth_provider {
                     $( Self::$c_variant(inner) => inner.email_from_token(token), )+
                 }
             }
-            fn sharing_url(&self) -> Option<String> {
-                match self {
-                    $( Self::$b_variant(inner) => inner.sharing_url(), )+
-                    $( Self::$c_variant(inner) => inner.sharing_url(), )+
-                }
-            }
             fn supports_refresh(&self) -> bool {
                 match self {
                     $( Self::$b_variant(inner) => inner.supports_refresh(), )+
@@ -552,7 +538,6 @@ define_oauth_provider! {
             Kiro(self::kiro::KiroOAuthProvider),
             MiniMax(self::minimax::MiniMaxOAuthProvider),
             Nous(self::nous::NousOAuthProvider),
-            River(self::river::RiverOAuthProvider),
             Zai(self::zai::ZaiOAuthProvider),
         }
         custom {

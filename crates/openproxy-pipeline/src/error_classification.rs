@@ -11,22 +11,6 @@ use openproxy_types::CoreError;
 
 #[must_use]
 pub fn classify_upstream_error(status: u16, body: &str) -> UpstreamErrorClass {
-    classify_upstream_error_for_provider(None, status, body)
-}
-
-/// Same policy as [`classify_upstream_error`], but scoped to the provider that
-/// produced the response. Provider-specific error-code contracts (e.g. River's
-/// `{"error":{"code":"blocked"}}`) only apply when the provider is known and
-/// matches; other providers sharing the same JSON shape keep the generic path.
-/// The River codes are also status-gated (400/402/403/429) and are checked
-/// after the request-shape branches, so a 400 `InvalidPayload` is never
-/// hijacked into a hard skip.
-#[must_use]
-pub fn classify_upstream_error_for_provider(
-    provider: Option<&str>,
-    status: u16,
-    body: &str,
-) -> UpstreamErrorClass {
     // CodeBuddy business error codes take priority over the text markers.
     if let Some(code) = openproxy_adapters::adapters::codebuddy::parse_codebuddy_error_code(body)
         && let Some(cb_err) =
@@ -103,22 +87,6 @@ pub fn classify_upstream_error_for_provider(
     if status == 429 && body.contains("RESOURCE_EXHAUSTED") {
         return UpstreamErrorClass::ResourceExhausted;
     }
-    // River's structural refusals do not clear by retrying or rotating
-    // accounts: the signed-in account itself has to accept data sharing,
-    // accept updated terms, or be allowed in. Scoped to River so other
-    // providers returning `{"error":{"code":"blocked"}}` or
-    // `{"error":{"code":"quota_exhausted"}}` are not hijacked.
-    if provider.is_some_and(|p| p.eq_ignore_ascii_case("river-pilot"))
-        && matches!(status, 400 | 402 | 403 | 429)
-        && let Some(code) = openproxy_adapters::adapters::river::parse_river_error_code(body)
-    {
-        match code.as_str() {
-            "sharing_required" | "terms_required" | "not_allowed" | "blocked"
-            | "staff_check_failed" => return UpstreamErrorClass::PermissionDenied,
-            "quota_exhausted" => return UpstreamErrorClass::ResourceExhausted,
-            _ => {}
-        }
-    }
     UpstreamErrorClass::Generic
 }
 
@@ -126,7 +94,6 @@ pub fn classify_upstream_error_for_provider(
 pub fn is_hard_skip_error(err: &CoreError) -> bool {
     if let CoreError::UpstreamError {
         status,
-        provider,
         body,
         is_hard_skip,
         ..
@@ -135,7 +102,7 @@ pub fn is_hard_skip_error(err: &CoreError) -> bool {
         if *is_hard_skip {
             return true;
         }
-        classify_upstream_error_for_provider(Some(provider.as_str()), *status, body).is_hard_skip()
+        classify_upstream_error(*status, body).is_hard_skip()
     } else {
         false
     }

@@ -277,11 +277,7 @@ pub(crate) fn fold_devin_body_to_openai_response(
         };
         if frame_event.flag & CONNECT_END_STREAM_MASK != 0 {
             if let Some((status, msg)) = wire::parse_devin_trailer_error(&frame_event.payload) {
-                let class = crate::error_classification::classify_upstream_error_for_provider(
-                    Some("devin"),
-                    status,
-                    &msg,
-                );
+                let class = crate::error_classification::classify_upstream_error(status, &msg);
                 return Err(CoreError::UpstreamError {
                     status,
                     provider: "devin".into(),

@@ -263,9 +263,9 @@ fn test_codebuddy_builtin_seed_and_registration() {
     // `embed-engine` adds the native EmbeddingGemma adapter; core forwards the
     // flag to adapters, so it is a faithful proxy for the adapter count.
     let expected = if cfg!(feature = "embed-engine") {
-        27
-    } else {
         26
+    } else {
+        25
     };
     assert_eq!(seeded, expected, "should seed every built-in provider");
 

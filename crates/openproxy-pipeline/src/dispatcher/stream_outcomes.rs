@@ -69,11 +69,7 @@ impl UpstreamDispatcher {
             inline_error_message = %logged_message,
             "{reason_label} (code={code})",
         );
-        let class = crate::error_classification::classify_upstream_error_for_provider(
-            Some(fctx.target.provider_id.as_str()),
-            code,
-            &message,
-        );
+        let class = crate::error_classification::classify_upstream_error(code, &message);
         let err = CoreError::upstream_error_classified(
             code,
             fctx.target.provider_id.to_string(),

@@ -486,11 +486,8 @@ impl UpstreamDispatcher {
             }
             // El clasificador marca los errores de forma del request
             // para que el circuit breaker no los penalice.
-            let class = crate::error_classification::classify_upstream_error_for_provider(
-                Some(target.provider_id.as_str()),
-                status_code,
-                &body_str,
-            );
+            let class =
+                crate::error_classification::classify_upstream_error(status_code, &body_str);
             let is_hard_skip = class.is_hard_skip();
             if is_hard_skip {
                 tracing::debug!(
@@ -499,23 +496,6 @@ impl UpstreamDispatcher {
                     status = status_code,
                     class = %class,
                     "non-account error class — will not penalize circuit breaker"
-                );
-            }
-            // River's free hosted offer refuses every call until the account
-            // owner accepts data sharing in River's own client; the refusal is
-            // structural (hard skip, no rotation, no breaker hit), so say so
-            // once at warn so an operator does not read it as an outage. The
-            // consent stays with the account owner: OpenProxy never accepts it.
-            if target.provider_id.as_str() == "river-pilot"
-                && class == crate::error_classification::UpstreamErrorClass::PermissionDenied
-                && openproxy_adapters::adapters::river::parse_river_error_code(&body_str).as_deref()
-                    == Some("sharing_required")
-            {
-                tracing::warn!(
-                    provider = %target.provider_id,
-                    account = target.account_id.map(|a| a.0),
-                    model = %dctx.model.model_id.as_str(),
-                    "river-pilot: account has not accepted data sharing; accept it in River Pilot (see docs/river-pilot-sharing.md) then retry"
                 );
             }
             CoreError::upstream_error_classified(

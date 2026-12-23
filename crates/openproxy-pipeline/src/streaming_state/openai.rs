@@ -25,11 +25,7 @@ impl ChunkProcessor<'_> {
             message,
             "upstream error embedded in streaming chunk"
         );
-        let class = crate::error_classification::classify_upstream_error_for_provider(
-            Some(provider_name),
-            code,
-            message,
-        );
+        let class = crate::error_classification::classify_upstream_error(code, message);
         let err = CoreError::upstream_error_classified(
             code,
             provider_name,
