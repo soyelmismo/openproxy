@@ -23,6 +23,8 @@ pub const RIVER_TOKEN_PATH: &str = "/oauth/token";
 pub const RIVER_REVOKE_PATH: &str = "/oauth/revoke";
 pub const RIVER_CLIENT_ID: &str = "river-pilot";
 pub const RIVER_CALLBACK_PATH: &str = "/auth/callback";
+/// Where the signed-in account reads and answers its data-sharing state.
+pub const RIVER_SHARING_PATH: &str = "/v1/account/sharing";
 
 #[derive(Clone)]
 pub struct RiverOAuthProvider {
@@ -111,6 +113,10 @@ impl OAuthProvider for RiverOAuthProvider {
 
     fn flow(&self) -> OAuthFlow {
         OAuthFlow::AuthorizationCodePkce
+    }
+
+    fn sharing_url(&self) -> Option<String> {
+        Some(self.resolver.url_with_path(RIVER_SHARING_PATH))
     }
 
     fn build_auth_url(

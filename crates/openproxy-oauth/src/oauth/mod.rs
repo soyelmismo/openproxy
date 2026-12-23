@@ -317,6 +317,13 @@ pub trait OAuthProvider: Send + Sync {
         async move { Ok(()) }
     }
 
+    /// Where a signed-in account answers its data-sharing state, when the
+    /// provider's hosted offer gates inference on it (River Pilot). The
+    /// default is `None`: the provider has no such setting to offer.
+    fn sharing_url(&self) -> Option<String> {
+        None
+    }
+
     /// Whether this provider supports token refresh via a refresh token.
     ///
     /// Providers that do not support token refresh (e.g. Z.ai / ZCode where
@@ -496,6 +503,12 @@ macro_rules! define_oauth_provider {
                 match self {
                     $( Self::$b_variant(inner) => inner.email_from_token(token), )+
                     $( Self::$c_variant(inner) => inner.email_from_token(token), )+
+                }
+            }
+            fn sharing_url(&self) -> Option<String> {
+                match self {
+                    $( Self::$b_variant(inner) => inner.sharing_url(), )+
+                    $( Self::$c_variant(inner) => inner.sharing_url(), )+
                 }
             }
             fn supports_refresh(&self) -> bool {

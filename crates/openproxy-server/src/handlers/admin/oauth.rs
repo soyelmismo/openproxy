@@ -3,6 +3,7 @@ mod autoclaw;
 mod callback;
 mod device;
 mod exchange;
+mod sharing;
 mod state_store;
 mod support;
 mod zai_loopback;
@@ -13,6 +14,7 @@ pub use callback::oauth_callback;
 pub(crate) use callback::refresh_oauth_if_needed;
 pub use device::{oauth_device_code, oauth_device_poll};
 pub use exchange::oauth_exchange;
+pub use sharing::{oauth_sharing_get, oauth_sharing_put};
 pub use state_store::OAuthStateStore;
 pub(crate) use support::{
     get_oauth_redirect_uri, resolve_or_create_oauth_account, save_oauth_token_and_notify,
@@ -33,6 +35,10 @@ pub fn router() -> axum::Router<AppState> {
         .route(
             "/{provider}/device-poll",
             axum::routing::post(oauth_device_poll),
+        )
+        .route(
+            "/{provider}/sharing",
+            axum::routing::get(oauth_sharing_get).put(oauth_sharing_put),
         )
         .route(
             "/autoclaw/captcha-config",

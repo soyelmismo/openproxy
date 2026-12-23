@@ -28,6 +28,7 @@ import { resolveAccountTier } from '../../lib/view-utils.js';
 import { initAccountDrag, promptAccountPriority } from './account-drag.js';
 import { ACCOUNT_PAGE_SIZE, accountPageFor, renderAccountPagination } from './account-pagination.js';
 import type { Account, HealthStatus, Provider } from '../../lib/types/api.js';
+import { renderRiverSharingCard, forgetRiverSharing } from '../../components/river-sharing-card.js';
 
 async function onSetHealth(id: number, e: Event | null): Promise<void> {
   const target =
@@ -153,12 +154,16 @@ function onShowUpdateAccountKey(id: number): void {
 }
 
 function onShowReauthAccount(id: number): void {
+  // Re-auth replaces the account's grant: drop any stale sharing state so the
+  // card re-reads it for the new sign-in.
+  forgetRiverSharing(id);
   showReauthAccount(id);
 }
 
 async function onDeleteAccount(id: number): Promise<void> {
   try {
     await api('/accounts/' + id, { method: 'DELETE' });
+    forgetRiverSharing(id);
     state.accounts = state.accounts.filter((a) => a.id !== id);
     requestUpdate();
   } catch (err: unknown) {
@@ -392,6 +397,8 @@ export function renderConnectionsSection(
                       ${renderQuotaCell(a)}
                     </div>`
                   : html``}
+
+                ${renderRiverSharingCard(provider, a)}
 
                 <div class="provider-entry-actions">
                   ${hasQuota

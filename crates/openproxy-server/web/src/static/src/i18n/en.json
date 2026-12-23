@@ -1011,5 +1011,20 @@
   "keys.list.btn.mark_customer": "Mark as customer",
   "keys.list.btn.mark_personal": "Mark as personal",
   "keys.list.toast.marked_customer": "Key marked as customer",
-  "keys.list.toast.marked_personal": "Key marked as personal"
+  "keys.list.toast.marked_personal": "Key marked as personal",
+  "providers.sharing.title": "Data sharing with River",
+  "providers.sharing.loading": "Checking data-sharing status with River...",
+  "providers.sharing.unavailable": "Could not read data-sharing status from River.",
+  "providers.sharing.retry": "Retry",
+  "providers.sharing.status_on": "On",
+  "providers.sharing.status_off": "Off",
+  "providers.sharing.not_offered": "River does not offer data sharing to this account right now.",
+  "providers.sharing.accept": "Accept data sharing",
+  "providers.sharing.turn_off": "Turn off data sharing",
+  "providers.sharing.policy_link": "River data policy",
+  "providers.sharing.error": "Data sharing",
+  "providers.sharing.toast.accepted": "Data sharing accepted. River models can be used now.",
+  "providers.sharing.toast.declined": "Data sharing turned off.",
+  "providers.sharing.toast.changed": "River changed its data-sharing wording. Review the new terms before answering.",
+  "providers.sharing.toast.not_applied": "River did not apply the change. Its answer is shown below."
 }
