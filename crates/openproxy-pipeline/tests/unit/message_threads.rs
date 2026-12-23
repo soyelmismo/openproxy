@@ -131,3 +131,53 @@ fn test_message_thread_long_conversation_detects_early_prefix_mutation() {
         "mutating messages[0] outside the trailing 64-message window must invalidate continuation"
     );
 }
+
+#[test]
+fn consumes_only_matching_complete_turn_once() {
+    let registry = MessageThreadRegistry::new();
+    let key = MessageThreadKey::new(ApiKeyId(1), Some(AccountId(2)), "session");
+    let reply = assistant_msg("original");
+    let past = vec![user_msg("a")];
+    registry.record_turn(key, None, &past, Some(&reply), "msg_1");
+    let mut next = vec![past[0].clone(), assistant_msg("edited"), user_msg("b")];
+    assert!(registry.claim(&key, &next).is_none());
+    next[1] = reply;
+    assert_eq!(registry.claim(&key, &next), Some(("msg_1".to_owned(), 2)));
+    assert!(registry.claim(&key, &next).is_none());
+}
+
+#[test]
+fn unsupported_first_request_degrades_only_that_session() {
+    let registry = MessageThreadRegistry::new();
+    let key = MessageThreadKey::new(ApiKeyId(1), Some(AccountId(2)), "session");
+    registry.mark_stateless(&key);
+    assert!(!registry.should_opt_in_synthetic_threads(&key));
+    assert!(
+        registry.should_opt_in_synthetic_threads(&MessageThreadKey::new(
+            ApiKeyId(1),
+            Some(AccountId(2)),
+            "other"
+        ))
+    );
+    registry.invalidate(&key);
+    assert!(registry.should_opt_in_synthetic_threads(&key));
+}
+
+#[test]
+fn tool_or_media_mutation_must_not_reuse_server_state() {
+    let mut a = user_msg("image");
+    let mut b = a.clone();
+    a.content = Some(serde_json::json!([{"type":"image_url","image_url":{"url":"data:,A"}}]));
+    b.content = Some(serde_json::json!([{"type":"image_url","image_url":{"url":"data:,B"}}]));
+    assert_ne!(
+        MessageThreadRegistry::hash_message(&a),
+        MessageThreadRegistry::hash_message(&b)
+    );
+    let mut a = assistant_msg("result");
+    let b = a.clone();
+    a.tool_calls = Some(vec![serde_json::json!({"id":"new"})]);
+    assert_ne!(
+        MessageThreadRegistry::hash_message(&a),
+        MessageThreadRegistry::hash_message(&b)
+    );
+}

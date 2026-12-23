@@ -335,6 +335,18 @@ async fn finalize_and_dispatch(args: TargetDispatchArgs<'_>) -> Result<PipelineR
         body_bytes
     };
 
+    let thread_key = crate::message_threads::route_key(args.req, target, model, args.target_format);
+    if let Some(key) = thread_key
+        && args
+            .pipeline
+            .message_threads
+            .should_opt_in_synthetic_threads(&key)
+    {
+        use openproxy_adapters::adapters::claude_code::{
+            cloaking::BETA_MESSAGE_THREADS, merge_claude_beta_header,
+        };
+        merge_claude_beta_header(&mut headers, BETA_MESSAGE_THREADS);
+    }
     // The adapter/custom profile may append signatures, billing headers or
     // provider envelopes after `FormattingStage` measured the body. Re-run
     // the budget on the exact bytes about to be dispatched so a finalizer
@@ -349,29 +361,46 @@ async fn finalize_and_dispatch(args: TargetDispatchArgs<'_>) -> Result<PipelineR
     )
     .await?;
 
-    Ok(Box::pin(
-        args.pipeline
-            .dispatcher
-            .dispatch_upstream(crate::dispatcher::DispatchParams {
-                target,
-                combo: args.combo,
-                req: args.req.clone(),
-                model,
-                target_format: args.target_format,
-                url: &url,
-                headers: &headers,
-                body_bytes: body_bytes.take(),
-                resolved_timeouts: args.resolved_timeouts,
-                idle_ceiling_ms: args.idle_ceiling_ms,
-                started: args.started,
-                attempt: args.attempt,
-                race_size: args.race_size,
-                trace_id: args.trace_id,
-                is_streaming: args.is_streaming,
-                allow_loopback: args.adapter.config().allow_loopback,
-            }),
-    )
-    .await)
+    let result = Box::pin(args.pipeline.dispatcher.dispatch_upstream(
+        crate::dispatcher::DispatchParams {
+            target,
+            combo: args.combo,
+            req: args.req.clone(),
+            model,
+            target_format: args.target_format,
+            url: &url,
+            headers: &headers,
+            body_bytes: body_bytes.take(),
+            resolved_timeouts: args.resolved_timeouts,
+            idle_ceiling_ms: args.idle_ceiling_ms,
+            started: args.started,
+            attempt: args.attempt,
+            race_size: args.race_size,
+            trace_id: args.trace_id,
+            is_streaming: args.is_streaming,
+            allow_loopback: args.adapter.config().allow_loopback,
+        },
+    ))
+    .await;
+    if let Some(key) = thread_key
+        && let Some(CoreError::UpstreamError { status, body, .. }) = result.error.as_ref()
+    {
+        if body.contains("thread_unsupported") {
+            args.pipeline.message_threads.mark_stateless(&key);
+        } else if *status == 404
+            || [
+                "thread_not_found",
+                "thread_fingerprint_mismatch",
+                "thread_already_continued",
+                "previous_message_id_invalid",
+            ]
+            .iter()
+            .any(|s| body.contains(s))
+        {
+            args.pipeline.message_threads.invalidate(&key);
+        }
+    }
+    Ok(result)
 }
 
 async fn try_lazy_fetch_antigravity_project(

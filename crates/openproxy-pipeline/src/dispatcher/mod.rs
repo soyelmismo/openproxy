@@ -175,29 +175,25 @@ impl UpstreamDispatcher {
         &self,
         req: &crate::PipelineRequest,
         target: &openproxy_types::combos::ComboTarget,
+        model: &openproxy_types::models::Model,
+        format: openproxy_types::TargetFormat,
         message_id: &str,
+        reply: &openproxy_types::OpenAIMessage,
     ) {
-        if req.zdr {
-            return;
-        }
         if let Some(registry) = self.message_threads.as_ref()
-            && let Some(api_key_id) = req.api_key_id
-            && target.provider_id.as_str() == "claude-code"
-            && req.active_system_prefix.is_none()
+            && let Some(key) = crate::message_threads::route_key(req, target, model, format)
+            && registry.should_opt_in_synthetic_threads(&key)
+            && message_id.starts_with("msg_")
+            && message_id.len() > 4
+            && message_id.len() <= 256
+            && reply.role == "assistant"
+            && (reply.content.is_some() || reply.tool_calls.is_some())
         {
-            let canonical = crate::stages::target_headers::session::resolve_canonical_session(
-                &req.request_headers,
-                &req.openai_request,
-            );
-            let key = crate::message_threads::MessageThreadKey::new(
-                api_key_id,
-                target.account_id,
-                canonical,
-            );
-            registry.record_success(
+            registry.record_turn(
                 key,
                 Some(target.id),
                 &req.openai_request.messages,
+                Some(reply),
                 message_id,
             );
         }

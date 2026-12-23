@@ -103,12 +103,7 @@ impl PipelineStage for FormattingStage {
         let (effective_messages_ref, synthetic_thread_header) = if ctx.req.zdr {
             (messages.as_ref(), None)
         } else {
-            crate::message_threads::resolve_synthetic_thread_plan(
-                ctx,
-                target_format,
-                adapter.id().as_str(),
-                &messages,
-            )
+            crate::message_threads::resolve_synthetic_thread_plan(ctx, target_format, &messages)
         };
 
         let formatted = formatter.format_request_with_overrides(
@@ -130,7 +125,7 @@ impl PipelineStage for FormattingStage {
             .and_then(|body| {
                 if let Some(thread_obj) = synthetic_thread_header.as_ref() {
                     crate::zdr_guard::patch_json_request_body_zdr(body, zdr, |obj| {
-                        obj.insert("thread".to_string(), thread_obj.clone());
+                        crate::message_threads::apply_plan(obj, thread_obj);
                     })
                 } else {
                     Ok(body)

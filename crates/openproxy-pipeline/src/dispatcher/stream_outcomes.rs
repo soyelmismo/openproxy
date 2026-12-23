@@ -491,12 +491,31 @@ impl UpstreamDispatcher {
             response_body_json
         };
 
-        let message_id_to_record = args
-            .state
-            .upstream_message_id
-            .as_deref()
-            .unwrap_or(args.chunk_id);
-        self.record_claude_message_thread(&params.req, params.target, message_id_to_record);
+        if let Some(mid) = args.state.upstream_message_id.as_deref()
+            && crate::message_threads::route_key(
+                &params.req,
+                params.target,
+                params.model,
+                params.target_format,
+            )
+            .is_some()
+            && let Some(a) = acc
+                .as_deref()
+                .filter(|a| !a.is_partial() && !a.is_truncated())
+            && let Some(reply) = a
+                .finish(args.chunk_id, args.created, args.model_name)
+                .pointer("/choices/0/message")
+                .and_then(|m| serde_json::from_value(m.clone()).ok())
+        {
+            self.record_claude_message_thread(
+                &params.req,
+                params.target,
+                params.model,
+                params.target_format,
+                mid,
+                &reply,
+            );
+        }
 
         let usage_tuple = self
             .record_success_usage(SuccessUsageRecordArgs {

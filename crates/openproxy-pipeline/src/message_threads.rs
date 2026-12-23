@@ -6,9 +6,11 @@
 //! or `thread: { type: "continue", previous_message_id }`, slicing identical prefixes to reduce
 //! upstream payload sizes and time-to-first-token (TTFT).
 
+mod policy;
 use dashmap::DashMap;
 use openproxy_types::OpenAIMessage;
 use openproxy_types::ids::{AccountId, ApiKeyId, ComboTargetId};
+pub(crate) use policy::{apply_plan, route_key};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -100,60 +102,17 @@ impl MessageThreadRegistry {
         self.entries.is_empty()
     }
 
-    fn hash_json_value<H: Hasher>(val: &serde_json::Value, hasher: &mut H) {
-        match val {
-            serde_json::Value::Null => 0u8.hash(hasher),
-            serde_json::Value::Bool(b) => {
-                1u8.hash(hasher);
-                b.hash(hasher);
-            }
-            serde_json::Value::Number(n) => {
-                2u8.hash(hasher);
-                if let Some(i) = n.as_i64() {
-                    0u8.hash(hasher);
-                    i.hash(hasher);
-                } else if let Some(u) = n.as_u64() {
-                    1u8.hash(hasher);
-                    u.hash(hasher);
-                } else if let Some(f) = n.as_f64() {
-                    2u8.hash(hasher);
-                    f.to_bits().hash(hasher);
-                }
-            }
-            serde_json::Value::String(s) => {
-                3u8.hash(hasher);
-                s.hash(hasher);
-            }
-            serde_json::Value::Array(items) => {
-                4u8.hash(hasher);
-                items.len().hash(hasher);
-                for item in items {
-                    Self::hash_json_value(item, hasher);
-                }
-            }
-            serde_json::Value::Object(map) => {
-                5u8.hash(hasher);
-                map.len().hash(hasher);
-                for (k, v) in map {
-                    k.hash(hasher);
-                    Self::hash_json_value(v, hasher);
-                }
-            }
-        }
-    }
-
     /// Computes a 64-bit content hash of an OpenAI-shaped message for prefix comparison.
     pub fn hash_message(msg: &OpenAIMessage) -> u64 {
         let mut hasher = DefaultHasher::new();
         msg.role.hash(&mut hasher);
-        openproxy_types::extract_content_text(&msg.content).hash(&mut hasher);
-        if let Some(tool_calls) = &msg.tool_calls {
-            for tc in tool_calls {
-                Self::hash_json_value(tc, &mut hasher);
-            }
-        }
-        if let Some(id) = &msg.tool_call_id {
-            id.hash(&mut hasher);
+        msg.content.hash(&mut hasher);
+        msg.name.hash(&mut hasher);
+        msg.tool_calls.hash(&mut hasher);
+        msg.tool_call_id.hash(&mut hasher);
+        for (name, value) in &msg.extra {
+            name.hash(&mut hasher);
+            value.hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -178,13 +137,7 @@ impl MessageThreadRegistry {
         messages: &[OpenAIMessage],
     ) -> Option<(String, usize)> {
         let entry = self.entries.get(key)?;
-        if entry.degraded_to_stateless {
-            return None;
-        }
-
-        if entry.last_activity.elapsed() >= THREAD_IDLE_TIMEOUT {
-            drop(entry);
-            self.entries.remove(key);
+        if entry.degraded_to_stateless || entry.last_activity.elapsed() >= THREAD_IDLE_TIMEOUT {
             return None;
         }
 
@@ -214,6 +167,18 @@ impl MessageThreadRegistry {
         Some((entry.last_message_id.clone(), total_cached))
     }
 
+    fn claim(&self, key: &MessageThreadKey, messages: &[OpenAIMessage]) -> Option<(String, usize)> {
+        let plan = self.plan_continuation(key, messages)?;
+        if !matches!(messages.get(plan.1)?.role.as_str(), "user" | "tool") {
+            return None;
+        }
+        self.entries
+            .remove_if(key, |_, e| {
+                e.last_message_id == plan.0 && !e.degraded_to_stateless
+            })
+            .map(|_| plan)
+    }
+
     /// Records or updates the state of a thread following a successful upstream response,
     /// enforcing `max_entries` via expiry pruning and oldest-activity eviction.
     pub fn record_success(
@@ -221,6 +186,17 @@ impl MessageThreadRegistry {
         key: MessageThreadKey,
         target_id: Option<ComboTargetId>,
         messages: &[OpenAIMessage],
+        response_message_id: &str,
+    ) {
+        self.record_turn(key, target_id, messages, None, response_message_id);
+    }
+
+    pub(crate) fn record_turn(
+        &self,
+        key: MessageThreadKey,
+        target_id: Option<ComboTargetId>,
+        messages: &[OpenAIMessage],
+        reply: Option<&OpenAIMessage>,
         response_message_id: &str,
     ) {
         if self.max_entries == 0 {
@@ -233,14 +209,18 @@ impl MessageThreadRegistry {
             }
         }
 
-        let total_messages = messages.len();
+        let total_messages = messages.len() + usize::from(reply.is_some());
         let start = total_messages.saturating_sub(MAX_CACHED_MESSAGE_HASHES);
         let prefix_hash = if start > 0 {
             Self::hash_message_prefix(&messages[..start])
         } else {
             0
         };
-        let hashes: Vec<u64> = messages[start..].iter().map(Self::hash_message).collect();
+        let hashes: Vec<u64> = messages[start..]
+            .iter()
+            .chain(reply)
+            .map(Self::hash_message)
+            .collect();
 
         self.entries.insert(
             key,
@@ -251,7 +231,7 @@ impl MessageThreadRegistry {
                 prefix_hash,
                 message_hashes: hashes,
                 last_activity: Instant::now(),
-                degraded_to_stateless: false,
+                degraded_to_stateless: response_message_id.is_empty(),
             },
         );
     }
@@ -287,7 +267,9 @@ impl MessageThreadRegistry {
 
     pub fn should_opt_in_synthetic_threads(&self, key: &MessageThreadKey) -> bool {
         let entry = self.entries.get(key);
-        entry.is_none_or(|e| !e.degraded_to_stateless)
+        entry.is_none_or(|e| {
+            !e.degraded_to_stateless || e.last_activity.elapsed() >= THREAD_IDLE_TIMEOUT
+        })
     }
 
     /// Clears or invalidates an active thread on mismatch, reset, or expiration.
@@ -295,47 +277,26 @@ impl MessageThreadRegistry {
         self.entries.remove(key);
     }
 
-    /// Marks a thread as permanently degraded to stateless for the rest of this session.
+    /// Temporarily disable threads for this route and session, even if create failed.
     pub fn mark_stateless(&self, key: &MessageThreadKey) {
-        if let Some(mut entry) = self.entries.get_mut(key) {
-            entry.degraded_to_stateless = true;
-        }
+        self.record_success(*key, None, &[], "");
     }
 }
 
 pub(crate) fn resolve_synthetic_thread_plan<'a>(
     ctx: &'a crate::context::PipelineContext,
     target_format: openproxy_types::TargetFormat,
-    adapter_id: &str,
     messages_ref: &'a [openproxy_types::OpenAIMessage],
 ) -> (
     &'a [openproxy_types::OpenAIMessage],
     Option<serde_json::Value>,
 ) {
-    if target_format != openproxy_types::TargetFormat::Anthropic
-        || adapter_id != "claude-code"
-        // The registry tracks the original client history. A target-specific
-        // prefix must not be hidden in a reusable server-side thread.
-        || ctx.req.active_system_prefix.is_some()
-        || ctx.req.openai_request.extra.contains_key("thread")
-    {
-        return (messages_ref, None);
-    }
-
-    let Some(api_key_id) = ctx.req.api_key_id else {
+    let Some(rt) = ctx.current_target.as_ref() else {
         return (messages_ref, None);
     };
-    let account_id = ctx
-        .current_target
-        .as_ref()
-        .and_then(|rt| rt.target.account_id);
-
-    let canonical_session = crate::stages::target_headers::session::resolve_canonical_session(
-        &ctx.req.request_headers,
-        &ctx.req.openai_request,
-    );
-    let key = MessageThreadKey::new(api_key_id, account_id, canonical_session);
-
+    let Some(key) = route_key(&ctx.req, &rt.target, &rt.model, target_format) else {
+        return (messages_ref, None);
+    };
     if !ctx
         .pipeline
         .message_threads
@@ -344,26 +305,22 @@ pub(crate) fn resolve_synthetic_thread_plan<'a>(
         return (messages_ref, None);
     }
 
-    if let Some((prev_msg_id, slice_from)) = ctx
-        .pipeline
-        .message_threads
-        .plan_continuation(&key, messages_ref)
+    // A continuation consumes its parent. Never hand it to two parallel requests.
+    if let Some((prev_msg_id, slice_from)) = ctx.pipeline.message_threads.claim(&key, messages_ref)
     {
-        if slice_from < messages_ref.len() {
-            let thread = serde_json::json!({
-                "type": "continue",
-                "previous_message_id": prev_msg_id,
-            });
-            return (&messages_ref[slice_from..], Some(thread));
-        }
-    } else {
-        let thread = serde_json::json!({
-            "type": "create"
-        });
-        return (messages_ref, Some(thread));
+        tracing::debug!(
+            target_id = rt.target.id.0,
+            skipped = slice_from,
+            delta = messages_ref.len() - slice_from,
+            "message thread continue"
+        );
+        return (
+            &messages_ref[slice_from..],
+            Some(serde_json::json!({"type":"continue","previous_message_id":prev_msg_id})),
+        );
     }
-
-    (messages_ref, None)
+    tracing::debug!(target_id = rt.target.id.0, "message thread create");
+    (messages_ref, Some(serde_json::json!({"type":"create"})))
 }
 
 #[cfg(test)]

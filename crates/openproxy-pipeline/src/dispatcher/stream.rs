@@ -236,7 +236,9 @@ impl UpstreamDispatcher {
 
         let mut stream = response.body;
         let needs_accumulator =
-            (self.tracker.is_recording() && !req.zdr) || matches!(sink, StreamSink::Discard);
+            crate::message_threads::route_key(&req, target, model, target_format).is_some()
+                || (self.tracker.is_recording() && !req.zdr)
+                || matches!(sink, StreamSink::Discard);
         let mut state = StreamingState::new_with_zdr(needs_accumulator, zdr);
         if target_format == openproxy_types::TargetFormat::Responses {
             state.responses_sse_mut().reasoning.idle_ceiling_ms = idle_ceiling_ms;

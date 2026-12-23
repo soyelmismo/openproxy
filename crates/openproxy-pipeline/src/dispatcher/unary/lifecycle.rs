@@ -190,8 +190,17 @@ impl UpstreamDispatcher {
         let resp_guard =
             crate::zdr_guard::ZdrOpenAIResponseGuard::new(args.openai_response, params.req.zdr);
 
-        if let Some(resp) = resp_guard.as_ref() {
-            self.record_claude_message_thread(&params.req, params.target, &resp.id);
+        if let Some(resp) = resp_guard.as_ref()
+            && let [choice] = resp.choices.as_slice()
+        {
+            self.record_claude_message_thread(
+                &params.req,
+                params.target,
+                params.model,
+                params.target_format,
+                &resp.id,
+                &choice.message,
+            );
         }
 
         let effective_recording = self.tracker.is_recording() && !params.req.zdr;
