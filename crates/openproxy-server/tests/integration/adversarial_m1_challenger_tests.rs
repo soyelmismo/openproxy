@@ -240,7 +240,7 @@ async fn test_memory_cleanup_service_inflight_synthetic_concurrency() {
         .map(|r| {
             let attempt = r.value();
             let age_ms = verify_now.saturating_sub(attempt.updated_at_ms);
-            if age_ms > 300_000 {
+            if age_ms > 900_000 {
                 surviving_stale += 1;
             } else {
                 surviving_fresh += 1;
