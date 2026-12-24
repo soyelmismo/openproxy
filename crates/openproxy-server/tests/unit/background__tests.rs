@@ -164,14 +164,14 @@ async fn memory_cleanup_service_prunes_abandoned_inflight_and_trims() {
         .insert(fresh_key.clone(), make_attempt(&fresh_key, now_ms));
     openproxy_core::usage::INFLIGHT_REGISTRY.insert(
         stale_key.clone(),
-        make_attempt(&stale_key, now_ms.saturating_sub(400_000)),
+        make_attempt(&stale_key, now_ms.saturating_sub(960_000)),
     );
 
     service.run_cleanup_pass().await;
 
     assert!(
         !openproxy_core::usage::INFLIGHT_REGISTRY.contains_key(&stale_key),
-        "stale inflight attempt (>300s) should have been pruned"
+        "stale inflight attempt (>900s) should have been pruned"
     );
     assert!(
         openproxy_core::usage::INFLIGHT_REGISTRY.contains_key(&fresh_key),

@@ -30,7 +30,7 @@ import {
 const recentRows: RecentUsageRow[] = [];
 const recentRowIds: Set<number> = new Set<number>();
 const MAX_ACTIVE_REQUESTS = 1_000;
-const ACTIVE_REQUEST_TTL_MS = 300_000;
+const ACTIVE_REQUEST_TTL_MS = 900_000;
 const activeRequests: Map<string, { event: StageEvent; seenAtMs: number }> = new Map();
 
 function pruneActiveRequests(nowMs: number): void {

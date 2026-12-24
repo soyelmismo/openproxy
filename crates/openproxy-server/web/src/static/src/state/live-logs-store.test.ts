@@ -103,13 +103,18 @@ describe("liveLogsStore detail management", () => {
     expect((fin?.terminal, fin?.terminalKind)).toBe("failed");
   });
 
-  it("auto-expires stale inflight requests older than 5m", () => {
+  it("keeps 6m streaming requests inflight and evicts stale requests older than 15m without faking failure", () => {
     liveLogsStore.clearForTest();
-    const staleTime = Date.now() - 350_000;
-    dispatchAttemptEvent(1, makeEvent({ attempt_key: "tr-stale", request_id: "req-stale", trace_id: "tr-stale", stage: "streaming", event_time: staleTime, started_at: staleTime, stage_seq: 1, stage_rank: 3, terminal: false }));
-    expect(liveLogsStore.selectInflightRows().length).toBe(0);
-    const fin = liveLogsStore.selectFinishedRows()[0];
-    expect(fin?.terminal && fin?.terminalKind).toBe("failed");
+    const sixMinAgo = Date.now() - 360_000;
+    dispatchAttemptEvent(1, makeEvent({ attempt_key: "tr-long", request_id: "req-long", trace_id: "tr-long", stage: "streaming", status_code: 200, event_time: sixMinAgo, started_at: sixMinAgo, stage_seq: 3, stage_rank: 3, terminal: false }));
+    expect(liveLogsStore.selectInflightRows().map((a) => a.attemptKey)).toEqual(["tr-long"]);
+    expect(liveLogsStore.hasActiveInflightRows()).toBe(true);
+
+    const staleTime = Date.now() - 950_000;
+    dispatchAttemptEvent(2, makeEvent({ attempt_key: "tr-stale", request_id: "req-stale", trace_id: "tr-stale", stage: "streaming", status_code: 200, event_time: staleTime, started_at: staleTime, stage_seq: 3, stage_rank: 3, terminal: false }));
+    expect(liveLogsStore.selectInflightRows().map((a) => a.attemptKey)).toEqual(["tr-long"]);
+    expect(liveLogsStore.selectFinishedRows().length).toBe(0);
+    expect(liveLogsStore.attemptsByKey.has("tr-stale")).toBe(false);
   });
 
   it("enforces capacity by evicting oldest terminal entries", () => {
@@ -479,17 +484,24 @@ describe("liveLogsStore malformed payloads", () => {
 describe("liveLogsStore inflight expiry (fake timers)", () => {
   afterEach(() => vi.useRealTimers());
 
-  it("inflight attempts expire only after 5 minutes of silence", () => {
+  it("inflight attempts expire only after 15 minutes of silence without fabricating a failed row", () => {
     vi.useFakeTimers({ now: 1_700_000_000_000, toFake: ["Date"] });
     resetStore();
-    dispatchAttemptEvent(1, makeEvent({ attempt_key: "tr-exp", trace_id: "tr-exp", request_id: "req-exp", stage: "streaming", stage_seq: 3, stage_rank: 3, event_time: 1_700_000_000_000, started_at: 1_700_000_000_000 }));
-    vi.setSystemTime(1_700_000_000_000 + 300_000);
+    dispatchAttemptEvent(1, makeEvent({ attempt_key: "tr-exp", trace_id: "tr-exp", request_id: "req-exp", stage: "streaming", status_code: 200, stage_seq: 3, stage_rank: 3, event_time: 1_700_000_000_000, started_at: 1_700_000_000_000 }));
+    vi.setSystemTime(1_700_000_000_000 + 900_000);
     expect(inflightKeys()).toEqual(["tr-exp"]);
-    vi.setSystemTime(1_700_000_000_000 + 300_001);
+    vi.setSystemTime(1_700_000_000_000 + 900_001);
     expect(inflightKeys()).toEqual([]);
+    expect(liveLogsStore.hasActiveInflightRows()).toBe(false);
+    expect(liveLogsStore.selectFinishedRows()).toEqual([]);
+
+    // If a real DB usage row arrives afterward, it populates cleanly as completed 200.
+    dispatchUsageRow(2, makeRow({ id: 77, request_id: "req-exp", trace_id: "tr-exp", status_code: 200, total_ms: 901_000, error_message: null }));
     const finished = liveLogsStore.selectFinishedRows();
-    expect(finished[0]?.terminalKind).toBe("failed");
-    expect(finished[0]?.error).toBe("Inflight timeout (stale request)");
+    expect(finished.length).toBe(1);
+    expect(finished[0]?.terminalKind).toBe("completed");
+    expect(finished[0]?.statusCode).toBe(200);
+    expect(finished[0]?.error).toBeNull();
   });
 
   it("stores and preserves apiKeyId across inflight and row events", () => {

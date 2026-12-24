@@ -18,8 +18,8 @@ pub const MAX_INFLIGHT_ENTRIES: usize = 10_000;
 /// Maximum number of active inflight attempts returned in a single snapshot.
 const MAX_INFLIGHT_SNAPSHOT: usize = 512;
 
-/// TTL for inflight entries before sweep (5m, aligned with `MemoryCleanupService`).
-const INFLIGHT_TTL_MS: u64 = 300_000;
+/// TTL for inflight entries before sweep (15m, comfortably above 600s `total_ms` streams).
+pub const INFLIGHT_TTL_MS: u64 = 900_000;
 
 pub static INFLIGHT_REGISTRY: LazyLock<
     dashmap::DashMap<String, openproxy_types::usage::InflightAttempt>,

@@ -27,6 +27,9 @@ export {
   type StageName,
 } from "./live-logs-types.js";
 
+/** TTL for untouched inflight attempts (15m, aligned with backend INFLIGHT_TTL_MS). */
+export const INFLIGHT_TTL_MS = 900_000;
+
 let insertionCounter = 0;
 
 // Store-internal ordering field, kept off the interface.
@@ -350,7 +353,11 @@ class LiveLogsStore {
       if (event.connect_ms != null) a.connectMs = event.connect_ms;
       if (event.ttft_ms != null) a.ttftMs = event.ttft_ms;
       if (event.status_code != null) a.statusCode = event.status_code;
-      if (event.error != null) a.error = event.error;
+      if (event.error != null) {
+        a.error = event.error;
+      } else if (terminal && a.terminalKind === "completed") {
+        a.error = null;
+      }
       if (event.provider_id) a.providerId = event.provider_id;
       if (event.upstream_model_id) a.upstreamModelId = event.upstream_model_id;
       if (event.endpoint_kind) {
@@ -583,23 +590,25 @@ class LiveLogsStore {
     const nowMs = Date.now() - this.clockOffsetMs;
     const arr: AttemptState[] = [];
 
-    let expiredAny = false;
+    const expiredKeys: Array<{ key: string; requestId: string }> = [];
     for (const a of this.attemptsByKey.values()) {
       if (a.terminal) continue;
-      // Auto-expire inflight entries untouched for 5m (matches backend memory cleanup).
-      if (a.updatedAtMs > 1_000_000_000_000 && (nowMs - a.updatedAtMs > 300_000)) {
-        a.terminal = true;
-        a.terminalKind = "failed";
-        a.stage = "failed";
-        a.error = a.error || "Inflight timeout (stale request)";
-        expiredAny = true;
+      // Evict stale inflight entries untouched beyond INFLIGHT_TTL_MS without
+      // fabricating a failed terminal row (matches backend INFLIGHT_REGISTRY pruning).
+      if (a.updatedAtMs > 1_000_000_000_000 && (nowMs - a.updatedAtMs > INFLIGHT_TTL_MS)) {
+        expiredKeys.push({ key: a.attemptKey, requestId: a.requestId });
         continue;
       }
       arr.push(a);
     }
 
-    if (expiredAny) {
-      this.enforceCapacity();
+    for (const { key, requestId } of expiredKeys) {
+      this.attemptsByKey.delete(key);
+      const group = this.requestGroups.get(requestId);
+      if (group) {
+        group.delete(key);
+        if (group.size === 0) this.requestGroups.delete(requestId);
+      }
     }
 
     arr.sort((a, b) => this.stableSort(a, b));
@@ -610,7 +619,7 @@ class LiveLogsStore {
     const nowMs = Date.now() - this.clockOffsetMs;
     for (const a of this.attemptsByKey.values()) {
       if (a.terminal) continue;
-      if (a.updatedAtMs > 1_000_000_000_000 && (nowMs - a.updatedAtMs > 300_000)) {
+      if (a.updatedAtMs > 1_000_000_000_000 && (nowMs - a.updatedAtMs > INFLIGHT_TTL_MS)) {
         continue;
       }
       return true;

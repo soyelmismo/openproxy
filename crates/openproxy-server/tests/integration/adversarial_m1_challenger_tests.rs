@@ -139,18 +139,18 @@ async fn test_memory_cleanup_service_inflight_synthetic_concurrency() {
     let prefix = format!("ch_stress_{}_", now_epoch_ms());
     let now = now_epoch_ms();
 
-    // Pre-configured edge cases: stale (301s), almost-stale (299s), future
+    // Pre-configured edge cases: stale (901s), almost-stale (899s), future
     // timestamp (clock skew).
     let k_stale_exact = format!("{prefix}stale_exact");
     INFLIGHT_REGISTRY.insert(
         k_stale_exact.clone(),
-        make_attempt(&k_stale_exact, now.saturating_sub(301_000)),
+        make_attempt(&k_stale_exact, now.saturating_sub(901_000)),
     );
 
     let k_fresh_exact = format!("{prefix}fresh_exact");
     INFLIGHT_REGISTRY.insert(
         k_fresh_exact.clone(),
-        make_attempt(&k_fresh_exact, now.saturating_sub(299_000)),
+        make_attempt(&k_fresh_exact, now.saturating_sub(899_000)),
     );
 
     let k_future = format!("{prefix}future");
@@ -176,8 +176,8 @@ async fn test_memory_cleanup_service_inflight_synthetic_concurrency() {
                 let current_now = now_epoch_ms();
 
                 if i % 2 == 0 {
-                    // Stale: 400s - 600s old
-                    let age = 400_000 + ((i as u64 * 31) % 200_000);
+                    // Stale: 960s - 1160s old
+                    let age = 960_000 + ((i as u64 * 31) % 200_000);
                     INFLIGHT_REGISTRY.insert(
                         key.clone(),
                         make_attempt(&key, current_now.saturating_sub(age)),
@@ -219,11 +219,11 @@ async fn test_memory_cleanup_service_inflight_synthetic_concurrency() {
 
     assert!(
         !INFLIGHT_REGISTRY.contains_key(&k_stale_exact),
-        "Exact stale entry (>300s) must be evicted"
+        "Exact stale entry (>900s) must be evicted"
     );
     assert!(
         INFLIGHT_REGISTRY.contains_key(&k_fresh_exact),
-        "Exact fresh entry (<300s) must be retained"
+        "Exact fresh entry (<900s) must be retained"
     );
     assert!(
         INFLIGHT_REGISTRY.contains_key(&k_future),
