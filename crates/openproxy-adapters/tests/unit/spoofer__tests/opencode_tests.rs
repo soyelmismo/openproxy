@@ -3,7 +3,8 @@ use crate::spoofer::opencode::{
     DEFAULT_OPENCODE_VERSION, OPENCODE_ID_SUFFIX_LEN, OPENCODE_ID_TOTAL_LEN, OPENCODE_PROJECT_HASH,
     OPENCODE_SPOOFING_HEADERS, OPENCODE_TEST_LOCK, OpenCodeSpoofer, current_opencode_ua,
     current_opencode_version, has_valid_opencode_version, is_valid_opencode_request_id,
-    is_valid_opencode_session_id, opencode_latest_version_url, reset_dynamic_opencode_overrides,
+    decode_canonical_timestamp, is_fresh_opencode_session_id, is_valid_opencode_session_id,
+    opencode_latest_version_url, reset_dynamic_opencode_overrides,
     set_dynamic_opencode_extra_header, set_dynamic_opencode_version, stable_opencode_session_id,
     translate_session_id,
 };
@@ -218,22 +219,62 @@ fn test_opencode_spoofer_apply_to_request() {
 
 #[test]
 fn test_opencode_translate_session_id() {
-    // Preserves already-valid OpenCode session IDs.
-    let valid = "ses_f534dfae8ffeCy4Ee4tLWNygDc";
-    assert_eq!(translate_session_id(valid, None), valid);
+    // A well-formed id whose embedded timestamp is still inside the window is
+    // preserved as-is.
+    let valid = generate_session_id();
+    assert!(is_fresh_opencode_session_id(&valid));
+    assert_eq!(translate_session_id(&valid, None), valid);
     assert_eq!(translate_session_id(&format!("  {valid}  "), None), valid);
 
-    // Translates foreign / UUID identities deterministically into valid canonical IDs.
+    // Well-formed but stale (capture 2026-12-26: gateway answers 429): the
+    // prefix is re-stamped with now, the 14-char tail keeps the identity.
+    let stale = "ses_f534dfae8ffeCy4Ee4tLWNygDc";
+    assert!(is_valid_opencode_session_id(stale));
+    assert!(!is_fresh_opencode_session_id(stale));
+    let restamped = translate_session_id(stale, None);
+    assert_ne!(restamped, stale);
+    assert!(is_fresh_opencode_session_id(&restamped));
+    assert_eq!(&restamped[16..], &stale[16..]);
+    assert_eq!(translate_session_id(stale, None), restamped);
+
+    // Translates foreign / UUID identities deterministically into valid IDs.
     let raw_uuid = "claude:550e8400-e29b-41d4-a716-446655440000";
     let translated1 = translate_session_id(raw_uuid, Some("claude"));
     let translated2 = translate_session_id(raw_uuid, Some("claude"));
     assert_eq!(translated1, translated2);
     assert_opencode_id("ses_", &translated1);
+    assert!(is_fresh_opencode_session_id(&translated1));
 
     // Different tools or session inputs produce distinct sessions.
     let different_tool = translate_session_id(raw_uuid, Some("cursor"));
     assert_ne!(translated1, different_tool);
     assert_opencode_id("ses_", &different_tool);
+}
+
+#[test]
+fn test_opencode_canonical_timestamp_window() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let stamp = |ts: u64, counter: u64| {
+        let value = !(((ts as u128) * 0x1000) + counter as u128);
+        format!(
+            "ses_{:012x}AbCdEfGhIjKlMn",
+            (value as u64) & ((1u64 << 48) - 1)
+        )
+    };
+
+    // Window bisected against the live gateway: ~89 days past, ~26 h future.
+    assert!(is_fresh_opencode_session_id(&stamp(now, 1)));
+    assert!(is_fresh_opencode_session_id(&stamp(now - 80 * 86_400_000, 1)));
+    assert!(!is_fresh_opencode_session_id(&stamp(now - 95 * 86_400_000, 1)));
+    assert!(is_fresh_opencode_session_id(&stamp(now + 20 * 3_600_000, 1)));
+    assert!(!is_fresh_opencode_session_id(&stamp(now + 30 * 3_600_000, 1)));
+
+    // Counter 0 is rejected upstream even with a fresh timestamp.
+    assert!(!is_fresh_opencode_session_id(&stamp(now, 0)));
+    assert_eq!(decode_canonical_timestamp(&stamp(now, 1)), Some(now));
 }
 
 #[test]

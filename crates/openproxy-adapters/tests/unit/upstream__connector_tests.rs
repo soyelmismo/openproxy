@@ -571,3 +571,30 @@ async fn audit_h3_unset_task_local_means_no_loopback() {
         .await;
     assert!(!call_allows_loopback(), "scope must not leak");
 }
+
+#[test]
+fn pin_tunnel_addr_prefers_ipv4() {
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().expect("addr")
+    }
+
+    // Resolver order put IPv6 first: gluetun SOCKS5 answers code 3 to an IPv6
+    // literal, so the pinned destination must be the validated IPv4 instead.
+    let allowed = vec![
+        addr("[2606:4700::6812:b42]:443"),
+        addr("104.18.11.66:443"),
+    ];
+    assert_eq!(
+        pin_tunnel_addr(&allowed),
+        Some(IpAddr::V4(Ipv4Addr::new(104, 18, 11, 66)))
+    );
+
+    // IPv6-only list still dials: there is nothing better to send.
+    let v6_only = vec![addr("[2606:4700::6812:b42]:443")];
+    assert_eq!(
+        pin_tunnel_addr(&v6_only),
+        Some("2606:4700::6812:b42".parse::<IpAddr>().unwrap())
+    );
+
+    assert_eq!(pin_tunnel_addr(&[]), None);
+}

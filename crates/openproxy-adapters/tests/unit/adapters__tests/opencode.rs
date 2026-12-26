@@ -380,7 +380,28 @@ fn test_wrap_request_body_free_tier() {
     // (wire capture 2026-11-22).
     assert_eq!(parsed["stream_options"]["include_usage"], true);
     let tools = parsed["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    // Quartet (bash/glob/grep/read) plus the official `execute` schema the
+    // free-tier gate requires (wire capture 2026-12-26).
+    assert_eq!(tools.len(), 5);
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()))
+        .collect();
+    assert!(names.contains(&"execute"), "missing execute: {names:?}");
+    let read = tools
+        .iter()
+        .find(|t| t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()) == Some("read"))
+        .unwrap();
+    assert_eq!(
+        read["function"]["description"],
+        crate::adapters::opencode_common::OPENCODE_READ_TOOL_JSON
+            .split("\"description\":\"")
+            .nth(1)
+            .unwrap()
+            .split("\",\"")
+            .next()
+            .unwrap()
+    );
 }
 
 #[test]
@@ -418,7 +439,7 @@ fn test_wrap_request_body_muse_spark_responses() {
     assert_eq!(parsed["stream"], true);
     assert_eq!(parsed["model"], "muse-spark-1.3-contributor-free");
     let tools = parsed["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     // Responses tools format: {"type": "function", "name": "bash", ...}
     assert_eq!(tools[0]["type"], "function");
     // stream_options is an OpenAI chat/completions field only.
@@ -585,4 +606,37 @@ fn test_opencode_default_headers_contract() {
     assert_eq!(tp_parts, &["00", b3_parts[0], b3_parts[1], "01"]);
     // x-opencode-request must NOT be present (not sent by real CLI)
     assert!(find("x-opencode-request").is_none());
+}
+
+#[test]
+fn opencode_origin_override_applies_only_to_free_tier() {
+    let bridge = Some("http://127.0.0.1:8899");
+    assert_eq!(
+        opencode_upstream_base_with_origin(ZEN, TargetFormat::Openai, bridge),
+        "http://127.0.0.1:8899/inference/openai/v1"
+    );
+    assert_eq!(
+        opencode_upstream_base_with_origin(ZEN, TargetFormat::Anthropic, bridge),
+        "http://127.0.0.1:8899/inference/anthropic/v1"
+    );
+    // Paid tier (Go) never travels through the local Bun bridge.
+    for fmt in [TargetFormat::Openai, TargetFormat::Anthropic, TargetFormat::Responses, TargetFormat::Atomesus] {
+        assert_eq!(
+            opencode_upstream_base_with_origin(GO, fmt, bridge),
+            opencode_upstream_base_with_origin(GO, fmt, None),
+            "go ignores the origin override for {fmt:?}"
+        );
+    }
+    assert_eq!(
+        opencode_upstream_base_with_origin(GO, TargetFormat::Openai, bridge),
+        "https://opencode.ai/inference/go/openai/v1"
+    );
+    assert_eq!(
+        opencode_upstream_base_with_origin(ZEN, TargetFormat::Openai, None),
+        "https://opencode.ai/inference/openai/v1"
+    );
+    assert_eq!(
+        opencode_upstream_base_with_origin(ZEN, TargetFormat::Openai, Some("  ")),
+        "https://opencode.ai/inference/openai/v1"
+    );
 }

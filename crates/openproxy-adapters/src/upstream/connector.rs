@@ -590,9 +590,22 @@ async fn validate_proxy_target_host(
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         let allowed = filter_ssrf_addresses(addrs)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-        return Ok(allowed.first().map(SocketAddr::ip));
+        return Ok(pin_tunnel_addr(&allowed));
     }
     Ok(None)
+}
+
+/// Picks the literal sent to the tunnel (CONNECT / SOCKS5). Many proxy exits
+/// (gluetun SOCKS5, container networks) refuse an IPv6 literal with reply
+/// code 3 (network unreachable), so a validated IPv4 beats a validated IPv6
+/// regardless of resolver order. SSRF filtering already ran on the whole list;
+/// this only chooses which allowed literal to send.
+fn pin_tunnel_addr(allowed: &[SocketAddr]) -> Option<IpAddr> {
+    allowed
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| allowed.first())
+        .map(SocketAddr::ip)
 }
 
 /// If `host` is an IP literal (v4 or v6), build the corresponding

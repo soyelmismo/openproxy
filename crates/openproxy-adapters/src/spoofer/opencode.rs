@@ -307,11 +307,106 @@ pub fn is_valid_opencode_request_id(id: &str) -> bool {
         && b62_part.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// Deterministically translate an arbitrary session ID into a valid OpenCode canonical session ID.
+/// Low 36 bits of the millisecond timestamp encoded in a canonical identifier,
+/// plus its 12-bit counter. The id carries 48 bits (`ts << 12 | counter`
+/// inverted), so the millisecond clock wraps every 2^36 ms (~795 days) — the
+/// full value is reconstructed against the current time.
+fn canonical_id_clock(id: &str) -> Option<(u64, u64)> {
+    let bytes = id.as_bytes();
+    if bytes.len() != OPENCODE_ID_TOTAL_LEN {
+        return None;
+    }
+    let hex = id.get(4..16)?;
+    let value = u64::from_str_radix(hex, 16).ok()?;
+    let raw = !value & ((1u64 << 48) - 1);
+    Some((raw >> 12, raw & 0xfff))
+}
+
+/// Decode the millisecond timestamp embedded in a canonical identifier,
+/// reconstructed against the current clock.
+pub fn decode_canonical_timestamp(id: &str) -> Option<u64> {
+    const PERIOD: u64 = 1 << 36;
+    let (low, _) = canonical_id_clock(id.trim())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let delta = (low.wrapping_sub(now & (PERIOD - 1))) & (PERIOD - 1);
+    Some(if delta > PERIOD / 2 {
+        now - (PERIOD - delta)
+    } else {
+        now + delta
+    })
+}
+
+/// Whether the identifier's embedded timestamp falls inside the window the
+/// gateway accepts (capture 2026-12-26: `~89 days` past, `~26 h` future) and
+/// its counter is non-zero (counter 0 was rejected with a fresh timestamp).
+/// Outside the window the gateway answers `429 FreeUsageLimitError` even
+/// though the identifier is well-formed, so format checks alone are not
+/// enough.
+pub fn is_fresh_opencode_session_id(id: &str) -> bool {
+    const PAST_MS: u64 = 89 * 24 * 3600 * 1000;
+    const FUTURE_MS: u64 = 25 * 3600 * 1000;
+    let Some((_, counter)) = canonical_id_clock(id.trim()) else {
+        return false;
+    };
+    if counter == 0 {
+        return false;
+    }
+    let Some(ts) = decode_canonical_timestamp(id) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    ts <= now.saturating_add(FUTURE_MS) && ts.saturating_add(PAST_MS) >= now
+}
+
+/// Build a canonical identifier stamped with the current time. The 14-char
+/// Base62 tail is kept from the caller so a logical session keeps its
+/// affinity, and the 12-bit counter is derived from the tail (1..=4095: the
+/// gateway rejects counter 0) so two calls with the same input and clock
+/// agree.
+fn stamped_canonical_id(tail: &str, seed: &[u8]) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let counter = 1 + (seed[0] as u64 % 4095);
+    let value = !(((now as u128) * 0x1000) + counter as u128);
+    let mut out = String::with_capacity(OPENCODE_ID_TOTAL_LEN);
+    out.push_str("ses_");
+    use std::fmt::Write;
+    for i in 0..6 {
+        let shift = 40 - 8 * i;
+        let byte = ((value >> shift) & 0xff) as u8;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out.push_str(tail);
+    out
+}
+
+/// Deterministically translate an arbitrary session ID into a valid OpenCode
+/// canonical session ID.
+///
+/// The gateway parses the first 12 hex chars as a descending millisecond
+/// timestamp (`!((ts_ms << 12) | counter)`); a hashed prefix reads as a random
+/// instant and lands outside the accepted window, which surfaces as
+/// `429 FreeUsageLimitError` on every request the pipeline rewrote. The prefix
+/// is therefore always stamped with the current time; an input that already
+/// carries a canonical 14-char tail keeps it verbatim, anything else gets a
+/// tail derived from the digest.
 pub fn translate_session_id(session_id: &str, client_tool: Option<&str>) -> String {
     let trimmed = session_id.trim();
     if is_valid_opencode_session_id(trimmed) {
-        return trimmed.to_string();
+        let tail = &trimmed[16..];
+        if is_fresh_opencode_session_id(trimmed) {
+            return trimmed.to_string();
+        }
+        let seed = [tail.as_bytes()[0]; 4];
+        return stamped_canonical_id(tail, &seed);
     }
 
     use sha2::{Digest, Sha256};
@@ -322,18 +417,11 @@ pub fn translate_session_id(session_id: &str, client_tool: Option<&str>) -> Stri
     hasher.update(trimmed.as_bytes());
     let digest = hasher.finalize();
 
-    let mut out = String::with_capacity(OPENCODE_ID_TOTAL_LEN);
-    out.push_str("ses_");
-    use std::fmt::Write;
-    for &b in &digest[..6] {
-        let _ = write!(out, "{b:02x}");
+    let mut tail = String::with_capacity(14);
+    for &b in &digest[..14] {
+        tail.push(OPENCODE_B62[(b as usize) % OPENCODE_B62.len()] as char);
     }
-    for &b in &digest[6..20] {
-        let idx = (b as usize) % OPENCODE_B62.len();
-        out.push(OPENCODE_B62[idx] as char);
-    }
-
-    out
+    stamped_canonical_id(&tail, &digest[14..])
 }
 
 /// Check if User-Agent specifies an OpenCode version >= 1.17.0.

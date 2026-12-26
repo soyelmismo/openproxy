@@ -14,6 +14,12 @@ use openproxy_types::{AccountQuota, ModelQuotaDetail, ProviderMetadata, ResultEx
 mod go_zen;
 pub use go_zen::{OpenCodeGoAdapter, OpenCodeZenAdapter};
 
+pub mod harness;
+pub use harness::{
+    OPENCODE_EXECUTE_TOOL_JSON, OPENCODE_READ_TOOL_JSON, OPENCODE_WORKSPACE_ENV,
+    inject_opencode_harness_tools, inject_opencode_workspace_env,
+};
+
 // Los endpoints integrados son autoridad del código, no de la fila persistida.
 // La ruta del CLI nativo capturado en el cable (2026-11-22) es
 // `/inference/openai/v1` (resuelta de models.dev); el espejo Anthropic vive en
@@ -31,7 +37,29 @@ const OPENCODE_GO_ANTHROPIC_BASE_URL: &str = "https://opencode.ai/inference/go/a
 /// `/inference/openai/v1` from models.dev; the Anthropic mirror sits at
 /// `/inference/anthropic/v1`. The bare `/inference/v1` mirrors accept every
 /// format but are only the fallback for formats the CLI never sends.
-pub fn opencode_upstream_base(flavor: OpenCodeFlavor, eff_format: TargetFormat) -> &'static str {
+/// Optional operator override for the OpenCode inference origin.
+///
+/// The free tier only answers 200 (with `Bearer public`) when the TLS
+/// ClientHello matches the Bun runtime the official CLI ships; every other
+/// client gets `429 FreeUsageLimitError` with identical bytes (verified
+/// 2026-12-26). Pointing this at a local Bun bridge (
+/// `OPENPROXY_OPENCODE_UPSTREAM_BASE=http://127.0.0.1:8899`) keeps the wire
+/// shape the same while the transport is the one the gateway accepts.
+/// Applies to the free tier (Zen) only; Go keeps its hardcoded HTTPS origins.
+/// Empty or unset keeps the hardcoded origins.
+pub fn opencode_upstream_base_override() -> Option<&'static str> {
+    static BASE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        crate::spoofer::safe_env_value("OPENPROXY_OPENCODE_UPSTREAM_BASE")
+            .map(|v| v.trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty())
+    })
+    .as_deref()
+}
+
+/// Origin of the upstream mirror for one flavor/format pair, before any
+/// operator override.
+fn base_for(flavor: OpenCodeFlavor, eff_format: TargetFormat) -> &'static str {
     match (flavor, eff_format) {
         (OpenCodeFlavor::Zen, TargetFormat::Anthropic) => OPENCODE_ANTHROPIC_BASE_URL,
         (OpenCodeFlavor::Zen, TargetFormat::Openai | TargetFormat::Responses) => {
@@ -44,6 +72,52 @@ pub fn opencode_upstream_base(flavor: OpenCodeFlavor, eff_format: TargetFormat) 
         (OpenCodeFlavor::Zen, _) => OPENCODE_ZEN_BASE_URL,
         (OpenCodeFlavor::Go, _) => OPENCODE_GO_BASE_URL,
     }
+}
+
+pub fn opencode_upstream_base(flavor: OpenCodeFlavor, eff_format: TargetFormat) -> &'static str {
+    opencode_upstream_base_with_origin(flavor, eff_format, opencode_upstream_base_override())
+}
+
+/// Origin resolution with the operator override injected as a parameter.
+///
+/// Only the free tier (`OpenCodeFlavor::Zen`) honours the override: it is the
+/// tier that only answers with the Bun transport. Go is a paid tier served
+/// over plain HTTPS and never goes through the local bridge.
+pub fn opencode_upstream_base_with_origin(
+    flavor: OpenCodeFlavor,
+    eff_format: TargetFormat,
+    origin: Option<&str>,
+) -> &'static str {
+    let base = base_for(flavor, eff_format);
+    if flavor != OpenCodeFlavor::Zen {
+        return base;
+    }
+    let Some(origin) = origin
+        .map(|o| o.trim().trim_end_matches('/'))
+        .filter(|o| !o.is_empty())
+    else {
+        return base;
+    };
+    // The override replaces only the origin: the path family
+    // (`/inference/openai/v1`, `/inference/anthropic/v1`, ...) is preserved.
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Vec<((OpenCodeFlavor, TargetFormat, String), &'static str)>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, value)) = guard
+        .iter()
+        .find(|((f, fmt, o), _)| *f == flavor && *fmt == eff_format && o == origin)
+    {
+        return value;
+    }
+    let path = base
+        .split_once("://")
+        .map_or("", |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]))
+        .to_string();
+    let value: &'static str = Box::leak(format!("{origin}{path}").into_boxed_str());
+    guard.push(((flavor, eff_format, origin.to_string()), value));
+    value
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -459,6 +533,13 @@ impl OpenCodeAdapter {
                 }
             }
             inject_opencode_agent_quartet_tools(obj, target_format);
+            // Free-tier gate (wire capture 2026-12-26): the gateway answers
+            // 429 FreeUsageLimitError unless the system prompt carries the
+            // CLI's <env> block and tools includes the verbatim official
+            // `read`/`execute` schema. Without this the 429 looks like quota
+            // exhaustion and burns proxy rotation for nothing.
+            inject_opencode_workspace_env(obj, target_format);
+            inject_opencode_harness_tools(obj, target_format);
         })
     }
 
